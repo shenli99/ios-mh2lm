@@ -1,6 +1,6 @@
 # C6：DISPCC 与现有显示资源逐项迁移
 
-[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：C6-01 已在设备上**验收通过**（0156 抓到只读 DISPCC 后端成窗、登记、十三个探针与四条依赖拒绝，初始化写计数为零；同一轮的两只环还抓到诊断清单的期限单位错误——「启动五秒后」实际是 260 s，已由补丁 `0261` 修正，等下一只环复验，本卡不作数）。C6-02 起未开始；C6-03 起的写交接卡仍须先满足总计划第 4 节的 C6 入口条件，未满足时记 blockedBy=C6-entry。
+[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：C6-01 已在设备上**验收通过**（0156 抓到只读 DISPCC 后端成窗、登记、十三个探针与四条依赖拒绝，初始化写计数为零；同一轮的两只环还抓到诊断清单的期限单位错误——「启动五秒后」实际是 260 s，已由补丁 `0261` 修正，等下一只环复验，本卡不作数）。C6-02 的只读解码已在宿主侧完成（补丁 `0262`），等 0157 档的环复验后才算实机；C6-03 起的写交接卡仍须先满足总计划第 4 节的 C6 入口条件，未满足时记 blockedBy=C6-entry。
 
 ## 阶段目标与退出条件
 
@@ -107,6 +107,48 @@ GCC 侧 `maps=4 snapshot=11 decode=7 variant=0x8150 reads=19 writes=0`，与 C3-
 - **实机检验**：新旧查询来自同一模式／时间窗口，记录必要原始字段；不要求跨多次读取构造伪原子快照。
 - **预期结果**：一个显示时钟的查询可信，尚未转交写权限。
 - **失败归属**：C6-02 decode／snapshot-context。
+
+#### 实现：0262 的只读解码（宿主通过，待 0157 实机）
+
+C6-01 的成窗那一步不解引用，所以它无从回答任何 state；C6-02 的回答要从寄存器里来，就必须真的读。读的许可不是本卡自给的，而是这张板**自己的显示节点**
+在同一启动里先读过同样的偏移：0156-1 第 107–108 行是 MDSS 的两次读——`admit branch=1 cbcr-offset=0x200c cbcr=0x221` 与
+`admit parent branch=1 root=0x20c8 cmd=0 cfg=0x100107 m=0 n=0 d=0 intf-div=0`。同一窗口、同一组偏移、同一启动，于是只读访问的条件成立；
+代码与文档都引用这一次访问，而不是引用「CX 域大概可以读」的推理。
+
+**结构仍然是零写，而且更窄。** 成窗时只派生一个只读视图（`fWindow.base`，行里 `view=1` 是布尔，地址既不构成证据也不跨启动稳定），
+文件里只有一处设备装载，就在 `readRegister` 里：先查视图非空、4 字节对齐、`offset+4` 不越过已校验的窗口长度，装载后 `dmb oshld`，
+成功才 `fReads++`，任何一条不满足就 `fReadFailures++` 并回 NotReady——**拒绝不会把 0 交给调用者**。全文件 `*(volatile uint32_t *)`
+计数为零，也就是说没有任何可写视图；"初始化写计数为零"因此从「窗口从不解引用」升级为「没有任何路径能存储，而读只有一条被计数的路」。
+
+**解码与 C2-02 逐字段同型**，没有新造解码类型：
+
+- branch：读 `enable_reg`（`0x200c`）一次。`bit0`＝`enableBit`、`bit31`＝`clockOffBit`；`haltTrusted` 取
+  `entry->halt==kIOQcomHaltCheck`——`disp_cc_mdss_mdp_clk` 在厂商表里是 `clk_branch2_ops`＋`BRANCH_HALT`，位 31 是硬件自己的答复，这一点与
+  C2-02 对 voted 分支的怀疑一致，不是放宽。`selected`＝声明的父（`disp_cc_mdss_mdp_clk_src`）。
+- source：读 `cmd_rcgr`（`0x20c8`）与 `+0x4`（`0x20cc`）两字。`CMD` bit0＝`updatePending`、bit1＝`ROOT_EN`（RCG 的 enable）、bit31＝`ROOT_OFF`；
+  `div = cfg & 0x1f`（`hid_width=5`）、`divX2 = div ? div+1 : 0`、`sel = (cfg>>8)&7`、`mode = (cfg>>12)&3`。`divX2` 的写法沿用
+  `clk_rcg2_calc_rate`：字段为 0 表示未编码分频，不是「除以一」。
+- 拒绝都带原始字段，且都不猜默认值：`sel` 不在 `disp_cc_parent_map_5`（0／1／4／5／7）→ `detail=src-invalid`＋BadArgument，并把看到的
+  `sel` 写进 `selected.localID`；`mode != 0` → `detail=mode-unsupported`（本 descriptor `mnd_width=0`）；`updatePending` → `detail=update-pending`
+  `known=0`；父不是 `P_BI_TCXO` → `detail=parent-rate-unknown` `known=0`；父是 XO 才给
+  `configuredHz = divX2 ? (19200000*2)/divX2 : 19200000`。`hz` 一律打印，未知时是 `0`，并由 `known=` 说明它是未知而不是零频。
+- branch 的 rate 取它**声明的源**的 `CFG`（同一后端、自己发布的资源），因为 `clk_branch2` 没有分频字段；branch 行因此把
+  `src-sel`／`src-div` 一起打出来，读的人能看见两个操作数，而不是一个来历不明的数。branch 自身不设 `divX2`。
+
+**宿主重放的是设备的原值，不是编出来的配置。** fixture 把 `regs` 种成 `0x200c=0x221`、`0x20c8=0`、`0x20cc=0x100107`，断言
+`enable=1 off=0 src-sel=1 src-div=7 hz=0 known=0`（selector 1 是 `P_DISP_CC_PLL0_OUT_MAIN`，本后端没有发布这只 PLL，所以 rate 是未知）；
+把 `CFG` 改成 `sel=0 div=7` 给 `hz=4800000`、`div=0` 给 `hz=19200000`（branch 也随之变成 4.8 MHz，证明它读的是源而不是常量）；
+`CMD=1` 给 `detail=update-pending`；`sel=2` 给 `src-invalid`；`mode=1` 给 `mode-unsupported`；窗口不在时回
+`phase=query … detail=window-absent` 且零次装载；`0x1ffc` 可读、`0x200e`（窗口内但不对齐）与 `0x20000`（越过末字）都被拒绝且不改写调用者的值。
+变异测试两个方向都做过：去掉 `×2`、去掉对齐门、把任何父都当 XO 猜 rate、少一次计数，fixture 都红。
+
+**能力上的不对称要写在明处。** `copyClockState` 现在会成功（清单行 `state=0`），但 `QueryRate` 仍不宣告（`caps=0x1`）：本机选中的 PLL0 未发布，
+rate 多半是 Unknown，而一个大多数时候只能回答 Unknown 的能力不值得宣告。清单里两列因此出现差别——`state=0` 而 `deps` 仍对 RCG 回 NotReady／
+`domain-absent`——它们是互相独立的判决：能说清它是谁、也能说清它现在的配置，不等于能在 CX 域里碰它。
+
+**0157 要抓的**：两条 `phase=decode`（`cc2:0x1`、`cc2:0x2`）的 `src-sel`／`src-div`／`raw` 必须与同一环里 MDSS 自己那两行读值同源；清单两行
+`state=0`；`phase=map … view=1`；`phase=register … writes=0` 与全环零存储不变。若 0157 的 `CFG` 仍是 `0x100107`，`hz=0 known=0` 必须原样出现；
+若 MDSS 在这只环里报了别的 `sel`／`div`，解码行必须跟着变——那才是「同一模式、同一时间窗口」的证明，而不是回到旧值。
 
 ### C6-03 转交一个显示 branch 的寄存器所有权
 
