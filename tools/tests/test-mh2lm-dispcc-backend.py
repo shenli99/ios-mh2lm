@@ -157,6 +157,13 @@ assert 'return kIOReturnUnsupported;' not in raw
 assert raw.count('kIOReturnUnsupported')==1
 assert 'detail=parent-rate-unknown' in raw and 'detail=src-invalid' in raw
 assert 'detail=mode-unsupported' in raw and 'detail=update-pending' in raw
+# The no-parent row is the one decode outcome this product cannot print: the
+# clock table is a const literal and its only branch declares one parent, so the
+# compiler deletes the test and the literal (the shipped kernel has no such
+# string).  It is asserted here as source text instead - the row is what a later
+# entry without parents would report, and a source edit that drops it would
+# otherwise be invisible.
+assert raw.count('detail=no-parent')==1
 # The two opt-outs the ADT owns are read from the node, never assumed.
 assert raw.count('sweet,dispcc-abi')==1
 assert raw.count('sweet,dispcc-variant')==1
