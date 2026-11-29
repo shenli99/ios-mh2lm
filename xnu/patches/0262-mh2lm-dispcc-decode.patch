@@ -1,0 +1,671 @@
+diff --git a/dxb/xnu/iokit/Kernel/arm/IOQcomDispCC.cpp b/dxb/xnu/iokit/Kernel/arm/IOQcomDispCC.cpp
+index f7db0a0..7d0c431 100644
+--- a/dxb/xnu/iokit/Kernel/arm/IOQcomDispCC.cpp
++++ b/dxb/xnu/iokit/Kernel/arm/IOQcomDispCC.cpp
+@@ -3,9 +3,10 @@
+  * What this file does, in order: map the one declared window, verify the
+  * resolved physical address and the declared length against sm8150.dtsi,
+  * register the controller, and publish two descriptors plus the access
+- * prerequisite they both carry. It never derives a virtual base from the
+- * mapping, so there is no load and no store anywhere in this translation unit
+- * - the card's "初始化写计数为零" is a property of the code rather than a
++ * prerequisite they both carry. C6-02 then added the read half: a bounded
++ * load helper and the two decoders behind copyClockState. Every load in this
++ * translation unit goes through that one helper and there is still no store,
++ * so the card's "初始化写计数为零" is a property of the code rather than a
+  * counter that could drift from it.
+  *
+  * Refusal attribution follows the card's own vocabulary: identity/property
+@@ -128,8 +129,9 @@ IOQcomDispCC::validateProperties(IOService *provider)
+ 
+ /* The mapping is the whole resource claim of this candidate: it proves the
+  * firmware translated this node's reg to the controller the vendor tree names,
+- * and it is the handle registration hands back to stop. No virtual base is
+- * taken here, so nothing that follows can reach the window by accident. */
++ * and it is the handle registration hands back to stop. The read-only view is
++ * taken here and only here, after both the address and the length have been
++ * accepted, so no decode can reach a window this driver did not validate. */
+ bool
+ IOQcomDispCC::mapWindow(IOService *provider)
+ {
+@@ -156,8 +158,20 @@ IOQcomDispCC::mapWindow(IOService *provider)
+ 		return false;
+ 	}
+ 	fWindow.length=length;
+-	SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=dispcc phase=map result=0 physical=%#llx length=%#llx vbase=0\n",
+-	 (unsigned long long)kIOQcomDispWindowPhysical,(unsigned long long)length);
++	/* The mapping is created at offset 0 of the declared range, so the view
++	 * starts at the window base and every decode offset below is a vendor
++	 * cc_base offset, not a page-relative one. */
++	fWindow.base=(const volatile uint32_t *)fWindow.map->getVirtualAddress();
++	if (!fWindow.base) {
++		SWEET_LOG_ERROR("SWEET CLOCK: planID=C6 resource=dispcc phase=map result=%d detail=base-absent\n",
++		 kIOReturnNotReady);
++		return false;
++	}
++	/* view= is a boolean, not an address: the ring records that a read-only
++	 * view exists, and the address itself would be neither evidence nor
++	 * stable enough to compare across boots. */
++	SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=dispcc phase=map result=0 physical=%#llx length=%#llx view=%d\n",
++	 (unsigned long long)kIOQcomDispWindowPhysical,(unsigned long long)length,1);
+ 	return true;
+ }
+ 
+@@ -165,10 +179,32 @@ void
+ IOQcomDispCC::unmapWindow(void)
+ {
+ 	OSSafeReleaseNULL(fWindow.map);
++	fWindow.base=NULL;
+ 	fWindow.length=0;
+ 	fMapped=false;
+ }
+ 
++/* C6-02, the only load in this file. The two guards that matter are the ones
++ * the compiler cannot supply: the offset must be word aligned and the last
++ * byte of the load must still be inside the validated window. A refusal is
++ * counted and reported by the caller, never turned into a zero value that a
++ * decoder would then interpret as a real register. */
++bool
++IOQcomDispCC::readRegister(uint32_t offset,uint32_t *value)
++{
++	if (!value) return false;
++	const volatile uint32_t *base=fWindow.base;
++	if (!base||(offset&3u)||(uint64_t)offset+sizeof(uint32_t)>fWindow.length) {
++		fReadFailures++;
++		return false;
++	}
++	uint32_t observed=*(const volatile uint32_t *)(base+offset/sizeof(uint32_t));
++	__asm__ volatile("dmb oshld" ::: "memory");
++	fReads++;
++	*value=observed;
++	return true;
++}
++
+ /* The access prerequisite is declared, not probed, and that is deliberate:
+  * the entry publishes itself and the GCC controller starts when IOKit gets to
+  * it, so a probe in this backend's start would report whatever the boot order
+@@ -202,6 +238,12 @@ IOQcomDispCC::start(IOService *provider)
+ 		return false;
+ 	}
+ 	if (!provider||!super::start(provider)) return false;
++	/* The decode tally belongs to this start: it is zeroed before any window
++	 * exists, so a ring reader's "reads=0" means the decoder never ran rather
++	 * than ran and found nothing. A refused restart returns above and leaves
++	 * the running instance's counts alone. */
++	fReads=0;
++	fReadFailures=0;
+ 	if (!validateProperties(provider)) return false;
+ 	if (!mapWindow(provider)) {
+ 		unmapWindow();
+@@ -294,15 +336,183 @@ IOQcomDispCC::copyClockInfo(uint32_t localID,IOQcomClockInfo *info)
+ 	return kIOReturnSuccess;
+ }
+ 
+-/* C6-02 owns the decode. Until then the honest answer is Unsupported: the
+- * provider's QueryRate capability is not advertised either, so a consumer
+- * cannot be surprised by a rate this backend cannot state. */
++/* C6-02: the decode the card asked for, in the shape C2-02 already established
++ * - read the registers the vendor decoder reads, decode the fields it decodes,
++ * and state a rate only when every operand of the vendor formula is known.
++ *
++ * The branch decode reads two registers: its own CBCR, and the CFG of the
++ * source it declares as its parent. That second read is not a shortcut across
++ * an ownership boundary: the source is this backend's own published resource
++ * with its own descriptor, and clk_branch2 has no divider of its own, so the
++ * branch's rate is its parent's rate by construction. What the read does not
++ * do is publish that rate as a capability: QueryRate stays unadvertised,
++ * because a PLL-selected source makes it Unknown on this board, and a
++ * capability that answers Unknown most of the time is not one this candidate
++ * can honour.
++ *
++ * Both decoders report their own refusals. A read the window bound refuses is
++ * NotReady; a field combination the vendor decoder has no meaning for (a
++ * selector outside parent_map_5, a non-zero mode field on an mnd_width 0 RCG)
++ * is BadArgument. Neither is a guess, and neither is a crash.
++ *
++ * Ordering note, so a later reader does not "fix" it: stop() withdraws the
++ * controller from the provider before unmapWindow() clears the view, so no
++ * handle can be decoded through a released window. The read helper re-reads
++ * the view into a local before its bound check, so the worst a stop racing a
++ * decode can produce is one refused read, reported as NotReady. */
+ IOReturn
+ IOQcomDispCC::copyClockState(uint32_t localID,IOQcomClockState *state)
+ {
+ 	if (!state) return kIOReturnBadArgument;
+-	if (!dispEntry(localID)) return kIOReturnNotFound;
+-	return kIOReturnUnsupported;
++	const DispClock *entry=dispEntry(localID);
++	if (!entry) return kIOReturnNotFound;
++	memset(state,0,sizeof *state);
++	char resource[kIOQcomLogBuf];
++	dispResource(resource,sizeof resource,entry->localID);
++	if (!fMapped||!fWindow.base) {
++		SWEET_LOG_ERROR("SWEET CLOCK: planID=C6 resource=%s phase=query result=%d detail=window-absent\n",
++		 resource,kIOReturnNotReady);
++		return kIOReturnNotReady;
++	}
++	if (entry->kind==kIOQcomClockRCG) return decodeSource(entry->localID,state,resource);
++	return decodeBranch(entry->localID,state,resource);
++}
++
++/* clk_branch2: enable in bit 0, halt status in bit 31, and halt_check
++ * BRANCH_HALT means the bit is the hardware's answer. The rate comes from the
++ * source this branch declares, decoded with the same fields
++ * clk_rcg2_recalc_rate reads; a source selected from a PLL is Unknown and is
++ * reported as Unknown with the raw fields that would let C6-05 name it. */
++IOReturn
++IOQcomDispCC::decodeBranch(uint32_t localID,IOQcomClockState *state,const char *resource)
++{
++	const DispClock *entry=dispEntry(localID);
++	if (!entry) return kIOReturnNotFound;
++	uint32_t cbcr=0;
++	if (!readRegister(entry->offset,&cbcr)) {
++		SWEET_LOG_ERROR("SWEET CLOCK: planID=C6 resource=%s phase=decode result=%d detail=register-read-failed offset=%#x\n",
++		 resource,kIOReturnNotReady,entry->offset);
++		return kIOReturnNotReady;
++	}
++	state->raw[0]=cbcr;
++	state->enableBit=(cbcr&kIOQcomDispBranchEnable)!=0;
++	state->clockOffBit=(cbcr&kIOQcomDispBranchClockOff)!=0;
++	state->haltTrusted=(entry->halt==kIOQcomHaltCheck);
++	if (!entry->parents) {
++		SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s phase=decode result=0 detail=no-parent enable=%u off=%u raw=%#x known=0\n",
++		 resource,state->enableBit?1u:0u,state->clockOffBit?1u:0u,cbcr);
++		return kIOReturnSuccess;
++	}
++	state->selected=entry->parent[0];
++	unsigned sel=0,div=0;
++	uint64_t hz=0;
++	bool known=false;
++	if (entry->parent[0].source==kIOQcomSourceLocal) {
++		/* The declared parent is this backend's own source: decode it from its
++		 * own registers instead of assuming what it was last asked for. */
++		const DispClock *src=dispEntry(entry->parent[0].localID);
++		uint32_t cmd=0,cfg=0;
++		if (!src||src->kind!=kIOQcomClockRCG||
++		 !readRegister(src->offset,&cmd)||
++		 !readRegister(src->offset+kIOQcomDispCfgRegOffset,&cfg)) {
++			SWEET_LOG_ERROR("SWEET CLOCK: planID=C6 resource=%s phase=decode result=%d detail=source-read-failed offset=%#x\n",
++			 resource,kIOReturnNotReady,src?src->offset:0u);
++			return kIOReturnNotReady;
++		}
++		sel=(cfg>>kIOQcomDispCfgSrcSelShift)&kIOQcomDispCfgSrcSelMask;
++		div=cfg&kIOQcomDispCfgSrcDivMask;
++		for (unsigned i=0;i<src->parents;i++) {
++			if (src->parent[i].localID!=sel) continue;
++			if (src->parent[i].source==kIOQcomSourceXO) {
++				uint64_t parentHz=kIOQcomDispXoHz;
++				hz=div?(parentHz*2)/(div+1):parentHz;
++				known=true;
++			}
++			break;
++		}
++	} else if (entry->parent[0].source==kIOQcomSourceXO) {
++		hz=kIOQcomDispXoHz;
++		known=true;
++	}
++	if (known) {
++		state->configuredHz=hz;
++		state->rateKnown=true;
++	}
++	SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s phase=decode result=0 detail=%s enable=%u off=%u raw=%#x src-sel=%u src-div=%u hz=%llu known=%u\n",
++	 resource,known?"configured":"parent-rate-unknown",state->enableBit?1u:0u,
++	 state->clockOffBit?1u:0u,cbcr,sel,div,(unsigned long long)state->configuredHz,
++	 state->rateKnown?1u:0u);
++	return kIOReturnSuccess;
++}
++
++/* clk_rcg2 with mnd_width 0 and hid_width 5. The vendor decoder reads exactly
++ * three things out of CFG here - the hidden divider, the source selector and
++ * (only when mnd_width is non-zero) the mode field - so a non-zero mode on this
++ * clock is a configuration this descriptor does not describe, not a divider
++ * this decoder should invent an interpretation for. */
++IOReturn
++IOQcomDispCC::decodeSource(uint32_t localID,IOQcomClockState *state,const char *resource)
++{
++	const DispClock *entry=dispEntry(localID);
++	if (!entry) return kIOReturnNotFound;
++	uint32_t cmd=0,cfg=0;
++	if (!readRegister(entry->offset,&cmd)||
++	 !readRegister(entry->offset+kIOQcomDispCfgRegOffset,&cfg)) {
++		SWEET_LOG_ERROR("SWEET CLOCK: planID=C6 resource=%s phase=decode result=%d detail=register-read-failed offset=%#x\n",
++		 resource,kIOReturnNotReady,entry->offset);
++		return kIOReturnNotReady;
++	}
++	state->raw[0]=cmd;
++	state->raw[1]=cfg;
++	state->updatePending=(cmd&kIOQcomDispCmdUpdate)!=0;
++	state->rootOff=(cmd&kIOQcomDispCmdRootOff)!=0;
++	state->enableBit=(cmd&kIOQcomDispCmdRootEn)!=0;
++	state->clockOffBit=state->rootOff;
++	/* clk_rcg2 has no branch halt status: ROOT_OFF alone is not a halt poll
++	 * and this backend never claims a stopped source from it. */
++	state->haltTrusted=false;
++	unsigned div=cfg&kIOQcomDispCfgSrcDivMask;
++	/* clk_rcg2_calc_rate divides only when the field is non-zero. */
++	state->divX2=div?(div+1):0;
++	unsigned sel=(cfg>>kIOQcomDispCfgSrcSelShift)&kIOQcomDispCfgSrcSelMask;
++	unsigned mode=(cfg>>kIOQcomDispCfgModeShift)&kIOQcomDispCfgModeMask;
++	const IOQcomClockParent *match=NULL;
++	for (unsigned i=0;i<entry->parents;i++) {
++		if (entry->parent[i].localID==sel) { match=&entry->parent[i]; break; }
++	}
++	if (!match) {
++		/* Selectors 2, 3, 6 and 7 are not in disp_cc_parent_map_5 and 7 is the
++		 * test selector: a source this descriptor cannot name. */
++		state->selected.source=kIOQcomSourceUnknown;
++		state->selected.controller=0;
++		state->selected.localID=sel;
++		SWEET_LOG_WARN("SWEET CLOCK: planID=C6 resource=%s phase=decode result=%d detail=src-invalid sel=%u raw=%#x,%#x\n",
++		 resource,kIOReturnBadArgument,sel,cmd,cfg);
++		return kIOReturnBadArgument;
++	}
++	state->selected=*match;
++	if (mode!=0) {
++		SWEET_LOG_WARN("SWEET CLOCK: planID=C6 resource=%s phase=decode result=%d detail=mode-unsupported mode=%u raw=%#x,%#x\n",
++		 resource,kIOReturnBadArgument,mode,cmd,cfg);
++		return kIOReturnBadArgument;
++	}
++	if (state->updatePending) {
++		SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s phase=decode result=0 detail=update-pending sel=%u div=%u raw=%#x,%#x known=0\n",
++		 resource,sel,div,cmd,cfg);
++		return kIOReturnSuccess;
++	}
++	uint64_t parentHz=0;
++	if (match->source!=kIOQcomSourceXO) {
++		SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s phase=decode result=0 detail=parent-rate-unknown sel=%u div=%u raw=%#x,%#x known=0\n",
++		 resource,sel,div,cmd,cfg);
++		return kIOReturnSuccess;
++	}
++	parentHz=kIOQcomDispXoHz;
++	state->configuredHz=state->divX2?(parentHz*2)/state->divX2:parentHz;
++	state->rateKnown=true;
++	SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s phase=decode result=0 detail=configured sel=%u div=%u div2=%u hz=%llu raw=%#x,%#x known=1\n",
++	 resource,sel,div,state->divX2,(unsigned long long)state->configuredHz,cmd,cfg);
++	return kIOReturnSuccess;
+ }
+ 
+ bool
+diff --git a/dxb/xnu/iokit/Kernel/arm/IOQcomDispCC.h b/dxb/xnu/iokit/Kernel/arm/IOQcomDispCC.h
+index 40d0f9c..902982d 100644
+--- a/dxb/xnu/iokit/Kernel/arm/IOQcomDispCC.h
++++ b/dxb/xnu/iokit/Kernel/arm/IOQcomDispCC.h
+@@ -11,9 +11,24 @@
+  *    physical address and the declared length against sm8150.dtsi
+  *    (clock_dispcc reg = <0xaf00000 0x20000>, reg-names "cc_base"). The
+  *    mapping is kept as the registration's resource handle and is released on
+- *    stop. No virtual base is ever derived in this file, so there is no load
+- *    and no store to audit: "初始化写计数为零" is structural here rather than a
+- *    counter that could drift from the code.
++ *    stop. C6-01 derived no virtual base from it and read nothing; C6-02 does
++ *    derive one, because a decode that never dereferences is a decode of
++ *    nothing, and takes it only for the two offsets its decoder names. There
++ *    is still no store anywhere in this translation unit, so "初始化写计数
++ *    为零" stays a property of the code rather than a counter that could
++ *    drift from it.
++ *  - Reads happen only after mapWindow has accepted the address and the
++ *    length, go through one bounded helper (alignment, offset+4 <= length, a
++ *    single volatile load, then "dmb oshld" before the value is used), and are
++ *    counted. A read that the bound refuses is a refusal, never a zero: the
++ *    decoder returns NotReady and says so in the ring.
++ *  - Reading is admitted because the display node reads these very registers
++ *    on this board already: SweetMDSSClock reads CBCR 0x200c and the CMD/CFG
++ *    pair at 0x20c8/0x20cc while it admits the MDP branch, and the device ring
++ *    shows those raw values before this driver's listing runs. This backend
++ *    therefore repeats an access the block's current owner performs every boot
++ *    instead of claiming a new one, and its admission prerequisite on GCC is
++ *    still declared and enforced by the provider for the write path.
+  *  - Every access to the block depends on somebody else's branch: sm8150.dtsi
+  *    gives dispcc clock-names "cfg_ahb_clk" / clocks <&clock_gcc
+  *    GCC_DISP_AHB_CLK>, and the display driver checks DISPCC_AHB_CBCR before
+@@ -76,6 +91,40 @@ enum : uint32_t {
+ 	kIOQcomDispMdpSrcCmdOffset=0x20c8,
+ };
+ 
++/* C6-02: the field layout of the two registers above, transcribed from the
++ * lineage tree's drivers/clk/qcom/clk-branch.h and clk-rcg2.c.
++ *  - disp_cc_mdss_mdp_clk is a clk_branch2: enable is bit 0 of its CBCR and
++ *    the halt status is bit 31, with halt_check BRANCH_HALT, so that bit is
++ *    the hardware's own answer rather than a vote (BRANCH_VOTED, the shape
++ *    0x201c has, would put the vote in bit 0).
++ *  - disp_cc_mdss_mdp_clk_src declares mnd_width 0 and hid_width 5, so its CFG
++ *    register carries a 5-bit hidden divider, a 3-bit selector at bit 8 and a
++ *    mode field at bit 12 that its own decoder never reads (clk_rcg2 only
++ *    computes mode inside "if (rcg->mnd_width)"). CFG_REG is CMD_REG + 4 and
++ *    the rate is clk_rcg2_calc_rate's "parent * 2 / (hid + 1)" whenever the
++ *    divider field is non-zero.
++ * Nothing here is guessed: every constant is one the vendor decoder reads. */
++enum : uint32_t {
++	kIOQcomDispBranchEnable=1u<<0,
++	kIOQcomDispBranchClockOff=1u<<31,
++	kIOQcomDispCmdUpdate=1u<<0,
++	kIOQcomDispCmdRootEn=1u<<1,
++	kIOQcomDispCmdRootOff=1u<<31,
++	kIOQcomDispCfgHiddenWidth=5,
++	kIOQcomDispCfgSrcDivMask=(1u<<kIOQcomDispCfgHiddenWidth)-1u,
++	kIOQcomDispCfgSrcSelShift=8,
++	kIOQcomDispCfgSrcSelMask=0x7u,
++	kIOQcomDispCfgModeShift=12,
++	kIOQcomDispCfgModeMask=0x3u,
++	kIOQcomDispCfgRegOffset=0x4,
++};
++
++/* The only parent rate this decoder can name without publishing a PLL: bi_tcxo,
++ * the crystal every level of this tree divides down from, at the rate the
++ * board's own ADT timebase-frequency states. A selector whose source is a
++ * PLL_OUT stays Unknown, and Unknown is reported, not filled in. */
++enum : uint64_t { kIOQcomDispXoHz=19200000ULL };
++
+ /* disp_cc_parent_map_5 has five entries and the descriptor table is four wide,
+  * so the test-PLL source (P_CORE_BI_PLL_TEST_SE, selector 7) is deliberately
+  * not declared: it is not a candidate for admission. The branch declares
+@@ -101,24 +150,41 @@ enum : unsigned { kIOQcomDispProviderWaitTries=200, kIOQcomDispProviderWaitMs=5
+ 
+ class IOQcomDispCC : public IOQcomClockController {
+ 	OSDeclareDefaultStructors(IOQcomDispCC);
+-	/* One window, one owner: the registration's resource handle. */
++	/* One window, one owner: the registration's resource handle. base is the
++	 * read-only view the C6-02 decoder takes from it; it is cleared by
++	 * unmapWindow together with the mapping so a stale pointer cannot outlive
++	 * the pages it names. */
+ 	struct Window {
+ 		uint64_t physical;      /* expected resolved PA (ADT ranges applied) */
+ 		IOByteCount length;     /* observed length, reported as evidence */
+ 		IOMemoryMap *map;       /* owned mapping, released on stop/free */
++		const volatile uint32_t *base; /* read-only view, NULL until mapped */
+ 	};
+ 	Window fWindow;
++	unsigned fReads, fReadFailures;
+ 	bool fMapped;
+ 	bool fRegistered;
+ 	bool validateProperties(IOService *provider);
+ 	bool mapWindow(IOService *provider);
+ 	void unmapWindow(void);
+ 	void publishClocks(void);
++	/* One bounded load. Refuses (and counts the refusal) rather than returning
++	 * a zero for an offset outside the window or an unaligned one. */
++	bool readRegister(uint32_t offset, uint32_t *value);
++	/* C6-02. Both return Success with rateKnown=false when the registers are
++	 * readable but the rate cannot be stated, and NotReady when they are not
++	 * readable at all; each refused path names itself in phase=decode. */
++	IOReturn decodeBranch(uint32_t localID, IOQcomClockState *state, const char *resource);
++	IOReturn decodeSource(uint32_t localID, IOQcomClockState *state, const char *resource);
+ public:
+ 	uint32_t clockControllerID(void) const APPLE_KEXT_OVERRIDE;
+ 	IOReturn copyClockInfo(uint32_t localID,IOQcomClockInfo *info) APPLE_KEXT_OVERRIDE;
+ 	IOReturn copyClockState(uint32_t localID,IOQcomClockState *state) APPLE_KEXT_OVERRIDE;
+ 	bool copyClockName(uint32_t localID,char *buffer,unsigned size) APPLE_KEXT_OVERRIDE;
++	/* The decode's own tally, so a ring reader can tell "no clock was read"
++	 * from "a clock was read and reported Unknown". */
++	unsigned registerReads(void) const { return fReads; }
++	unsigned registerReadFailures(void) const { return fReadFailures; }
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void free(void) APPLE_KEXT_OVERRIDE;
+diff --git a/tools/tests/test-mh2lm-dispcc-backend.py b/tools/tests/test-mh2lm-dispcc-backend.py
+index 7535de5..b933a26 100644
+--- a/tools/tests/test-mh2lm-dispcc-backend.py
++++ b/tools/tests/test-mh2lm-dispcc-backend.py
+@@ -119,11 +119,23 @@ for name in entry_calls:
+ # And the cross-controller access prerequisite is the one thing this backend
+ # declares but cannot verify alone: it must stay a declaration, not a probe.
+ assert 'registerWrites' not in [n for n in entry_calls]
+-# The card's zero-write claim is structural: the mapping is held for the
+-# lifecycle and never resolved, so no load or store can exist at all.
+-assert raw.count('getVirtualAddress')==0, raw.count('getVirtualAddress')
+-assert raw.count('*(volatile')==0
+-assert raw.count('readReg')==0 and raw.count('writeReg')==0
++# C6-02 narrows the card's structural claim instead of dropping it. The view is
++# derived exactly once, inside mapWindow, and the only device load in the file
++# is the one statement of readRegister: a second dereference, or any writable
++# view at all, breaks one of the counts below. That is what "初始化写计数为零"
++# means once a decode exists - not "the window is never touched", but "nothing
++# in this file can store to it, and the one load is bounded and counted".
++assert raw.count('getVirtualAddress')==1, raw.count('getVirtualAddress')
++assert 'fWindow.base=(const volatile uint32_t *)fWindow.map->getVirtualAddress();' in raw
++assert raw.count('*(const volatile uint32_t *)')==1, raw.count('*(const volatile uint32_t *)'
++                                                              )
++assert raw.count('=*(const volatile uint32_t *)(base+offset/sizeof(uint32_t));')==1
++assert raw.count('*(volatile uint32_t *)')==0        # no writable view exists at all
++assert raw.count('readReg(')==0 and raw.count('writeReg(')==0   # the engine helper is the harness's
++assert 'fWindow.base=NULL;' in raw                   # the view dies with the mapping
++# The tally is per start, so "reads=0" in a ring can only mean the decoder did
++# not run - not that it ran against an object nobody zeroed.
++assert raw.count('fReads=0;')==1 and raw.count('fReadFailures=0;')==1
+ assert raw.count('mapDeviceMemoryWithIndex(0)')==1
+ assert raw.count('IOLockAlloc')==0          # nothing mutable after start
+ # One declared window, one address, one length: the C0-02 numbers, not defaults.
+@@ -133,11 +145,18 @@ assert '0xaf00000' not in raw and '0x20000' not in raw
+ assert 'kIOQcomDispWindowPhysical=0x0af00000ULL' in (arm/'IOQcomDispCC.h').read_text()
+ assert 'kIOQcomDispWindowLength=0x20000ULL' in (arm/'IOQcomDispCC.h').read_text()
+ assert 'fWindow.map=provider?provider->mapDeviceMemoryWithIndex(0):NULL;' in raw
+-# Capability honesty: QueryRate exists in the contract and is deliberately not
+-# advertised while copyClockState answers Unsupported.
++# Capability honesty is unchanged by C6-02, and for a narrower reason: the
++# decode states a rate whenever every operand of the vendor formula is known,
++# but this board selects P_DISP_CC_PLL0_OUT_MAIN, a clock this backend does not
++# publish, so QueryRate stays unadvertised until a later card publishes it.
+ assert raw.count('kIOQcomCapQueryRate')==0
+ assert raw.count('kIOQcomCapQueryConfig')==2   # one per descriptor, both identical
+-assert 'return kIOReturnUnsupported;' in raw
++# The state query is no longer a blanket refusal, and the only Unsupported left
++# in the file is the variant mismatch - a refusal, not a decode outcome.
++assert 'return kIOReturnUnsupported;' not in raw
++assert raw.count('kIOReturnUnsupported')==1
++assert 'detail=parent-rate-unknown' in raw and 'detail=src-invalid' in raw
++assert 'detail=mode-unsupported' in raw and 'detail=update-pending' in raw
+ # The two opt-outs the ADT owns are read from the node, never assumed.
+ assert raw.count('sweet,dispcc-abi')==1
+ assert raw.count('sweet,dispcc-variant')==1
+@@ -147,6 +166,15 @@ disp_source = re.sub(r'^#include.*\n', '', raw, flags=re.M)
+ # One translation unit each in the kernel, two in this harness: rename the
+ # file-scope enum tag and reset the `super` macro between them.
+ disp_source = disp_source.replace('kIOQcomLogBuf','kIOQcomDispLogBuf')
++# A device load and a CPU barrier are the only engine statements replaced; the
++# text of the load is asserted so the substitution cannot silently stop
++# matching and leave the harness dereferencing a host address.
++disp_source = disp_source.replace(
++ 'uint32_t observed=*(const volatile uint32_t *)(base+offset/sizeof(uint32_t));',
++ 'uint32_t observed=readReg((uintptr_t)base,offset);')
++disp_source = disp_source.replace('__asm__ volatile("dmb oshld" ::: "memory");','(void)0;')
++assert 'uint32_t observed=readReg((uintptr_t)base,offset);' in disp_source
++assert 'const volatile uint32_t *)(base' not in disp_source
+ disp_source = '#undef super\n' + disp_source
+ 
+ tests = r'''
+@@ -154,6 +182,9 @@ static unsigned writes(){unsigned n=0;for(auto&o:trace)if(o.write)++n;return n;}
+ static unsigned reads(){unsigned n=0;for(auto&o:trace)if(!o.write)++n;return n;}
+ static bool logged(const std::string&n){for(auto&m:messages)if(m.find(n)!=std::string::npos)return true;return false;}
+ static unsigned counted(const std::string&n){unsigned c=0;for(auto&m:messages)if(m.find(n)!=std::string::npos)++c;return c;}
++/* Physical address + offset, exactly the key readReg uses, so a case seeds the
++ * same word the backend will load. */
++static void setReg(uintptr_t pa,uint32_t off,uint32_t v){regs[pa+off]=v;}
+ static void setData(IOService*s,const char*k,const void*p,unsigned n){
+  OSData*d=OSData::withBytes(p,n);assert(d);s->setProperty(k,d);d->release();
+ }
+@@ -282,7 +313,7 @@ int main(){
+   auto*pn=clockNub();auto*p=startProvider(pn);
+   auto*n=dispNub();auto*d=startDisp(n);
+   assert(mapCalls.size()==1&&mapCalls[0]==0);
+-  assert(logged("planID=C6 resource=dispcc phase=map result=0 physical=0xaf00000 length=0x20000 vbase=0"));
++  assert(logged("planID=C6 resource=dispcc phase=map result=0 physical=0xaf00000 length=0x20000 view=1"));
+   assert(logged("planID=C6 resource=dispcc phase=access result=0 declared=cc1:0x0 bit=0x2 gate=admission"));
+   /* domain=0, not domain=0x0: the driver prints %#x, and C prints a plain 0 for
+    * zero, so the ring cannot contain a zero with a 0x prefix. */
+@@ -363,15 +394,142 @@ int main(){
+    assert(src.possible[i].source==kIOQcomSourceUnknown);
+    assert(src.possible[i].controller==0);
+   }
+-  /* unknown local IDs and states are refused, never defaulted */
++  /* The two registers the C6-02 decode reads, seeded with the values this
++   * board's own display node read in the 0156-1 ring while it admitted the MDP
++   * branch: CBCR 0x200c = 0x221 (enable set, CLK_OFF clear) and the source's
++   * CMD/CFG = 0x0/0x100107 (selector 1 = PLL0 main, hidden divider 7, mode 0).
++   * The fixture does not invent a configuration: it replays the device. */
++  setReg(0x0af00000,0x200c,0x221);
++  setReg(0x0af00000,0x20c8,0x0);
++  setReg(0x0af00000,0x20cc,0x100107);
++  /* unknown local IDs are refused, never defaulted */
+   IOQcomClockState state;
+   assert(d->copyClockInfo(3,&src)==kIOReturnNotFound);
+-  assert(d->copyClockState(kIOQcomDispMdp,&state)==kIOReturnUnsupported);
+   assert(d->copyClockState(3,&state)==kIOReturnNotFound);
+   char name[48];assert(d->copyClockName(kIOQcomDispMdpSrc,name,sizeof name));
+   assert(std::string(name)=="disp_cc_mdss_mdp_clk_src");
+   assert(!d->copyClockName(9,name,sizeof name));
+ 
++  /* -- C6-02: the decode, read-only, and no rate it cannot justify ------- */
++  {
++   messages.clear();
++   unsigned r0=d->registerReads();
++   IOQcomClockState branch;
++   assert(d->copyClockState(kIOQcomDispMdp,&branch)==kIOReturnSuccess);
++   /* The branch decode read its own CBCR and its declared source's CMD/CFG -
++    * the two registers, three loads, and nothing else. */
++   assert(d->registerReads()-r0==3u);
++   assert(branch.raw[0]==0x221u);
++   assert(branch.enableBit&&!branch.clockOffBit);
++   /* halt_check is BRANCH_HALT for this clock, so bit 31 is the hardware's own
++    * answer and the decoder may trust it; a voted branch would not be. */
++   assert(branch.haltTrusted);
++   assert(branch.selected.source==kIOQcomSourceLocal);
++   assert(branch.selected.controller==kIOQcomCCDispCC&&branch.selected.localID==kIOQcomDispMdpSrc);
++   /* Selector 1 is P_DISP_CC_PLL0_OUT_MAIN: a clock this backend does not
++    * publish, so the rate is Unknown, zero, and said out loud with the raw
++    * fields a later card would need. Inventing a PLL rate here would be the
++    * one thing the shared constraints forbid outright. */
++   assert(!branch.rateKnown&&branch.configuredHz==0);
++   assert(logged("planID=C6 resource=cc2:0x1 phase=decode result=0 detail=parent-rate-unknown "
++                 "enable=1 off=0 raw=0x221 src-sel=1 src-div=7 hz=0 known=0"));
++
++   IOQcomClockState rcg;
++   r0=d->registerReads();
++   assert(d->copyClockState(kIOQcomDispMdpSrc,&rcg)==kIOReturnSuccess);
++   assert(d->registerReads()-r0==2u);
++   assert(rcg.raw[0]==0x0u&&rcg.raw[1]==0x100107u);
++   /* CMD is 0 in the device's own read: no update pending, no ROOT_OFF, and
++    * ROOT_EN clear. The RCG's enable is ROOT_EN (CMD bit 1), the branch's is
++    * CBCR bit 0 - different registers, and the decode keeps them apart. */
++   assert(!rcg.updatePending&&!rcg.rootOff&&!rcg.enableBit);
++   /* clk_rcg2 has no branch halt status: ROOT_OFF is not a halt poll */
++   assert(!rcg.haltTrusted);
++   /* hid_width 5 and a configured 7: clk_rcg2_calc_rate divides by hid+1, so
++    * the field is 8 when doubled - and the vendor formula is parent*2/8. */
++   assert(rcg.divX2==8u);
++   assert(rcg.selected.source==kIOQcomSourceUnknown&&rcg.selected.localID==1);
++   assert(!rcg.rateKnown&&rcg.configuredHz==0);
++   assert(logged("planID=C6 resource=cc2:0x2 phase=decode result=0 detail=parent-rate-unknown "
++                 "sel=1 div=7 raw=0,0x100107 known=0"));
++
++   /* The one rate this backend can state: a source selected from bi_tcxo.
++    * Divider 7 is 19200000*2/8 = 4.8 MHz, and divider 0 means no division at
++    * all (clk_rcg2_calc_rate only divides when the field is non-zero), which is
++    * why divX2 is 0 rather than 2 there. */
++   setReg(0x0af00000,0x20cc,0x00000007);
++   assert(d->copyClockState(kIOQcomDispMdpSrc,&rcg)==kIOReturnSuccess);
++   assert(rcg.selected.source==kIOQcomSourceXO&&rcg.rateKnown);
++   assert(rcg.divX2==8u&&rcg.configuredHz==4800000ull);
++   assert(logged("detail=configured sel=0 div=7 div2=8 hz=4800000 raw=0,0x7 known=1"));
++   setReg(0x0af00000,0x20cc,0x00000000);
++   assert(d->copyClockState(kIOQcomDispMdpSrc,&rcg)==kIOReturnSuccess);
++   assert(rcg.rateKnown&&rcg.divX2==0u&&rcg.configuredHz==19200000ull);
++
++   /* And the branch follows its source instead of assuming it: same registers,
++    * a source now on XO, so the branch's rate is the source's - not a constant
++    * this file could have hardcoded. */
++   setReg(0x0af00000,0x20cc,0x00000007);
++   assert(d->copyClockState(kIOQcomDispMdp,&branch)==kIOReturnSuccess);
++   assert(branch.rateKnown&&branch.configuredHz==4800000ull);
++   assert(logged("resource=cc2:0x1 phase=decode result=0 detail=configured enable=1 off=0 "
++                 "raw=0x221 src-sel=0 src-div=7 hz=4800000 known=1"));
++
++   /* CMD_UPDATE still propagating: the divider in CFG is not the rate the
++    * source is running at yet, so no rate is reported for it. */
++   setReg(0x0af00000,0x20c8,0x00000001);
++   assert(d->copyClockState(kIOQcomDispMdpSrc,&rcg)==kIOReturnSuccess);
++   assert(rcg.updatePending&&!rcg.rateKnown&&rcg.configuredHz==0);
++   assert(logged("detail=update-pending sel=0 div=7 raw=0x1,0x7 known=0"));
++   setReg(0x0af00000,0x20c8,0x00000000);
++
++   /* A non-zero mode field on an mnd_width 0 RCG is a configuration this
++    * descriptor does not describe: refused, not reinterpreted. */
++   setReg(0x0af00000,0x20cc,(1u<<12)|0x7u);
++   assert(d->copyClockState(kIOQcomDispMdpSrc,&rcg)==kIOReturnBadArgument);
++   assert(logged("detail=mode-unsupported mode=1 raw=0,0x1007"));
++   assert(!rcg.rateKnown&&rcg.configuredHz==0);
++
++   /* Selector 2 is not in disp_cc_parent_map_5 at all. The refusal names the
++    * selector it saw instead of defaulting to a parent. */
++   setReg(0x0af00000,0x20cc,0x00000207u);
++   assert(d->copyClockState(kIOQcomDispMdpSrc,&rcg)==kIOReturnBadArgument);
++   assert(logged("detail=src-invalid sel=2 raw=0,0x207"));
++   assert(rcg.selected.localID==2&&!rcg.rateKnown);
++
++   /* No validated window means no decode: NotReady, and not one load. */
++   setReg(0x0af00000,0x20cc,0x100107u);
++   IOMemoryMap*savedMap=d->fWindow.map;
++   const volatile uint32_t*savedBase=d->fWindow.base;
++   unsigned r1=d->registerReads();
++   d->fWindow.base=nullptr;
++   assert(d->copyClockState(kIOQcomDispMdp,&branch)==kIOReturnNotReady);
++   assert(d->registerReads()==r1);
++   assert(logged("planID=C6 resource=cc2:0x1 phase=query result="+
++                 std::to_string(kIOReturnNotReady)+" detail=window-absent"));
++   d->fWindow.base=savedBase;
++   assert(d->fWindow.map==savedMap);
++
++   /* The bound is the only new attack surface the card adds, so it is
++    * exercised directly: an unaligned offset and the word past the last one are
++    * refused, and a refusal never overwrites the caller's value with a zero. */
++   setReg(0x0af00000,0x1ffc,0x5a5a5a5au);
++   uint32_t v=0xdeadbeefu,ok=0;
++   unsigned fails=d->registerReadFailures();
++   assert(d->readRegister(0x1ffc,&ok)&&ok==0x5a5a5a5au);
++   /* 0x200e is well inside the window and merely unaligned: the bound alone
++    * would accept it, so this is the case that proves the alignment gate is
++    * the thing refusing. */
++   assert(!d->readRegister(0x200e,&v)&&v==0xdeadbeefu);
++   assert(!d->readRegister(0x20000,&v)&&v==0xdeadbeefu);
++   assert(d->registerReadFailures()==fails+2u);
++   /* and the whole decode above stored nothing, on either side */
++   assert(writes()==0);
++   setReg(0x0af00000,0x20c8,0x0);
++   setReg(0x0af00000,0x20cc,0x100107);
++  }
++
++
+   /* the opt-in listing prints this backend once the entry is up, and the row
+    * is the device's C6 evidence that the RCG cannot be reached without a
+    * domain owner */
+@@ -383,6 +541,14 @@ int main(){
+    * on the device. */
+   assert(logged("planID=C1 resource=cc2:0x1 consumer=disp_cc_mdss_mdp_clk"));
+   assert(logged("planID=C1 resource=cc2:0x2 consumer=disp_cc_mdss_mdp_clk_src"));
++  /* The C6-01 listing reported state=-536870201 (Unsupported) for both. With
++   * the decode in place the state column is a real answer, while the deps
++   * column still refuses the RCG for the domain this candidate does not own:
++   * the two columns are independent verdicts and the device has to show both. */
++  assert(counted("state="+std::to_string(kIOReturnUnsupported))==0);
++  assert(logged("phase=diag result=0 info=0 state=0 deps="+std::to_string(kIOReturnNotReady)+
++                " depReason=domain-absent"));
++  assert(!logged("detail=src-invalid")&&!logged("detail=register-read-failed"));
+   assert(logged("phase=diag-done result=0 detail=zero-writes writes=0"));
+   assert(!logged("result=failed"));
+ 
+@@ -394,12 +560,13 @@ int main(){
+   dispccNub=false;
+   assert(!live&&!liveMaps);
+  }
+- printf("PASS: actual C6-01 DISPCC backend; ADT-matched identity (abi/variant) refused "
++ printf("PASS: actual C6-02 DISPCC backend; ADT-matched identity (abi/variant) refused "
+         "before the window is asked for, absent/address/short window refusals with clean "
+         "unmapping, the bounded entry wait, two published descriptors, one declaration row "
+         "for the GCC access prerequisite enforced by the provider's own admission walk, "
+-        "the domain requirement refused rather than reported ready, and zero register "
+-        "access by construction\n");
++        "the domain requirement refused rather than reported ready, the C6-02 decode against "
++        "the device's own register values, an unstated rate left unstated, the refusal of a "
++        "bad selector or mode, the read bound, and zero stores by construction\n");
+  return 0;
+ }
+ '''

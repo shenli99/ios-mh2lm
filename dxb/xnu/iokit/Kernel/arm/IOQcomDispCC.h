@@ -11,9 +11,24 @@
  *    physical address and the declared length against sm8150.dtsi
  *    (clock_dispcc reg = <0xaf00000 0x20000>, reg-names "cc_base"). The
  *    mapping is kept as the registration's resource handle and is released on
- *    stop. No virtual base is ever derived in this file, so there is no load
- *    and no store to audit: "初始化写计数为零" is structural here rather than a
- *    counter that could drift from the code.
+ *    stop. C6-01 derived no virtual base from it and read nothing; C6-02 does
+ *    derive one, because a decode that never dereferences is a decode of
+ *    nothing, and takes it only for the two offsets its decoder names. There
+ *    is still no store anywhere in this translation unit, so "初始化写计数
+ *    为零" stays a property of the code rather than a counter that could
+ *    drift from it.
+ *  - Reads happen only after mapWindow has accepted the address and the
+ *    length, go through one bounded helper (alignment, offset+4 <= length, a
+ *    single volatile load, then "dmb oshld" before the value is used), and are
+ *    counted. A read that the bound refuses is a refusal, never a zero: the
+ *    decoder returns NotReady and says so in the ring.
+ *  - Reading is admitted because the display node reads these very registers
+ *    on this board already: SweetMDSSClock reads CBCR 0x200c and the CMD/CFG
+ *    pair at 0x20c8/0x20cc while it admits the MDP branch, and the device ring
+ *    shows those raw values before this driver's listing runs. This backend
+ *    therefore repeats an access the block's current owner performs every boot
+ *    instead of claiming a new one, and its admission prerequisite on GCC is
+ *    still declared and enforced by the provider for the write path.
  *  - Every access to the block depends on somebody else's branch: sm8150.dtsi
  *    gives dispcc clock-names "cfg_ahb_clk" / clocks <&clock_gcc
  *    GCC_DISP_AHB_CLK>, and the display driver checks DISPCC_AHB_CBCR before
@@ -76,6 +91,40 @@ enum : uint32_t {
 	kIOQcomDispMdpSrcCmdOffset=0x20c8,
 };
 
+/* C6-02: the field layout of the two registers above, transcribed from the
+ * lineage tree's drivers/clk/qcom/clk-branch.h and clk-rcg2.c.
+ *  - disp_cc_mdss_mdp_clk is a clk_branch2: enable is bit 0 of its CBCR and
+ *    the halt status is bit 31, with halt_check BRANCH_HALT, so that bit is
+ *    the hardware's own answer rather than a vote (BRANCH_VOTED, the shape
+ *    0x201c has, would put the vote in bit 0).
+ *  - disp_cc_mdss_mdp_clk_src declares mnd_width 0 and hid_width 5, so its CFG
+ *    register carries a 5-bit hidden divider, a 3-bit selector at bit 8 and a
+ *    mode field at bit 12 that its own decoder never reads (clk_rcg2 only
+ *    computes mode inside "if (rcg->mnd_width)"). CFG_REG is CMD_REG + 4 and
+ *    the rate is clk_rcg2_calc_rate's "parent * 2 / (hid + 1)" whenever the
+ *    divider field is non-zero.
+ * Nothing here is guessed: every constant is one the vendor decoder reads. */
+enum : uint32_t {
+	kIOQcomDispBranchEnable=1u<<0,
+	kIOQcomDispBranchClockOff=1u<<31,
+	kIOQcomDispCmdUpdate=1u<<0,
+	kIOQcomDispCmdRootEn=1u<<1,
+	kIOQcomDispCmdRootOff=1u<<31,
+	kIOQcomDispCfgHiddenWidth=5,
+	kIOQcomDispCfgSrcDivMask=(1u<<kIOQcomDispCfgHiddenWidth)-1u,
+	kIOQcomDispCfgSrcSelShift=8,
+	kIOQcomDispCfgSrcSelMask=0x7u,
+	kIOQcomDispCfgModeShift=12,
+	kIOQcomDispCfgModeMask=0x3u,
+	kIOQcomDispCfgRegOffset=0x4,
+};
+
+/* The only parent rate this decoder can name without publishing a PLL: bi_tcxo,
+ * the crystal every level of this tree divides down from, at the rate the
+ * board's own ADT timebase-frequency states. A selector whose source is a
+ * PLL_OUT stays Unknown, and Unknown is reported, not filled in. */
+enum : uint64_t { kIOQcomDispXoHz=19200000ULL };
+
 /* disp_cc_parent_map_5 has five entries and the descriptor table is four wide,
  * so the test-PLL source (P_CORE_BI_PLL_TEST_SE, selector 7) is deliberately
  * not declared: it is not a candidate for admission. The branch declares
@@ -101,24 +150,41 @@ enum : unsigned { kIOQcomDispProviderWaitTries=200, kIOQcomDispProviderWaitMs=5 
 
 class IOQcomDispCC : public IOQcomClockController {
 	OSDeclareDefaultStructors(IOQcomDispCC);
-	/* One window, one owner: the registration's resource handle. */
+	/* One window, one owner: the registration's resource handle. base is the
+	 * read-only view the C6-02 decoder takes from it; it is cleared by
+	 * unmapWindow together with the mapping so a stale pointer cannot outlive
+	 * the pages it names. */
 	struct Window {
 		uint64_t physical;      /* expected resolved PA (ADT ranges applied) */
 		IOByteCount length;     /* observed length, reported as evidence */
 		IOMemoryMap *map;       /* owned mapping, released on stop/free */
+		const volatile uint32_t *base; /* read-only view, NULL until mapped */
 	};
 	Window fWindow;
+	unsigned fReads, fReadFailures;
 	bool fMapped;
 	bool fRegistered;
 	bool validateProperties(IOService *provider);
 	bool mapWindow(IOService *provider);
 	void unmapWindow(void);
 	void publishClocks(void);
+	/* One bounded load. Refuses (and counts the refusal) rather than returning
+	 * a zero for an offset outside the window or an unaligned one. */
+	bool readRegister(uint32_t offset, uint32_t *value);
+	/* C6-02. Both return Success with rateKnown=false when the registers are
+	 * readable but the rate cannot be stated, and NotReady when they are not
+	 * readable at all; each refused path names itself in phase=decode. */
+	IOReturn decodeBranch(uint32_t localID, IOQcomClockState *state, const char *resource);
+	IOReturn decodeSource(uint32_t localID, IOQcomClockState *state, const char *resource);
 public:
 	uint32_t clockControllerID(void) const APPLE_KEXT_OVERRIDE;
 	IOReturn copyClockInfo(uint32_t localID,IOQcomClockInfo *info) APPLE_KEXT_OVERRIDE;
 	IOReturn copyClockState(uint32_t localID,IOQcomClockState *state) APPLE_KEXT_OVERRIDE;
 	bool copyClockName(uint32_t localID,char *buffer,unsigned size) APPLE_KEXT_OVERRIDE;
+	/* The decode's own tally, so a ring reader can tell "no clock was read"
+	 * from "a clock was read and reported Unknown". */
+	unsigned registerReads(void) const { return fReads; }
+	unsigned registerReadFailures(void) const { return fReadFailures; }
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
 	void free(void) APPLE_KEXT_OVERRIDE;
