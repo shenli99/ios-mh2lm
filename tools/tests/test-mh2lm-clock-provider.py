@@ -34,6 +34,19 @@ prelude = prelude.replace('virtual ~OSObject(){--live;}',
     ' static void operator delete(void*p,size_t){std::free(p);}')
 prelude = prelude.replace('#define OSTypeAlloc(x) new x()', '#define OSTypeAlloc(x) fixtureAlloc<x>()')
 prelude = prelude.replace('using IOLock=std::mutex;', 'template<class T> static T*fixtureAlloc(){return new T();}\nusing IOLock=std::mutex;')
+# The display-service base models a 1:1 nanosecond/tick ratio, which is the one
+# timebase where a nanosecond constant can be added to mach_absolute_time() and
+# still look right. This board declares 19200000 in
+# /device-tree/cpus/cpu0 timebase-frequency and pe_identify_machine.c takes it,
+# so install that ratio: a deadline that skips the conversion then lands 260 s
+# out instead of 5 s, and the delay case below can see it.
+prelude = prelude.replace('static void nanoseconds_to_absolutetime(uint64_t n,uint64_t*p){*p=n;}',
+    '/* nanoseconds -> absolute-time ticks at the port timebase, as\n'
+    ' * osfmk/arm/rtclock.c nanoseconds_to_absolutetime does. */\n'
+    'static void nanoseconds_to_absolutetime(uint64_t n,uint64_t*p){\n'
+    ' *p=(n/1000000000ULL)*19200000ULL+((n%1000000000ULL)*19200000ULL)/1000000000ULL;}')
+prelude = prelude.replace('static uint64_t fakeTicks=42;', 'static uint64_t fakeTicks=0x1000;')
+assert '19200000ULL' in prelude and 'static void nanoseconds_to_absolutetime(uint64_t n,uint64_t*p){*p=n;}' not in prelude
 # IOLock is not recursive in XNU. A backend or handle that re-entered a gate
 # while the provider still held it must fail here deterministically instead of
 # deadlocking or silently nesting.
@@ -79,8 +92,11 @@ static bool thread_call_cancel_wait(thread_call_t){return true;}
 static void thread_call_free(thread_call_t c){delete c;}
 static bool thread_call_enter(thread_call_t c){c->fn(c->p,nullptr);return false;}
 /* The diagnostic entry is armed with a delay so a backend that starts later
-   can register first; this fixture runs it in place, which is enough here. */
-static bool thread_call_enter_delayed(thread_call_t c,uint64_t){c->fn(c->p,nullptr);return false;}
+   can register first; this fixture runs it in place but keeps the deadline,
+   which is the only observable the delay arithmetic has. */
+static std::vector<uint64_t> delayedDeadlines;
+static bool thread_call_enter_delayed(thread_call_t c,uint64_t when){
+ delayedDeadlines.push_back(when);c->fn(c->p,nullptr);return false;}
 '''
 
 arm = Path(sys.argv[1]).resolve()/'iokit/Kernel/arm'
@@ -94,6 +110,12 @@ header = header.replace('class IOQcomClockHandle : public OSObject {',
 header = header.replace('class IOQcomClockProvider : public IOService {',
                         'struct IOQcomClockProvider : public IOService {')
 source = re.sub(r'^#include.*\n', '', source, flags=re.M)
+
+# The diagnostic deadline is an absolute-time tick count and this port ticks at
+# 24 MHz, so the nanosecond constant must be converted before it is added. The
+# value check below is the real gate; these two keep the intent readable.
+assert 'nanoseconds_to_absolutetime(kIOQcomDiagDelayNs' in source
+assert 'mach_absolute_time()+kIOQcomDiagDelayNs' not in source
 
 tests = r'''
 static unsigned writes(){unsigned n=0;for(auto&o:trace)if(o.write)++n;return n;}
@@ -218,6 +240,23 @@ int main(){
   auto*p=startProvider(n);
   assert(p->fSlots[kIOQcomCCDiagnostic].active);
   assert(logged("phase=diag-done result=0 detail=zero-writes"));
+  p->stop(n);p->release();n->release();assert(!live);
+  assert(!writes()&&trace.empty());
+ }
+ /* ---- the delay is a duration in nanoseconds, the deadline is in ticks ----
+  * This board's timebase is 19.2 MHz, so the 5 s delay is 96000000 ticks.
+  * Adding the raw constant asks for 5e9 ticks, which is 260 s here - longer
+  * than the ring survives, which is why the listing was missing on the device
+  * while this fixture, running the call in place, still passed. */
+ {
+  auto*n=nub();uint32_t one=1;setData(n,"sweet,clock-diag",&one,4);
+  delayedDeadlines.clear();fakeTicks=0x1000;
+  auto*p=startProvider(n);
+  assert(delayedDeadlines.size()==1);
+  assert(delayedDeadlines[0]==0x1000ULL+5ULL*19200000ULL);
+  assert(delayedDeadlines[0]!=0x1000ULL+5000000000ULL);
+  /* the listing really ran, so the deadline is the only thing being measured */
+  assert(logged("detail=backend-registered")&&logged("phase=diag-done"));
   p->stop(n);p->release();n->release();assert(!live);
   assert(!writes()&&trace.empty());
  }

@@ -1,0 +1,157 @@
+diff --git a/dxb/xnu/iokit/Kernel/arm/IOQcomClock.cpp b/dxb/xnu/iokit/Kernel/arm/IOQcomClock.cpp
+index b8deebf..36b1ee8 100644
+--- a/dxb/xnu/iokit/Kernel/arm/IOQcomClock.cpp
++++ b/dxb/xnu/iokit/Kernel/arm/IOQcomClock.cpp
+@@ -45,7 +45,9 @@ enum : unsigned { kIOQcomLogBuf=40, kIOQcomNameMax=32, kIOQcomNameBlobMax=8*(kIO
+  * waits a bounded time instead of failing or half-registering. */
+ static IOQcomClockProvider *gPublishedProvider=NULL;
+ 
+-/* Diagnostics run this long after the entry starts, in absolute nanoseconds. */
++/* Diagnostics run this long after the entry starts. This is a duration in
++ * nanoseconds, not a count of absolute-time ticks: the two only agree when the
++ * timebase divides 1 GHz, and the deadline below is built in ticks. */
+ enum : uint64_t { kIOQcomDiagDelayNs=5000000000ULL };
+ 
+ IOQcomClockProvider *IOQcomClockProvider::publishedProvider(void)
+@@ -381,8 +383,16 @@ bool IOQcomClockProvider::start(IOService *provider)
+ 	if (clockDiagRequested(provider)) {
+ 		/* Delayed rather than immediate: the backend windows are separate
+ 		 * IOServices and start in an order IOKit does not fix, so the probe
+-		 * runs once both are likely up instead of reporting an empty entry. */
+-		thread_call_enter_delayed(fDiagCall,mach_absolute_time()+kIOQcomDiagDelayNs);
++		 * runs once both are likely up instead of reporting an empty entry.
++		 * The delay is a duration; the deadline is an absolute-time tick
++		 * count. Handing the raw nanosecond constant to the timer asks for
++		 * this duration only on a 1 GHz timebase - at this board's 19.2 MHz
++		 * (device-tree timebase-frequency) it is 260 seconds, which is past
++		 * the point where the ring is pulled, so the listing never appeared
++		 * at all. */
++		uint64_t delay=0;
++		nanoseconds_to_absolutetime(kIOQcomDiagDelayNs,&delay);
++		thread_call_enter_delayed(fDiagCall,mach_absolute_time()+delay);
+ 	}
+ 	return true;
+ }
+diff --git a/tools/tests/test-mh2lm-clock-provider.py b/tools/tests/test-mh2lm-clock-provider.py
+index e6be854..3d9edc8 100644
+--- a/tools/tests/test-mh2lm-clock-provider.py
++++ b/tools/tests/test-mh2lm-clock-provider.py
+@@ -34,6 +34,19 @@ prelude = prelude.replace('virtual ~OSObject(){--live;}',
+     ' static void operator delete(void*p,size_t){std::free(p);}')
+ prelude = prelude.replace('#define OSTypeAlloc(x) new x()', '#define OSTypeAlloc(x) fixtureAlloc<x>()')
+ prelude = prelude.replace('using IOLock=std::mutex;', 'template<class T> static T*fixtureAlloc(){return new T();}\nusing IOLock=std::mutex;')
++# The display-service base models a 1:1 nanosecond/tick ratio, which is the one
++# timebase where a nanosecond constant can be added to mach_absolute_time() and
++# still look right. This board declares 19200000 in
++# /device-tree/cpus/cpu0 timebase-frequency and pe_identify_machine.c takes it,
++# so install that ratio: a deadline that skips the conversion then lands 260 s
++# out instead of 5 s, and the delay case below can see it.
++prelude = prelude.replace('static void nanoseconds_to_absolutetime(uint64_t n,uint64_t*p){*p=n;}',
++    '/* nanoseconds -> absolute-time ticks at the port timebase, as\n'
++    ' * osfmk/arm/rtclock.c nanoseconds_to_absolutetime does. */\n'
++    'static void nanoseconds_to_absolutetime(uint64_t n,uint64_t*p){\n'
++    ' *p=(n/1000000000ULL)*19200000ULL+((n%1000000000ULL)*19200000ULL)/1000000000ULL;}')
++prelude = prelude.replace('static uint64_t fakeTicks=42;', 'static uint64_t fakeTicks=0x1000;')
++assert '19200000ULL' in prelude and 'static void nanoseconds_to_absolutetime(uint64_t n,uint64_t*p){*p=n;}' not in prelude
+ # IOLock is not recursive in XNU. A backend or handle that re-entered a gate
+ # while the provider still held it must fail here deterministically instead of
+ # deadlocking or silently nesting.
+@@ -79,8 +92,11 @@ static bool thread_call_cancel_wait(thread_call_t){return true;}
+ static void thread_call_free(thread_call_t c){delete c;}
+ static bool thread_call_enter(thread_call_t c){c->fn(c->p,nullptr);return false;}
+ /* The diagnostic entry is armed with a delay so a backend that starts later
+-   can register first; this fixture runs it in place, which is enough here. */
+-static bool thread_call_enter_delayed(thread_call_t c,uint64_t){c->fn(c->p,nullptr);return false;}
++   can register first; this fixture runs it in place but keeps the deadline,
++   which is the only observable the delay arithmetic has. */
++static std::vector<uint64_t> delayedDeadlines;
++static bool thread_call_enter_delayed(thread_call_t c,uint64_t when){
++ delayedDeadlines.push_back(when);c->fn(c->p,nullptr);return false;}
+ '''
+ 
+ arm = Path(sys.argv[1]).resolve()/'iokit/Kernel/arm'
+@@ -95,6 +111,12 @@ header = header.replace('class IOQcomClockProvider : public IOService {',
+                         'struct IOQcomClockProvider : public IOService {')
+ source = re.sub(r'^#include.*\n', '', source, flags=re.M)
+ 
++# The diagnostic deadline is an absolute-time tick count and this port ticks at
++# 24 MHz, so the nanosecond constant must be converted before it is added. The
++# value check below is the real gate; these two keep the intent readable.
++assert 'nanoseconds_to_absolutetime(kIOQcomDiagDelayNs' in source
++assert 'mach_absolute_time()+kIOQcomDiagDelayNs' not in source
++
+ tests = r'''
+ static unsigned writes(){unsigned n=0;for(auto&o:trace)if(o.write)++n;return n;}
+ static bool logged(const char*n){for(auto&m:messages)if(m.find(n)!=std::string::npos)return true;return false;}
+@@ -221,6 +243,23 @@ int main(){
+   p->stop(n);p->release();n->release();assert(!live);
+   assert(!writes()&&trace.empty());
+  }
++ /* ---- the delay is a duration in nanoseconds, the deadline is in ticks ----
++  * This board's timebase is 19.2 MHz, so the 5 s delay is 96000000 ticks.
++  * Adding the raw constant asks for 5e9 ticks, which is 260 s here - longer
++  * than the ring survives, which is why the listing was missing on the device
++  * while this fixture, running the call in place, still passed. */
++ {
++  auto*n=nub();uint32_t one=1;setData(n,"sweet,clock-diag",&one,4);
++  delayedDeadlines.clear();fakeTicks=0x1000;
++  auto*p=startProvider(n);
++  assert(delayedDeadlines.size()==1);
++  assert(delayedDeadlines[0]==0x1000ULL+5ULL*19200000ULL);
++  assert(delayedDeadlines[0]!=0x1000ULL+5000000000ULL);
++  /* the listing really ran, so the deadline is the only thing being measured */
++  assert(logged("detail=backend-registered")&&logged("phase=diag-done"));
++  p->stop(n);p->release();n->release();assert(!live);
++  assert(!writes()&&trace.empty());
++ }
+  {
+   /* A property that is present but unusable is a configuration error: the
+    * entry warns and stays without a diagnostic backend. */
+diff --git a/tools/tests/test-mh2lm-dispcc-backend.py b/tools/tests/test-mh2lm-dispcc-backend.py
+index 9086693..7535de5 100644
+--- a/tools/tests/test-mh2lm-dispcc-backend.py
++++ b/tools/tests/test-mh2lm-dispcc-backend.py
+@@ -35,11 +35,16 @@ prelude += ('\nusing IOPhysicalAddress=uint64_t;using IOVirtualAddress=uintptr_t
+ # case can register the real backend first and then run the listing, which is
+ # the ordering the delay exists for.
+ extra = extra.replace('''/* The diagnostic entry is armed with a delay so a backend that starts later
+-   can register first; this fixture runs it in place, which is enough here. */
+-static bool thread_call_enter_delayed(thread_call_t c,uint64_t){c->fn(c->p,nullptr);return false;}''',
++   can register first; this fixture runs it in place but keeps the deadline,
++   which is the only observable the delay arithmetic has. */
++static std::vector<uint64_t> delayedDeadlines;
++static bool thread_call_enter_delayed(thread_call_t c,uint64_t when){
++ delayedDeadlines.push_back(when);c->fn(c->p,nullptr);return false;}''',
+  '''/* The diagnostic entry is a 5 s delayed thread call on the device. Queue it
+    so a case can register a real backend first and then run the listing. */
+-static bool thread_call_enter_delayed(thread_call_t c,uint64_t){delayedCalls.push_back(c);return false;}
++static std::vector<uint64_t> delayedDeadlines;
++static bool thread_call_enter_delayed(thread_call_t c,uint64_t when){
++ delayedDeadlines.push_back(when);delayedCalls.push_back(c);return false;}
+ static void fireDelayed(){auto list=delayedCalls;delayedCalls.clear();
+  for(auto*c:list)c->fn(c->p,nullptr);}''')
+ extra = extra.replace('static void thread_call_free(thread_call_t c){delete c;}',
+diff --git a/tools/tests/test-mh2lm-gcc-backend.py b/tools/tests/test-mh2lm-gcc-backend.py
+index 05c0611..6aff1bc 100644
+--- a/tools/tests/test-mh2lm-gcc-backend.py
++++ b/tools/tests/test-mh2lm-gcc-backend.py
+@@ -30,11 +30,16 @@ extra = ns['extra']
+ # queues it so a case can register a backend first and then run the listing,
+ # which is the ordering the delay exists for.
+ extra = extra.replace('''/* The diagnostic entry is armed with a delay so a backend that starts later
+-   can register first; this fixture runs it in place, which is enough here. */
+-static bool thread_call_enter_delayed(thread_call_t c,uint64_t){c->fn(c->p,nullptr);return false;}''',
++   can register first; this fixture runs it in place but keeps the deadline,
++   which is the only observable the delay arithmetic has. */
++static std::vector<uint64_t> delayedDeadlines;
++static bool thread_call_enter_delayed(thread_call_t c,uint64_t when){
++ delayedDeadlines.push_back(when);c->fn(c->p,nullptr);return false;}''',
+ '''/* The diagnostic entry is a 5 s delayed thread call on the device. Queue it
+    so a case can register a real backend first and then run the listing. */
+-static bool thread_call_enter_delayed(thread_call_t c,uint64_t){delayedCalls.push_back(c);return false;}
++static std::vector<uint64_t> delayedDeadlines;
++static bool thread_call_enter_delayed(thread_call_t c,uint64_t when){
++ delayedDeadlines.push_back(when);delayedCalls.push_back(c);return false;}
+ static void fireDelayed(){auto list=delayedCalls;delayedCalls.clear();
+  for(auto*c:list)c->fn(c->p,nullptr);}''')
+ extra = extra.replace('static void thread_call_free(thread_call_t c){delete c;}',

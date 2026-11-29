@@ -45,7 +45,9 @@ enum : unsigned { kIOQcomLogBuf=40, kIOQcomNameMax=32, kIOQcomNameBlobMax=8*(kIO
  * waits a bounded time instead of failing or half-registering. */
 static IOQcomClockProvider *gPublishedProvider=NULL;
 
-/* Diagnostics run this long after the entry starts, in absolute nanoseconds. */
+/* Diagnostics run this long after the entry starts. This is a duration in
+ * nanoseconds, not a count of absolute-time ticks: the two only agree when the
+ * timebase divides 1 GHz, and the deadline below is built in ticks. */
 enum : uint64_t { kIOQcomDiagDelayNs=5000000000ULL };
 
 IOQcomClockProvider *IOQcomClockProvider::publishedProvider(void)
@@ -381,8 +383,16 @@ bool IOQcomClockProvider::start(IOService *provider)
 	if (clockDiagRequested(provider)) {
 		/* Delayed rather than immediate: the backend windows are separate
 		 * IOServices and start in an order IOKit does not fix, so the probe
-		 * runs once both are likely up instead of reporting an empty entry. */
-		thread_call_enter_delayed(fDiagCall,mach_absolute_time()+kIOQcomDiagDelayNs);
+		 * runs once both are likely up instead of reporting an empty entry.
+		 * The delay is a duration; the deadline is an absolute-time tick
+		 * count. Handing the raw nanosecond constant to the timer asks for
+		 * this duration only on a 1 GHz timebase - at this board's 19.2 MHz
+		 * (device-tree timebase-frequency) it is 260 seconds, which is past
+		 * the point where the ring is pulled, so the listing never appeared
+		 * at all. */
+		uint64_t delay=0;
+		nanoseconds_to_absolutetime(kIOQcomDiagDelayNs,&delay);
+		thread_call_enter_delayed(fDiagCall,mach_absolute_time()+delay);
 	}
 	return true;
 }

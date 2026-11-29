@@ -35,11 +35,16 @@ prelude += ('\nusing IOPhysicalAddress=uint64_t;using IOVirtualAddress=uintptr_t
 # case can register the real backend first and then run the listing, which is
 # the ordering the delay exists for.
 extra = extra.replace('''/* The diagnostic entry is armed with a delay so a backend that starts later
-   can register first; this fixture runs it in place, which is enough here. */
-static bool thread_call_enter_delayed(thread_call_t c,uint64_t){c->fn(c->p,nullptr);return false;}''',
+   can register first; this fixture runs it in place but keeps the deadline,
+   which is the only observable the delay arithmetic has. */
+static std::vector<uint64_t> delayedDeadlines;
+static bool thread_call_enter_delayed(thread_call_t c,uint64_t when){
+ delayedDeadlines.push_back(when);c->fn(c->p,nullptr);return false;}''',
  '''/* The diagnostic entry is a 5 s delayed thread call on the device. Queue it
    so a case can register a real backend first and then run the listing. */
-static bool thread_call_enter_delayed(thread_call_t c,uint64_t){delayedCalls.push_back(c);return false;}
+static std::vector<uint64_t> delayedDeadlines;
+static bool thread_call_enter_delayed(thread_call_t c,uint64_t when){
+ delayedDeadlines.push_back(when);delayedCalls.push_back(c);return false;}
 static void fireDelayed(){auto list=delayedCalls;delayedCalls.clear();
  for(auto*c:list)c->fn(c->p,nullptr);}''')
 extra = extra.replace('static void thread_call_free(thread_call_t c){delete c;}',
