@@ -1,6 +1,6 @@
 # C6：DISPCC 与现有显示资源逐项迁移
 
-[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：未开始。
+[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：C6-01 已在设备上**验收通过**（0156 抓到只读 DISPCC 后端成窗、登记、十三个探针与四条依赖拒绝，初始化写计数为零；同一轮的两只环还抓到诊断清单的期限单位错误——「启动五秒后」实际是 260 s，已由补丁 `0261` 修正，等下一只环复验，本卡不作数）。C6-02 起未开始；C6-03 起的写交接卡仍须先满足总计划第 4 节的 C6 入口条件，未满足时记 blockedBy=C6-entry。
 
 ## 阶段目标与退出条件
 
@@ -21,6 +21,82 @@ C6-07／08／09 分别记录“绑定／只读通过”和“写交接实机通�
 - **实机检验**：后端 Ready、窗口与实际资源一致，旧显示首次接管仍成功。
 - **预期结果**：DISPCC 服务存在；旧 owner 继续写，能力不虚报。
 - **失败归属**：C6-01 map／access／register。
+
+#### 实机证据：0156 dispcc 档（C6-01 第一次上机，2026-11-29）
+
+默认档树＝C3-08 默认树 + 一个 `sweet,dispcc` 节点：`reg` 取 MDSS 第二段同址同长（`0xaf00000`／`0x20000`），`sweet,dispcc-abi=1`、
+`sweet,dispcc-variant=0x8150`，无子节点；打包脚本 `out-bs/mk16k-0156.sh` 在生成时押这棵树的摘要 `140f2fa1…`，并逐条核过它与 `sweet,mdss`
+的窗口一致。同一棵树还带 `sweet,clock-diag`，于是 provider 会在启动后枚举一个**不是它建的**控制器。镜像
+`boot-16k-0156-gpioirq-panel-pipeline-dispcc.img`＝`7a814029…`（35 545 088 B），内核 `kernel.development.mh2lm-0156-gpioirq-panel-pipeline`
+＝`81b009c4…`（18 031 896 B），补丁 `0259`（后端）／`0260`（证据访问器）；一次 `fastboot boot` 进桌面。
+环 `logs/sweetlog-0156-1.bin`（`ce683103…`、4 198 400 B、`total=390154`、`flush_sequence=45`、未回绕、4676 行）。
+
+**后端只说五句话，两只环里逐字节相同。** `planID=C6` 的五行在 0156-0（早抓）与 0156-1（晚抓）里完全一致：
+
+- `phase=map result=0 physical=0xaf00000 length=0x20000 vbase=0`——`vbase=0` 是映射 API 的返回值，后端没有解引用这块窗口（MDSS 仍在写它的 GDSC／clamp）。
+- `phase=access result=0 declared=cc1:0x0 bit=0x2 gate=admission`——依赖声明落在 GCC 控制器第 0 号位（`1u<<kIOQcomCCGCC`），由 admission 门裁决，不是被忽略。
+- `phase=clock resource=cc2:0x1 consumer=dispcc kind=1 halt=1 caps=0x1 parents=1 domain=0 access=0x2 offset=0x200c pinned=1`（`disp_cc_mdss_mdp_clk`，`offset` 即厂商 `enable_reg`）
+- `phase=clock resource=cc2:0x2 consumer=dispcc kind=2 halt=2 caps=0x1 parents=4 domain=0x1 access=0x2 offset=0x20c8 pinned=0`（`disp_cc_mdss_mdp_clk_src`，`offset` 是 `cmd_rcgr`，四个父、CX 域）
+- `phase=register result=0 controller=cc2:0x0 clocks=2 writes=0`——登记两个 descriptor、零次存储；provider 侧另有 `cc2:0x0 … generation=2` 与 `cc7:0x0 … generation=3`。
+
+全环没有 `phase=stop`（驱动在本次启动里不卸载），也没有任何一条失败 detail（`missing-dispcc-abi`／`variant-mismatch`／`window-absent`／
+`address-mismatch`／`length-short`／`provider-absent`／`registration-refused`／`already-started` 都不出现）。
+
+**清单把每个注册过的资源各绑一次、各问一次 enable，四条被依赖拒绝。** 收尾行 `phase=diag-done result=0 detail=zero-writes writes=0
+controllers=3 probes=13`（四个合成探针 + GCC 七个 + DISPCC 两个）；清单独占的登记行是 `resource=cc7 consumer=sweetclock-diag phase=diag
+result=0 detail=backend-registered`——裸槽位才是它的拼法，带 `:0x0` 的是 provider 的 `phase=register` 行。
+
+| 资源 | 消费者 | 拒绝 | `depReason` |
+| --- | --- | --- | --- |
+| `cc7:0x3` | `diag-orphan` | `-536870184` NotReady | `parent-clock-absent` |
+| `cc7:0x4` | `diag-domain` | NotReady | `domain-absent` |
+| `cc1:0x5` | `gcc_pdm2_clk_src` | NotReady | `domain-absent` |
+| `cc2:0x2` | `disp_cc_mdss_mdp_clk_src` | NotReady | `domain-absent` |
+
+其余九个回 `-536870201` Unsupported／`detail=capability-absent`：清单的控制器没有写路径，enable 落到基类。四条拒绝各配一条 WARN，全环 WARN 就这四条。
+
+**DISPCC 那两个 descriptor 的答案**：`cc2:0x1` `state=-536870201`（只读卡不解码 state，如实回 Unsupported）、`deps=0 depReason=ready`、
+`enable=-536870201`；`cc2:0x2` `state=-536870201`、`deps=-536870184 depReason=domain-absent`、`enable=-536870184`。
+合起来是「能说自己是谁、能说 CX 域没人供、不在 CX 里读寄存器」——正是 C6-01 允许的全部。
+
+**这张环抓到 driver 一处时序错误，也纠正了本卡对「五秒后」的假设。**
+
+- 0156-0（`64d54d47…`、`total=311685`、`flush_sequence=8`、3870 行）里已经有 `exec xpcproxy`、`exec IMDMessageServicesAgent` 这些用户态行，
+  五行 C6 行齐全，但**清单一条也没有**（`sweetclock-diag` 计数 0）。0156-1 是同一镜像抓得更晚的一只（`flush_sequence=45`），清单完整。
+  也就是说，清单并不在五秒后出现。
+- 原因在 `IOQcomClock.cpp:385`：`thread_call_enter_delayed(fDiagCall, mach_absolute_time() + kIOQcomDiagDelayNs)` 把纳秒当成刻度，
+  加在一个绝对时刻上。本机 timebase 是 19 200 000 Hz（ADT `/device-tree/cpus/cpu0…7` 的 `timebase-frequency=0x0124f800` 覆盖
+  `pe_identify_machine.c:68` 的 24 MHz 默认值），5e9 刻度＝**260.4 s**，不是 5 s。0156 那只内核里仍是这一行。
+- 修法（补丁 `0261`）：先用 `nanoseconds_to_absolutetime(kIOQcomDiagDelayNs, &delay)` 换成刻度，再加到 `mach_absolute_time()` 上。
+  宿主 fixture 过去把这个替换函数写成 1:1（`*p = n`），还把 `thread_call_enter_delayed` 直接改成原地调用、丢掉截止时刻，所以纳秒当刻度也全绿。
+  现在三只 fixture 都按 19 200 000 Hz 记下截止时刻，断言 `deadline == start + 5 × 19200000` 且 `!= start + 5000000000`，并直接查源文本禁止
+  `mach_absolute_time()+kIOQcomDiagDelayNs` 再现；两个方向都做过变异（还原成裸加法、把 delay 折半）确认会红。
+  **这条 5 s 期限要等下一只环复验**，本卡只以 0156-1 证明「清单会跑完整」。
+- 清单还有一处形状事实：13 个探针里 7 个是 GCC 的，每个 `phase=bind` 之后紧跟该 clock 自己的 `phase=decode`（`QueryConfig` 让 GCC 后端
+  把它再解码一遍，启动首轮那七条只在 C2 段出现一次），而 DISPCC 的两个探针**不产生任何** `phase=decode`——只读卡答的是已经解码过的 descriptor。
+  审计器起初按「全环 decode 恰好 7 条」判，被这张环否决；现在按「每个 GCC 探针在自己的 bind→handle 窗口里恰好一条 decode、显示后端一条也不许有」
+  判，第二遍的九个字段还要与第一遍逐字段相等（相等才算没被写动），并额外要求每个 bind 的 `generation` 等于该槽位 `phase=register` 公布的那个数。
+
+#### 实机验收：0156 dispcc 档（C6-01 收口，2026-11-29）
+
+`python3 audit-clock-log.py --c2-03 --allow-baseline-drift --c6-01 logs/sweetlog-0156-1.bin` 得 **rc=0**：81 条时钟行、4 WARN、0 ERROR，
+四条 WARN 全是上面那张表的拒绝；`display.window`＝`0xaf00000`／`0x20000`／`vbase=0`，owner 行就是 MDSS 第 92 行那块；`registration`＝
+`cc2:0x0`、`clocks=2`、`writes=0`；`listing`＝13 个探针／3 个控制器／13 次绑定／0 次存储；`release`＝「没发生，provider 活得比这次启动长」。
+GCC 侧 `maps=4 snapshot=11 decode=7 variant=0x8150 reads=19 writes=0`，与 C3-08 的 0154 逐值相同——0156 只是多了一个节点，没动 GCC 的路。
+基线漂移为空表，`baseline_regression` 报「none of kind」。
+
+宿主侧同步收紧后全部重跑：`test-mh2lm-dispcc-backend.py`、`test-mh2lm-clock-provider.py`、`test-mh2lm-gcc-backend.py` 三只 PASS；
+`check-c6-ring.py` 用 0154 的真实环加一段清单做正例，另有 51 个各破一处的变体，**52 个变体全部判定完毕、0 个漏网**——正例 rc=0，
+其余每一个都被可读的断言拒绝（含这次新加的「少解一次／多解一次／第二遍字段不同／显示后端也解码／bind 的 generation 不是本槽位的」五类）。
+全套宿主测试串行 68 PASS／10 FAIL，与 `0260` 的那份清单逐条相同，没有新失败。
+
+**未覆盖项**：C6-01 只到「成窗 + 登记 + 零写」；它不取任何写所有权（`cc2:0x2` 在 CX 域里仍回 NotReady），不解码任何 state，也不打开诊断
+（`sweet,clock-diag` 是这只测试树独有的，产品树不带）。`cc2:0x1` 的 `caps=0x1`（只有 QueryConfig）与 `pinned=1` 是照厂商表登记的事实，
+不是能力升级；要把它变成可查询的 rate／gate，是 C6-02 的事。
+
+**C6-01 由此收口**：只读后端在设备上建立了与 MDSS 同址同长的一页、登记了两个 descriptor、被清单当普通控制器枚举并如实回答、
+初始写计数为零、没有一次解引用或存储；同一轮环把诊断清单的期限单位错误连同宿主 fixture 的盲点一起抓了出来，修正留在 `0261`，
+下一只环确认五秒后再把这条并进来。
 
 ### C6-02 查询一个正在使用的显示时钟配置
 
