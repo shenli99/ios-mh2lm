@@ -390,7 +390,10 @@ static void writeReg(uintptr_t b,uint32_t o,uint32_t v){trace.push_back({true,b+
 // The pad provider now owns its pins through TLMMGPIOController; the fixture
 // supplies that controller (and the register constants from the shipped
 // header) so the same regs[] model records every write.
-static void IOSleep(unsigned ms){fakeTicks+=(uint64_t)ms*1000u;}
+/* A production wait is also when the machine gets to run. Null by default, so
+// every case that does not install one keeps a sleep that only moves time. */
+static void (*waitHook)()=nullptr;
+static void IOSleep(unsigned ms){fakeTicks+=(uint64_t)ms*1000u;if(waitHook)waitHook();}
 static bool tlmmAbsent=false;static unsigned tlmmBusyPin=0;
 /* Pad interrupt, handle-only. Off by default: every existing case keeps the
    proven nub registration path. A test opts in with tlmmIrqOK=1 to exercise

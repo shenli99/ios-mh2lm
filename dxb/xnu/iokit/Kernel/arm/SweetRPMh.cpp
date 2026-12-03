@@ -48,11 +48,12 @@ struct RPMhRequest {
  SweetDisplayPowerInfo *displayInfo; SweetDisplayPowerStatus *displayStatus;
  SweetBCMInfo *bcmInfo; uint64_t bandwidth; SweetRegisterBandwidthStatus *registerStatus;
  const char *clockName; unsigned clockClass; SweetRPMhClockDesc *clockDesc;
+ unsigned clockValue; SweetClockVoteStatus *clockVoteStatus;
  const SweetPanelSupplyFence *panelFence;
 };
 enum { Attach, Detach, Info, Vote, Query, Shutdown, DisplayInfo, DisplayVote, DisplayQuery,
  BCMInfo, RegisterVote, RegisterQuery, PanelVote, PanelCancel, Cancel, Withdraw,
- ClockResource };
+ ClockResource, ClockVote, ClockQuery };
 
 /* C3-06: the request names where a withdrawal reports what it did. */
 
@@ -496,6 +497,7 @@ static const char *sweetRequestName(unsigned kind)
  case SweetAppsRequestRailVote: return "rail-vote";
  case SweetAppsRequestDisplayCorner: return "display-corner";
  case SweetAppsRequestRegisterBandwidth: return "register-bandwidth";
+ case SweetAppsRequestClockVote: return "clock-vote";
  default: return "unknown";
  }
 }
@@ -1234,6 +1236,16 @@ SweetRPMh::validate(const SweetAppsRequest &request)
   if (!lookupBCM(SweetBCMCN0)) return kIOReturnNotReady;
   unsigned y=0;
   return fBCM[SweetBCMCN0].scale(target,4,1,&y) ? kIOReturnSuccess : kIOReturnBadArgument; }
+ case SweetAppsRequestClockVote: {
+  /* The class is the command address' own top byte and a clock vote never
+   * carries a zero address or a zero level: level 0 is the withdrawn encoding
+   * and belongs to C4-03, so a caller asking for it here is refused instead of
+   * being given a vote whose meaning is the opposite of its name. */
+  uint32_t address=(uint32_t)request.param[0];
+  unsigned level=(unsigned)request.param[1];
+  if (!address || !(address>>16)) return kIOReturnBadArgument;
+  if (!level || level>=16u) return kIOReturnBadArgument;
+  return kIOReturnSuccess; }
  default: return kIOReturnBadArgument;
  }
 }
@@ -1261,7 +1273,8 @@ SweetRPMh::admit(SweetAppsRequest &request)
  if (!ensureExecutor()) return kIOReturnNotReady;
  if (!fAccepting || isInactive()) return kIOReturnNotReady;
  if (request.kind!=SweetAppsRequestRailVote && request.kind!=SweetAppsRequestDisplayCorner &&
-     request.kind!=SweetAppsRequestRegisterBandwidth) return kIOReturnBadArgument;
+     request.kind!=SweetAppsRequestRegisterBandwidth &&
+     request.kind!=SweetAppsRequestClockVote) return kIOReturnBadArgument;
  /* A request that cannot run is refused before it costs a token, so the
   * caller's previous completion stays readable and its sequence number does
   * not advance - the contract the single-flight path already had. */
@@ -1326,6 +1339,7 @@ SweetRPMh::launch(const SweetAppsRequest &request)
  case SweetAppsRequestRailVote: result=launchRail(request); break;
  case SweetAppsRequestDisplayCorner: result=launchDisplayPower(request); break;
  case SweetAppsRequestRegisterBandwidth: result=launchRegisterBandwidth(request); break;
+ case SweetAppsRequestClockVote: result=launchClockVote(request); break;
  default: result=kIOReturnUnsupported; break;
  }
  /* A request that completed without a flight owns nothing any more. A
@@ -1538,6 +1552,15 @@ SweetRPMh::markPending(const SweetAppsRequest &request)
   SweetRegisterBandwidthStatus &status=fClients[request.client].registerStatus;
   status={}; status.token=request.token; status.state=SweetRPMhPending;
   status.result=kIOReturnSuccess; status.bytesPerSecond=request.param[0]; break; }
+ case SweetAppsRequestClockVote: {
+  /* A waiting vote is readable before it runs, and it is only ever Pending: the
+   * encoding it will carry is already decided, so the caller can compare what it
+   * asked for with what was queued instead of being told nothing exists. The
+   * applied bit cannot be set here - nothing has been triggered on its behalf. */
+  SweetClockVoteStatus &status=fClients[request.client].clockStatus;
+  status={}; status.token=request.token; status.state=SweetRPMhPending;
+  status.result=kIOReturnSuccess;
+  status.address=(uint32_t)request.param[0]; status.level=(unsigned)request.param[1]; break; }
  default: break;
  }
 }
@@ -1568,6 +1591,14 @@ SweetRPMh::markFailure(const SweetAppsRequest &request,IOReturn result)
   SweetRegisterBandwidthStatus &status=fClients[request.client].registerStatus;
   status.token=request.token; status.bytesPerSecond=request.param[0];
   status.state=SweetRPMhFailed; status.result=result; status.uncertain=false; break; }
+ case SweetAppsRequestClockVote: {
+  /* Refused before the array was touched: the caller's own token answers with
+   * the reason, and the encoding it asked for is echoed so the refusal can be
+   * read against it. Nothing was triggered, so nothing is uncertain. */
+  SweetClockVoteStatus &status=fClients[request.client].clockStatus;
+  status={}; status.token=request.token; status.state=SweetRPMhFailed;
+  status.result=result; status.uncertain=false;
+  status.address=(uint32_t)request.param[0]; status.level=(unsigned)request.param[1]; break; }
  default: break;
  }
 }
@@ -1612,7 +1643,7 @@ IOReturn SweetRPMh::launchRegisterBandwidth(const SweetAppsRequest &request)
  SweetRegisterBandwidthStatus status={request.token,target,SweetRPMhPending,kIOReturnSuccess,false};
  fClients[client].registerStatus=status;
  fClientIndex=client; fRegisterProposal=proposal; fRegisterTarget=target;
- fArcRequest=false; fRegisterRequest=true; fBusy=true;
+ fArcRequest=false; fRegisterRequest=true; fClockRequest=false; fBusy=true;
  if (noWrite) { finish(kIOReturnSuccess,false); return kIOReturnSuccess; }
  fTCSIndex=chosen; fExecuting=false; fIRQObserved=false; fOperation=fOperationCount=0; fWriteIssued=false;
  armFlight(request.token);
@@ -1677,6 +1708,77 @@ IOReturn SweetRPMh::selectArcTCS(unsigned *selected)
  }
  if (chosen<0) return kIOReturnBusy;
  *selected=(unsigned)chosen; return kIOReturnSuccess;
+}
+
+/* C4-02: which empty TCS may carry this clock vote. Two questions, both asked
+ * before a single word is written: nothing already enabled anywhere in the
+ * array may reference this same command address (a second command for one
+ * address would invent an order and an aggregate the callers never asked for),
+ * and the slot picked must read idle. The slot is offered to the array only
+ * through emptyTCS, so the slot a previous uncertain attempt left behind stays
+ * out of reach even if it reads empty. */
+IOReturn SweetRPMh::selectClockTCS(uint32_t address,unsigned *selected)
+{
+ if (!selected) return kIOReturnBadArgument;
+ for (unsigned t=0;t<2;++t) {
+  uint32_t b=t*Stride, enabled=tcsRead(b+Enable);
+  if (enabled & ~((1u<<fNCPT)-1u)) return kIOReturnIOError;
+  for (unsigned c=0;c<fNCPT;++c)
+   if ((enabled&(1u<<c)) && (tcsRead(b+Address+c*CommandStride)&~15u)==(address&~15u))
+    return kIOReturnBusy;
+ }
+ for (unsigned t=0;t<2;++t) if (emptyTCS(t)) { *selected=t; return kIOReturnSuccess; }
+ return kIOReturnBusy;
+}
+
+/* One command, one trigger: mask this slot's line, clear its latched bit, post
+ * Message/Address/Data, raise Wait and Enable for slot 0, then arm and fire. The
+ * word order is the rail group's, which this boot has already exercised; what
+ * differs is only that the payload is the clock resource's own address and its
+ * on-state level instead of a rail offset/value. */
+IOReturn SweetRPMh::launchClockVote(const SweetAppsRequest &request)
+{
+ unsigned client=request.client;
+ uint32_t address=(uint32_t)request.param[0];
+ unsigned level=(unsigned)request.param[1];
+ if (client>=8 || !fClients[client].id) return kIOReturnNotPermitted;
+ if (fMode!=2) return kIOReturnNotPermitted;
+ if (fPoisoned) return kIOReturnNotReady;
+ if (!ensureExecutor()) return kIOReturnNotReady;
+ unsigned chosen=0;
+ IOReturn result=selectClockTCS(address,&chosen);
+ if (result!=kIOReturnSuccess) return result;
+ uint32_t irq=tcsRead(IRQEnable);
+ if (irq==~0u || !emptyTCS(chosen)) return kIOReturnBusy;
+ fTCSIndex=chosen; fSavedIRQ=irq;
+ fArcRequest=false; fRegisterRequest=false; fClockRequest=true;
+ fClockAddress=address; fClockValue=level; fClientIndex=client;
+ armFlight(request.token);
+ fClients[client].clockStatus={}; fClients[client].clockStatus.token=request.token;
+ fClients[client].clockStatus.state=SweetRPMhPending;
+ fBusy=true; fExecuting=false; fIRQObserved=false; fOperation=fOperationCount=0; fWriteIssued=false;
+ fCommandCount=1; fCommandMask=1;
+ uint32_t b=chosen*Stride, bit=1u<<chosen;
+ addOperation(IRQEnable,irq&~bit); addOperation(IRQClear,bit,true);
+ addOperation(b+Message,WriteACK);
+ addOperation(b+Address,address);
+ addOperation(b+Data,level);
+ addOperation(b+Wait,1); addOperation(b+Enable,1);
+ addOperation(b+Control,0); addOperation(b+Control,AMC); addOperation(IRQEnable,0);
+ fDeadline=nowNS()+100000000ULL;
+ fTimer->setTimeoutUS(1); return kIOReturnSuccess;
+}
+
+IOReturn SweetRPMh::beginClockVote(unsigned client,uint32_t resource,uint32_t address,unsigned level)
+{
+ SweetAppsRequest request={};
+ request.kind=SweetAppsRequestClockVote; request.client=client;
+ /* The resource tag is the clock's own local ID, the same number the backend
+  * publishes, so the queue row, the duplicate check and the ACK row all name
+  * one resource instead of three spellings of it. */
+ request.rail=resource;
+ request.param[0]=address; request.param[1]=level;
+ return admit(request);
 }
 
 IOReturn SweetRPMh::queueArcStage(void)
@@ -1758,7 +1860,7 @@ IOReturn SweetRPMh::launchDisplayPower(const SweetAppsRequest &request)
   if (fArcOwned[r]) { status.known|=1u<<r; status.appliedLevels[r]=fArc[r].levels[fArcApplied[r]]; }
  }
  fClients[client].displayStatus=status;
- fArcProposal=proposal; fArcNext=aggregate; fArcRequest=true; fRegisterRequest=false; fClientIndex=client;
+ fArcProposal=proposal; fArcNext=aggregate; fArcRequest=true; fRegisterRequest=false; fClockRequest=false; fClientIndex=client;
  fBusy=true; fDeadline=nowNS()+500000000ULL;
  if (!fArcStageCount) finish(kIOReturnSuccess,false);
  return kIOReturnSuccess;
@@ -2254,7 +2356,7 @@ IOReturn SweetRPMh::launchRail(const SweetAppsRequest &request)
  IOReturn veto=vetoRail(client,rail,proposal,&target);
  if (veto!=kIOReturnSuccess) return veto;
  unsigned rounded=target.minMV;
- fArcRequest=false; fRegisterRequest=false; fClientIndex=client; fRail=rail; fProposal=proposal; fTarget=target;
+ fArcRequest=false; fRegisterRequest=false; fClockRequest=false; fClientIndex=client; fRail=rail; fProposal=proposal; fTarget=target;
  SweetRPMhStatus status={request.token,SweetRPMhComplete,rail,rounded,
      target.loadUA>=railLimits[rail].modeThresholdUA ? 7u : 4u,kIOReturnSuccess,target.enabled,false};
  /* Never disable an inherited rail simply because software has no votes. */
@@ -2312,6 +2414,27 @@ void SweetRPMh::finish(IOReturn result,bool uncertain)
 {
  if (result!=kIOReturnSuccess) quietIRQ();
  clearPanelFence();
+ if (fClockRequest) {
+  SweetClockVoteStatus &s=fClients[fClientIndex].clockStatus;
+  s.result=result; s.uncertain=uncertain;
+  s.state=result==kIOReturnSuccess ? SweetRPMhComplete : SweetRPMhFailed;
+  s.applied=(result==kIOReturnSuccess);
+  if (result==kIOReturnSuccess) {
+   s.address=fClockAddress; s.level=fClockValue; s.generation=fFlightGeneration;
+   /* The row names only what the array answered. This side's command was
+    * triggered and its own completion bit and fresh IRQ were read back, so its
+    * vote is held; another master's vote, the remote aggregate and the rate the
+    * clock now runs at are all outside what a completion can prove. */
+   SWEET_LOG_INFO("SWEET RPMH: token=%llu clock ACTIVE ACK address=%#x level=%u generation=%llu; vote held, physical rate unverified\n",
+       s.token,s.address,s.level,s.generation);
+  } else {
+   fPoisoned|=uncertain;
+   SWEET_LOG_ERROR("SWEET RPMH: token=%llu clock failed rc=%#x address=%#x level=%u uncertain=%u; vote not applied, no retry/reset\n",
+       s.token,(unsigned)result,fClockAddress,fClockValue,uncertain);
+  }
+  settle(s.token,SweetAppsRequestClockVote,fClientIndex,result,uncertain);
+  retireFlight(); return;
+ }
  if (fRegisterRequest) {
   SweetRegisterBandwidthStatus &s=fClients[fClientIndex].registerStatus;
   s.result=result; s.uncertain=uncertain;
@@ -2424,7 +2547,7 @@ void SweetRPMh::advance(void)
   /* The following finish() record carries the consumer token/resource name.
    * Keep this common path independent of client/stage/payload array indexing. */
   SWEET_LOG_ERROR("SWEET RPMH SNAPSHOT: reason=%s phase=%s request=%s rail=%u arc-stage=%u tcs=%u commands=%u mask=%#x executing=%u irq-observed=%u written=%u operation=%u/%u posted=%u deadline-late-us=%llu stage-late-us=%llu write-late-us=%llu\n",
-   reason,phase,fArcRequest ? "ARC" : (fRegisterRequest ? "CN0" : "VRM"),
+   reason,phase,fArcRequest ? "ARC" : (fRegisterRequest ? "CN0" : (fClockRequest ? "CLOCK" : "VRM")),
    fRail,fArcRequest ? fArcStage : 0u,fTCSIndex,fCommandCount,fCommandMask,fExecuting,fIRQObserved,fEverWritten,
    fOperation,fOperationCount,fWriteIssued,now>fDeadline ? (now-fDeadline)/1000 : 0ULL,
    fArcRequest && now>fStageDeadline ? (now-fStageDeadline)/1000 : 0ULL,
@@ -2489,7 +2612,17 @@ void SweetRPMh::advance(void)
       }
     }
    }
-   if (op.offset==IRQEnable) {
+   if (fOperation==1 && !fExecuting && fClockRequest) {
+     /* The same rule the two above follow: between choosing a slot and writing
+      * into it nothing else may have claimed this address, so the slot is
+      * re-validated once the mask is down and before the first payload word. */
+     unsigned selected=0;
+     IOReturn result=selectClockTCS(fClockAddress,&selected);
+     if (result!=kIOReturnSuccess || selected!=fTCSIndex) {
+      finish(result==kIOReturnSuccess ? kIOReturnBusy : result,true); return;
+     }
+    }
+    if (op.offset==IRQEnable) {
     uint32_t current=tcsRead(IRQEnable);
     if (current==~0u) { finish(kIOReturnIOError,fEverWritten); return; }
     op.value=fExecuting ? ((current&~bit)|(fSavedIRQ&bit)) :
@@ -2640,6 +2773,15 @@ IOReturn SweetRPMh::action(OSObject *owner,void *arg,void *,void *,void *)
    if (result==kIOReturnSuccess) *r.idOut=self->fClients[i].registerStatus.token;
    return result;
   }
+  if (r.op==ClockQuery) {
+   if (!r.token || self->fClients[i].clockStatus.token!=r.token) return kIOReturnNotFound;
+   *r.clockVoteStatus=self->fClients[i].clockStatus; return kIOReturnSuccess;
+  }
+  if (r.op==ClockVote) {
+   IOReturn result=self->beginClockVote(i,r.rail,r.clockDesc->address,r.clockValue);
+   if (result==kIOReturnSuccess) *r.idOut=self->fClients[i].clockStatus.token;
+   return result;
+  }
   if (r.op==PanelCancel) {
    if (!r.token || self->fClients[i].status.token!=r.token) return kIOReturnNotFound;
    if (self->fBusy && self->fClientIndex==i && self->fPanelFence.pins)
@@ -2705,6 +2847,17 @@ IOReturn SweetRPMh::requestRegisterBandwidth(uint64_t id,uint64_t bandwidth,uint
 { if (!token) return kIOReturnBadArgument; *token=0; RPMhRequest r={}; r.op=RegisterVote; r.client=id; r.bandwidth=bandwidth; r.idOut=token; return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
 IOReturn SweetRPMh::copyRegisterBandwidthStatus(uint64_t id,uint64_t token,SweetRegisterBandwidthStatus *status)
 { if (!status) return kIOReturnBadArgument; RPMhRequest r={}; r.op=RegisterQuery; r.client=id; r.token=token; r.registerStatus=status; return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
+/* The descriptor is the one this service already answered with, so the level
+ * can be checked against the ladder that descriptor declares: a level the
+ * resource does not have is refused here rather than encoded into a command. */
+IOReturn SweetRPMh::requestClockVote(uint64_t id,uint32_t resource,const SweetRPMhClockDesc &desc,unsigned level,uint64_t *token)
+{ if (!token) return kIOReturnBadArgument; *token=0;
+  if (!desc.address || !desc.count || level==0 || level>=desc.count) return kIOReturnBadArgument;
+  RPMhRequest r={}; r.op=ClockVote; r.client=id; r.rail=resource;
+  r.clockDesc=(SweetRPMhClockDesc *)&desc; r.clockValue=level; r.idOut=token;
+  return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
+IOReturn SweetRPMh::copyClockVoteStatus(uint64_t id,uint64_t token,SweetClockVoteStatus *status)
+{ if (!status) return kIOReturnBadArgument; RPMhRequest r={}; r.op=ClockQuery; r.client=id; r.token=token; r.clockVoteStatus=status; return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
 
 IOReturn SweetRPMh::cancelRequest(uint64_t id,uint64_t token)
 {

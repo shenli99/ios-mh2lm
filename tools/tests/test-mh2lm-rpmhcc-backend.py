@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Actual C4-01 RPMhCC backend, driven against the real SweetRPMh owner and a
+"""Actual C4-02 RPMhCC backend, driven against the real SweetRPMh owner and a
 command DB built the way the device's page is laid out.
 Usage: test-mh2lm-rpmhcc-backend.py EXTRACTED_XNU
 
@@ -9,9 +9,13 @@ What this proves, and why it is the whole card:
  * the three-way agreement (vendor table, node class, command DB) refuses each
    disagreement on its own row instead of substituting a default;
  * one declared rate is answered with rate-source=declared and no readback, and
-   no store, mapping or TCS is taken by this translation unit at all;
- * the provider sees exactly one more controller and one more probe, and the
-   registered write sum stays zero.
+   this translation unit still takes no store, no mapping and no TCS of its own;
+ * one enable request becomes one ACTIVE vote through the shared channel, and it
+   is complete only when the channel reports its own command complete: a
+   mismatched echo, a deadline that passes, and an answer without a completion
+   each end in their own refusal with applied left alone;
+ * the provider sees exactly one more controller and one more probe, the opt-in
+   listing shows the vote it cast, and the registered write sum stays zero.
 """
 from pathlib import Path
 import os
@@ -114,12 +118,15 @@ raw = (arm/'IOQcomRPMhCC.cpp').read_text()
 assert '*(volatile' not in raw and 'volatile' not in raw
 assert 'mapDeviceMemoryWithIndex' not in raw and 'getPhysicalAddress' not in raw
 assert 'registerWrites' not in raw and '__asm__' not in raw
-assert 'enableClock' not in raw and 'disableClock' not in raw and 'setRate' not in raw
+# C4-02 turns the descriptor's Enable claim into one real method. Withdrawal
+# (disable) and setRate stay absent: they are other cards, and the file must not
+# grow an interface it cannot honour.
+assert raw.count('enableClock') == 1 and 'disableClock' not in raw and 'setRate' not in raw
 assert raw.count('kIOQcomCapQueryRate') == 2	# the descriptor row and the info struct
-assert 'kIOQcomCapEnable' not in raw and 'kIOQcomCapDisable' not in raw
-# Two bounded waits, both of them IOSleep loops with a fixed try count: the
-# owner lookup and the provider lookup.
-assert raw.count('IOSleep(') == 2 and raw.count('copyMatchingService(') == 1
+assert raw.count('kIOQcomCapEnable') == 2 and 'kIOQcomCapDisable' not in raw
+# Three bounded waits, each an IOSleep loop with a fixed try count: the owner
+# lookup, the provider lookup, and the one vote this controller may be waiting on.
+assert raw.count('IOSleep(') == 3 and raw.count('copyMatchingService(') == 1
 # One class lookup, one call: the owner is an independent service and this
 # backend never creates one.
 assert raw.count('serviceMatching(') == 1
@@ -133,7 +140,7 @@ code = re.sub(r'//[^\n]*', '', code)
 assert '19200000' not in code and '19200000ULL' in rpmhcc_header
 assert code.count('kIOQcomRpmXoHz') == 1	# the table entry, and nothing re-derives it
 assert rpmhcc_header.count('kIOQcomRpmClockCount=1') == 1
-assert rpmhcc_header.count('APPLE_KEXT_OVERRIDE') == 7
+assert rpmhcc_header.count('APPLE_KEXT_OVERRIDE') == 8
 assert 'bool pinned;' in rpmhcc_header
 assert raw.count('#if defined(ARM64_BOARD_CONFIG_MH2LM)') == 1
 assert raw.count('#endif /* ARM64_BOARD_CONFIG_MH2LM */') == 1
@@ -181,11 +188,12 @@ static void unsetData(IOService*s,const char*k){
  * inherit the entry of the case before it. */
 static void clockFixtures(){regs.clear();arcFixtures();regs[LOC+4]=768;}
 /* The RPMh service refuses to start unless the tree asks for the resource set
- * (sweetdisplayresources=1..2). The C4 sample runs on the same resource set the
- * display rails already use, so it sets the same request the rail fixture does,
- * and a start that writes nothing is still part of making the owner. */
+ * (sweetdisplayresources=1..2), and only mode 2 owns the trigger and the
+ * completion line. C4-02's vote needs both, so this fixture starts the owner in
+ * the same mode the rail fixtures drive it in; a start that writes nothing is
+ * still part of making the owner. */
 static SweetRPMh*ownerMake(IOService*n){
- resourceMode=1;auto*s=new SweetRPMh();assert(s->start(n));assert(!writes());return s;}
+ resourceMode=2;auto*s=new SweetRPMh();assert(s->start(n));assert(!writes());return s;}
 static void clockEntry(uint32_t address=0x30008,unsigned bytes=8,unsigned first=0,
  bool descending=false,bool present=true,bool duplicate=false,unsigned headerSlave=3){
  clockFixtures();if(!present)return;
@@ -223,6 +231,50 @@ static IOService*rpmhccNub(const char*name="xo.lvl",uint32_t variant=0x8150,
  return n;
 }
 static IOQcomRPMhCC*rpmhcc(){return fixtureAlloc<IOQcomRPMhCC>();}
+/* One consumer property pair: the name it asks for and the (controller, id) it
+ * expects, which is how the provider binds a clock a consumer declares. */
+static IOService*clockConsumer(const char*who,const char*key,uint32_t local){
+ auto*c=fixtureAlloc<IOService>();c->setName(who);
+ std::vector<unsigned char> nb;for(const char*pch=key;*pch;++pch)nb.push_back((unsigned char)*pch);
+ nb.push_back(0);
+ const uint32_t pair[2]={kIOQcomCCRPMh,local};
+ std::vector<unsigned char> pb;
+ for(unsigned k=0;k<2;++k)for(unsigned i=0;i<4;++i)pb.push_back((unsigned char)(pair[k]>>(8*i)));
+ setData(c,"sweet,clock-names",nb.data(),(unsigned)nb.size());
+ setData(c,"sweet,clocks",pb.data(),(unsigned)pb.size());
+ return c;}
+/* The command array is the only place a vote leaves this file, so counting its
+ * own words is how a case tells an encode that happened from one that did not. */
+static unsigned addressWords(uint32_t value){unsigned n=0;
+ for(auto&o:trace)if(o.write&&o.addr>=TCS&&o.addr<TCS+2*0x2a0&&
+  (o.addr-TCS)%0x2a0==0x34&&o.value==value)++n;return n;}
+/* ---- C4-02: the machine inside the vote's wait -------------------------- */
+/* IOSleep is where a boot lets the timer run, so the fixture runs it too: one
+ * tick writes the payload and triggers, the next delivers the completion.
+ * sleepTicksLeft bounds that when a case needs a wait that ends with nothing
+ * answering; sleepCorrupt rewrites the address the channel will echo back, so
+ * the independent comparison can be seen to bite; sleepBadAck latches the line
+ * without a completion, which is what an unverifiable ACK looks like. */
+static SweetRPMh *sleepOwner=nullptr;
+static int sleepTicksLeft=-1,sleepLatched=0,sleepCorrupt=0,sleepBadAck=0;
+static void sleepStep(){
+ SweetRPMh*s=sleepOwner;if(!s)return;
+ if(sleepTicksLeft==0)return;
+ if(sleepTicksLeft>0)--sleepTicksLeft;
+ if(!sleepLatched&&s->fExecuting){
+  sleepLatched=1;
+  if(sleepCorrupt)s->fClockAddress=0x30048;
+  uint32_t b=s->fTCSIndex*0x2a0;regs[TCS+4]|=1u<<s->fTCSIndex;
+  regs[TCS+b+0x18]=1;
+  /* The array took the word and answered on its own line, but its command
+   * status is issued-only: the trigger is visible and the completion is not,
+   * which is the shape the channel has to refuse rather than round up. */
+  for(unsigned c=0;c<s->fCommandCount;++c)
+   regs[TCS+b+0x3c+c*0x14]=sleepBadAck?(1<<8):((1<<8)|(1<<16));
+  tick(s,0);return;
+ }
+ tick(s,0);
+}
 /* The owner is published under the class name copyMatchingService asks for. */
 static void publishOwner(SweetRPMh*s){IOService::publishedServices()["SweetRPMh"]=s;}
 static void unpublishOwner(){IOService::publishedServices().erase("SweetRPMh");}
@@ -258,6 +310,9 @@ int main(){
  const std::string unsupported=std::to_string(kIOReturnUnsupported);
  const std::string notReady=std::to_string(kIOReturnNotReady);
  const std::string notFound=std::to_string(kIOReturnNotFound);
+ const std::string busy=std::to_string(kIOReturnBusy);
+ const std::string timeout=std::to_string(kIOReturnTimeout);
+ const std::string ioError=std::to_string(kIOReturnIOError);
 
  /* --- identity and name, before anything is looked up ------------------- */
  refused(rpmhccNub("xo.lvl",0x8150,3,false),badArgument,"missing-rpmhcc-abi");
@@ -354,7 +409,7 @@ int main(){
  assert(logged("planID=C4 resource=cc3:0x1 clock=xo.lvl phase=access result=0 slave=3 "
   "address=0x30008 levels=4 offset=0 on=0x3 off=0 declared-hz=19200000 "
   "rate-source=declared readback=none"));
- assert(logged("planID=C4 resource=cc3:0x1 consumer=rpmh phase=clock kind=3 halt=0 caps=0x2 "
+ assert(logged("planID=C4 resource=cc3:0x1 consumer=rpmh phase=clock kind=3 halt=0 caps=0x102 "
   "parents=0 domain=0 access=0 pinned=1"));
  assert(logged("planID=C4 resource=rpmh phase=register result=0 controller=cc3:0x0 clocks=1 writes=0"));
  assert(!logged("result=failed"));
@@ -367,7 +422,7 @@ int main(){
  assert(backend->copyClockInfo(1,&info)==kIOReturnSuccess);
  assert(info.controller==kIOQcomCCRPMh&&info.localID==1);
  assert(info.kind==kIOQcomClockVote&&info.halt==kIOQcomHaltNone);
- assert(info.capabilities==kIOQcomCapQueryRate);
+ assert(info.capabilities==(kIOQcomCapQueryRate|kIOQcomCapEnable));
  assert(info.possibleCount==0&&info.accessDeps==0&&info.domain==0);
  for(unsigned i=0;i<kIOQcomCornerCount;++i)assert(info.cornerMaxHz[i]==0);
  assert(info.pinned&&!info.inheritedOn);
@@ -403,27 +458,83 @@ int main(){
   memset(name,0,sizeof name);
   assert(!backend->copyClockName(2,name,sizeof name)&&!*name);}
 
- /* The vote's own limits: the provider's admission walk accepts the pair, but
-  * this controller offers no transition, so enabling it is a refusal that
-  * leaves the hardware alone rather than a silent success. */
- {auto*cns=fixtureAlloc<IOService>();cns->setName("rpmh-c4-consumer");
-  const char*key="xo.lvl";
-  std::vector<unsigned char> nb;for(const char*pch=key;*pch;++pch)nb.push_back((unsigned char)*pch);
-  nb.push_back(0);
-  const uint32_t pair[2]={kIOQcomCCRPMh,1u};
-  std::vector<unsigned char> pb;
-  for(unsigned k=0;k<2;++k)for(unsigned i=0;i<4;++i)pb.push_back((unsigned char)(pair[k]>>(8*i)));
-  setData(cns,"sweet,clock-names",nb.data(),(unsigned)nb.size());
-  setData(cns,"sweet,clocks",pb.data(),(unsigned)pb.size());
+ /* --- C4-02: the one thing this controller can do ---------------------- */
+ /* A vote clock's only interface is a command array, so enabling one now means
+  * committing it: encode the pair the DB already answered with, submit it to
+  * the channel, and let the channel's own completion decide what may be
+  * recorded. The wait is a production wait, so the fixture's sleeps run the
+  * machine - nothing here completes a vote on the backend's behalf. */
+ {const char*key="xo.lvl";
+  auto*cns=clockConsumer("rpmh-c4-consumer",key,1);
   IOQcomClockHandle*h=nullptr;
   assert(provider->acquireClock(cns,key,&h)==kIOReturnSuccess&&h);
   IOQcomClockInfo held;
   assert(h->copyInfo(&held)==kIOReturnSuccess&&held.kind==kIOQcomClockVote);
-  assert(h->enable()==kIOReturnUnsupported);
-  /* Enabling is unsupported (a vote has no register to set) and disabling is
-   * not permitted on a handle that never enabled the clock. */
+  /* Enable is claimed from this card on; disable still is not, so a handle that
+   * never withdrew cannot be asked to. */
+  assert(held.capabilities==(kIOQcomCapQueryRate|kIOQcomCapEnable));
   assert(h->disable()==kIOReturnNotPermitted);
-  assert(writes()==0);
+
+  /* --- one ACTIVE vote, all the way to the ACK -------------------------- */
+  const unsigned before=addressWords(0x30008);
+  waitHook=sleepStep;sleepOwner=owner;sleepLatched=0;sleepTicksLeft=-1;
+  sleepCorrupt=0;sleepBadAck=0;
+  messages.clear();
+  assert(h->enable()==kIOReturnSuccess);
+  assert(logged("phase=encode result=0 kind=vote halt=0 slave=3 address=0x30008 "
+   "offset=0 level=3 levels=4 hz=19200000 rate-source=declared readback=none handle="));
+  assert(logged("phase=attach result=0 client="));
+  assert(logged("; one channel consumer for this backend"));	/* attached once */
+  assert(logged("phase=submit result=0 token="));
+  assert(logged("kind=clock-vote address=0x30008 level=3; admitted, not yet triggered"));
+  assert(logged("phase=ack result=0 token="));
+  assert(logged("applied=1 address=0x30008 level=3 verdict=complete; own command "
+   "complete, remote aggregate and physical rate unverified"));
+  /* The payload really went out, in the array's own words, exactly once. */
+  assert(addressWords(0x30008)==before+1);
+  /* ...and this file still counted no store of its own: what was written is the
+   * channel's, and registeredWrites() stays the read-only truth it always was. */
+  assert(backend->registerWrites()==0&&provider->registeredWrites()==0);
+
+  /* A second request is a second vote, not a cached answer: the descriptor is
+   * re-encoded, the channel hands out a new token, and one client is reused. */
+  messages.clear();sleepLatched=0;
+  const unsigned afterFirst=addressWords(0x30008);
+  assert(h->enable()==kIOReturnSuccess);
+  assert(counted("phase=attach")==0);	/* not a second consumer */
+  assert(logged("phase=submit result=0 token=")&&logged("applied=1 address=0x30008 level=3"));
+  assert(addressWords(0x30008)==afterFirst+1);
+
+  /* The completion echoes an address this backend did not ask for: that is a
+   * disagreement, not a success with a footnote, and applied is left alone. */
+  messages.clear();sleepLatched=0;sleepCorrupt=1;
+  const unsigned beforeMismatch=writes();
+  assert(h->enable()==kIOReturnIOError);
+  assert(logged("phase=ack result="+ioError+" detail=encoding-mismatch "
+   "asked=0x30008/3 wrote=0x30048/3"));
+  assert(!logged("verdict=complete"));
+  assert(writes()>beforeMismatch);	/* the vote did fly; only the answer was refused */
+  sleepCorrupt=0;
+
+  /* Nothing answers: the wait expires with the vote still pending, so no local
+   * applied bit is set - elapsed time is never a completion. One tick is left
+   * so the array really carries the address afterwards, which is what makes the
+   * next request a duplicate rather than a fresh submission. */
+  messages.clear();sleepLatched=0;sleepTicksLeft=1;
+  assert(h->enable()==kIOReturnTimeout);
+  assert(logged("phase=ack result="+timeout+" detail=ack-timeout state="));
+  assert(logged("; no local applied"));
+  /* The array now holds this very address, so the channel refuses the pair
+   * before the first store: refused-by-admission is not a failed vote. */
+  const unsigned beforeDup=writes();
+  messages.clear();sleepTicksLeft=1;
+  assert(h->enable()==kIOReturnBusy);
+  assert(logged("phase=submit result="+busy+" detail=not-accepted token="));
+  assert(writes()==beforeDup);
+  /* Retire the flight the timeout abandoned, so the listing below starts from a
+   * quiet array. Its own completion is not read by anyone: nobody waited. */
+  ack(owner);
+  sleepOwner=nullptr;sleepTicksLeft=-1;
   h->release();cns->release();}
 
  /* Re-entry is refused rather than repeated: one controller, one lifetime. */
@@ -434,16 +545,20 @@ int main(){
  assert(provider->registeredControllers()==1&&provider->registeredWrites()==0);
 
  /* --- the opt-in listing ----------------------------------------------- */
- messages.clear();
+ /* From this card on a listing probe casts a real vote, so the fake machine
+  * runs inside its wait too, and the summary has to say a vote happened: the
+  * write ledger is still this backend's own and still zero. */
+ messages.clear();sleepOwner=owner;sleepLatched=0;sleepTicksLeft=-1;sleepCorrupt=0;
+ const unsigned beforeListing=writes();
  fireDelayed();
  assert(logged("planID=C1 resource=cc3:0x1 consumer=xo.lvl "));	/* the name is the DB key */
- /* The listing's enable column is this backend's refusal, and the run itself
-  * added no writer: the whole card is read-only. */
- assert(logged("phase=diag result=0 info=0 state=0 deps=0 depReason=ready enable="+unsupported+
-  " caps=0x2 parents=0 domain=0"));
- assert(logged("detail=capability-absent"));
- assert(logged("phase=diag-done result=0 detail=zero-writes writes=0 controllers=2 probes=5"));
- assert(!logged("result=failed")&&writes()==0);
+ assert(logged("phase=diag result=0 info=0 state=0 deps=0 depReason=ready enable=0 "
+  "caps=0x102 parents=0 domain=0"));
+ assert(logged("phase=diag-done result=0 detail=votes-applied votes=1 writes=0 "
+  "controllers=2 probes=5"));
+ assert(!logged("result=failed"));
+ assert(writes()>beforeListing);	/* the channel wrote; this backend counted nothing */
+ sleepOwner=nullptr;
 
  /* --- the DB verdicts -------------------------------------------------- */
  /* Each case is a fresh owner over a different page image: the entry is what
@@ -496,16 +611,58 @@ int main(){
   assert(writes()==0);
   b->release();n->release();}
 
+ /* --- an ACK that is not a completion ---------------------------------- */
+ /* The array answers on its own line but never fills the command status, so the
+  * channel closes this vote as failed and quarantines itself. This backend must
+  * not read that as applied, and the failure it reports is the channel's own
+  * verdict rather than a deadline it invented. The quarantine is window-wide, so
+  * this case is last: after it, nothing in this window may vote. */
+ {dropOwner();clockEntry(0x30008,8);
+  ownerNub=nub();owner=ownerMake(ownerNub);publishOwner(owner);
+  messages.clear();
+  auto*n=rpmhccNub();auto*b=rpmhcc();assert(b->start(n));
+  auto*cns=clockConsumer("rpmh-c4-fault","xo.lvl",1);
+  IOQcomClockHandle*h=nullptr;
+  assert(provider->acquireClock(cns,"xo.lvl",&h)==kIOReturnSuccess&&h);
+  sleepOwner=owner;sleepLatched=0;sleepTicksLeft=-1;sleepCorrupt=0;sleepBadAck=1;
+  const unsigned duringFault=writes();
+  assert(h->enable()==kIOReturnIOError);
+  assert(logged("phase=ack result="+ioError+" detail=ack-failed state="));
+  assert(logged("uncertain=1"));
+  assert(!logged("verdict=complete")&&!logged("applied=1"));
+  /* Both halves are in the log: the channel's own failure row and the damage it
+   * declared, so the caller's refusal is traceable to a verdict it did not
+   * write itself. */
+  assert(logged("clock failed rc=")&&logged("vote not applied, no retry/reset"));
+  assert(logged("quarantine token=")&&logged("new submissions refused, nothing retried"));
+  assert(writes()>duringFault);
+  /* The window is poisoned now, so the next request never reaches the array:
+   * a refusal by admission is not a second failed vote. */
+  messages.clear();sleepLatched=0;sleepBadAck=0;
+  const unsigned afterFault=writes();
+  assert(h->enable()==kIOReturnNotReady);
+  assert(logged("phase=submit result="+notReady+" detail=not-accepted token=0"));
+  assert(writes()==afterFault);
+  sleepOwner=nullptr;
+  h->release();cns->release();
+  /* The backend outlives the quarantine: it reports what it was told and stops,
+   * without retrying or resetting anything it does not own. */
+  b->stop(n);
+  assert(logged("phase=stop result=0 released=1 withdrawn=1"));
+  b->release();n->release();}
+
  /* --- teardown --------------------------------------------------------- */
  assert(provider->registeredWrites()==0);
  provider->stop(pn);provider->release();
  dropOwner();
  node->release();pn->release();
  assert(!live&&!liveMaps);
- printf("PASS: actual C4-01 RPMhCC backend; identity/name/class refusals before any lookup, "
+ printf("PASS: actual C4-02 RPMhCC backend; identity/name/class refusals before any lookup, "
         "a bounded owner wait, one declared rate with rate-source=declared and no readback, "
-        "the three-way agreement's own rows for every DB disagreement, one extra controller "
-        "and probe in the opt-in listing, and zero stores by construction\n");
+        "the three-way agreement's own rows for every DB disagreement, one ACTIVE vote per "
+        "request completing only on the channel's own ACK, a mismatched echo, a deadline that "
+        "is never read as success, a quarantine that is reported and not retried, one extra "
+        "controller and probe in the opt-in listing, and no store counted by this file\n");
  return 0;
 }
 '''

@@ -556,7 +556,7 @@ int main(){
   assert(logged("phase=diag result=0 info=0 state=0 deps="+std::to_string(kIOReturnNotReady)+
                 " depReason=domain-absent"));
   assert(!logged("detail=src-invalid")&&!logged("detail=register-read-failed"));
-  assert(logged("phase=diag-done result=0 detail=zero-writes writes=0"));
+  assert(logged("phase=diag-done result=0 detail=zero-writes votes=0 writes=0"));
   assert(!logged("result=failed"));
 
   d->stop(n);

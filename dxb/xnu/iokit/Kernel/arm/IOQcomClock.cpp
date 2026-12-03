@@ -98,15 +98,16 @@ static bool clockDescriptorValid(const IOQcomClockInfo *info)
 	if (info->capabilities&~known) return false;
 	/* Two shapes, not one: a register-backed clock decodes a configuration and
 	 * must be able to say so, while a vote-only resource has no register to
-	 * decode and must not claim QueryConfig. A vote that advertised any store
-	 * capability would be advertising C4-02's interface into a card that has
-	 * none, so every write capability is refused for that kind here rather than
+	 * decode and must not claim QueryConfig. From C4-02 a vote may also claim
+	 * Enable - one command submitted through the shared channel - but nothing
+	 * else: withdrawal is C4-03 and a vote has no register to write, so a Store,
+	 * Disable, SetRate or Reset claim is refused for that kind here rather than
 	 * at the first caller. */
 	if (info->kind==kIOQcomClockVote) {
 		if (info->halt!=kIOQcomHaltNone) return false;
 		if (!(info->capabilities&kIOQcomCapQueryRate)) return false;
-		if (info->capabilities&(kIOQcomCapQueryConfig|kIOQcomCapEnable|
-		 kIOQcomCapDisable|kIOQcomCapSetRate|kIOQcomCapReset)) return false;
+		if (info->capabilities&(kIOQcomCapQueryConfig|kIOQcomCapDisable|
+		 kIOQcomCapSetRate|kIOQcomCapReset)) return false;
 	} else {
 		if (info->kind!=kIOQcomClockBranch&&info->kind!=kIOQcomClockRCG) return false;
 		if (info->halt!=kIOQcomHaltCheck&&info->halt!=kIOQcomHaltDelay) return false;
@@ -1258,6 +1259,7 @@ void IOQcomClockProvider::runDiagnostics(void)
 	consumer->setProperty("sweet,clocks",pairData);
 	nameData->release();
 	pairData->release();
+	unsigned votes=0;
 	for (unsigned i=0;i<pairCount;i++) {
 		IOQcomClockHandle *handle=NULL;
 		char resource[kIOQcomLogBuf];
@@ -1274,7 +1276,12 @@ void IOQcomClockProvider::runDiagnostics(void)
 		IOReturn infoResult=handle->copyInfo(&info);
 		IOReturn stateResult=handle->copyState(&state);
 		IOReturn depResult=checkDependenciesInternal(handle,&reason,false);
+		/* From C4-02 on a listing probe can cast a real vote, so its result is
+		 * counted: the summary must not keep claiming a run wrote nothing when
+		 * one of its handles asked the channel for an on-state. */
 		IOReturn enableResult=handle->enable();
+		if (infoResult==kIOReturnSuccess&&enableResult==kIOReturnSuccess&&
+		    (info.capabilities&kIOQcomCapEnable)) votes++;
 		SWEET_LOG_INFO("SWEET CLOCK: planID=C1 resource=%s consumer=%s token=%llu generation=%llu phase=diag result=0 info=%d state=%d deps=%d depReason=%s enable=%d caps=%#x parents=%u domain=%#x\n",
 		 resource,probes[i].name,(unsigned long long)handle->token(),
 		 (unsigned long long)handle->generation(),infoResult,stateResult,
@@ -1283,7 +1290,8 @@ void IOQcomClockProvider::runDiagnostics(void)
 		handle->release();
 	}
 	consumer->release();
-	SWEET_LOG_INFO("SWEET CLOCK: planID=C1 consumer=sweetclock-diag phase=diag-done result=0 detail=zero-writes writes=%llu controllers=%u probes=%u\n",
-	 (unsigned long long)registeredWrites(),registeredControllers(),count);
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C1 consumer=sweetclock-diag phase=diag-done result=0 detail=%s votes=%u writes=%llu controllers=%u probes=%u\n",
+	 votes?"votes-applied":"zero-writes",votes,(unsigned long long)registeredWrites(),
+	 registeredControllers(),count);
 }
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

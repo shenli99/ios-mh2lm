@@ -1018,7 +1018,7 @@ int main(){
   assert(logged("consumer=gcc_disp_ahb_clk"));
   assert(logged("consumer=gcc_pdm2_clk_src"));
   assert(logged("resource=cc1:0x5"));
-  assert(logged("diag-done result=0 detail=zero-writes writes=0 controllers=2 probes=11"));
+  assert(logged("diag-done result=0 detail=zero-writes votes=0 writes=0 controllers=2 probes=11"));
   /* every listed resource was bound and queried through the provider */
   assert(counted("phase=diag result=0 info=0 state=0")>=6);	/* every GCC clock */
   assert(writes()==0);

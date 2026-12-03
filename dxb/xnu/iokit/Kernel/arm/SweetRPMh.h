@@ -81,6 +81,20 @@ private:
 public:
  SweetRPMhClockDesc() : address(0), slave(0), count(0), levels{} {}
 };
+/* C4-02: what one ACTIVE clock vote is worth after the array answered it.
+ * applied says this side's command was triggered and its own completion bit and
+ * fresh IRQ were read back; it is not the remote aggregate, not another
+ * master's vote, and not a measurement of the rate the clock now runs at. The
+ * address and level are echoed so a reader can compare the vote against the
+ * encoding the backend published instead of trusting the row's word. */
+struct SweetClockVoteStatus {
+ uint64_t token, generation;
+ unsigned state;             /* SweetRPMhPending/Complete/Failed */
+ IOReturn result;
+ uint32_t address;           /* command address this vote was written to */
+ unsigned level;             /* ladder index the command carried */
+ bool applied, uncertain;
+};
 struct SweetRegisterBandwidthStatus {
  uint64_t token, bytesPerSecond;
  unsigned state;
@@ -147,7 +161,7 @@ extern "C" bool sweet_rpmh_irq(unsigned int);
  * behind a vote that may never retire. */
 enum SweetAppsRequestKind : unsigned { SweetAppsRequestNone,
  SweetAppsRequestRailVote, SweetAppsRequestDisplayCorner,
- SweetAppsRequestRegisterBandwidth };
+ SweetAppsRequestRegisterBandwidth, SweetAppsRequestClockVote };
 
 class SweetRPMh : public IOService {
  friend bool sweet_rpmh_irq(unsigned int);
@@ -164,6 +178,10 @@ class SweetRPMh : public IOService {
   uint64_t id; SweetRailVote votes[SweetRailCount]; SweetRPMhStatus status;
   SweetDisplayCorner displayVote; SweetDisplayPowerStatus displayStatus;
   uint64_t registerVote; SweetRegisterBandwidthStatus registerStatus;
+  /* C4-02: what this client's last clock vote was worth. Kept per client so the
+   * backend that cast the vote owns that answer, and so C4-04's aliases can hold
+   * the same resource without one overwriting the other's record. */
+  SweetClockVoteStatus clockStatus;
  };
  Client fClients[8];
  SweetRailVote fAggregate[SweetRailCount];
@@ -355,6 +373,14 @@ class SweetRPMh : public IOService {
  unsigned fBCMTried, fBCMAvailable;
  bool fRegisterRequest, fRegisterOwned;
  uint64_t fRegisterProposal, fRegisterTarget, fRegisterAggregate;
+ /* C4-02: the one clock vote this service carries. fClockRequest marks the
+  * flight as a clock vote - the command shape is neither a rail group nor the
+  * display chain - and the address/level pair is exactly what was queued, so
+  * the completion and the failure rows can echo the encoding they landed on
+  * instead of re-deriving it from the caller. */
+ bool fClockRequest;
+ uint32_t fClockAddress;
+ unsigned fClockValue;
  static uint32_t read(vm_offset_t,uint32_t);
  static void write(vm_offset_t,uint32_t,uint32_t);
  /* MMIO ports handed to the executor; they never outlive one call. */
@@ -370,6 +396,9 @@ class SweetRPMh : public IOService {
   * descriptor decode the same bytes through here so the two cannot drift. */
  bool arcAux(uint32_t,unsigned,unsigned *,unsigned *,unsigned);
  IOReturn clockResource(const char *,unsigned,SweetRPMhClockDesc *);
+ IOReturn beginClockVote(unsigned,uint32_t,uint32_t,unsigned);
+ IOReturn selectClockTCS(uint32_t,unsigned *);
+ IOReturn launchClockVote(const SweetAppsRequest &);
  IOReturn beginRegisterBandwidth(unsigned,uint64_t);
  bool loadDisplayPower(void);
  bool displayTargets(SweetDisplayCorner,unsigned *);
@@ -432,6 +461,17 @@ public:
   * and read-only: no mapping, token or store is involved, and an absent or
   * malformed entry is refused rather than defaulted. */
  IOReturn copyClockResource(const char *,unsigned,SweetRPMhClockDesc *);
+ /* C4-02: submit ONE ACTIVE vote for one command address and ask what it was
+  * worth. The level must be a declared on-state of that same descriptor (a
+  * withdrawal is not a vote whose level is zero, it is C4-03), the address and
+  * slave class must be the descriptor's own, and the descriptor can only be
+  * built by this page or by the one backend that owns the vote - so no general
+  * consumer can address a resource this service was not asked about. Applied
+  * means this side's command was triggered and its own completion and fresh IRQ
+  * were read back: not another master's vote, not the remote aggregate, and no
+  * statement about the rate the clock physically runs at. */
+ IOReturn requestClockVote(uint64_t,uint32_t,const SweetRPMhClockDesc &,unsigned,uint64_t *);
+ IOReturn copyClockVoteStatus(uint64_t,uint64_t,SweetClockVoteStatus *);
  /* CN0 config path uses apps RSC; pixel data must use display RSC instead.
   * Same client/gate/completion engine. Bytes/sec, no raw BCM bitfields. */
  IOReturn requestRegisterBandwidth(uint64_t,uint64_t,uint64_t *);

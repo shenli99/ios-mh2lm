@@ -1,4 +1,4 @@
-/* SM8150 RPMhCC backend: the C4-01 registration candidate.
+/* SM8150 RPMhCC backend: C4-01's registration, C4-02's single ACTIVE vote.
  *
  * Contract of this candidate, in one place:
  *  - It registers one votable clock resource and the facts the vendor tree
@@ -9,28 +9,35 @@
  *    state stays with the always-on controller.
  *  - The rate it publishes is a declared table property, labelled as such in
  *    every row (rate-source=declared, readback=none). It is not a measurement,
- *    and nothing here may present it as one. That is also why QueryRate is the
- *    only capability claimed: QueryConfig describes a register decode that
- *    does not exist for this kind.
+ *    and nothing here may present it as one. QueryConfig is not claimed,
+ *    because it describes a register decode that does not exist for this kind;
+ *    the capabilities are QueryRate plus, from C4-02 on, Enable.
  *  - Three sources must agree before anything is published: the node's own
  *    sweet,rpmhcc-clock-name/-class, this file's transcription of the vendor
  *    table, and the command-DB entry SweetRPMh answers with for that name.
  *    Each disagreement has its own refusal and no clock is published, so a
  *    tree naming a resource this image cannot vote for fails visibly instead
  *    of registering a plausible-looking descriptor.
- *  - This backend takes no channel, no TCS slot and no mapping: the RPMh block
- *    keeps its single writer, its queue and its command-DB page. The only
- *    thing it does with that page is ask its owner, through the owner's gate,
- *    what one named entry says. registerWrites() stays the base class's
- *    structural zero because this translation unit contains no store at all.
+ *  - This backend takes no TCS slot and no mapping of its own: the RPMh block
+ *    keeps its single writer, its queue and its command-DB page. It asks the
+ *    owner, through the owner's gate, what one named entry says, and it hands
+ *    that owner one command to write when a vote is submitted. registerWrites()
+ *    stays the base class's structural zero because the stores belong to the
+ *    channel rather than to a register this backend owns: a vote's progress is
+ *    counted by the channel as token and generation, not by this file.
  *  - The resource is declared pinned: an ARC vote is cast with the SLEEP mask
  *    on, so the clock is inherited/critical and never a disable candidate.
  *    inheritedOn stays false because no register was read; claiming otherwise
  *    would turn the absence of a readback into an observation.
- *  - enableClock/disableClock/setRate/reset are neither overridden nor
- *    advertised: submitting a vote is C4-02's card, and handle admission
- *    refuses each of them with capability-absent rather than an Unsupported
- *    that could be mistaken for a hardware answer.
+ *  - enableClock is overridden and advertised: it encodes the resource's own
+ *    on-state, submits exactly one command, and reports success only once the
+ *    channel's completion echoes that same address and level back. Applied
+ *    means this side's command completed; the remote aggregate, any other
+ *    master's vote and the rate the clock physically runs at are unverified.
+ *    disableClock/setRate/reset are neither overridden nor advertised: giving a
+ *    vote back is C4-03's card, and handle admission refuses the remaining two
+ *    with capability-absent rather than an Unsupported that could be mistaken
+ *    for a hardware answer.
  *  - No parent, access dependency or supply domain is declared. The rate is
  *    the resource's own declared property rather than something derived from
  *    a parent, and reading the command DB needs no controller to be up. A
@@ -52,6 +59,12 @@ enum : uint32_t { kIOQcomRpmAbi=1, kIOQcomRpmVariantSm8150=0x8150 };
 enum : uint32_t { kIOQcomRpmXoLocalID=1 };
 enum : unsigned { kIOQcomRpmClockCount=1,
  kIOQcomRpmBackendWaitTries=200, kIOQcomRpmBackendWaitMs=5 };
+/* One vote's bounded wait for the channel. The channel answers within its own
+ * 100 ms transaction deadline or names a failure, so 200 polls of 3 ms cover a
+ * queued vote twice over without pretending to be a longer deadline than the
+ * channel itself uses. Every poll re-reads the state; Pending is never turned
+ * into Complete by the passage of time. */
+enum : unsigned { kIOQcomRpmVoteWaitTries=200, kIOQcomRpmVoteWaitMs=3 };
 /* Declared, not measured: bi_tcxo's rate in the vendor clock table. */
 enum : uint64_t { kIOQcomRpmXoHz=19200000ULL };
 
@@ -73,6 +86,13 @@ class IOQcomRPMhCC : public IOQcomClockController {
 	SweetRPMh *fBackend;        /* the page's owner, retained while registered */
 	char fClockName[9];
 	unsigned fClockClass;
+	/* C4-02: the channel identity this backend votes under, and this side's
+	 * record of what its last vote was worth. fApplied is that record and only
+	 * that: it says the AP's own command was triggered and acknowledged, never
+	 * that the clock physically runs at the rate the table declares. */
+	uint64_t fVoteClient, fVoteToken, fVoteGeneration;
+	uint32_t fAppliedLevel;
+	bool fApplied;
 	bool fResolved, fRegistered;
 	bool validateProperties(IOService *);
 	const IOQcomRpmClock *vendorEntry(const char *);
@@ -83,6 +103,7 @@ class IOQcomRPMhCC : public IOQcomClockController {
 public:
 	uint32_t clockControllerID(void) const APPLE_KEXT_OVERRIDE;
 	IOReturn copyClockInfo(uint32_t localID,IOQcomClockInfo *info) APPLE_KEXT_OVERRIDE;
+	IOReturn enableClock(uint32_t localID,uint64_t token) APPLE_KEXT_OVERRIDE;
 	IOReturn copyClockState(uint32_t localID,IOQcomClockState *state) APPLE_KEXT_OVERRIDE;
 	bool copyClockName(uint32_t localID,char *buffer,unsigned size) APPLE_KEXT_OVERRIDE;
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
