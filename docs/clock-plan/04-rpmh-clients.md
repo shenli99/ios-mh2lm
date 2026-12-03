@@ -1,6 +1,6 @@
 # C4：RPMhCC 与其他资源客户端
 
-[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：C4-01 已实机收口（0158 默认档四行全中，见下）；C4-02 本地收口、待 0159 实机（判据见下，四段全链未命中即不算过）；C4-03 起未开始。
+[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：C4-01 已实机收口（0158 默认档四行全中，见下）；C4-02 已实机收口（0159 九段全链同一条 token，见下）；C4-03 起未开始。
 
 ## 阶段目标与退出条件
 
@@ -144,9 +144,36 @@ refusal 矩阵逐条：缺 abi／variant 不符／节点 name 不在表内／cla
 - 收尾行换形：`planID=C1 consumer=sweetclock-diag phase=diag-done result=0 detail=votes-applied votes=1 writes=0 controllers=4 probes=14`；
 - 停止：`planID=C4 resource=rpmh phase=stop result=0 released=1 withdrawn=1 detached=1 applied=1`。
 
-判据：上面九段（`encode`→`attach`→`dispatch`→`submit`→`IRQ`→`ACK`→`ack`→列表两行→收尾）全链命中；`enable=0`、`votes=1`、`writes=0`、`controllers=4`、`probes=14` 不动。**`writes=0` 的含义从"不写"变成"写的不是这个翻译单元"**：命令数组仍在通道手里，本后端的 `registerWrites()` 依旧是基类的结构性零。ACK 本身只证明本方命令完成——物理频率、远端聚合、别的 master 一概不宣称；要观测运行速率得另有证据（C2-08 的计数器或后续卡）。
+判据（0159 实机已判中，九段全中，见下）：上面九段（`encode`→`attach`→`dispatch`→`submit`→`IRQ`→`ACK`→`ack`→列表两行→收尾）全链命中；`enable=0`、`votes=1`、`writes=0`、`controllers=4`、`probes=14` 不动。**`writes=0` 的含义从"不写"变成"写的不是这个翻译单元"**：命令数组仍在通道手里，本后端的 `registerWrites()` 依旧是基类的结构性零。ACK 本身只证明本方命令完成——物理频率、远端聚合、别的 master 一概不宣称；要观测运行速率得另有证据（C2-08 的计数器或后续卡）。
 
 `dispatch` 行的 `client=` 打的是 `fClients` **槽位**，`attach` 行的 `client=` 打的是消费者**id**（`++fNextClient`）：0153 起两者不再差 1，所以审计器只钉 `slot < id`（两条关于同一消费者的行都得指得通），绝不钉 `id==slot+1` 这种启动相关的算术。
+
+#### 实机结果（0159）
+
+`logs/sweetlog-0159-0.bin`（`118f3430…`，头 `total=337757`／`seq=8`／环 4 MiB 未回卷，4137 行）跑 `scratch/artifact-0128/audit-clock-log.py --c2-03 --c4-02 --allow-baseline-drift` rc=0，九段全链同一条 token：
+
+| 行 | 内容（节选） |
+| --- | --- |
+| 370 | `phase=decode result=0 detail=vote-declared clock=xo.lvl slave=3 address=0x30090 levels=4 … hz=19200000` |
+| 371 | `phase=encode result=0 kind=vote halt=0 slave=3 address=0x30090 offset=0 level=3 levels=4 … handle=14` |
+| 372 | `phase=attach result=0 client=2; one channel consumer for this backend's votes` |
+| 376 | `SWEET APPS QUEUE: phase=dispatch kind=clock-vote client=1 resource=1 token=1 seq=0 depth=0 wait=direct` |
+| 377 | `phase=submit result=0 token=1 kind=clock-vote address=0x30090 level=3; admitted, not yet triggered` |
+| 379 | `SWEET RPMH: executor=delegated tcs=0 commands=1 open=0 hardware-owner=IOQcomRSCChannel` |
+| 380 | `SWEET RPMH IRQ: fresh ACTIVE completion tcs=0 commands=1 entries=0; cleanup pending` |
+| 381 | `SWEET RPMH: token=1 clock ACTIVE ACK address=0x30090 level=3 generation=1; vote held, physical rate unverified` |
+| 385 | `phase=ack result=0 token=1 generation=1 applied=1 address=0x30090 level=3 verdict=complete; own command complete, remote aggregate and physical rate unverified` |
+| 386 | `planID=C1 resource=cc3:0x1 consumer=sweetclock-diag token=14 generation=3 phase=enable result=0`（无 detail） |
+| 387 | `… consumer=xo.lvl token=14 generation=3 phase=diag result=0 info=0 state=0 deps=0 depReason=ready enable=0 caps=0x102 parents=0 domain=0` |
+| 收尾 | `planID=C1 consumer=sweetclock-diag phase=diag-done result=0 detail=votes-applied votes=1 writes=0 controllers=4 probes=14` |
+
+审计器落成的对象：`vote={token:1, client:2, level:3, address:"0x30090", flight_generation:1, dispatch:{resource:1,seq:0,depth:0,wait:"direct"}, irq:{tcs:0,commands:1}, applied:1, verdict:"complete"}`；`channel={tcs:0,map:0,writes:0}`；`listing={token:14,generation:3,bindings:14,info:0,state:0,deps:0,depReason:"ready",enable:0,decode_rows:1}`；`clock_phase_counts_c4={access:2,clock:1,register:2,bind:1,decode:1,enable:1,diag:1,encode:1,attach:1,submit:1,ack:1}`。`dispatch.client=1 < attach.client=2` 正是只钉 `slot < id` 的那条：真正把九段串起来的是 `token=1`。
+
+**与 0158 相比只变一处受控变化**：同一棵树（ADT `1211353f…`／24604 B 未动）、同一个 `xo.lvl`（`address`／`levels`／`hz`／`pinned` 一致）、同一个消费者 `token=14`；变的是 `enable` 从 `-536870201`（`capability-absent`）变成 `0`，并因此长出 `encode`／`attach`／`submit`／`ack` 四段与该 boot 的第 1 条 fresh 完成。`writes=0` 仍是结构性零（命令数组在通道手里）。`clock_warn=4`／`clock_error=0` 与 0158 逐条同形；严档仍只因 C3-08 自测行 `phase=refuse token=0 kind=selftest-over count=5 limit=4 ncpt=16 ledger=20`（第 383 行，每 boot 一条，自 0153 起）而需 `--allow-baseline-drift`，与 C4 无关。
+
+**没有 `phase=stop` 行**：本 boot 没走到后端 stop（0158 同样没有），那一行仍由 fixture 判。**注意本轮的票是持着的**：`xo.lvl` 的 level 3 就是厂商表的 on 值，命令只是把 APPS 这一侧的 ACTIVE 请求重新声明成它本来就在的值；撤回要等 C4-03，届时这条持票才有配对的那一半。
+
+**两条负对照在真环上成立**：0158 环交 `--c4-02` rc=1（`C4 clock: expected one exact row, got 0`，缺 encode／ack 四段），0159 环交 `--c4-01` 也 rc=1（`caps=0x102` 对不上旧人格的 `0x2`）。人格不互相兜底。
 
 #### 本地检验
 
