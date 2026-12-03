@@ -1,6 +1,6 @@
 # C4：RPMhCC 与其他资源客户端
 
-[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：C4-01 定义已锁定、实现已完成（本地全绿，见下），待 0158 实机；C4-02 起未开始。
+[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：C4-01 已实机收口（0158 默认档四行全中，见下）；C4-02 起未开始。
 
 ## 阶段目标与退出条件
 
@@ -51,14 +51,21 @@ DB 页仍只有一个主人：`SweetRPMh::describeClock(name,class,desc)` 按名
 
 #### 验收（实机）
 
-一次启动的 ring 里应同时出现：
+一次启动的 ring 里应同时出现下面这些行。**下面按 0158 实际打印形式逐字抄**，不是按设计意图改写——两处最容易写错的地方是：注册行打的是 `controller=cc3:0x0`（单数，`controllers` 只在收尾行出现），而 `enable=-536870201` 只出现在 opt-in 列表的 enable／diag 两行上，注册行没有任何 enable 字段。
 
-- `planID=C4 resource=cc3:0x1 ... phase=register result=0 controllers=4 writes=0`；
-- `phase=decode result=0 detail=vote-declared slave=3 address=%#x offset=0 on=0x3 off=0x0 levels=N hz=19200000 rate-source=declared readback=none`；
-- diag 行 `resource=cc3:0x1 consumer=xo.lvl ... info=0 state=0 deps=0 enable=-536870201 caps=0x2 parents=0`；
-- `phase=diag-done ... controllers=4 probes=14 writes=0`。
+- 新控制器：`planID=C1 resource=cc3:0x0 consumer=provider phase=register result=0 generation=3`（既有的 `cc7` 顺延成 `generation=4`）；
+- `planID=C4 resource=rpmh phase=register result=0 controller=cc3:0x0 clocks=1 writes=0`；
+- `planID=C4 resource=cc3:0x1 clock=xo.lvl phase=access result=0 slave=3 address=0x30090 levels=4 offset=0 on=0x3 off=0 declared-hz=19200000 rate-source=declared readback=none`；
+- `planID=C4 resource=rpmh phase=access result=0 channel=sweet-rpmh tcs=0 map=0 writes=0`；
+- `planID=C4 resource=cc3:0x1 consumer=rpmh phase=clock kind=3 halt=0 caps=0x2 parents=0 domain=0 access=0 pinned=1`；
+- `planID=C4 resource=cc3:0x1 phase=decode result=0 detail=vote-declared clock=xo.lvl slave=3 address=0x30090 levels=4 offset=0 on=0x3 off=0 hz=19200000 rate-source=declared readback=none`；
+- 第 14 个探测。**这三行打的是 `planID=C1` 而不是 `C4`**——它们属于 provider 的 opt-in 列表，provider 不认识卡号，只认识资源名与 generation；把 `planID=C4` 钉进判据就会永远匹配不上真机。token 数会随既有卡增长，所以钉"指向 `cc3:0x1` 且是最后一个"，不钉数字本身：`planID=C1 resource=cc3:0x1 consumer=sweetclock-diag token=N generation=3 phase=bind result=0 bindings=14` → `… phase=enable result=-536870201 detail=capability-absent` → `planID=C1 resource=cc3:0x1 consumer=xo.lvl token=N generation=3 phase=diag result=0 info=0 state=0 deps=0 depReason=ready enable=-536870201 caps=0x2 parents=0 domain=0`；
+- 收尾：`planID=C1 consumer=sweetclock-diag phase=diag-done result=0 detail=zero-writes writes=0 controllers=4 probes=14`；
+- DB 页自己那一行：`SWEET RPMH CLOCK: name=xo.lvl metadata ready slave=3 address=0x30090 levels=4 low=0 high=128`。
 
-判据：`controllers` 3→4、`probes` 13→14、`writes=0` 不动、`enable` 为 `capability-absent`。任一不符即本卡未过。
+判据：`controllers` 3→4、`probes` 13→14、`writes=0` 不动、`enable` 为 `capability-absent`（`0xe00002c7`）。任一不符即本卡未过。
+
+**0158 结果：四行全中（2026-12-03）。** `logs/sweetlog-0158-0.bin`（`8bd6ee0f…`，头 `total=334991`／`seq=13`，环未回卷，开机最早的时钟行还在）跑 `scratch/artifact-0128/audit-clock-log.py --c2-03 --c4-01 --allow-baseline-drift` rc=0，`rpmh` 判决体给 `registration{controller=cc3:0x0, clocks=1, generation=3, writes=0}`、`listing{token=14, bindings=14, enable=-536870201, decode_rows=1, depReason=ready}`、`channel{tcs=0, map=0, writes=0}`，`agrees_with_owner=true`——判的是 DB 页那行给出的 `address`／`levels` 与后端 access、decode 两行里的 `address`／`levels` 逐值相同，加上地址对齐 class 3（`>>16==3`、`&3==0`）、`low==0`、`0<high<=0xffff`；它不判硬件，也不判读回。与 0157 的同位置对照：`diag-done` 从 `controllers=3 probes=13` 变成 `controllers=4 probes=14`，`cc7` 的 `generation` 从 3 变 4，第 13 个探测仍是 `cc2:0x2`，第 14 个是新出现的 `cc3:0x1`。全环 `writes=` 共六处、值全是 `0`。**WARN／ERROR 不漂移**：clock WARN 四条与 0157 逐条同形（只有 `generation=3→4` 这两个字不同，仍是 `parent-clock-absent` 一条、`domain-absent` 三条）；全环唯一 ERROR 是 C3-08 自测故意超限那条 `phase=refuse token=0 kind=selftest-over count=5 limit=4 ncpt=16 ledger=20`，0157 的环里逐字节同一条，与本卡无关。这条 ERROR 决定了真环只能走 `--allow-baseline-drift`：严档的 `check_baseline()` 要求全环零 ERROR，而这条自测行自 0153 起就每 boot 都在；漂移档不是放宽判定，它把这条行**点名**（断言出现且只出现一次、b32 参照里没有），再按 WARN 种类做等值比较。
 
 #### 本地检验
 
@@ -70,7 +77,7 @@ refusal 矩阵逐条：缺 abi／variant 不符／节点 name 不在表内／cla
 - **审计自检**（`scratch/artifact-0128/selftest-rpmhcc-auditor.py`）：131 例（5 正／126 负）0 误判，另 4 条人设边界检查——无 C4 行的 ring 用 `--c4-01` 必须拒（`c4-flag-without-rows`），C6-02／C6-01／C3-08 的 ring 被 `--c4-01` 判读必须拒。
 - **负对照**：0157 原始 ring 直接交 `--c2-03 --c4-01`，审计器拒绝（`controllers=3`、无 C4 行）。"4／14 与 `writes=0`"不是盖章就能过的。
 
-以上是本地地面真值；实机判据只认 0158 的 ring。
+以上是本地地面真值；实机那一半已由 0158 补齐（见上"0158 结果"），本卡不再有待验项。下一张是 C4-02：把同一资源的 ACTIVE 开启票真正提交通道，届时 `writes` 才允许离开 0。
 
 ### C4-02 提交一个 RPMh clock 的 ACTIVE 开启票
 
