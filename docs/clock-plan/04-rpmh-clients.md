@@ -1,6 +1,6 @@
 # C4：RPMhCC 与其他资源客户端
 
-[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：C4-01 已实机收口（0158 默认档四行全中，见下）；C4-02 起未开始。
+[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：C4-01 已实机收口（0158 默认档四行全中，见下）；C4-02 本地收口、待 0159 实机（判据见下，四段全链未命中即不算过）；C4-03 起未开始。
 
 ## 阶段目标与退出条件
 
@@ -77,7 +77,7 @@ refusal 矩阵逐条：缺 abi／variant 不符／节点 name 不在表内／cla
 - **审计自检**（`scratch/artifact-0128/selftest-rpmhcc-auditor.py`）：131 例（5 正／126 负）0 误判，另 4 条人设边界检查——无 C4 行的 ring 用 `--c4-01` 必须拒（`c4-flag-without-rows`），C6-02／C6-01／C3-08 的 ring 被 `--c4-01` 判读必须拒。
 - **负对照**：0157 原始 ring 直接交 `--c2-03 --c4-01`，审计器拒绝（`controllers=3`、无 C4 行）。"4／14 与 `writes=0`"不是盖章就能过的。
 
-以上是本地地面真值；实机那一半已由 0158 补齐（见上"0158 结果"），本卡不再有待验项。下一张是 C4-02：把同一资源的 ACTIVE 开启票真正提交通道，届时 `writes` 才允许离开 0。
+以上是本地地面真值；实机那一半已由 0158 补齐（见上"0158 结果"），C4-01 不再有待验项。C4-02 已在同一张 ring 的同一批行上把边界挪开一段：`caps` 从 `0x2` 变成 `0x102`，句柄 enable 不再被 `capability-absent` 拦在门外，而是真的提交一条命令——所以 0159 起要看的不再是"有没有被挡"，而是"挡开之后那条命令到底走完了没有"。`writes=0` 仍然成立，理由变了：从"本卡不写"变成"写的是通道，不是这个后端"。
 
 ### C4-02 提交一个 RPMh clock 的 ACTIVE 开启票
 
@@ -88,6 +88,74 @@ refusal 矩阵逐条：缺 abi／variant 不符／节点 name 不在表内／cla
 - **实机检验**：`clock request→resource command→TCS trigger→fresh IRQ→complete` 全链命中；能观测时钟运行时另记运行证据，ACK 本身只证明本方命令完成。
 - **预期结果**：一个 clock 的 ACTIVE 开启票可用；不宣称远端物理频率已测量。
 - **失败归属**：C4-02 encode／submit／ACK；底层不可用记 blockedBy=C3-04。
+
+#### 编码与持票（本卡唯一的新不变式）
+
+开启不是"写一个使能位"，是"提交一条命令并等它自己的回答"；本卡要钉的是这对 `address`／`level` 从后端嘴里说出来之后，**没有在任何一站被重新解释**。
+
+- **编码只有一句话的出处**：`address`／`slave` 取三方一致之后那个描述体，`level` 取 vendor 表的 `onValue`（`xo.lvl` 是 `3`，`levels=4`）。`encode`／`submit`／`ack` 三行把同一对值各打一遍，判据是**三处逐值相同**，加上与 DB 页 `SWEET RPMH CLOCK:` 那行的 `address`／`levels` 相同；不是"看起来像"。
+- **0 不是开启**：通道侧在受理前就拒 `level==0`（撤票编码，属 C4-03）、拒 `address==0`、拒 `address>>16==0`、拒 `level>=16`，全部 `kIOReturnBadArgument` 且不写一个字。后端侧另拒 `onValue==0` 或 `onValue>=levels`（`encoding-absent`）。两处都拒，是因为"名字叫开启、编码是撤回"这种行比崩溃更难查。
+- **一个后端一个消费者**：`fVoteClient` 在第一次 enable 时才 `attachConsumer`，一直用到 stop；第二次开启不是第二个消费者，也不会长成第二个账本槽。`attach` 行的 `client=` 是这个 id。
+- **同一地址不排队**：`selectClockTCS` 在任何写入之前扫两个 TCS 的已启用槽，发现同一 `address&~15` 直接 `Busy`——第二次同一个地址的命令要是排进队，就等于替调用方发明了一个顺序和一个聚合；`admit` 另外拒同一 `(kind, client, rail)` 尚未完成的请求。槽位只从 `emptyTCS` 里挑，且第一次写入前用同一个函数把槽再问一遍（这一问覆盖"挑槽之后、落第一个字之前被别人抢走"的窗口），不一致就整笔作废。
+- **不设"已 applied 就直接返回"的快路径**：重复开启是一次新的命令，账本只记最后一笔 token／generation。要不要"因为已经开着所以什么都不做"，是调用方的语义，不是后端的（C1 层已有自己的需求账本）。
+
+#### 完成语义（applied 是什么，不是什么）
+
+- **只有成功分支才置 applied**：命令已触发、本槽完成位与 fresh IRQ 都读到、且通道回显的 `address`／`level` 与提交的一致。`verdict=complete` 说的是"我这条命令完成了"，行尾自己把话说完：`own command complete, remote aggregate and physical rate unverified`。
+- **三种"没完成"都不变成完成**：`Pending` 等 `200×3 ms` 仍是 `Pending` → `ack-timeout`（`Timeout`）且不记 applied；有答案但 `state!=Complete` 或 `applied==0` → `ack-failed`，`result=` 用通道自己的码、`uncertain` 一并打出；连状态都读不到 → `status-absent`。三条路径都不碰 `fApplied`，旧账本原样留着，下一次 submit 从头问。
+- **受理与完成分开写**：`submit` 行打的是"已受理、尚未触发"，`ack` 行打的是结果；中间那段是 `SWEET APPS QUEUE` 的 dispatch、`SWEET RPMH IRQ` 的 completion 和通道自己的 `clock ACTIVE ACK`。四行缺一行，本卡就只有"提交过"而没有"完成过"。
+- **失败会隔离**：一次 uncertain 失败置 `fPoisoned`，同一 boot 之后所有提交一律 `not-accepted`，不重试、不复位——把可能半写的槽留在原处，等下一次启动重建，比在原地猜更安全。
+- **撤销不在这里**：`Disable`／`SetRate`／`Reset` 依旧不声明，句柄侧仍以 `capability-absent` 拒绝；provider 的准入允许投票型资源声明 `QueryRate|Enable`，但 `QueryConfig|Disable|SetRate|Reset` 仍一律拒——`Enable` 放开的是"一条命令"，不是"一类写入"。
+
+#### 被拒的形状（拒绝词表）
+
+| 场景 | 行（`planID=C4 resource=cc3:0x1 clock=xo.lvl` 之后） | 返回 |
+|---|---|---|
+| 不是本卡的样本 | 无行（`localID!=1` 或未解析） | `kIOReturnNotFound` |
+| 通道／描述体不在（防御） | `phase=encode result=-536870184 detail=channel-absent` | `NotReady` |
+| `onValue` 不是声明过的 on 状态（防御） | `phase=encode result=-536870201 detail=encoding-absent level=%u levels=%u` | `Unsupported` |
+| `attachConsumer` 被拒 | `phase=attach result=%d detail=client-refused` | 通道的码 |
+| 未受理（mode≠2／已隔离／重复／槽忙） | `phase=submit result=%d detail=not-accepted token=%llu` | 通道的码 |
+| 读不到投票状态 | `phase=ack result=%d detail=status-absent token=%llu` | 通道的码 |
+| 等满仍 Pending | `phase=ack result=-536870186 detail=ack-timeout state=%u token=%llu; no local applied` | `Timeout` |
+| 有答案但不是完成 | `phase=ack result=%d detail=ack-failed state=%u rc=%#x uncertain=%u token=%llu` | 通道的码，没有则 `IOError` |
+| 完成但编码不符 | `phase=ack result=-536870198 detail=encoding-mismatch asked=%#x/%u wrote=%#x/%u` | `IOError` |
+
+`channel-absent` 与 `encoding-absent` 在实机上不可达，理由是结构性的：注册本来就不接受"没有通道／没有 DB 回答"的树（那是 C4-01 的 `channel-absent`／`resource-absent`，在注册前就退出），而 ADT／DB 门禁只放行 `onValue` 落在声明阶梯内的样本（`on=0x3`、`levels=4`）。它们留在 encode 里，是为了让"level 是声明过的 on 状态"成为本后端自己的判断而不是假设：将来换表若出现 `onValue=0` 或 `onValue>=levels`，拒绝发生在碰通道之前，而不是发一条含义相反的票出去。
+
+#### 与 C3-04／07 的关系（本卡依赖什么，不重复验什么）
+
+- **模式前置**：通道要 `sweetdisplayresources=2`（mode 2）才拥有 trigger 与完成 IRQ；mode 不是 2 时提交在 `launchClockVote` 里以 `NotPermitted` 拒，后端如实转成 `not-accepted`。这是 C3-04 的地基，本卡不重验它。
+- **一条命令的最小形状**：mask 本槽 IRQ 线 → 清 latched 位 → `Message=WriteACK` → `Address` → `Data=level` → `Wait=1` → `Enable=1` → `Control=0` → `Control=AMC` → 放开 IRQ 线；`fCommandCount=1`、`fCommandMask=1`、事务期限 100 ms。字序是 C3-07 已经在这只 boot 上跑过的轨道组那一套，本卡只换了载荷。
+- **底层不可用不是本卡的失败**：完成路径若判 `invalid-completion`／`incomplete-irq`，过错记在 C3-04 的事务合同上（`blockedBy=C3-04`）；本卡自己的失败只算 encode／submit／ACK 三段。
+
+#### 验收（实机）
+
+一次启动的 ring 里，下面这些行必须**同一条 boot、同一次 enable、同一个 token** 连起来。`T` 是本次投票的 token，`G` 是本次飞行的 generation，`S` 是 `fClients` 槽位，`N` 是消费者 id——**这四个数字不互相推**：`T` 才是真正的连接键，`S` 与 `N` 只各自在队列行和 attach 行上出现。
+
+- `planID=C4 resource=cc3:0x1 clock=xo.lvl phase=encode result=0 kind=vote halt=0 slave=3 address=0x30090 offset=0 level=3 levels=4 hz=19200000 rate-source=declared readback=none handle=N`；
+- `planID=C4 resource=cc3:0x1 clock=xo.lvl phase=attach result=0 client=N; one channel consumer for this backend's votes`；
+- `SWEET APPS QUEUE: phase=dispatch kind=clock-vote client=S resource=1 token=T seq=0 depth=0 wait=direct`；
+- `planID=C4 resource=cc3:0x1 clock=xo.lvl phase=submit result=0 token=T kind=clock-vote address=0x30090 level=3; admitted, not yet triggered`；
+- `SWEET RPMH IRQ: fresh ACTIVE completion tcs=0 commands=1 entries=E; cleanup pending`，且它是本 boot 的**第一条**完成（`admit` 先备执行器，所以 `SWEET RPMH: executor=delegated tcs=0 commands=1 open=0 hardware-owner=IOQcomRSCChannel` 这一行紧贴在它上面）；
+- `SWEET RPMH: token=T clock ACTIVE ACK address=0x30090 level=3 generation=G; vote held, physical rate unverified`；
+- `planID=C4 resource=cc3:0x1 clock=xo.lvl phase=ack result=0 token=T generation=G applied=1 address=0x30090 level=3 verdict=complete; own command complete, remote aggregate and physical rate unverified`；
+- 列表侧：`planID=C1 resource=cc3:0x1 consumer=sweetclock-diag token=N generation=3 phase=enable result=0`（**没有 detail 字段**，成功行不带原因）、`… consumer=xo.lvl … phase=diag result=0 info=0 state=0 deps=0 depReason=ready enable=0 caps=0x102 parents=0 domain=0`（`enable=0` 而不是 `-536870201`）；
+- 收尾行换形：`planID=C1 consumer=sweetclock-diag phase=diag-done result=0 detail=votes-applied votes=1 writes=0 controllers=4 probes=14`；
+- 停止：`planID=C4 resource=rpmh phase=stop result=0 released=1 withdrawn=1 detached=1 applied=1`。
+
+判据：上面九段（`encode`→`attach`→`dispatch`→`submit`→`IRQ`→`ACK`→`ack`→列表两行→收尾）全链命中；`enable=0`、`votes=1`、`writes=0`、`controllers=4`、`probes=14` 不动。**`writes=0` 的含义从"不写"变成"写的不是这个翻译单元"**：命令数组仍在通道手里，本后端的 `registerWrites()` 依旧是基类的结构性零。ACK 本身只证明本方命令完成——物理频率、远端聚合、别的 master 一概不宣称；要观测运行速率得另有证据（C2-08 的计数器或后续卡）。
+
+`dispatch` 行的 `client=` 打的是 `fClients` **槽位**，`attach` 行的 `client=` 打的是消费者**id**（`++fNextClient`）：0153 起两者不再差 1，所以审计器只钉 `slot < id`（两条关于同一消费者的行都得指得通），绝不钉 `id==slot+1` 这种启动相关的算术。
+
+#### 本地检验
+
+- **后端 fixture**（`tools/tests/test-mh2lm-rpmhcc-backend.py`，编译仓库原文 + 真实 `SweetRPMh` + 按设备页布局搭的 command DB，ASan／UBSan）：`resourceMode=2` 下成功例断言 `caps==0x102`、`disable()` 仍 `NotPermitted`、五条行文逐字命中、`addressWords(0x30008)==before+1`（**通道的**地址数组多了一笔，不是本文件的窗口）、`registerWrites()==0`；失败例覆盖第二个投票、回显地址不符（`sleepCorrupt`）、等满超时、坏 ACK（`sleepBadAck` 写回 `(1<<8)` 只有 issued 没有 complete → `ack-failed`／`uncertain=1`／之后 `not-accepted`）；列表例断言 `enable=0 caps=0x102` 与 `detail=votes-applied votes=1 writes=0 controllers=2 probes=5`。
+- **投票引擎 fixture**（`tools/tests/test-mh2lm-rpmh-clock-vote.py`）：只驱动 `SweetRPMh` 这一层——一条 ACTIVE 票在轨道组的字序里落进 slot 0、`applied` 只在 fresh 完成后才为 1、`level=0` 在第一次 store 之前被拒（当作撤票）、同地址第二次命令被拒、无 ACK 则 `uncertain` 且没有 applied；轨道账本一分不动（`ACK` 行末尾 `vote held, physical rate unverified`）。
+- **回归**：新的收尾行形（`detail=… votes=%u writes=%llu`）让三处既有断言失效，`test-mh2lm-gcc-backend.py`／`test-mh2lm-dispcc-backend.py` 的 `detail=zero-writes` 改钉 `detail=zero-writes votes=0`；`test-mh2lm-clock-provider.py` 与 `test-mh2lm-display-service.py` 只锚 `detail=zero-writes`，不需要改。五个 fixture 串行 rc=0。
+- **审计人格 `--c4-02`**（叠在 `--c2-03` 上，隐含 `--c4-01`）：把 `clock`／`enable`／`handle` 三行改成 C4-02 的形状（`caps=0x102`、`enable` 成功行无 detail、`handle … enable=0`），并要求 `encode`／`attach`／`submit`／`ack` 各恰好一条、顺序 `owner,declared,provider,channel,clock,register,bind,decode,encode,attach,submit,ack,enable,handle`、`submit↔ack` 之间恰好一条 `fresh ACTIVE completion commands=1` 与恰好一条通道 ACK、`dispatch.client < attach.client`、`diag-done` 的 `votes=1`。收尾行也换形，所以 `--c4-02` 下 `votes=` 是必填字段。
+- **审计自检**（`scratch/artifact-0128/make-rpmhccvote-ring.py`＋`selftest-rpmhccvote-auditor.py`）：生成器 15 行／2 正例（`ok`、`stale-tail`）／87 负例，自检 **89 例 0 误判**，另 5 条人设边界——无 C4 行的环用 `--c4-02` 拒、只给 `--c4-01` 时 enable 形描述体被拒、0158 那张只有 C4-01 四行的环用 `--c4-02` 必须以缺证据拒。负例覆盖编码（地址／等级／阶梯／handle／kind／halt／来源）、join（token／generation／地址／等级）、顺序、重复（ack／attach／IRQ／通道 ACK）、越权（多一条写／多一条陌生 C4 行）、以及"别的控制器复用同一个 token"。
+- **两条负对照**：0158 的 C4-01 环交 `--c4-02` 必须拒；C4-02 的环交 `--c4-01` 也必须拒（`caps=0x102` 对不上旧人格的 `0x2`）。人格不互相兜底，这是两张卡各自独立判读的证据。
 
 ### C4-03 撤回一个 RPMh clock 的本方票
 
