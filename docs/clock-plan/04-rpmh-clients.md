@@ -1,6 +1,6 @@
 # C4：RPMhCC 与其他资源客户端
 
-[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：C4-01 已实机收口（0158 默认档四行全中，见下）；C4-02 已实机收口（0159 九段全链同一条 token，见下）；C4-03 的 0160 实机环证明三条飞行都在（含撤票），但登记的 `caps` 行仍印着 C4-02 的那一对，与句柄回答不一致——同一处字面量已并成一个常量，0161 重跑收口（见下）。
+[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：C4-01 已实机收口（0158 默认档四行全中，见下）；C4-02 已实机收口（0159 九段全链同一条 token，见下）；C4-03 已实机收口（0161 环 rc=0：三飞全链，登记/句柄/diag 三处 `caps=0x302` 一致；0160 那一处登记行自漂已并成同一个常量，见下）。
 
 ## 阶段目标与退出条件
 
@@ -277,6 +277,22 @@ ARC class 的命令只有一个数据字：这条资源在本 master 侧的等�
 而第 387 行的句柄回答是 `caps=0x302`。这不是审计器认窄了，是后端自己在同一份产物里说了两句不同的话：`publishClocks()` 印的是写死的 `QueryRate|Enable`，`copyClockInfo()` 印的是这一卡的三位。C4-02 那轮两处一起改过（`git show 0d2438e`：发布行与信息结构各改一行），C4-03 只改了 `copyClockInfo()`，于是登记行留在了上一卡。**这类自漂不应该靠人记得成对改**：现在两处都求值同一个 `static const uint32_t kIOQcomRPMhCapabilities`（`IOQcomRPMhCC.cpp`），fixture 也随之换了断言口径——三位在文件里各只出现一次、只在一个表达式里、`caps=%#x` 只有一行、`kIOQcomRPMhCapabilities` 恰好三次（定义＋两个读点），而不是原先的「每处各出现 N 次」。
 
 **其余证据不必等 0161**：把这一处 `0x102` 换成 `0x302` 的副本环（长度不变，`/tmp/ring0160-capsfixed.bin`）交同一人格，整个 `--c4-03` 判词成立且 rc=0——三飞的行号、token 1/2/3、generation 1/2/3、`votes={cast:2,retired:1,held_at_end:1}`、`listing.withdrawals=1` 全部如实记下。也就是说 0161 只有这一行要重证，其余段落是同一份已实测的证据。
+
+#### 实机结果（0161）：登记行改正，C4-03 实机收口
+
+`logs/sweetlog-0161-0.bin`（`305f1f85…`，4,198,400 字节；头 `ring=4194304 total=386842 seq=37`）。取环偏晚，但环没回卷：`total` 只有环的 9%，解码后第 1 行就是 `Darwin Kernel Version …`，全环只有一处 banner，末行是 SpringBoard 之后的 AKS 行——一次启动的头尾都在，没有丢段。
+
+**未改一个字节的环，第一次就 rc=0**（`--c2-03 --c4-03 --allow-baseline-drift`）：三飞的行号、token 1/2/3、generation 1/2/3、`level=3 → 0 → 3`、两条 fresh `commands=1`、`WITHDRAW ACK … own vote retired`、`ack … withdrawn=1`、`votes={cast:2,retired:1,held_at_end:1}`、`listing.withdrawals=1`、`diag-done … votes=1 writes=0 withdrawals=1 controllers=4 probes=14` 与 0160 逐段相同。唯一要重证的那个字也到位了：第 **205** 行
+
+`planID=C4 resource=cc3:0x1 consumer=rpmh phase=clock kind=3 halt=0 caps=0x302 parents=0 domain=0 access=0 pinned=1`
+
+——登记行现在和句柄、和 `diag` 行说同一句话。这不是靠字符串改对了：从产物链接档案里抽出 `IOQcomRPMhCC.cpo` 反汇编，`publishClocks`（`0x98c: mov w8,#0x302`）与 `copyClockInfo`（`0xd00: mov w8,#0x302; str w8,[x2,#0x10]`）各自生成同一个立即数，全文没有 `0x102` 残留。
+
+**两环 C4 窗口的全部差异只有两处**：一个是上面那个 `caps`，另一个是 `diag` 行的 `generation` 从 3 变成 2。后者不是缺陷，是登记顺序：provider 的 slot generation 按 publish 顺序发号，0160 是 cc1→cc2→cc3→cc7（cc3=3），0161 是 cc1→cc3→cc2→cc7（cc3=2）。同一环内每个消费者的 `generation` 都跟着自己那一枚控制器走（token 12/13 绑 cc2 得 3，token 14 绑 cc3:0x1 得 2），审计的 join 用的正是这个值，所以它不可能是自由参数——两环各自自洽。
+
+**人格互不兜底也在真环上验了双向**：0159 环交 `--c4-03` 在 `clock` 行就拒，0161 环交 `--c4-02` 同样在 `C4 clock: expected one exact row, got 0` 处拒——一卡的锚只有它自己那一轮能命中。
+
+C4-03 到此在实机上收口：自己那条 ACTIVE 票走完整条命令的 `off` 梯级交回去，登记/句柄/diag 三处口径一致；结束时环上仍持着一票（demo 的恢复），判词照旧只说「own vote retired, remote aggregate and physical rate unverified」。
 
 #### 失败归属
 
