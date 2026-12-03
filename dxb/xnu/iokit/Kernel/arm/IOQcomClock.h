@@ -46,6 +46,12 @@ struct IOQcomClockInfo {
  uint64_t cornerMaxHz[kIOQcomCornerCount]; /* MIN/LOWER/LOW rate ceilings, 0 = none declared */
  bool pinned;                /* inherited/critical: never a disable candidate */
  bool inheritedOn;           /* enable bit observed at controller start */
+ /* C4-04: the other local ID this clock shares its conversion with, or 0. Two
+  * published names over one hardware resource are two demands and one command;
+  * a consumer that wants to prove the sharing needs to be told the partner,
+  * because nothing in the descriptor of either name says so. The provider does
+  * not pair them itself - it is told. */
+ uint32_t sharedWith;
 };
 /* C1-05 demand ledger. It records what consumers asked for, what the provider
  * still owes them and what the hardware confirmed; it is demand accounting, not

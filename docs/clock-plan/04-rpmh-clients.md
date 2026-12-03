@@ -309,6 +309,119 @@ C4-03 到此在实机上收口：自己那条 ACTIVE 票走完整条命令的 `o
 - **预期结果**：别名共享可证；不能建立两个独立 last-write-wins 账本。
 - **失败归属**：C4-04 alias-map／aggregate／context-admission。
 
+#### 别名对为什么是这一对
+
+`clk-rpmh.c:96-131` 的 `__DEFINE_CLK_RPMH` 一次定义**两个** `struct clk_rpmh`：两者的 `.res_name`、`.res_en_offset`、`.res_on_val`、`.res_off_val`、`.rsc`、`.rate` 逐字相同，只有 `.valid_state_mask` 与 `.hw.init.name` 不同，并且互为 `.peer`。SM8150 的这一对是 `clk-rpmh.c:411` 的
+
+```c
+DEFINE_CLK_RPMH_ARC(sm8150, bi_tcxo, bi_tcxo_ao, "xo.lvl", 0x3, 0x0,
+		    &apps_rsc, 19200000, CLK_RPMH_APPS_RSC_STATE_MASK,
+		    CLK_RPMH_APPS_RSC_AO_STATE_MASK);
+```
+
+即 `xo.lvl`（`bi_tcxo`，`valid_state_mask` = wake\|active\|sleep，见 `clk-rpmh.c:38-41`）与 `xo.lvl.ao`（`bi_tcxo_ao`，= wake\|active，**不含 sleep**）——两条 Linux clock 落在命令 DB 的同一个资源上。选它做样本的理由：它就是 C4-01 已收口的 `xo.lvl` 那一行，地址／slave／阶梯已被 0158～0161 四轮实机证明；而 `clk-rpmh.c` 的四张 SM8150 表（444/445、464/465、482/483、504/505）都把两者分别登记成 `RPMH_CXO_CLK` 与 `RPMH_CXO_CLK_A`，说明这对别名是参考树里每个 SoC 都在用的真实形态，不是为做这张卡拼出来的。
+
+别名的差异只有一个字：普通别名 enable 时把 sleep 位一起置上，`_ao` 别名只置 wake\|active——那正是"唤醒期间要 XO、进了 sleep 就不投票"这类消费者的名字。本卡不实现按状态分开的低功耗票（C4 边界），所以这个字**只保存在描述里**，行里明写成 `sleep-difference-declared-not-voted`，不假造一条 sleep 票。
+
+#### 聚合在这棵树里是什么
+
+`clk_rpmh_aggregate_state()`（`clk-rpmh.c:239-245`）算的是**状态位的并集**：
+
+```c
+c->state = enable ? c->valid_state_mask : 0;
+c->aggr_state = c->state | c->peer->state;
+```
+
+`clk_rpmh_send_aggregate_command()`（176-237）只对聚合值**发生变化**的那几位各发一条命令，数据字按该位取 `res_on_val` 或 `res_off_val`，发完把 `last_sent_aggr_state` 同时写到 peer 上。于是参考实现里"两个别名共享一个资源"的表现是：
+
+- 先 enable `xo.lvl`：sleep／wake／active 三位都变，各一条命令；
+- 再 enable `xo.lvl.ao`：它只能置 wake\|active，而这两位已被 peer 置上——**一条命令都不发**；
+- 先 disable `xo.lvl`：sleep 位回 0（`_ao` 从没声明过它）→ 只发 sleep 那一条，active 位仍由 `_ao` 举着；
+- 最后一个持有者放下，才轮到 active 位的翻转。
+
+这棵树只实现 active 一位，所以上面四条投影过来就是一条**持有计数**规则：N 个别名句柄举着同一个资源 ⇒ 只有第一条命令；任何一个别名在别人还举着时撤回 ⇒ 不发命令、也不是错误；最后一个离开 ⇒ 一条带 off 梯级的命令。C4-02／C4-03 已经把"一条命令"的形状钉死（同字序、本槽完成位、fresh IRQ），本卡只加"要不要发"这一层判断，命令本身一个字没改。
+
+#### 账本为什么在后端而不在 C1-05 的 provider 账本里
+
+C1-05 的账本键是 **(controller, localID)**，它为"一个资源被多个消费者持有时只做一次转换"而设。本卡要表达的是"两个 localID 是同一个资源"，那是键**之上**的事实：用 provider 账本只能得到两个各转一次的条目，正好是本卡要禁止的两次命令。所以聚合放在知道这两个名字落在一个资源上的地方——后端 `IOQcomRPMhCC`：它持有厂商表（两行同一 `dbName`）、命令 DB 的答案（同一 `address`／`levels`）和通道身份（同一 client），只有它能把两个 localID 折成一条账。C1-05 的合同并未被绕过：资源层面仍然满足"一次转换服务所有持有者"，只是持有者计数记在别名维度上。
+
+后端为此多一条结构：`IOQcomRpmAlias { vendor, localID, held, token, resolved }`，每个 localID 一条——**每个名字记的是"自己还有没有一条需求"，不是"有多少个句柄"**。这与厂商表同构：`struct clk_rpmh` 每个别名只有一个 `state` 位，句柄的引用计数在框架层（`clk_enable`／`clk_disable` 的 `prepare_count`），后端只负责那一位。所以 A 连开两次是再投一票（C4-02 的"第二次请求是第二张票"，记录被后一次替换），而不是把计数加到 2——否则一次被消费者忘掉的 `disable()` 就会把资源永久钉住。命令 DB 的答案（`desc`）仍由 `dbName` **只解析一次**后两行共用：两行同名，就不存在"两次解析得到两个答案"的分支，也就不写那个分支。"两个别名是一个资源"由源码层面的同一 `dbName` 保证，并被 fixture 逐字断言，而不是运行期再问一遍命令 DB。
+
+#### 谁持票，谁发命令
+
+- **注册**：节点声明主名 `sweet,rpmhcc-clock-name` 与别名 `sweet,rpmhcc-alias-name`；两个名字都要在厂商表里，别名还必须与主名不同。别名名字查不到 → `alias-unknown`；与主名相同 → `alias-equals-primary`（两者都只在 DT 层可达，因此本地可测）。
+- **首持者**（`!fApplied || !otherHeld`）：走 C4-02 的整链（attach、encode、submit、完成位、ACK、回显比对），成功后 `alias.held=true`、`fApplied=true`，行文 `detail=first-holder`、`cast=vote`。
+- **再持者**（`fApplied && otherHeld`）：**不碰通道**，`alias.held=true`、记下自己的 token，行文 `cast=none`、`detail=shares-held-vote`。这一步没有任何可失败的动作，所以恒返回成功——"别人的票已经在服务我的需求"是事实，不是降级。
+- **非末位撤回**（`activeHolders()>1`）：只清掉本名字的记录，**不碰通道**，`cast=none`、`detail=still-held`，返回成功（不是 `no-held-vote`，也不是错误：该别名的需求确实被撤掉了，资源的票还该由别人举着）。
+- **末位撤回**：走 C4-03 的整链（off 梯级、本槽完成、WITHDRAW ACK），**成功之后**才 `fApplied=false`、两个名字的记录都归零，行文 `cast=withdraw`、`detail=last-holder`。
+- **拒绝词表**：撤回要求"本名字确实持有，且 token 与当初记下的相同，且资源确实有票"，否则 C4-03 的那句 `no-held-vote`（`NotPermitted`、`phase=encode`）。
+- **失败口径不变**：投票失败 → 记录不落、行里 `result=<rc>`、`holders` 保持动作前的值；末位撤票失败 → 记录**保留**（C4-03 的"失败保留已知账本"），下一次撤票从头问；`uncertain` 照旧置 `fPoisoned`。
+- **重复操作**：同一个名字连开两次 → 第二条 ACTIVE 命令（记录被替换，`holders` 不变，因此不新增聚合行）；连撤两次 → 第二次没有本方需求，`no-held-vote`。别人的票在时你自己连开两次，第二、三次都是"共享"，一条命令也没有。
+- **自愈**：`withdrawController` 不调用 `disableClock`（C1 的既有边界：释放句柄不撤票），于是一个被消费者漏掉的 `disable()` 会留下一条陈旧记录——但下一次投票**替换**它而不是累加，资源不会因此被永久钉在"有人持有"上。
+
+#### 行形状
+
+新增／改形的行（其余行逐字不动，尤其 C4-01 的主名声明行与主名登记行）：
+
+```
+SWEET CLOCK: planID=C4 resource=cc3:0x2 clock=xo.lvl.ao phase=access result=0 role=alias alias-of=cc3:0x1 slave=3 address=0x30090 levels=4 offset=0 on=0x3 off=0x0 declared-hz=19200000 rate-source=declared readback=none
+SWEET CLOCK: planID=C4 resource=cc3:0x2 clock=xo.lvl.ao phase=pair result=0 primary=cc3:0x1 address=0x30090 voted=active primary-states=active,wake-only,sleep alias-states=active,wake-only detail=sleep-difference-declared-not-voted
+SWEET CLOCK: planID=C4 resource=cc3:0x2 consumer=rpmh phase=clock kind=3 halt=0 caps=0x302 parents=0 domain=0 access=0 pinned=1 alias-of=cc3:0x1
+SWEET CLOCK: planID=C4 resource=cc3:0x0 phase=register result=0 controller=cc3:0x0 clocks=2 writes=0     （原 clocks=1）
+SWEET CLOCK: planID=C4 resource=<cc3:0x1|cc3:0x2> clock=<主名|别名> phase=aggregate result=0 action=<enable|disable> address=0x30090 holders=<u> alias-held=<u> cast=<vote|withdraw|none> detail=<first-holder|shares-held-vote|still-held|last-holder>
+```
+
+配对行只写两张掩码与一个判词：`voted=active` 是本实现投的那一位，未被投的位是主名掩码减去 `active`，两张掩码已经写在那儿了，行尾那个 `detail=sleep-difference-declared-not-voted` 说的就是"差的这一位只声明、不投"。不再重复减法，是为了让这行留在控制台预算内（254 字节）：两掩码加判词已经 238 字节，再带一份 `unvoted-states=…` 就 269、越界，而真机最长行是 228。行里每个字段都被审计器逐字匹配，越界这一条由 `check_console_rows` 统一判处，不是靠人眼看。
+
+`phase=aggregate` **每次真的改变了资源需求的 enable／disable 各一条**，印在整条动作之后：`holders` 是动作之后站在资源上的名字数（0、1 或 2），`alias-held` 是本次调用所在名字此刻是否在名单里，`cast` 是这次调用**有权**发的那条命令（判词由紧邻的 `submit`／`ack` 行给出），`result` 是这次调用的返回值。`detail` 四个词就是四个判定，与 `cast` 一一对应：`first-holder`→`vote`、`shares-held-vote`→`none`、`still-held`→`none`、`last-holder`→`withdraw`。同一个名字重复开启不改变 `holders`，因此不新增这一行——那时唯一的证据是第二条 `submit`／ACK。
+
+能力位**不变**（仍是 `0x302`）：别名是结构，不是一种操作，两个 localID 报同一组位；这也让 C4-01／C4-02／C4-03 三份人格能凭"多一行 `phase=clock`／多一行 `phase=decode`"就把本轮环拒之门外。
+
+#### 诊断消费者的配对块（C1 侧唯一改动）
+
+`IOQcomClockInfo` 末尾加一个字段 `sharedWith`（同 controller 上与本时钟共享转换的 localID，0 = 不共享）。后端按 `dbName` 相同把两个 localID 互相填上，其余后端 memset 后自然是 0。diag 据此把这对时钟**成对**演示一次，而不是让两个探针各跑一遍单时钟舞（那样看到的是两次独立开启，恰好看不见共享边）：
+
+1. 探针 `xo.lvl` 取到 `sharedWith=2` 后，再取一个 `xo.lvl.ao` 句柄；
+2. `xo.lvl` 开启 → 首持者，一条 ACTIVE 命令（token 1）；
+3. `xo.lvl.ao` 开启 → 再持者，无命令；
+4. `xo.lvl` 撤回 → 非末位，无命令、无错误（卡面要求的" A 撤回后 B 仍有需求且无错误 disable"）；
+5. `xo.lvl.ao` 撤回 → 末位，一条 off 梯级命令（token 2，聚合变化）；
+6. `xo.lvl` 再开启 → 恢复本页起始的持票状态（token 3）；
+7. 释放别名句柄，主名句柄留到本轮探针结束（与 C4-03 一样不回撤到 0，本页末尾仍只持一票）。
+
+配对只做一次：后到的探针 `xo.lvl.ao` 自己那条 `enable()` 仍会执行（它是再持者，正好再证一次"共享开启不发命令"），但单时钟舞跳过并留一行 `phase=diag-pair detail=dance-covered`。配对过程留一行 `phase=diag-pair result=0 partner=… detail=aggregate-demonstrated`。
+
+统计口径**不变**：`votes`／`withdrawals` 数的是"被应用的句柄调用"（C4-03 起就是这样，0161 的 `votes=1` 对两条命令即为例证），物理命令条数由 `submit`／ACK 行给出。本轮 `votes=2`（`xo.lvl` 开启、`xo.lvl.ao` 开启）、`withdrawals=2`（前者非末位撤回、后者末位撤票），命令 3 条（两条 ACTIVE + 一条 WITHDRAW）；配对块的恢复开启与 C4-03 的恢复一样不计入 `votes`。
+
+#### 本地检验
+
+- **后端 fixture**（`tools/tests/test-mh2lm-rpmhcc-backend.py`）：新增别名段——两行 `rpmhClocks` 的 `dbName` 相同、`states` 位互为子集且只差 sleep；注册行 `clocks=2`；两条声明行与两条登记行逐字命中（主名两行与 C4-03 一字不差）；`phase=pair` 行逐字命中；**共享开启不发命令**（`requestClockVote` 计数不增、`cast=none detail=shares-held-vote`）；**非末位撤回不发命令且返回 0**；末位撤回才见 `kind=clock-withdraw … level=0` 与 `withdrawn=1`；A 撤回后 B 仍持有时 A 再撤 → `no-held-vote`；`localID=2` 的 `copyClockInfo`／`copyClockState`／`copyClockName` 各自成功且 `sharedWith` 互指；别名名字查不到／与主名相同 → `alias-unknown`／`alias-equals-primary` 且 `fRegistered` 仍为假；`stop` 不自作主张投票（行里 `applied` 如实报出停下时还有没有一条票站着，命令数不动）。
+- **provider／diag fixture**：`probes` 14→15、`votes=2`、`withdrawals=2`、`detail=votes-applied`；配对块的两条 `phase=diag-pair` 行；`sharedWith` 为 0 的控制器（GCC／DispCC）行为逐字不变。
+- **审计人格 `--c4-04`**（叠在 `--c4-03` 上）：两条 `clock` 行、两条 `access` 声明行、一条 `phase=pair`、六条 `phase=aggregate`（`holders` 轨迹 1,2,1,0,1,2：主名探针开启、配对块里别名开启／主名撤回／别名撤回／主名恢复、别名探针自己那次开启）、一条 `attach`、三条 `submit`／三条 ACK、两条 `enable`／两条 `disable`、两条 `phase=diag-pair`；要求 `cast=vote` 恰好是两条 `holders` 由 0 变 1 的行、`cast=withdraw` 恰好一条且 `holders` 归 0、`cast=none` 的三条没有对应的 `submit` 行（六行里两票、三静、一撤）；`detail` 与 `cast` 的对应表逐条校验；结尾 `diag-done … votes=2 … withdrawals=2 … probes=15`。`stop` 行**不进环**（本 boot 走不到后端 stop），由 fixture 判。生成器与自检放在 `scratch/artifact-0128/`（`make-rpmhalias-ring.py`、`selftest-rpmhalias-auditor.py`）。
+- **人格隔离**：本轮环交 `--c4-03` 应在 `C4 clock: expected one exact row` 处拒（两行 `phase=clock`），交 `--c4-02` 同理；反向不变。
+
+#### 实机检验（0162）
+
+同一只 demo 档（`--clock-diag` 默认开）开机即跑，环上应看到**与上面顺序一致**的十五个探针，其中 `cc3` 两个探针之间夹着配对块：
+
+- `xo.lvl` 开启（token 1，`applied=1`，`holders=1 cast=vote`），`xo.lvl.ao` 开启（`holders=2 cast=none`，无 `submit`）；
+- `xo.lvl` 撤回（`result=0`、`cast=none`、无 `submit`、**无错误**，`holders=1`、行文 `detail=still-held`）；
+- `xo.lvl.ao` 撤回（token 2，`withdrawn=1`，`holders=0 cast=withdraw`，末位）；
+- `xo.lvl` 恢复（token 3，`applied=1`，`holders=1 cast=vote`）；
+- `xo.lvl.ao` 自己那条探针的开启 → 再持者，`holders=2 cast=none`，无命令；
+- 收尾 `votes=2 writes=0 withdrawals=2 controllers=4 probes=15`。六条聚合行的 `holders` 轨迹是 **1,2,1,0,1,2**：这个 1 回来后是第五行（恢复），不是第三行的重复；命令仍是三条（两条 ACTIVE + 一条 WITHDRAW），而 `votes=2` 数的是每个探针自己那条入场票，恢复开启与 C4-03 一样不计入。
+
+`stop` 行本 boot 走不到（后端在主名探针结束时并不 stop），它由 fixture 判：`phase=stop … released=1 withdrawn=1 detached=1 applied=0`——停了也不投票。
+
+判词边界照旧：整条链只证明 **AP 侧这一条票与其聚合变化**，不证明 XO 物理频率、不证明其他 master 的声明、也不证明 sleep 状态下这条资源的行为（那一位本卡没有实现，行里已写明它只是被声明）。
+
+#### 失败归属
+
+- **alias-map**：两个名字是不是同一个资源、别名声明与解析——C4-04。
+- **aggregate**：谁发命令、谁只计数、末位才撤回——C4-04。
+- **context-admission**：`_ao` 的 sleep 位该不该有票、状态集边界——C4-05 起（本卡只声明不实现）。
+- 命令本身的编码／完成判读仍归 C4-02／C4-03 与 C3-04 的事务合同。
+
 ### C4-05 为幂等 ACTIVE 状态增加 confirmed 去重
 
 - **目标**：已确认且语义相同的状态请求无需重复发送。

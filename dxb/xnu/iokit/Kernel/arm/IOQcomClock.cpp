@@ -1267,6 +1267,11 @@ void IOQcomClockProvider::runDiagnostics(void)
 	nameData->release();
 	pairData->release();
 	unsigned votes=0, withdrawals=0;
+	/* C4-04: a backend may say two local IDs are one resource. The pair is then
+	 * demonstrated once, as a pair - two separate single-clock dances would show
+	 * two independent enables and never the shared edge, which is the whole thing
+	 * that needs proving. */
+	bool pairCovered=false;
 	for (unsigned i=0;i<pairCount;i++) {
 		IOQcomClockHandle *handle=NULL;
 		char resource[kIOQcomLogBuf];
@@ -1294,6 +1299,55 @@ void IOQcomClockProvider::runDiagnostics(void)
 		 (unsigned long long)handle->generation(),infoResult,stateResult,
 		 depResult,clockDepName(reason),enableResult,info.capabilities,
 		 info.possibleCount,info.domain);
+		/* A paired probe is not danced one clock at a time: the pair block below
+		 * covers it, and the second probe of the pair only re-proves the shared
+		 * enable with its own handle. */
+		bool paired=infoResult==kIOReturnSuccess&&probes[i].controller==kIOQcomCCRPMh&&
+		 info.sharedWith!=0;
+		if (paired&&enableResult==kIOReturnSuccess&&!pairCovered) {
+			/* The pair, in the order that makes the aggregation visible: the first
+			 * name casts the vote, the second adds a demand and sends nothing, the
+			 * first gives its demand back while the second still stands (no error,
+			 * no command), the second is the last holder and therefore owns the one
+			 * off-rung command, and the first takes the vote again so the page ends
+			 * holding what it held before the block. */
+			unsigned other=count;
+			char partnerResource[kIOQcomLogBuf];
+			for (unsigned j=0;j<count;j++)
+				if (probes[j].controller==info.controller&&probes[j].localID==info.sharedWith) { other=j; break; }
+			IOQcomClockHandle *partnerHandle=NULL;
+			IOReturn pairResult=kIOReturnNotFound;
+			if (other<count) {
+				clockResource(partnerResource,sizeof partnerResource,info.controller,info.sharedWith);
+				if (acquireClock(consumer,probes[other].name,&partnerHandle)!=kIOReturnSuccess)
+					partnerHandle=NULL;
+			} else snprintf(partnerResource,sizeof partnerResource,"cc%u:0x%x",
+			 (unsigned)info.controller,(unsigned)info.sharedWith);
+			bool demonstrated=false;
+			if (partnerHandle) {
+				IOReturn shareResult=partnerHandle->enable();
+				IOReturn giveResult=handle->disable();
+				IOReturn retireResult=partnerHandle->disable();
+				IOReturn backResult=handle->enable();
+				/* Counted the way the single-clock dance is: the probe's own entry
+				 * vote was already counted above, so what a demonstration step adds
+				 * is a retirement, not another entry. */
+				if (giveResult==kIOReturnSuccess) withdrawals++;
+				if (retireResult==kIOReturnSuccess) withdrawals++;
+				pairResult=shareResult!=kIOReturnSuccess ? shareResult :
+				           giveResult!=kIOReturnSuccess ? giveResult :
+				           retireResult!=kIOReturnSuccess ? retireResult : backResult;
+				partnerHandle->release();
+				demonstrated=true;
+			}
+			SWEET_LOG_INFO("SWEET CLOCK: planID=C1 resource=%s consumer=%s phase=diag-pair result=%d partner=%s detail=%s\n",
+			 resource,probes[i].name,pairResult,partnerResource,
+			 demonstrated ? "aggregate-demonstrated" : "no-partner");
+			pairCovered=demonstrated;
+		} else if (paired) {
+			SWEET_LOG_INFO("SWEET CLOCK: planID=C1 resource=%s consumer=%s phase=diag-pair result=0 partner=cc%u detail=dance-covered\n",
+			 resource,probes[i].name,(unsigned)info.controller);
+		}
 		/* C4-03: when this probe actually cast a vote and its backend says it can
 		 * take one back, the same handle gives it back and then takes it again.
 		 * The withdraw proves the retirement path on a real resource with a real
@@ -1301,7 +1355,7 @@ void IOQcomClockProvider::runDiagnostics(void)
 		 * the diag found it in, so a probe cannot be the reason this page ends up
 		 * holding something different from what it held before. Both are the
 		 * handle's own calls, so both are admission-checked like any consumer's. */
-		if (enableResult==kIOReturnSuccess&&(info.capabilities&kIOQcomCapDisable)) {
+		if (!paired&&enableResult==kIOReturnSuccess&&(info.capabilities&kIOQcomCapDisable)) {
 			if (handle->disable()==kIOReturnSuccess) {
 				withdrawals++;
 				(void)handle->enable();

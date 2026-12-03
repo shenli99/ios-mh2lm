@@ -376,7 +376,12 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
                              ('sweet,rpmhcc-abi', 0, struct.pack('<I', 1)),
                              ('sweet,rpmhcc-variant', 0, struct.pack('<I', 0x8150)),
                              ('sweet,rpmhcc-clock-name', 0, b'xo.lvl\0'),
-                             ('sweet,rpmhcc-clock-class', 0, struct.pack('<I', 3))]
+                             ('sweet,rpmhcc-clock-class', 0, struct.pack('<I', 3)),
+                             # C4-04: the second name over the same command-DB
+                             # resource. It is a name, not a second resource: the
+                             # pair is aggregated on one address, so a node that
+                             # renamed it would be describing one clock twice.
+                             ('sweet,rpmhcc-alias-name', 0, b'xo.lvl.ao\0')]
         arm.children.append(rpmhcc_node)
     return adt.serialize(root)
 

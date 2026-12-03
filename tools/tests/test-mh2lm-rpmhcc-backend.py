@@ -128,16 +128,18 @@ assert 'registerWrites' not in raw and '__asm__' not in raw
 # this backend does not have. setRate and reset stay absent.
 assert raw.count('enableClock') == 1 and raw.count('disableClock') == 1
 assert 'setRate' not in raw and 'resetClock' not in raw
-# One mask, and both rows come out of it. The C4-03 ring found the registration
+# One mask, and every row comes out of it. The C4-03 ring found the registration
 # row still printing C4-02's pair while the handle answered with three bits, so
 # the invariant is no longer "each bit appears N times" but "the bits appear
-# once, in one expression, and every row that reports them evaluates it": the
-# file has one definition, two uses, and no row that composes a mask inline.
-assert raw.count('kIOQcomRPMhCapabilities') == 3	# the definition and its two readers
+# once, in one expression, and every row that reports them evaluates it". C4-04
+# publishes a second clock row and adds no capability bit: the alias is a
+# structural fact, not an operation, so the count grows by that one row and the
+# bit counts below do not move.
+assert raw.count('kIOQcomRPMhCapabilities') == 4	# one definition, three readers
 assert raw.count('kIOQcomCapQueryRate') == 1
 assert raw.count('kIOQcomCapEnable') == 1
 assert raw.count('kIOQcomCapDisable') == 1
-assert raw.count('caps=%#x') == 1	# the one row that prints it
+assert raw.count('caps=%#x') == 2	# the two published clock rows, one per name
 assert 'capabilities=kIOQcomRPMhCapabilities' in raw
 # The withdrawal is the channel's own retire command, not a second mechanism: one
 # submission through the owner's public entry, and the refusal that names a
@@ -159,8 +161,8 @@ assert 'sweet,rpmhcc-clock-name' in raw and 'sweet,rpmhcc-clock-class' in raw
 code = re.sub(r'/\*.*?\*/', '', raw, flags=re.S)
 code = re.sub(r'//[^\n]*', '', code)
 assert '19200000' not in code and '19200000ULL' in rpmhcc_header
-assert code.count('kIOQcomRpmXoHz') == 1	# the table entry, and nothing re-derives it
-assert rpmhcc_header.count('kIOQcomRpmClockCount=1') == 1
+assert code.count('kIOQcomRpmXoHz') == 2	# one table entry per vendor name, nothing re-derives it
+assert rpmhcc_header.count('kIOQcomRpmClockCount=2') == 1
 assert rpmhcc_header.count('APPLE_KEXT_OVERRIDE') == 9
 assert 'bool pinned;' in rpmhcc_header
 assert raw.count('#if defined(ARM64_BOARD_CONFIG_MH2LM)') == 1
@@ -240,7 +242,9 @@ static void clockEntry(uint32_t address=0x30008,unsigned bytes=8,unsigned first=
 static IOService*rpmhccNub(const char*name="xo.lvl",uint32_t variant=0x8150,
  uint32_t klass=3,bool haveAbi=true,unsigned abiLength=4,uint32_t abiValue=1,
  bool haveVariant=true,bool haveName=true,bool haveClass=true,
- unsigned nameLength=0,const char*nameBytes=nullptr){
+ unsigned nameLength=0,const char*nameBytes=nullptr,
+ bool haveAlias=true,const char*aliasName="xo.lvl.ao",unsigned aliasLength=0,
+ const char*aliasBytes=nullptr){
  auto*n=fixtureAlloc<IOService>();
  if(haveAbi)setData(n,"sweet,rpmhcc-abi",&abiValue,abiLength);
  if(haveVariant)setData(n,"sweet,rpmhcc-variant",&variant,4);
@@ -249,6 +253,10 @@ static IOService*rpmhccNub(const char*name="xo.lvl",uint32_t variant=0x8150,
   else setData(n,"sweet,rpmhcc-clock-name",name,unsigned(strlen(name)+1));
  }
  if(haveClass)setData(n,"sweet,rpmhcc-clock-class",&klass,4);
+ if(haveAlias){
+  if(aliasBytes)setData(n,"sweet,rpmhcc-alias-name",aliasBytes,aliasLength);
+  else setData(n,"sweet,rpmhcc-alias-name",aliasName,unsigned(strlen(aliasName)+1));
+ }
  return n;
 }
 static IOQcomRPMhCC*rpmhcc(){return fixtureAlloc<IOQcomRPMhCC>();}
@@ -329,6 +337,7 @@ static void refused(IOService*n,const std::string&result,const std::string&detai
  b->release();
  unsetData(n,"sweet,rpmhcc-abi");unsetData(n,"sweet,rpmhcc-variant");
  unsetData(n,"sweet,rpmhcc-clock-name");unsetData(n,"sweet,rpmhcc-clock-class");
+ unsetData(n,"sweet,rpmhcc-alias-name");
  n->release();
 }
 
@@ -354,8 +363,14 @@ int main(){
  /* One byte is a truncated name, not a short one. */
  {const char empty[1]={0};refused(rpmhccNub("",0x8150,3,true,4,1,true,true,true,1,empty),
    badArgument,"missing-clock-name");}
- /* Nine bytes cannot be a command-DB key: the key is exactly eight. */
- refused(rpmhccNub("ox.lvl_xo.",0x8150,3,true,4,1,true,true,true,10),badArgument,"missing-clock-name");
+ /* Twelve bytes is longer than any name this backend publishes over an ARC
+  * resource, so the shape is refused before the table is consulted: a name it
+  * cannot hold cannot be looked up. Nine characters is legal - the C4-04 alias
+  * is exactly that long - so the bound is the buffer, not the DB key, which is
+  * eight and is now carried separately as dbName. */
+ {const char bytes[12]={'a','a','a','a','a','a','a','a','a','a','a',0};
+  refused(rpmhccNub("",0x8150,3,true,4,1,true,true,true,12,bytes),
+   badArgument,"missing-clock-name");}
  /* Eight bytes with no terminator, and a terminating NUL in the middle: both
   * would be matched on something other than the name they spell. */
  {const char bytes[8]={'x','o','.','l','v','l','x','x'};
@@ -367,6 +382,38 @@ int main(){
  refused(rpmhccNub("xo.lvl",0x8150,3,true,4,1,true,true,false),badArgument,"missing-clock-class");
  /* The slave class is a command address' top byte. */
  refused(rpmhccNub("xo.lvl",0x8150,0x100),badArgument,"class-malformed observed=0x100");
+
+ /* --- C4-04: the second name gets the same treatment --------------------- */
+ /* A pair with one half missing is a refusal, not a single-resource boot that
+  * looks aggregated: the tree would publish one name and claim a pair. */
+ refused(rpmhccNub("xo.lvl",0x8150,3,true,4,1,true,true,true,0,nullptr,false),
+  badArgument,"missing-alias-name");
+ {const char bytes[12]={'a','a','a','a','a','a','a','a','a','a','a',0};
+  refused(rpmhccNub("xo.lvl",0x8150,3,true,4,1,true,true,true,0,nullptr,true,"",12,bytes),
+   badArgument,"missing-alias-name");}
+ {const char bytes[10]={'x','o','.','l','v','l','.','a','o','x'};
+  refused(rpmhccNub("xo.lvl",0x8150,3,true,4,1,true,true,true,0,nullptr,true,"",10,bytes),
+   badArgument,"alias-name-unterminated length=10");}
+ {const char bytes[6]={'x','o',0,'v','l',0};
+  refused(rpmhccNub("xo.lvl",0x8150,3,true,4,1,true,true,true,0,nullptr,true,"",6,bytes),
+   badArgument,"alias-name-embedded length=6");}
+ /* Two names that spell the same clock are one name, and publishing both would
+  * let one string be counted twice as its own peer. */
+ refused(rpmhccNub("xo.lvl",0x8150,3,true,4,1,true,true,true,0,nullptr,true,"xo.lvl"),
+  badArgument,"alias-equals-primary clock=xo.lvl");
+ /* A well-formed name this image's table does not know is refused before the
+  * channel is asked for anything at all. */
+ {messages.clear();auto*n=rpmhccNub("xo.lvl",0x8150,3,true,4,1,true,true,true,0,nullptr,
+   true,"xo.lvl.xx");auto*b=rpmhcc();
+  assert(!b->start(n));
+  assert(logged("planID=C4 resource=cc3:0x2 clock=xo.lvl.xx phase=register result="+unsupported+
+   " detail=alias-unknown"));
+  assert(!logged("phase=access")&&!logged("phase=pair")&&writes()==0&&reads()==0);
+  b->release();
+  unsetData(n,"sweet,rpmhcc-abi");unsetData(n,"sweet,rpmhcc-variant");
+  unsetData(n,"sweet,rpmhcc-clock-name");unsetData(n,"sweet,rpmhcc-clock-class");
+  unsetData(n,"sweet,rpmhcc-alias-name");
+  n->release();}
 
  /* A well-formed name this image's table does not know is refused before the
   * DB is walked, so an unimplemented resource never becomes an assumed one. */
@@ -431,15 +478,30 @@ int main(){
  auto*node=rpmhccNub();
  auto*backend=rpmhcc();
  assert(backend->start(node));
- /* Two rows and one aggregate: what was agreed, what the entry looks like to a
-  * consumer, and what the registration cost. */
+ /* Both names, one agreement: the DB was asked once, the primary's rows are
+  * exactly what they were before this card, and every new row is additive. That
+  * is what lets the auditor isolate the two personas by row set alone. */
  assert(logged("planID=C4 resource=rpmh phase=access result=0 channel=sweet-rpmh tcs=0 map=0 writes=0"));
  assert(logged("planID=C4 resource=cc3:0x1 clock=xo.lvl phase=access result=0 slave=3 "
   "address=0x30008 levels=4 offset=0 on=0x3 off=0 declared-hz=19200000 "
   "rate-source=declared readback=none"));
+ assert(logged("planID=C4 resource=cc3:0x2 clock=xo.lvl.ao phase=access result=0 role=alias "
+  "alias-of=cc3:0x1 slave=3 address=0x30008 levels=4 offset=0 on=0x3 off=0 "
+  "declared-hz=19200000 rate-source=declared readback=none"));
+ /* The pair row is the only place the sleep difference is stated: both masks
+  * name their bits, and the difference is the one word at the end. This backend
+  * has no sleep state to command, so the difference is declared rather than
+  * pretended - and the row fits the console budget without repeating the
+  * subtraction the two masks already spell out. */
+ assert(logged("planID=C4 resource=cc3:0x2 clock=xo.lvl.ao phase=pair result=0 primary=cc3:0x1 "
+  "address=0x30008 voted=active primary-states=active,wake-only,sleep "
+  "alias-states=active,wake-only "
+  "detail=sleep-difference-declared-not-voted"));
  assert(logged("planID=C4 resource=cc3:0x1 consumer=rpmh phase=clock kind=3 halt=0 caps=0x302 "
   "parents=0 domain=0 access=0 pinned=1"));
- assert(logged("planID=C4 resource=rpmh phase=register result=0 controller=cc3:0x0 clocks=1 writes=0"));
+ assert(logged("planID=C4 resource=cc3:0x2 consumer=rpmh phase=clock kind=3 halt=0 caps=0x302 "
+  "parents=0 domain=0 access=0 pinned=1 alias-of=cc3:0x1"));
+ assert(logged("planID=C4 resource=rpmh phase=register result=0 controller=cc3:0x0 clocks=2 writes=0"));
  assert(!logged("result=failed"));
  /* This translation unit has no writable path: not during the DB walk, not
   * during registration. */
@@ -455,10 +517,24 @@ int main(){
  assert(info.possibleCount==0&&info.accessDeps==0&&info.domain==0);
  for(unsigned i=0;i<kIOQcomCornerCount;++i)assert(info.cornerMaxHz[i]==0);
  assert(info.pinned&&!info.inheritedOn);
+ /* The pairing is a fact of the resource, so each name names the other and
+  * neither claims a partner it does not have. */
+ assert(info.sharedWith==2);
+ /* The alias is a clock in its own right with the same capabilities - the
+  * difference between the two names is a state mask no capability bit describes
+  * - and the same conversion, which is why both addresses agree. */
+ IOQcomClockInfo aliasInfo;
+ assert(backend->copyClockInfo(2,&aliasInfo)==kIOReturnSuccess);
+ assert(aliasInfo.controller==kIOQcomCCRPMh&&aliasInfo.localID==2);
+ assert(aliasInfo.kind==kIOQcomClockVote&&aliasInfo.halt==kIOQcomHaltNone);
+ assert(aliasInfo.capabilities==info.capabilities);
+ assert(aliasInfo.possibleCount==0&&aliasInfo.accessDeps==0&&aliasInfo.domain==0);
+ assert(aliasInfo.pinned&&!aliasInfo.inheritedOn);
+ assert(aliasInfo.sharedWith==1);
  /* Nothing else is a clock of this controller. */
  IOQcomClockInfo other;
  memset(&other,0x5a,sizeof other);IOQcomClockInfo scratch=other;
- assert(backend->copyClockInfo(2,&other)==kIOReturnNotFound);
+ assert(backend->copyClockInfo(3,&other)==kIOReturnNotFound);
  assert(!memcmp(&other,&scratch,sizeof other));	/* a refusal writes nothing */
  assert(backend->copyClockInfo(0,&other)==kIOReturnNotFound);
  assert(backend->copyClockInfo(1,nullptr)==kIOReturnBadArgument);
@@ -477,15 +553,128 @@ int main(){
  assert(logged("planID=C4 resource=cc3:0x1 phase=decode result=0 detail=vote-declared "
   "clock=xo.lvl slave=3 address=0x30008 levels=4 offset=0 on=0x3 off=0 hz=19200000 "
   "rate-source=declared readback=none"));
+ /* The alias answers the same question with the same rate: one resource, one
+  * declared rate, two spellings of it. */
+ IOQcomClockState aliasState;
+ memset(&aliasState,0x5a,sizeof aliasState);
+ assert(backend->copyClockState(2,&aliasState)==kIOReturnSuccess);
+ assert(aliasState.rateKnown&&aliasState.configuredHz==19200000ull);
+ assert(aliasState.raw[0]==0&&aliasState.raw[1]==0);
+ assert(!aliasState.enableBit&&!aliasState.haltTrusted&&!aliasState.rootOff);
+ assert(logged("planID=C4 resource=cc3:0x2 phase=decode result=0 detail=vote-declared "
+  "clock=xo.lvl.ao slave=3 address=0x30008 levels=4 offset=0 on=0x3 off=0 hz=19200000 "
+  "rate-source=declared readback=none"));
  IOQcomClockState ostate;
  memset(&ostate,0x5a,sizeof ostate);IOQcomClockState ostateCopy=ostate;
- assert(backend->copyClockState(2,&ostate)==kIOReturnNotFound);
+ assert(backend->copyClockState(3,&ostate)==kIOReturnNotFound);
  assert(!memcmp(&ostate,&ostateCopy,sizeof ostate));
- /* The name is the command-DB key, not the node's spelling of it. */
+ /* The name is the vendor's name for the resource, not the node's spelling of
+  * it, and each id answers with its own. */
  {char name[32];memset(name,0,sizeof name);
   assert(backend->copyClockName(1,name,sizeof name)&&!strcmp(name,"xo.lvl"));
   memset(name,0,sizeof name);
-  assert(!backend->copyClockName(2,name,sizeof name)&&!*name);}
+  assert(backend->copyClockName(2,name,sizeof name)&&!strcmp(name,"xo.lvl.ao"));
+  memset(name,0,sizeof name);
+  assert(!backend->copyClockName(3,name,sizeof name)&&!*name);}
+
+ /* --- C4-04: two names, one resource ----------------------------------- */
+ /* The card is not "two clocks"; it is "two names for one conversion, and the
+  * one that is withdrawn last owns the command". Both handles come from the
+  * provider, so neither the counting nor the casting is exercised behind its
+  * back - and the whole dance starts from a resource that is holding nothing,
+  * which is why the first row below is a first-holder and not an inheritance. */
+ {auto*ca=clockConsumer("rpmh-c4-pair-a","xo.lvl",1);
+  auto*cb=clockConsumer("rpmh-c4-pair-b","xo.lvl.ao",2);
+  IOQcomClockHandle*ha=nullptr;IOQcomClockHandle*hb=nullptr;
+  assert(provider->acquireClock(ca,"xo.lvl",&ha)==kIOReturnSuccess&&ha);
+  assert(provider->acquireClock(cb,"xo.lvl.ao",&hb)==kIOReturnSuccess&&hb);
+  /* Each id is told who it shares with, and both answers agree: an alias that
+   * pointed somewhere else would be a second resource wearing the first one's
+   * address. */
+  IOQcomClockInfo ia,ib;
+  assert(ha->copyInfo(&ia)==kIOReturnSuccess&&hb->copyInfo(&ib)==kIOReturnSuccess);
+  assert(ia.sharedWith==2&&ib.sharedWith==1);
+
+  /* A asks first: one ACTIVE command, and the row names the vote rather than
+   * claiming the resource was already up. */
+  waitHook=sleepStep;sleepOwner=owner;sleepBadAck=0;
+  messages.clear();sleepLatched=0;sleepTicksLeft=-1;sleepCorrupt=0;
+  const unsigned beforeA=addressWords(0x30008), beforeWrites=writes();
+  assert(ha->enable()==kIOReturnSuccess);
+  assert(logged("planID=C4 resource=cc3:0x1 clock=xo.lvl phase=aggregate result=0 "
+   "action=enable address=0x30008 holders=1 alias-held=1 cast=vote detail=first-holder"));
+  assert(logged("phase=attach result=0 client="));	/* the vote attaches once */
+  assert(logged("; one channel consumer for this backend"));
+  assert(logged("phase=submit result=0 token=")&&logged("phase=ack result=0 token="));
+  assert(!logged("withdrawn=1"));	/* an enable, not a retirement */
+
+  /* B asks while A still stands: the demand is counted and **nothing** is put
+   * on the wire. The absence of a submit is the claim; a shared enable that
+   * re-voted would be two last-write-wins votes over one resource, which is the
+   * exact failure this card exists to rule out. */
+  messages.clear();sleepLatched=0;
+  const unsigned afterA=writes();
+  assert(hb->enable()==kIOReturnSuccess);
+  assert(logged("planID=C4 resource=cc3:0x2 clock=xo.lvl.ao phase=aggregate result=0 "
+   "action=enable address=0x30008 holders=2 alias-held=1 cast=none "
+   "detail=shares-held-vote"));
+  assert(!logged("phase=submit")&&writes()==afterA);
+
+  /* A gives its demand back first. That is a success with no command: B still
+   * needs the resource, so retiring the vote here would turn off a clock
+   * somebody is using - the error-disable the card forbids. */
+  messages.clear();sleepLatched=0;
+  const unsigned afterB=writes();
+  assert(ha->disable()==kIOReturnSuccess);
+  assert(logged("planID=C4 resource=cc3:0x1 clock=xo.lvl phase=aggregate result=0 "
+   "action=disable address=0x30008 holders=1 alias-held=0 cast=none detail=still-held"));
+  assert(!logged("phase=submit")&&writes()==afterB);
+  /* A deferral is not a quiet failure: no error row, no retirement verdict. */
+  assert(!logged("result=failed")&&!logged("verdict=complete"));
+
+  /* Having given it back, A has nothing left to give back: the same name asking
+   * again is refused by the hold check, and the refusal names this backend's
+   * reason rather than borrowing the channel's. */
+  messages.clear();
+  assert(ha->disable()==kIOReturnNotPermitted);
+  assert(logged("phase=encode result="+notPermitted+" detail=no-held-vote handle="));
+  assert(!logged("phase=submit")&&!logged("phase=aggregate"));
+
+  /* B is the last holder, so B owns the one off-rung command and the vote
+   * retires behind it. */
+  messages.clear();sleepLatched=0;
+  const unsigned beforeRetire=addressWords(0x30008);
+  assert(hb->disable()==kIOReturnSuccess);
+  assert(logged("phase=encode result=0 kind=withdraw halt=0 slave=3 address=0x30008 "
+   "offset=0 level=0 levels=4 hz=19200000 rate-source=declared readback=none handle="));
+  assert(logged("planID=C4 resource=cc3:0x2 clock=xo.lvl.ao phase=aggregate result=0 "
+   "action=disable address=0x30008 holders=0 alias-held=0 cast=withdraw "
+   "detail=last-holder"));
+  assert(logged("phase=ack result=0 token=")&&
+   logged("withdrawn=1 address=0x30008 level=0 verdict=complete"));
+  assert(addressWords(0x30008)==beforeRetire+1);
+  /* ...and B has nothing left either. */
+  messages.clear();
+  assert(hb->disable()==kIOReturnNotPermitted);
+  assert(logged("detail=no-held-vote"));
+
+  /* The resource is retired, so the next demand is a fresh vote again - a name
+   * is not a latch, and the pair is back to zero rather than stuck holding. */
+  messages.clear();sleepLatched=0;
+  assert(ha->enable()==kIOReturnSuccess);
+  assert(logged("planID=C4 resource=cc3:0x1 clock=xo.lvl phase=aggregate result=0 "
+   "action=enable address=0x30008 holders=1 alias-held=1 cast=vote detail=first-holder"));
+  messages.clear();
+  assert(ha->disable()==kIOReturnSuccess);
+  assert(logged("planID=C4 resource=cc3:0x1 clock=xo.lvl phase=aggregate result=0 "
+   "action=disable address=0x30008 holders=0 alias-held=0 cast=withdraw "
+   "detail=last-holder"));
+
+  /* Nothing above wrote a register of this backend's own, and the whole dance
+   * cost three commands: two ACTIVE and one WITHDRAW. */
+  assert(backend->registerWrites()==0&&provider->registeredWrites()==0);
+  assert(writes()>beforeWrites);
+  ha->release();hb->release();ca->release();cb->release();}
 
  /* --- C4-02: the one thing this controller can do ---------------------- */
  /* A vote clock's only interface is a command array, so enabling one now means
@@ -517,8 +706,9 @@ int main(){
   assert(h->enable()==kIOReturnSuccess);
   assert(logged("phase=encode result=0 kind=vote halt=0 slave=3 address=0x30008 "
    "offset=0 level=3 levels=4 hz=19200000 rate-source=declared readback=none handle="));
-  assert(logged("phase=attach result=0 client="));
-  assert(logged("; one channel consumer for this backend"));	/* attached once */
+  /* The pair above cast the first vote, so this one finds the client already
+   * standing: attaching twice would be two channel consumers for one backend. */
+  assert(counted("phase=attach ")==0);
   assert(logged("phase=submit result=0 token="));
   assert(logged("kind=clock-vote address=0x30008 level=3; admitted, not yet triggered"));
   assert(logged("phase=ack result=0 token="));
@@ -661,8 +851,41 @@ int main(){
   * consumer names the disable, and the channel names the retirement. */
  assert(logged("phase=disable result=0"));
  assert(logged("clock WITHDRAW ACK address=0x30008 level=0 generation="));
- assert(logged("phase=diag-done result=0 detail=votes-applied votes=1 writes=0 "
-  "withdrawals=1 controllers=2 probes=5"));
+ /* C4-04: the listing is where the pair is demonstrated, so the ring here is the
+  * whole aggregate story in order - A votes, B shares, A gives up without a
+  * command, B owns the off rung, A takes the vote again, and B's own probe,
+  * arriving after the block, shares what A restored instead of re-voting it. */
+ assert(logged("planID=C4 resource=cc3:0x2 clock=xo.lvl.ao phase=aggregate result=0 "
+  "action=enable address=0x30008 holders=2 alias-held=1 cast=none "
+  "detail=shares-held-vote"));
+ assert(logged("planID=C4 resource=cc3:0x1 clock=xo.lvl phase=aggregate result=0 "
+  "action=disable address=0x30008 holders=1 alias-held=0 cast=none detail=still-held"));
+ assert(logged("planID=C4 resource=cc3:0x2 clock=xo.lvl.ao phase=aggregate result=0 "
+  "action=disable address=0x30008 holders=0 alias-held=0 cast=withdraw "
+  "detail=last-holder"));
+ assert(logged("planID=C4 resource=cc3:0x1 clock=xo.lvl phase=aggregate result=0 "
+  "action=enable address=0x30008 holders=1 alias-held=1 cast=vote detail=first-holder"));
+ /* Five rows, and the first name's own entry vote is not one of them: this
+  * listing inherits a record from the release test above, which left a demand
+  * the provider had forgotten. The vote re-cast through the same name replaces
+  * that record - a stale name is repaired by its next vote rather than wedging
+  * the resource - and with no move in the count it prints no row. A boot that
+  * reaches the listing with nothing held gets the same row before this one,
+  * which is what the device ring shows. */
+ assert(counted("phase=aggregate")==5);
+ assert(counted("cast=vote")==1&&counted("cast=withdraw")==1&&counted("cast=none")==3);
+ /* Two names, two pair rows: the first proves the aggregate, the second only
+  * says this probe's dance is already covered. */
+ assert(logged("planID=C1 resource=cc3:0x1 consumer=xo.lvl phase=diag-pair result=0 "
+  "partner=cc3:0x2 detail=aggregate-demonstrated"));
+ assert(logged("planID=C1 resource=cc3:0x2 consumer=xo.lvl.ao phase=diag-pair result=0 "
+  "partner=cc3 detail=dance-covered"));
+ /* Three commands: two ACTIVE and one WITHDRAW. The two shared enables are
+  * counted demands that never reached the wire. */
+ assert(counted("phase=submit result=0")==3&&counted("phase=ack result=0")==3);
+ assert(!logged("result=failed"));
+ assert(logged("phase=diag-done result=0 detail=votes-applied votes=2 writes=0 "
+  "withdrawals=2 controllers=2 probes=6"));
  assert(!logged("result=failed"));
  assert(writes()>beforeListing);	/* the channel wrote; this backend counted nothing */
  sleepOwner=nullptr;
@@ -676,7 +899,14 @@ int main(){
  backend->stop(node);
  /* The stop row counts what was let go: the page, the provider node and the
   * one retained owner reference, so nothing of this card outlives its stop. */
- assert(logged("planID=C4 resource=rpmh phase=stop result=0 released=1 withdrawn=1"));
+ /* The late ACK above had already retired the vote the channel knew about, and
+  * this backend had agreed with it, so there is nothing left to report as
+  * applied. A stop never votes on its own: the row is a ledger of what it let
+  * go - the page, the controller registration and the consumer slot - and the
+  * command count behind it stays untouched. */
+ assert(logged("planID=C4 resource=rpmh phase=stop result=0 released=1 withdrawn=1 "
+  "detached=1 applied=0"));
+ assert(!logged("phase=submit")&&!logged("phase=aggregate"));
  assert(provider->registeredWrites()==0);
  backend->release();
  backend=nullptr;
@@ -764,14 +994,18 @@ int main(){
  dropOwner();
  node->release();pn->release();
  assert(!live&&!liveMaps);
- printf("PASS: actual C4-03 RPMhCC backend; identity/name/class refusals before any lookup, "
-        "a bounded owner wait, one declared rate with rate-source=declared and no readback, "
-        "the three-way agreement's own rows for every DB disagreement, one ACTIVE vote per "
-        "request completing only on the channel's own ACK, a mismatched echo, a deadline that "
-        "is never read as success, a quarantine that is reported and not retried, one more "
-        "command carrying the declared off rung that retires that vote (refused with nothing "
-        "held, kept held when the channel does not confirm it), a listing that withdraws and "
-        "re-votes, one extra controller and probe, and no store counted by this file\n");
+ printf("PASS: actual C4-04 RPMhCC backend; identity/name/class/alias refusals before any "
+        "lookup, a bounded owner wait, one declared rate with rate-source=declared and no "
+        "readback, two names over one resource whose declarations, pair row and sharedWith "
+        "agree, the three-way agreement's own rows for every DB disagreement, one ACTIVE vote "
+        "per request completing only on the channel's own ACK, a mismatched echo, a deadline "
+        "that is never read as success, a quarantine that is reported and not retried, one "
+        "more command carrying the declared off rung that retires that vote (refused with "
+        "nothing held, kept held when the channel does not confirm it), two names sharing one "
+        "held vote - the second demand casting nothing, the first withdrawal retiring nothing "
+        "and the last holder owning the off rung - and three commands for that whole dance, a "
+        "listing that demonstrates the pair in order and covers the second name's dance, one "
+        "extra controller and its two probes, and no store counted by this file\n");
  return 0;
 }
 '''

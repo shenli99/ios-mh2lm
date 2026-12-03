@@ -3,8 +3,10 @@
  * What this file does, in order: validate the node's identity and the resource
  * name it declares, match that name against the vendor table transcribed
  * below, ask the RPMh service - through its gate - what the command DB says
- * about that name, register the controller, and publish one descriptor plus
- * the declaration row that names the DB entry it came from.
+ * about that name, register the controller, and publish its descriptors plus
+ * the declaration rows that name the DB entry they came from. From C4-04 the
+ * node names a second alias over the same entry, and both names are published
+ * as two demand counts over one vote.
  *
  * There is no mapping, no channel, no TCS slot and no store in this
  * translation unit. The RPMh block remains the only writer of the command
@@ -37,7 +39,8 @@ OSDefineMetaClassAndStructors(IOQcomRPMhCC,IOQcomClockController);
 
 enum : unsigned { kIOQcomLogBuf=40 };
 
-/* The vendor rows, and the one this card registers.
+/* The vendor rows: the resource this candidate registers, and, from C4-04, the
+ * second name the vendor tree gives that same resource.
  *
  * xo.lvl is bi_tcxo's ARC resource: DEFINE_CLK_RPMH_ARC(sm8150, bi_tcxo,
  * bi_tcxo_ao, "xo.lvl", 0x3, 0x0, &apps_rsc, 19200000) in clk-rpmh.c, i.e.
@@ -48,9 +51,24 @@ enum : unsigned { kIOQcomLogBuf=40 };
  * own set-point table names xo.lvl beside those three; and because its rate
  * has a same-boot independent witness in the cc1 XO decode. The C0 inventory
  * names no RPMh clock, so this row is an evidence artifact and not a consumer
- * demand - C4-02 must not inherit a consumer from it. */
+ * demand - C4-02 must not inherit a consumer from it.
+ *
+ * The second row is the same resource under its other vendor name, and the
+ * vendor tree is why: clk-rpmh.c:96-131 emits both struct clk_rpmh from one
+ * macro expansion, with identical res_name/en_offset/on/off/rsc/rate and a
+ * peer pointer each way, varying only valid_state_mask and the published name.
+ * xo.lvl declares wake|active|sleep (CLK_RPMH_APPS_RSC_STATE_MASK) and
+ * xo.lvl.ao declares wake|active (CLK_RPMH_APPS_RSC_AO_STATE_MASK), so the
+ * pair's whole difference is whether the sleep state is raised too. dbName is
+ * the same string in both rows because the command DB is asked once per
+ * resource, not once per name: two names for one resource must not be able to
+ * disagree about the address they vote on. The fixture asserts that equality
+ * rather than trusting this comment. */
 static const IOQcomRpmClock rpmhClocks[] = {
-	{ "xo.lvl", 3, 0x3, 0x0, kIOQcomRpmXoHz, true },
+	{ "xo.lvl", "xo.lvl", 3, 0x3, 0x0, kIOQcomRpmXoHz, true,
+	  kIOQcomRpmStateActive|kIOQcomRpmStateWakeOnly|kIOQcomRpmStateSleep },
+	{ "xo.lvl.ao", "xo.lvl", 3, 0x3, 0x0, kIOQcomRpmXoHz, true,
+	  kIOQcomRpmStateActive|kIOQcomRpmStateWakeOnly },
 };
 
 /* One mask, printed in both places that describe this controller.
@@ -73,6 +91,31 @@ rpmResource(char *buffer,unsigned size,uint32_t localID)
 {
 	if (localID) snprintf(buffer,size,"cc%u:0x%x",(unsigned)kIOQcomCCRPMh,localID);
 	else snprintf(buffer,size,"rpmh");
+}
+
+/* A declaration's state mask as the ring spells it: the vendor's own names, in
+ * the vendor's own order, and "none" when nothing is declared. Only the bits
+ * this backend transcribes exist here; it has no name for a state it never
+ * saw in the table. */
+static void
+rpmStatesName(char *buffer,unsigned size,uint32_t states)
+{
+	struct { uint32_t bit; const char *name; } const names[] = {
+		{ kIOQcomRpmStateActive, "active" },
+		{ kIOQcomRpmStateWakeOnly, "wake-only" },
+		{ kIOQcomRpmStateSleep, "sleep" },
+	};
+	char text[32];
+	size_t used=0;
+	text[0]=0;
+	for (unsigned i=0;i<sizeof names/sizeof names[0];i++) {
+		if (!(states&names[i].bit)) continue;
+		int wrote=snprintf(text+used,sizeof text-used,"%s%s",used?",":"",names[i].name);
+		if (wrote<0) break;
+		used+=(size_t)wrote;
+		if (used>=sizeof text) { used=sizeof text-1; break; }
+	}
+	snprintf(buffer,size,"%s",used?text:"none");
 }
 
 const IOQcomRpmClock *
@@ -114,7 +157,7 @@ IOQcomRPMhCC::validateProperties(IOService *provider)
 	 * empty, longer than that, or embedded with a NUL would be matched on a
 	 * prefix or on a truncation, so each of those is refused by name. */
 	OSData *name=OSDynamicCast(OSData,provider->getProperty("sweet,rpmhcc-clock-name"));
-	if (!name||name->getLength()<2||name->getLength()>9) {
+	if (!name||name->getLength()<2||name->getLength()>(unsigned)kIOQcomRpmNameMax) {
 		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=rpmh phase=register result=%d detail=missing-clock-name\n",
 		 kIOReturnBadArgument);
 		return false;
@@ -133,6 +176,35 @@ IOQcomRPMhCC::validateProperties(IOService *provider)
 	}
 	memset(fClockName,0,sizeof fClockName);
 	memcpy(fClockName,bytes,length);
+	/* C4-04's second name is validated exactly like the first: same bounds, same
+	 * refusal names. A pair whose second half is silently dropped would register
+	 * a tree that looks aggregated and is not, so absence is a refusal and not a
+	 * quiet single-resource boot. */
+	OSData *aliasName=OSDynamicCast(OSData,provider->getProperty("sweet,rpmhcc-alias-name"));
+	if (!aliasName||aliasName->getLength()<2||aliasName->getLength()>(unsigned)kIOQcomRpmNameMax) {
+		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=rpmh phase=register result=%d detail=missing-alias-name\n",
+		 kIOReturnBadArgument);
+		return false;
+	}
+	const char *aliasBytes=(const char *)aliasName->getBytesNoCopy();
+	unsigned aliasLength=aliasName->getLength();
+	if (!aliasBytes||aliasBytes[aliasLength-1]) {
+		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=rpmh phase=register result=%d detail=alias-name-unterminated length=%u\n",
+		 kIOReturnBadArgument,aliasLength);
+		return false;
+	}
+	if (strlen(aliasBytes)!=aliasLength-1) {
+		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=rpmh phase=register result=%d detail=alias-name-embedded length=%u\n",
+		 kIOReturnBadArgument,aliasLength);
+		return false;
+	}
+	memset(fAliasName,0,sizeof fAliasName);
+	memcpy(fAliasName,aliasBytes,aliasLength);
+	if (!strcmp(fClockName,fAliasName)) {
+		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=rpmh phase=register result=%d detail=alias-equals-primary clock=%s\n",
+		 kIOReturnBadArgument,fClockName);
+		return false;
+	}
 	OSData *clockClass=OSDynamicCast(OSData,provider->getProperty("sweet,rpmhcc-clock-class"));
 	if (!clockClass||clockClass->getLength()!=4) {
 		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=rpmh phase=register result=%d detail=missing-clock-class\n",
@@ -197,6 +269,17 @@ IOQcomRPMhCC::resolveResources(void)
 		 resource,fClockName,kIOReturnUnsupported,fClockClass,vendor->slave);
 		return kIOReturnUnsupported;
 	}
+	/* The second name is a table fact, so it is settled before the channel is
+	 * asked for anything: an alias this image does not know is refused without a
+	 * service lookup and without a DB walk. */
+	const IOQcomRpmClock *alias=vendorEntry(fAliasName);
+	if (!alias) {
+		char aliasResource[kIOQcomLogBuf];
+		rpmResource(aliasResource,sizeof aliasResource,kIOQcomRpmXoAliasLocalID);
+		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=register result=%d detail=alias-unknown\n",
+		 aliasResource,fAliasName,kIOReturnUnsupported);
+		return kIOReturnUnsupported;
+	}
 	SweetRPMh *backend=copyBackend();
 	if (!backend) {
 		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=register result=%d detail=channel-absent\n",
@@ -211,15 +294,44 @@ IOQcomRPMhCC::resolveResources(void)
 		releaseResources();
 		return result;
 	}
-	fVendor=vendor;
+	/* Both names are then resolved against that one answer, deliberately without
+	 * asking the page twice: both rows carry one dbName, and two names for one
+	 * resource must not be able to disagree about the address they vote on. The
+	 * fixture asserts the dbName equality rather than trusting it. */
+	fAlias[0].vendor=vendor;
+	fAlias[0].localID=kIOQcomRpmXoLocalID;
+	fAlias[0].held=false; fAlias[0].token=0;
+	fAlias[0].resolved=true;
+	fAlias[1].vendor=alias;
+	fAlias[1].localID=kIOQcomRpmXoAliasLocalID;
+	fAlias[1].held=false; fAlias[1].token=0;
+	fAlias[1].resolved=true;
 	fDesc=desc;
 	fResolved=true;
 	/* The declaration row: what was agreed, and explicitly not what was read.
 	 * offset=0 is CLK_RPMH_ARC_EN_OFFSET, the only field an ARC command
 	 * carries; there is no readback to compare it against. */
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=access result=0 slave=%u address=%#x levels=%u offset=0 on=%#x off=%#x declared-hz=%llu rate-source=declared readback=none\n",
-	 resource,fVendor->name,fDesc.slave,fDesc.address,fDesc.count,
-	 fVendor->onValue,fVendor->offValue,(unsigned long long)fVendor->declaredHz);
+	 resource,vendor->name,fDesc.slave,fDesc.address,fDesc.count,
+	 vendor->onValue,vendor->offValue,(unsigned long long)vendor->declaredHz);
+	char aliasResource[kIOQcomLogBuf];
+	rpmResource(aliasResource,sizeof aliasResource,kIOQcomRpmXoAliasLocalID);
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=access result=0 role=alias alias-of=%s slave=%u address=%#x levels=%u offset=0 on=%#x off=%#x declared-hz=%llu rate-source=declared readback=none\n",
+	 aliasResource,alias->name,resource,fDesc.slave,fDesc.address,fDesc.count,
+	 alias->onValue,alias->offValue,(unsigned long long)alias->declaredHz);
+	/* The pair row: the one place both state masks are named side by side.
+	 * voted=active is this implementation's whole contribution; the sleep
+	 * difference the vendor expresses through the mask is declared here and
+	 * nowhere turned into a command, because this backend has no sleep state to
+	 * command. What is not voted is the primary's mask minus `active`, which the
+	 * two masks already say: the row names the difference in one word instead of
+	 * repeating the arithmetic, so it stays inside the console budget. */
+	char primaryStates[32],aliasStates[32];
+	rpmStatesName(primaryStates,sizeof primaryStates,vendor->states);
+	rpmStatesName(aliasStates,sizeof aliasStates,alias->states);
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=pair result=0 primary=%s address=%#x voted=active primary-states=%s alias-states=%s detail=sleep-difference-declared-not-voted\n",
+	 aliasResource,alias->name,resource,fDesc.address,
+	 primaryStates,aliasStates);
 	return kIOReturnSuccess;
 }
 
@@ -228,7 +340,13 @@ IOQcomRPMhCC::releaseResources(void)
 {
 	OSSafeReleaseNULL(fBackend);
 	fResolved=false;
-	fVendor=NULL;
+	for (unsigned i=0;i<kIOQcomRpmClockCount;i++) {
+		fAlias[i].vendor=NULL;
+		fAlias[i].localID=0;
+		fAlias[i].held=false;
+		fAlias[i].token=0;
+		fAlias[i].resolved=false;
+	}
 	fDesc=SweetRPMhClockDesc();
 	/* The channel identity and the applied record do not outlive the mapping
 	 * they were taken through: a backend that comes back starts with neither. */
@@ -250,6 +368,19 @@ IOQcomRPMhCC::publishClocks(void)
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=%s consumer=rpmh phase=clock kind=%u halt=%u caps=%#x parents=0 domain=%#x access=%#x pinned=%u\n",
 	 resource,(unsigned)kIOQcomClockVote,(unsigned)kIOQcomHaltNone,
 	 (unsigned)kIOQcomRPMhCapabilities,0u,0u,1u);
+	/* The alias is published as a clock in its own right, with the same
+	 * capabilities: the difference between the two names is which state mask
+	 * the vendor declares for them, and no capability bit describes that. Both
+	 * answer Enable/Disable because either one can carry the resource's single
+	 * vote - the demand is per name, the command is not. */
+	for (unsigned i=1;i<kIOQcomRpmClockCount;i++) {
+		if (!fAlias[i].resolved) continue;
+		char aliasResource[kIOQcomLogBuf];
+		rpmResource(aliasResource,sizeof aliasResource,fAlias[i].localID);
+		SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=%s consumer=rpmh phase=clock kind=%u halt=%u caps=%#x parents=0 domain=%#x access=%#x pinned=%u alias-of=%s\n",
+		 aliasResource,(unsigned)kIOQcomClockVote,(unsigned)kIOQcomHaltNone,
+		 (unsigned)kIOQcomRPMhCapabilities,0u,0u,1u,resource);
+	}
 }
 
 bool
@@ -287,8 +418,8 @@ IOQcomRPMhCC::start(IOService *provider)
 	publishClocks();
 	/* The write count is the provider's own sum over every registered backend,
 	 * not this driver's opinion of itself. */
-	SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=rpmh phase=register result=0 controller=cc%u:0x0 clocks=1 writes=%llu\n",
-	 (unsigned)kIOQcomCCRPMh,(unsigned long long)entry->registeredWrites());
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=rpmh phase=register result=0 controller=cc%u:0x0 clocks=%u writes=%llu\n",
+	 (unsigned)kIOQcomCCRPMh,(unsigned)kIOQcomRpmClockCount,(unsigned long long)entry->registeredWrites());
 	return true;
 }
 
@@ -329,11 +460,71 @@ IOQcomRPMhCC::clockControllerID(void) const
 	return kIOQcomCCRPMh;
 }
 
+/* Which published name a localID denotes, or -1 before resolution and for an id
+ * this backend never published. Both names are over one resource, so the only
+ * thing that differs is which demand count a call is booked against. */
+int
+IOQcomRPMhCC::aliasIndex(uint32_t localID) const
+{
+	for (unsigned i=0;i<kIOQcomRpmClockCount;i++)
+		if (fAlias[i].resolved&&fAlias[i].localID==localID) return (int)i;
+	return -1;
+}
+
+/* A name records one demand at a time. That is the shape the vendor tree gives
+ * it too - one state bit per clk, with the counting above it in the framework -
+ * and it is what makes a name's record self-healing: the next vote through this
+ * name replaces whatever the name was last recorded as holding, so a demand the
+ * consumer above forgot to give back cannot wedge the resource permanently. The
+ * price is that a second live handle on the same name is not counted; the
+ * provider above is where per-handle counting belongs, and this backend only
+ * answers what the resource is holding, never how many consumers asked. */
+
+/* True when some other name still demands the same resource: the one condition
+ * under which this call may not send a command. */
+bool
+IOQcomRPMhCC::otherHeld(int index) const
+{
+	for (unsigned i=0;i<kIOQcomRpmClockCount;i++)
+		if (fAlias[i].held&&(int)i!=index) return true;
+	return false;
+}
+
+/* The resource's demand count, summed over its names: the number that decides
+ * whether a call has to reach the channel at all. */
+uint32_t
+IOQcomRPMhCC::activeHolders(void) const
+{
+	uint32_t total=0;
+	for (unsigned i=0;i<kIOQcomRpmClockCount;i++) if (fAlias[i].held) total++;
+	return total;
+}
+
+/* One row per enable/disable that moved the resource's demand. holders is the
+ * number of names standing after the move and alias-held whether the calling
+ * name is one of them, so a shared demand and a deferred withdrawal each show
+ * who else is still there. cast names the command this call was entitled to
+ * issue - the neighbouring submit and ack rows say whether it landed - and
+ * every row here has result=0 because a failed move is rolled back and reported
+ * by the chain instead. */
+void
+IOQcomRPMhCC::aggregateRow(unsigned alias,const char *action,const char *cast,
+ const char *detail) const
+{
+	char resource[kIOQcomLogBuf],line[256];
+	rpmResource(resource,sizeof resource,fAlias[alias].localID);
+	int length=snprintf(line,sizeof line,"SWEET CLOCK: planID=C4 resource=%s clock=%s phase=aggregate result=0 action=%s address=%#x holders=%u alias-held=%u cast=%s detail=%s",
+	 resource,fAlias[alias].vendor->name,action,fDesc.address,activeHolders(),
+	 fAlias[alias].held ? 1u : 0u,cast,detail);
+	if (length>0) SWEET_LOG_INFO("%s\n",line);
+}
+
 IOReturn
 IOQcomRPMhCC::copyClockInfo(uint32_t localID,IOQcomClockInfo *info)
 {
 	if (!info) return kIOReturnBadArgument;
-	if (localID!=kIOQcomRpmXoLocalID||!fResolved) return kIOReturnNotFound;
+	int index=aliasIndex(localID);
+	if (index<0||!fResolved) return kIOReturnNotFound;
 	memset(info,0,sizeof *info);
 	info->controller=kIOQcomCCRPMh;
 	info->localID=localID;
@@ -348,6 +539,13 @@ IOQcomRPMhCC::copyClockInfo(uint32_t localID,IOQcomClockInfo *info)
 	info->capabilities=kIOQcomRPMhCapabilities;
 	info->pinned=true;
 	info->inheritedOn=false;
+	/* From C4-04: the name this one shares its conversion with, or zero. It is
+	 * filled from the dbName equality rather than from the table's order, so a
+	 * diagnostic can pair two names without knowing this backend's row layout. */
+	for (unsigned i=0;i<kIOQcomRpmClockCount;i++)
+		if (i!=(unsigned)index&&fAlias[i].resolved&&
+		 !strcmp(fAlias[i].vendor->dbName,fAlias[index].vendor->dbName))
+			info->sharedWith=fAlias[i].localID;
 	return kIOReturnSuccess;
 }
 
@@ -359,15 +557,17 @@ IOReturn
 IOQcomRPMhCC::copyClockState(uint32_t localID,IOQcomClockState *state)
 {
 	if (!state) return kIOReturnBadArgument;
-	if (localID!=kIOQcomRpmXoLocalID||!fResolved||!fVendor) return kIOReturnNotFound;
+	int index=aliasIndex(localID);
+	if (index<0||!fResolved) return kIOReturnNotFound;
+	const IOQcomRpmClock *vendor=fAlias[index].vendor;
 	memset(state,0,sizeof *state);
 	state->rateKnown=true;
-	state->configuredHz=fVendor->declaredHz;
+	state->configuredHz=vendor->declaredHz;
 	char resource[kIOQcomLogBuf];
 	rpmResource(resource,sizeof resource,localID);
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=%s phase=decode result=0 detail=vote-declared clock=%s slave=%u address=%#x levels=%u offset=0 on=%#x off=%#x hz=%llu rate-source=declared readback=none\n",
-	 resource,fVendor->name,fDesc.slave,fDesc.address,fDesc.count,
-	 fVendor->onValue,fVendor->offValue,(unsigned long long)state->configuredHz);
+	 resource,vendor->name,fDesc.slave,fDesc.address,fDesc.count,
+	 vendor->onValue,vendor->offValue,(unsigned long long)state->configuredHz);
 	return kIOReturnSuccess;
 }
 
@@ -379,27 +579,55 @@ IOQcomRPMhCC::copyClockState(uint32_t localID,IOQcomClockState *state)
  * is refreshed only from that answer: it means the AP's command was triggered
  * and acknowledged, never that the clock physically runs at the declared rate.
  * The stores are the channel's, so this backend's own write count stays zero -
- * it still owns no clock register to count. */
+ * it still owns no clock register to count.
+ *
+ * C4-04 adds a demand count above that: two names, one resource, one vote
+ * between them. The first name to ask casts it; the second only counts. That is
+ * not an optimisation of the second call but the reference semantics -
+ * clk-rpmh.c keeps one aggregate per resource behind one command target, so two
+ * holders cannot each own a private last-write-wins vote. The counting lives in
+ * this backend and not in the C1-05 provider ledger because that ledger is keyed
+ * by (controller, localID): to it these are two unrelated clocks, and the fact
+ * that would have to be shared is exactly the one it cannot see from there. */
 IOReturn
 IOQcomRPMhCC::enableClock(uint32_t localID,uint64_t token)
 {
-	if (localID!=kIOQcomRpmXoLocalID||!fResolved||!fVendor) return kIOReturnNotFound;
+	int index=aliasIndex(localID);
+	if (index<0||!fResolved) return kIOReturnNotFound;
+	IOQcomRpmAlias &alias=fAlias[index];
+	const IOQcomRpmClock *vendor=alias.vendor;
 	char resource[kIOQcomLogBuf];
 	rpmResource(resource,sizeof resource,localID);
 	if (!fBackend||!fDesc.address||!fDesc.count) {
 		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=encode result=%d detail=channel-absent\n",
-		 resource,fVendor->name,kIOReturnNotReady);
+		 resource,vendor->name,kIOReturnNotReady);
 		return kIOReturnNotReady;
 	}
-	unsigned level=(unsigned)fVendor->onValue;
+	unsigned level=(unsigned)vendor->onValue;
 	if (!level||level>=fDesc.count) {
 		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=encode result=%d detail=encoding-absent level=%u levels=%u\n",
-		 resource,fVendor->name,kIOReturnUnsupported,level,fDesc.count);
+		 resource,vendor->name,kIOReturnUnsupported,level,fDesc.count);
 		return kIOReturnUnsupported;
 	}
+	/* C4-04: a second name over a resource that is already voted for has nothing
+	 * to encode, and says so by not touching the channel at all. The reference
+	 * implementation reaches the same place one level lower - clk-rpmh.c:176-237
+	 * writes only the state bits whose aggregate changed, and this resource's
+	 * active bit is already set - so this is that rule stated where both names
+	 * are visible. It is a success and not a shortcut: the demand is real, it is
+	 * now counted, and the vote the first holder cast serves it. */
+	/* Sharing is the whole point of this card: another name already standing
+	 * means the resource is voted, this call adds a demand and sends nothing -
+	 * and the row says cast=none rather than pretending a command went out. */
+	if (fApplied&&otherHeld(index)) {
+		bool wasHeld=alias.held;
+		alias.held=true; alias.token=token;
+		if (!wasHeld) aggregateRow((unsigned)index,"enable","none","shares-held-vote");
+		return kIOReturnSuccess;
+	}
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=encode result=0 kind=vote halt=0 slave=%u address=%#x offset=0 level=%u levels=%u hz=%llu rate-source=declared readback=none handle=%llu\n",
-	 resource,fVendor->name,fDesc.slave,fDesc.address,level,fDesc.count,
-	 (unsigned long long)fVendor->declaredHz,(unsigned long long)token);
+	 resource,vendor->name,fDesc.slave,fDesc.address,level,fDesc.count,
+	 (unsigned long long)vendor->declaredHz,(unsigned long long)token);
 	/* One channel consumer for every vote this backend will ever cast. Attached
 	 * on first use so a boot that never enables a clock never takes an identity
 	 * it does not need, and kept until stop so a second vote is not a second
@@ -409,22 +637,22 @@ IOQcomRPMhCC::enableClock(uint32_t localID,uint64_t token)
 		IOReturn attached=fBackend->attachConsumer(&id);
 		if (attached!=kIOReturnSuccess) {
 			SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=attach result=%d detail=client-refused\n",
-			 resource,fVendor->name,attached);
+			 resource,vendor->name,attached);
 			return attached;
 		}
 		fVoteClient=id;
 		SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=attach result=0 client=%llu; one channel consumer for this backend's votes\n",
-		 resource,fVendor->name,(unsigned long long)id);
+		 resource,vendor->name,(unsigned long long)id);
 	}
 	uint64_t vote=0;
 	IOReturn submitted=fBackend->requestClockVote(fVoteClient,localID,fDesc,level,&vote);
 	if (submitted!=kIOReturnSuccess) {
 		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=submit result=%d detail=not-accepted token=%llu\n",
-		 resource,fVendor->name,submitted,(unsigned long long)vote);
+		 resource,vendor->name,submitted,(unsigned long long)vote);
 		return submitted;
 	}
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=submit result=0 token=%llu kind=clock-vote address=%#x level=%u; admitted, not yet triggered\n",
-	 resource,fVendor->name,(unsigned long long)vote,fDesc.address,level);
+	 resource,vendor->name,(unsigned long long)vote,fDesc.address,level);
 	/* Poll the channel's own record. Pending is waited out, never converted into
 	 * success by elapsed time, and a Failed answer is reported with the channel's
 	 * result rather than retried. */
@@ -439,7 +667,7 @@ IOQcomRPMhCC::enableClock(uint32_t localID,uint64_t token)
 	}
 	if (polled!=kIOReturnSuccess) {
 		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=ack result=%d detail=status-absent token=%llu\n",
-		 resource,fVendor->name,polled,(unsigned long long)vote);
+		 resource,vendor->name,polled,(unsigned long long)vote);
 		return polled;
 	}
 	if (status.state==SweetRPMhPending) {
@@ -447,12 +675,12 @@ IOQcomRPMhCC::enableClock(uint32_t localID,uint64_t token)
 		 * waiting, so nothing is recorded as applied and the next attempt asks
 		 * again instead of reusing a token this backend cannot vouch for. */
 		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=ack result=%d detail=ack-timeout state=%u token=%llu; no local applied\n",
-		 resource,fVendor->name,kIOReturnTimeout,status.state,(unsigned long long)vote);
+		 resource,vendor->name,kIOReturnTimeout,status.state,(unsigned long long)vote);
 		return kIOReturnTimeout;
 	}
 	if (status.state!=SweetRPMhComplete||!status.applied) {
 		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=ack result=%d detail=ack-failed state=%u rc=%#x uncertain=%u token=%llu\n",
-		 resource,fVendor->name,(unsigned)status.result,status.state,
+		 resource,vendor->name,(unsigned)status.result,status.state,
 		 (unsigned)status.result,status.uncertain?1u:0u,(unsigned long long)vote);
 		return status.result!=kIOReturnSuccess ? status.result : kIOReturnIOError;
 	}
@@ -460,7 +688,7 @@ IOQcomRPMhCC::enableClock(uint32_t localID,uint64_t token)
 	 * and level it wrote, and they must be the ones this backend asked for. */
 	if (status.address!=fDesc.address||status.level!=level) {
 		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=ack result=%d detail=encoding-mismatch asked=%#x/%u wrote=%#x/%u token=%llu\n",
-		 resource,fVendor->name,kIOReturnIOError,fDesc.address,level,
+		 resource,vendor->name,kIOReturnIOError,fDesc.address,level,
 		 status.address,status.level,(unsigned long long)vote);
 		return kIOReturnIOError;
 	}
@@ -469,8 +697,15 @@ IOQcomRPMhCC::enableClock(uint32_t localID,uint64_t token)
 	fVoteToken=status.token;
 	fVoteGeneration=status.generation;
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=ack result=0 token=%llu generation=%llu applied=1 address=%#x level=%u verdict=complete; own command complete, remote aggregate and physical rate unverified\n",
-	 resource,fVendor->name,(unsigned long long)status.token,
+	 resource,vendor->name,(unsigned long long)status.token,
 	 (unsigned long long)status.generation,status.address,status.level);
+	/* This name now owns the vote that was just cast. A repeat enable from the
+	 * same name re-votes and replaces the record; a vote path taken while the
+	 * name was recorded as held means the record was stale, and this assignment
+	 * is the repair - either way the count did not move, so no aggregate row. */
+	{bool wasHeld=alias.held;
+	 alias.held=true; alias.token=token;
+	 if (!wasHeld) aggregateRow((unsigned)index,"enable","vote","first-holder");}
 	return kIOReturnSuccess;
 }
 
@@ -485,41 +720,64 @@ IOQcomRPMhCC::enableClock(uint32_t localID,uint64_t token)
  * Applied is cleared only from a completion that proved the command landed, so
  * every other exit leaves the ledger exactly as it was and the next attempt
  * asks the same question again. The stores are still the channel's: this
- * backend owns no clock register and its write count stays zero. */
+ * backend owns no clock register and its write count stays zero.
+ *
+ * C4-04: a withdrawal is per name, but a command is per resource. While another
+ * name still demands the resource the aggregate does not change, so this call
+ * writes nothing and returns success after dropping only its own count - the
+ * vote the resource holds belongs to whoever is left, and calling that a failure
+ * would deny the caller the demand it really did withdraw. The last holder is
+ * the only one that retires, and it retires once. */
 IOReturn
 IOQcomRPMhCC::disableClock(uint32_t localID,uint64_t token)
 {
-	if (localID!=kIOQcomRpmXoLocalID||!fResolved||!fVendor) return kIOReturnNotFound;
+	int index=aliasIndex(localID);
+	if (index<0||!fResolved) return kIOReturnNotFound;
+	IOQcomRpmAlias &alias=fAlias[index];
+	const IOQcomRpmClock *vendor=alias.vendor;
 	char resource[kIOQcomLogBuf];
 	rpmResource(resource,sizeof resource,localID);
-	if (!fApplied) {
+	/* Nothing to retire: either this name demands nothing, or the resource holds
+	 * no vote this backend could withdraw. Both refuse before the channel, and
+	 * neither is a hardware answer. */
+	if (!alias.held||alias.token!=token||!fApplied) {
 		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=encode result=%d detail=no-held-vote handle=%llu\n",
-		 resource,fVendor->name,kIOReturnNotPermitted,(unsigned long long)token);
+		 resource,vendor->name,kIOReturnNotPermitted,(unsigned long long)token);
 		return kIOReturnNotPermitted;
 	}
 	if (!fBackend||!fDesc.address||!fDesc.count||!fVoteClient) {
 		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=encode result=%d detail=channel-absent\n",
-		 resource,fVendor->name,kIOReturnNotReady);
+		 resource,vendor->name,kIOReturnNotReady);
 		return kIOReturnNotReady;
 	}
-	unsigned level=(unsigned)fVendor->offValue;
+	unsigned level=(unsigned)vendor->offValue;
 	if (level>=fDesc.count) {
 		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=encode result=%d detail=encoding-absent level=%u levels=%u\n",
-		 resource,fVendor->name,kIOReturnUnsupported,level,fDesc.count);
+		 resource,vendor->name,kIOReturnUnsupported,level,fDesc.count);
 		return kIOReturnUnsupported;
 	}
+	/* C4-04: another name still demands this resource, so the aggregate does not
+	 * change and this call must not write anything. Its own demand is dropped
+	 * here - deferring the work is not deferring the bookkeeping - and the
+	 * success is honest: what this caller asked to withdraw is withdrawn, while
+	 * the clock's vote, which is the resource's and not this name's, stays. */
+	if (activeHolders()>1) {
+		alias.held=false; alias.token=0;
+		aggregateRow((unsigned)index,"disable","none","still-held");
+		return kIOReturnSuccess;
+	}
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=encode result=0 kind=withdraw halt=0 slave=%u address=%#x offset=0 level=%u levels=%u hz=%llu rate-source=declared readback=none handle=%llu\n",
-	 resource,fVendor->name,fDesc.slave,fDesc.address,level,fDesc.count,
-	 (unsigned long long)fVendor->declaredHz,(unsigned long long)token);
+	 resource,vendor->name,fDesc.slave,fDesc.address,level,fDesc.count,
+	 (unsigned long long)vendor->declaredHz,(unsigned long long)token);
 	uint64_t withdraw=0;
 	IOReturn submitted=fBackend->requestClockWithdrawal(fVoteClient,localID,fDesc,level,&withdraw);
 	if (submitted!=kIOReturnSuccess) {
 		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=submit result=%d detail=not-accepted token=%llu\n",
-		 resource,fVendor->name,submitted,(unsigned long long)withdraw);
+		 resource,vendor->name,submitted,(unsigned long long)withdraw);
 		return submitted;
 	}
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=submit result=0 token=%llu kind=clock-withdraw address=%#x level=%u; admitted, not yet triggered\n",
-	 resource,fVendor->name,(unsigned long long)withdraw,fDesc.address,level);
+	 resource,vendor->name,(unsigned long long)withdraw,fDesc.address,level);
 	SweetClockVoteStatus status;
 	memset(&status,0,sizeof status);
 	IOReturn polled=kIOReturnNotReady;
@@ -531,43 +789,46 @@ IOQcomRPMhCC::disableClock(uint32_t localID,uint64_t token)
 	}
 	if (polled!=kIOReturnSuccess) {
 		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=ack result=%d detail=status-absent token=%llu\n",
-		 resource,fVendor->name,polled,(unsigned long long)withdraw);
+		 resource,vendor->name,polled,(unsigned long long)withdraw);
 		return polled;
 	}
 	if (status.state==SweetRPMhPending) {
 		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=ack result=%d detail=ack-timeout state=%u token=%llu; no local withdrawal\n",
-		 resource,fVendor->name,kIOReturnTimeout,status.state,(unsigned long long)withdraw);
+		 resource,vendor->name,kIOReturnTimeout,status.state,(unsigned long long)withdraw);
 		return kIOReturnTimeout;
 	}
 	if (status.state!=SweetRPMhComplete||!status.applied) {
 		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=ack result=%d detail=ack-failed state=%u rc=%#x uncertain=%u token=%llu\n",
-		 resource,fVendor->name,(unsigned)status.result,status.state,
+		 resource,vendor->name,(unsigned)status.result,status.state,
 		 (unsigned)status.result,status.uncertain?1u:0u,(unsigned long long)withdraw);
 		return status.result!=kIOReturnSuccess ? status.result : kIOReturnIOError;
 	}
 	if (status.address!=fDesc.address||status.level!=level) {
 		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=ack result=%d detail=encoding-mismatch asked=%#x/%u wrote=%#x/%u token=%llu\n",
-		 resource,fVendor->name,kIOReturnIOError,fDesc.address,level,
+		 resource,vendor->name,kIOReturnIOError,fDesc.address,level,
 		 status.address,status.level,(unsigned long long)withdraw);
 		return kIOReturnIOError;
 	}
 	/* Cleared only here: the ledger now says this backend holds nothing, and the
 	 * token/generation kept are the ones that proved it. */
 	fApplied=false;
+	alias.held=false; alias.token=0;
 	fAppliedLevel=0;
 	fVoteToken=status.token;
 	fVoteGeneration=status.generation;
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=ack result=0 token=%llu generation=%llu withdrawn=1 address=%#x level=%u verdict=complete; own retire command complete, remote aggregate and physical rate unverified\n",
-	 resource,fVendor->name,(unsigned long long)status.token,
+	 resource,vendor->name,(unsigned long long)status.token,
 	 (unsigned long long)status.generation,status.address,status.level);
+	aggregateRow((unsigned)index,"disable","withdraw","last-holder");
 	return kIOReturnSuccess;
 }
 
 bool
 IOQcomRPMhCC::copyClockName(uint32_t localID,char *buffer,unsigned size)
 {
-	if (localID!=kIOQcomRpmXoLocalID||!fResolved||!fVendor||!buffer||!size) return false;
-	snprintf(buffer,size,"%s",fVendor->name);
+	int index=aliasIndex(localID);
+	if (index<0||!fResolved||!buffer||!size) return false;
+	snprintf(buffer,size,"%s",fAlias[index].vendor->name);
 	return true;
 }
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

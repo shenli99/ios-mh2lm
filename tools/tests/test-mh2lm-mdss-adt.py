@@ -1084,11 +1084,14 @@ print('PASS: C2 GCC windows are a separate opt-in node, low-alias encoded, order
       'carries all three, and is exactly removable to the C3-04 bytes, and the C3-08 command-group boundary, which is one property that implies nothing, writes no register, sits last when a boot carries all four, and is exactly removable to the C3-04 bytes')
 
 # C4-01 registers a vote clock and takes no window at all, so its node is the
-# least one in the tree: no reg, no child, and four properties on top of the two
+# least one in the tree: no reg, no child, and five properties on top of the two
 # every node carries.  The clock is named, and the ARC class is stated, because
 # the backend compares both against the vendor table and the command DB before it
 # registers anything; a node that named a clock without saying which class it
-# speaks would leave that third of the agreement with nothing to check.
+# speaks would leave that third of the agreement with nothing to check.  C4-04
+# adds the second name over the same resource, so the pair is a property of the
+# node too - one resource described twice is what the aggregate exists to
+# prevent, and the node is where that is written down.
 rpmhcc = m.derive(blob, rpmhcc=True)
 assert rpmhcc == m.derive(blob, clock_provider=True, display_resources=True, rpmhcc=True)
 plain = m.derive(blob, clock_provider=True, display_resources=True)
@@ -1107,7 +1110,9 @@ assert node.prop('sweet,rpmhcc-abi') == struct.pack('<I', 1)
 assert node.prop('sweet,rpmhcc-variant') == struct.pack('<I', 0x8150)
 assert node.prop('sweet,rpmhcc-clock-name') == b'xo.lvl\0'
 assert node.prop('sweet,rpmhcc-clock-class') == struct.pack('<I', 3)
-assert len(node.props) == 6, [k for k, _f, _v in node.props]
+# The alias is a name and nothing else: no address, no class, no second reg.
+assert node.prop('sweet,rpmhcc-alias-name') == b'xo.lvl.ao\0'
+assert len(node.props) == 7, [k for k, _f, _v in node.props]
 arm.children = [n for n in arm.children if n.name != 'rpmhcc']
 assert adt.serialize(tree) == plain, 'the node must be exactly removable'
 # Nothing older carries it, and it implies neither of the modules a vote would
@@ -1139,7 +1144,8 @@ with tempfile.TemporaryDirectory(prefix='mh2lm-rpmhcc-adt-') as temp:
     subprocess.run([sys.executable, str(Path(m.__file__)), '--rpmhcc', '--dispcc',
                     str(source), str(stacked)], check=True)
     assert stacked.read_bytes() == both_nodes
-print('PASS: C4-01 RPMh vote node is opt-in, carries no reg and no child, states the '
-      'name and the ARC class the three-way agreement checks, is appended after the '
-      'display node whatever order the flags take, is exactly removable to the '
-      'clock-provider bytes, and drags in neither the command group nor the channel')
+print('PASS: C4-01/C4-04 RPMh vote node is opt-in, carries no reg and no child, states '
+      'the name and the ARC class the three-way agreement checks plus the second name '
+      'over the same resource, is appended after the display node whatever order the '
+      'flags take, is exactly removable to the clock-provider bytes, and drags in '
+      'neither the command group nor the channel')
