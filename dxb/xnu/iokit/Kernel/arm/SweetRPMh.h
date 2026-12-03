@@ -94,7 +94,34 @@ struct SweetClockVoteStatus {
  uint32_t address;           /* command address this vote was written to */
  unsigned level;             /* ladder index the command carried */
  bool applied, uncertain;
+ /* C4-05: this request was answered from a state the page had already
+  * confirmed, so no command of its own existed. generation stays 0 - there was
+  * no flight - and sourceToken names the command whose confirmation answered
+  * it. A cached answer is Complete and applied for the same reason a fresh one
+  * is: the state the caller asked for is the state the array acknowledged. */
+ bool cached;
+ uint64_t sourceToken;
 };
+
+/* C4-05: the command context a confirmed state belongs to. Only ACTIVE is
+ * written by this page - every clock command here is an ACTIVE-set write - and
+ * the value is part of the cache key so a sleep/wake context cannot reuse it.
+ * The sleep context is named here, and not implemented, on purpose: C4-05 says
+ * which states are the same, C5 owns the other contexts. */
+enum { SweetRPMhContextActive = 0, SweetRPMhContextSleep = 1 };
+
+/* C4-05: the one comparison that decides whether two clock requests name the
+ * same state. It lives here, as a free function, so the channel, the fixture
+ * and a ring reader cannot each hold a different idea of "the same": all four
+ * words must be equal - the channel's DRV identity, the command address, the
+ * context and the level. A second channel, a second resource, another context
+ * or another rung is a different key even when the words are otherwise
+ * identical, and an ineligible kind is never compared at all. */
+inline bool SweetRPMhClockStateSame(uint32_t drvA,uint32_t addressA,uint32_t contextA,
+ unsigned levelA,uint32_t drvB,uint32_t addressB,uint32_t contextB,unsigned levelB)
+{
+ return drvA==drvB&&addressA==addressB&&contextA==contextB&&levelA==levelB;
+}
 struct SweetRegisterBandwidthStatus {
  uint64_t token, bytesPerSecond;
  unsigned state;
@@ -396,6 +423,20 @@ class SweetRPMh : public IOService {
   * descriptor's own off rung instead of its on rung, so the two markers must be
   * mutually exclusive and the completion rows can say which one landed. */
  bool fClockWithdraw;
+ /* C4-05: the last state a clock command of this page carried and the array
+  * acknowledged, as a transport fact rather than a demand. The key is four
+  * words - this channel's own DRV identity, the command address, the context
+  * the command belongs to, and the level written - so a second channel, a
+  * second resource or another context cannot inherit this one's confirmation.
+  * Written only from a completion that proved the command landed, never from
+  * admission, never from a cache hit, and dropped when a command to the same
+  * address does not complete: after that this page no longer knows what the
+  * resource holds. The token and generation are the flight that put it there,
+  * which is the completion source a cached answer hands back. */
+ bool fClockConfirmedValid;
+ uint32_t fClockConfirmedDrv, fClockConfirmedAddress, fClockConfirmedContext;
+ unsigned fClockConfirmedLevel;
+ uint64_t fClockConfirmedToken, fClockConfirmedGeneration;
  static uint32_t read(vm_offset_t,uint32_t);
  static void write(vm_offset_t,uint32_t,uint32_t);
  /* MMIO ports handed to the executor; they never outlive one call. */
@@ -417,6 +458,16 @@ class SweetRPMh : public IOService {
  IOReturn selectClockTCS(uint32_t,unsigned *);
  IOReturn launchClockVote(const SweetAppsRequest &);
  IOReturn launchClockWithdraw(const SweetAppsRequest &);
+ /* C4-05: the confirmed-state cache and the one place a hit may be answered.
+  * offerClockHit is asked by the gate before a clock request is queued; it
+  * either serves the request from the confirmed record (returning Success and
+  * minting a token that will never be armed) or declines, in which case the
+  * request takes the ordinary path and the ordinary rows. confirmClockState and
+  * dropClockConfirmation are the only writers of the record. */
+ IOReturn offerClockHit(unsigned client,unsigned kind,uint32_t address,unsigned level,
+  uint64_t *token,bool *cached);
+ void confirmClockState(uint32_t address,unsigned level,uint64_t token,uint64_t generation);
+ void dropClockConfirmation(uint32_t address,const char *why);
  IOReturn beginRegisterBandwidth(unsigned,uint64_t);
  bool loadDisplayPower(void);
  bool displayTargets(SweetDisplayCorner,unsigned *);
@@ -488,7 +539,8 @@ public:
   * means this side's command was triggered and its own completion and fresh IRQ
   * were read back: not another master's vote, not the remote aggregate, and no
   * statement about the rate the clock physically runs at. */
- IOReturn requestClockVote(uint64_t,uint32_t,const SweetRPMhClockDesc &,unsigned,uint64_t *);
+ IOReturn requestClockVote(uint64_t,uint32_t,const SweetRPMhClockDesc &,unsigned,uint64_t *,
+  bool *cached=0);
  /* C4-03: give back the ACTIVE vote this service is holding for this client.
   * The caller names the same descriptor the vote was taken with and the
   * descriptor's own off rung; the page refuses when it is not holding a vote
@@ -498,7 +550,8 @@ public:
   * completion and fresh IRQ have been read back. Success says this side's vote
   * is retired - not that the remote aggregate fell, and not that the clock
   * physically stopped. A failure leaves the held record exactly as it was. */
- IOReturn requestClockWithdrawal(uint64_t,uint32_t,const SweetRPMhClockDesc &,unsigned,uint64_t *);
+ IOReturn requestClockWithdrawal(uint64_t,uint32_t,const SweetRPMhClockDesc &,unsigned,uint64_t *,
+  bool *cached=0);
  IOReturn copyClockVoteStatus(uint64_t,uint64_t,SweetClockVoteStatus *);
  /* CN0 config path uses apps RSC; pixel data must use display RSC instead.
   * Same client/gate/completion engine. Bytes/sec, no raw BCM bitfields. */

@@ -146,6 +146,20 @@ assert 'capabilities=kIOQcomRPMhCapabilities' in raw
 # caller with nothing to give back.
 assert raw.count('requestClockWithdrawal(') == 1
 assert raw.count('no-held-vote') == 1 and 'kind=withdraw' in raw
+# C4-05 answers a repeated request without sending anything, and it does it in
+# both directions off the one field the channel fills in - a cached reply still
+# runs the encoding check and still names the command that supplied its state,
+# so neither branch may quietly become a second submit path. The withdrawal's
+# branch cannot be executed on any boot today: the completion that confirms the
+# off rung is the completion that clears the record a hit would be answered
+# from, so its words are pinned here as source text, the same way the header's
+# access control is, and the row it would print says "no retire command sent"
+# rather than borrowing the vote's sentence.
+assert raw.count('if (status.cached)') == 2
+assert 'verdict=cache-hit; confirmed state reused, no command sent' in raw
+assert 'verdict=cache-hit; confirmed state reused, no retire command sent' in raw
+assert raw.count('verdict=cache-hit; confirmed state reused, no command sent') == 1
+assert raw.count('verdict=cache-hit; confirmed state reused, no retire command sent') == 1
 # Four bounded waits, each an IOSleep loop with a fixed try count: the owner
 # lookup, the provider lookup, and the one vote or withdrawal this controller
 # may be waiting on.
@@ -720,24 +734,77 @@ int main(){
    * channel's, and registeredWrites() stays the read-only truth it always was. */
   assert(backend->registerWrites()==0&&provider->registeredWrites()==0);
 
-  /* A second request is a second vote, not a cached answer: the descriptor is
-   * re-encoded, the channel hands out a new token, and one client is reused. */
+  /* The same request again asks for a state the channel has already confirmed:
+   * the descriptor is re-encoded - an answer still has to say which address and
+   * which rung it stands for - but nothing is committed, one client is reused,
+   * and the row names the command that supplied the confirmation. */
   messages.clear();sleepLatched=0;
   const unsigned afterFirst=addressWords(0x30008);
   assert(h->enable()==kIOReturnSuccess);
   assert(counted("phase=attach")==0);	/* not a second consumer */
-  assert(logged("phase=submit result=0 token=")&&logged("applied=1 address=0x30008 level=3"));
-  assert(addressWords(0x30008)==afterFirst+1);
+  assert(logged("phase=encode result=0 kind=vote"));
+  assert(!logged("phase=submit"));	/* nothing reached the command array */
+  assert(logged("verdict=cache-hit; confirmed state reused, no command sent"));
+  assert(logged("source-token=")&&logged("applied=1 address=0x30008 level=3"));
+  assert(!logged("verdict=complete"));
+  /* The trigger count is the proof: the second request cost no command at all. */
+  assert(addressWords(0x30008)==afterFirst);
+  /* And a cached answer is not a new holder, so the demand ledger stays quiet. */
+  assert(!logged("phase=aggregate"));
 
-  /* The completion echoes an address this backend did not ask for: that is a
+  /* --- C4-03: giving the vote back ------------------------------------- */
+  /* The cached answer above reused the vote this name cast; it did not replace
+   * or release it - so the vote is still this backend's, and the withdrawal
+   * below is one real held vote being retired. The row has to say exactly that:
+   * the address, the declared off rung, and a generation from the command that
+   * retired it. */
+  sleepOwner=owner;sleepLatched=0;sleepTicksLeft=-1;
+  messages.clear();
+  const unsigned beforeWithdrawWords=addressWords(0x30008);
+  assert(h->disable()==kIOReturnSuccess);
+  assert(logged("phase=encode result=0 kind=withdraw halt=0 slave=3 address=0x30008 "
+   "offset=0 level=0 levels=4 hz=19200000 rate-source=declared readback=none handle="));
+  assert(logged("phase=submit result=0 token=")&&
+   logged("kind=clock-withdraw address=0x30008 level=0; admitted, not yet triggered"));
+  assert(logged("phase=ack result=0 token=")&&
+   logged("withdrawn=1 address=0x30008 level=0 verdict=complete; own retire command "
+    "complete, remote aggregate and physical rate unverified"));
+  assert(logged("clock WITHDRAW ACK address=0x30008 level=0 generation="));
+  /* The off rung really went out, once, as its own command - and this file still
+   * counted no store of its own. */
+  assert(addressWords(0x30008)==beforeWithdrawWords+1);
+  assert(backend->registerWrites()==0&&provider->registeredWrites()==0);
+  /* The completion that retired the vote also moved the state this page can
+   * answer for, from the on rung to the off rung: that is a change, not a
+   * reuse, and the row says which pair it is claiming. */
+  assert(logged("clock cache-miss address=0x30008 level=0 confirmed-level=3"));
+
+  /* The ledger is clear now, so a second withdrawal has nothing to retire: it is
+   * refused by this backend's own hold check, with no submission behind it. */
+  messages.clear();
+  const unsigned afterWithdraw=writes();
+  assert(h->disable()==kIOReturnNotPermitted);
+  assert(logged("phase=encode result="+notPermitted+" detail=no-held-vote handle="));
+  assert(!logged("phase=submit")&&writes()==afterWithdraw);
+
+  /* The off rung is the state the channel now holds, so the next enable of the
+   * on rung is a real command again - a cached answer is only ever the state
+   * that was confirmed, never the request that was made. Its answer disagrees
+   * with what was asked (an address this backend never encoded), which is a
    * disagreement, not a success with a footnote, and applied is left alone. */
   messages.clear();sleepLatched=0;sleepCorrupt=1;
   const unsigned beforeMismatch=writes();
   assert(h->enable()==kIOReturnIOError);
+  assert(logged("phase=submit result=0 token="));
   assert(logged("phase=ack result="+ioError+" detail=encoding-mismatch "
    "asked=0x30008/3 wrote=0x30048/3"));
-  assert(!logged("verdict=complete"));
+  assert(!logged("verdict=complete")&&!logged("verdict=cache-hit"));
   assert(writes()>beforeMismatch);	/* the vote did fly; only the answer was refused */
+  /* The page's own completion is not this backend's answer: the channel took the
+   * command as landed on the address it ended up submitting, so its record no
+   * longer speaks for the on rung this name asked for. That is why the next
+   * request below has to be a real command rather than a cached answer - and it
+   * is, which is the only way to observe an address the record does not cover. */
   sleepCorrupt=0;
 
   /* Nothing answers: the wait expires with the vote still pending, so no local
@@ -757,38 +824,18 @@ int main(){
   assert(writes()==beforeDup);
    /* Retire the flight the timeout abandoned, so the listing below starts from a
    * quiet array. Its own completion is not read by anyone: nobody waited. */
-  ack(owner);
+   ack(owner);
 
-  /* --- C4-03: giving the vote back ------------------------------------- */
-  /* The vote cast above is still this backend's: every attempt since then either
-   * failed before it reached the array or was refused by admission, and none of
-   * them was a withdrawal. So this is one real held vote being retired, and the
-   * row has to say exactly that - the address, the declared off rung, and a
-   * generation from the command that retired it. */
-  sleepOwner=owner;sleepLatched=0;sleepTicksLeft=-1;
-  messages.clear();
-  const unsigned beforeWithdrawWords=addressWords(0x30008);
-  assert(h->disable()==kIOReturnSuccess);
-  assert(logged("phase=encode result=0 kind=withdraw halt=0 slave=3 address=0x30008 "
-   "offset=0 level=0 levels=4 hz=19200000 rate-source=declared readback=none handle="));
-  assert(logged("phase=submit result=0 token=")&&
-   logged("kind=clock-withdraw address=0x30008 level=0; admitted, not yet triggered"));
-  assert(logged("phase=ack result=0 token=")&&
-   logged("withdrawn=1 address=0x30008 level=0 verdict=complete; own retire command "
-    "complete, remote aggregate and physical rate unverified"));
-  assert(logged("clock WITHDRAW ACK address=0x30008 level=0 generation="));
-  /* The off rung really went out, once, as its own command - and this file still
-   * counted no store of its own. */
-  assert(addressWords(0x30008)==beforeWithdrawWords+1);
-  assert(backend->registerWrites()==0&&provider->registeredWrites()==0);
-
-  /* The ledger is clear now, so a second withdrawal has nothing to retire: it is
-   * refused by this backend's own hold check, with no submission behind it. */
-  messages.clear();
-  const unsigned afterWithdraw=writes();
-  assert(h->disable()==kIOReturnNotPermitted);
-  assert(logged("phase=encode result="+notPermitted+" detail=no-held-vote handle="));
-  assert(!logged("phase=submit")&&writes()==afterWithdraw);
+  /* That late ACK is still a completion, and the state it proved is now the
+   * state this name may be answered from even though no caller ever read the
+   * row - which is the difference between a confirmation and a caller's
+   * deadline. */
+  messages.clear();sleepLatched=0;
+  const unsigned afterLateVote=addressWords(0x30008);
+  assert(h->enable()==kIOReturnSuccess);
+  assert(!logged("phase=submit"));
+  assert(logged("verdict=cache-hit; confirmed state reused, no command sent"));
+  assert(addressWords(0x30008)==afterLateVote);
 
   /* A withdrawal that never completes is not a withdrawal: the deadline passes
    * with the vote still recorded as held, and neither the ACK row nor the local
@@ -882,10 +929,19 @@ int main(){
   "partner=cc3 detail=dance-covered"));
  /* Three commands: two ACTIVE and one WITHDRAW. The two shared enables are
   * counted demands that never reached the wire. */
- assert(counted("phase=submit result=0")==3&&counted("phase=ack result=0")==3);
+ /* Three commands reached the wire - two ACTIVE and one WITHDRAW - and the two
+  * shared enables are counted demands that never reached it. The four answers
+  * are not four commands: the listing enables the first name twice, and the
+  * second request is the same state the first one confirmed, so it is answered
+  * from the record (C4-05) instead of being sent again. */
+ assert(counted("phase=submit result=0")==3&&counted("verdict=cache-hit")==1);
+ assert(counted("phase=ack result=0")==4);
  assert(!logged("result=failed"));
+ /* Both names repeat their enable and both are answered without a command: the
+  * first from the state it confirmed (one cache-hit row), the second from the
+  * vote it shares with it, which is a counted demand and nothing more. */
  assert(logged("phase=diag-done result=0 detail=votes-applied votes=2 writes=0 "
-  "withdrawals=2 controllers=2 probes=6"));
+  "withdrawals=2 controllers=2 probes=6 repeats=2"));
  assert(!logged("result=failed"));
  assert(writes()>beforeListing);	/* the channel wrote; this backend counted nothing */
  sleepOwner=nullptr;

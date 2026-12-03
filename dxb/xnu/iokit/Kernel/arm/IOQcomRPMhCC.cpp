@@ -645,14 +645,21 @@ IOQcomRPMhCC::enableClock(uint32_t localID,uint64_t token)
 		 resource,vendor->name,(unsigned long long)id);
 	}
 	uint64_t vote=0;
-	IOReturn submitted=fBackend->requestClockVote(fVoteClient,localID,fDesc,level,&vote);
+	/* C4-05: the channel answers synchronously when it already confirmed this
+	 * exact state, so the caller knows before it prints anything whether a
+	 * command exists. A hit prints no submit row: nothing was admitted, and a
+	 * row saying it was would be the one false statement this card exists to
+	 * prevent. */
+	bool cached=false;
+	IOReturn submitted=fBackend->requestClockVote(fVoteClient,localID,fDesc,level,&vote,&cached);
 	if (submitted!=kIOReturnSuccess) {
 		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=submit result=%d detail=not-accepted token=%llu\n",
 		 resource,vendor->name,submitted,(unsigned long long)vote);
 		return submitted;
 	}
-	SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=submit result=0 token=%llu kind=clock-vote address=%#x level=%u; admitted, not yet triggered\n",
-	 resource,vendor->name,(unsigned long long)vote,fDesc.address,level);
+	if (!cached)
+		SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=submit result=0 token=%llu kind=clock-vote address=%#x level=%u; admitted, not yet triggered\n",
+		 resource,vendor->name,(unsigned long long)vote,fDesc.address,level);
 	/* Poll the channel's own record. Pending is waited out, never converted into
 	 * success by elapsed time, and a Failed answer is reported with the channel's
 	 * result rather than retried. */
@@ -696,6 +703,21 @@ IOQcomRPMhCC::enableClock(uint32_t localID,uint64_t token)
 	fAppliedLevel=status.level;
 	fVoteToken=status.token;
 	fVoteGeneration=status.generation;
+	/* C4-05: the answer came from a state this channel had already confirmed,
+	 * so the record this name holds is the state, not a new command: the vote
+	 * token it keeps is its own handle token, and the row names the command that
+	 * supplied the confirmation instead of inventing one. The encoding check
+	 * above ran for this answer too - a cached reply still has to say which
+	 * address and which rung it is standing for. */
+	if (status.cached) {
+		SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=ack result=0 token=%llu source-token=%llu applied=1 address=%#x level=%u verdict=cache-hit; confirmed state reused, no command sent\n",
+		 resource,vendor->name,(unsigned long long)status.token,
+		 (unsigned long long)status.sourceToken,status.address,status.level);
+		{bool wasHeld=alias.held;
+		 alias.held=true; alias.token=token;
+		 if (!wasHeld) aggregateRow((unsigned)index,"enable","none","confirmed-state");}
+		return kIOReturnSuccess;
+	}
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=ack result=0 token=%llu generation=%llu applied=1 address=%#x level=%u verdict=complete; own command complete, remote aggregate and physical rate unverified\n",
 	 resource,vendor->name,(unsigned long long)status.token,
 	 (unsigned long long)status.generation,status.address,status.level);
@@ -770,14 +792,17 @@ IOQcomRPMhCC::disableClock(uint32_t localID,uint64_t token)
 	 resource,vendor->name,fDesc.slave,fDesc.address,level,fDesc.count,
 	 (unsigned long long)vendor->declaredHz,(unsigned long long)token);
 	uint64_t withdraw=0;
-	IOReturn submitted=fBackend->requestClockWithdrawal(fVoteClient,localID,fDesc,level,&withdraw);
+	bool cached=false;
+	IOReturn submitted=fBackend->requestClockWithdrawal(fVoteClient,localID,fDesc,level,&withdraw,
+		&cached);
 	if (submitted!=kIOReturnSuccess) {
 		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=submit result=%d detail=not-accepted token=%llu\n",
 		 resource,vendor->name,submitted,(unsigned long long)withdraw);
 		return submitted;
 	}
-	SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=submit result=0 token=%llu kind=clock-withdraw address=%#x level=%u; admitted, not yet triggered\n",
-	 resource,vendor->name,(unsigned long long)withdraw,fDesc.address,level);
+	if (!cached)
+		SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=submit result=0 token=%llu kind=clock-withdraw address=%#x level=%u; admitted, not yet triggered\n",
+		 resource,vendor->name,(unsigned long long)withdraw,fDesc.address,level);
 	SweetClockVoteStatus status;
 	memset(&status,0,sizeof status);
 	IOReturn polled=kIOReturnNotReady;
@@ -816,6 +841,18 @@ IOQcomRPMhCC::disableClock(uint32_t localID,uint64_t token)
 	fAppliedLevel=0;
 	fVoteToken=status.token;
 	fVoteGeneration=status.generation;
+	/* C4-05: a withdrawal can only be answered from the cache while the page
+	 * still holds the vote it retires - and the completion that confirmed the
+	 * off rung is the same completion that cleared that record, so the ordinary
+	 * path is the only one reachable today. The branch exists so the two
+	 * directions stay defined the same way, and so a future card that keeps a
+	 * demand across a withdrawal cannot inherit a submit row it did not send. */
+	if (status.cached) {
+		SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=ack result=0 token=%llu source-token=%llu withdrawn=1 address=%#x level=%u verdict=cache-hit; confirmed state reused, no retire command sent\n",
+		 resource,vendor->name,(unsigned long long)status.token,
+		 (unsigned long long)status.sourceToken,status.address,status.level);
+		return kIOReturnSuccess;
+	}
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=ack result=0 token=%llu generation=%llu withdrawn=1 address=%#x level=%u verdict=complete; own retire command complete, remote aggregate and physical rate unverified\n",
 	 resource,vendor->name,(unsigned long long)status.token,
 	 (unsigned long long)status.generation,status.address,status.level);

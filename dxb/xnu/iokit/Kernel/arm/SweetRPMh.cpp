@@ -49,6 +49,11 @@ struct RPMhRequest {
  SweetBCMInfo *bcmInfo; uint64_t bandwidth; SweetRegisterBandwidthStatus *registerStatus;
  const char *clockName; unsigned clockClass; SweetRPMhClockDesc *clockDesc;
  unsigned clockValue; SweetClockVoteStatus *clockVoteStatus;
+ /* C4-05: where a clock request reports that the confirmed record answered it
+  * instead of a command. Out-parameter because the fact has to reach the caller
+  * synchronously: a hit is not queued, so there is no dispatch row to read it
+  * from, and the caller must not print a submission that never happened. */
+ bool *cachedOut;
  const SweetPanelSupplyFence *panelFence;
 };
 enum { Attach, Detach, Info, Vote, Query, Shutdown, DisplayInfo, DisplayVote, DisplayQuery,
@@ -1888,6 +1893,104 @@ IOReturn SweetRPMh::beginClockWithdraw(unsigned client,uint32_t resource,
  return admit(request);
 }
 
+/* C4-05: can this request be answered from what this page already confirmed?
+ *
+ * The cache is deliberately small and suspicious. It holds ONE state, for the
+ * one address this page writes clock votes to, and it holds it as a transport
+ * fact: "this channel's command for this address in this context asked for this
+ * level and its own completion acknowledged it". It is not a demand, not an
+ * aggregate and not a claim about the rate the clock runs at.
+ *
+ * Everything not in the whitelist below is refused here by simply not being
+ * asked: rail votes, register bandwidth, display corners, panel supplies and
+ * BCM commits never enter this function, which is what "ordered batches,
+ * control bits and BCM commits do not take part" means in code rather than in
+ * prose. The two clock kinds are the only callers, and both write one data word
+ * to one command address, which is why a repeat is worth omitting at all.
+ *
+ * A hit is only answered when there is nothing else in flight. That is the
+ * ordering rule: a cached answer must never overtake a command whose own result
+ * is still pending, and a state confirmed before a newer queued write must not
+ * be handed out as though the newer one had not been asked for. */
+IOReturn SweetRPMh::offerClockHit(unsigned client,unsigned kind,uint32_t address,
+ unsigned level,uint64_t *token,bool *cached)
+{
+ if (cached) *cached=false;
+ if (kind!=SweetAppsRequestClockVote&&kind!=SweetAppsRequestClockWithdraw)
+  return kIOReturnNotFound;
+ if (!fClockConfirmedValid||!token) return kIOReturnNotFound;
+ if (!SweetRPMhClockStateSame(fIdentityId,address,SweetRPMhContextActive,level,
+     fClockConfirmedDrv,fClockConfirmedAddress,fClockConfirmedContext,
+     fClockConfirmedLevel)) return kIOReturnNotFound;
+ /* Same state, same holder: a hit must not create a second demand for a state
+  * the page is holding for someone else. When the name that would repeat this
+  * state is not the one holding it, the ordinary path decides - and it refuses,
+  * because the address is already carried by another enabled slot. */
+ if (client>=8||!fClockHeldClient||fClockHeldClient!=fClients[client].id||
+     fClockHeldAddress!=address||fClockHeldLevel!=level) return kIOReturnNotFound;
+ if (fMode!=2) return kIOReturnNotPermitted;
+ if (fPoisoned) return kIOReturnNotReady;
+ if ((fBusy&&fClockRequest)||fQueue.depth()) {
+  SWEET_LOG_INFO("SWEET RPMH: clock cache-refused kind=%s address=%#x level=%u detail=channel-busy; not answered as applied while another command is in flight\n",
+      kind==SweetAppsRequestClockVote?"vote":"withdraw",address,level);
+  return kIOReturnBusy;
+ }
+ if (fNextToken==~0ULL) return kIOReturnNoResources;
+ /* A hit still costs a token: the caller gets an identity it can query, and
+  * C3-07's transaction record has a row to answer for. What it does not get is
+  * a flight - no TCS entry, no command count, no IRQ, no generation of its own.
+  * That is the difference between "completed" and "completed by a write": the
+  * status says Complete with generation 0 and names the command that answered
+  * it, so a reader can tell the two apart without trusting the row's word. */
+ uint64_t t=++fNextToken;
+ SweetClockVoteStatus &st=fClients[client].clockStatus;
+ st={};
+ st.token=t; st.state=SweetRPMhComplete; st.result=kIOReturnSuccess;
+ st.address=address; st.level=level; st.applied=true;
+ st.cached=true; st.sourceToken=fClockConfirmedToken;
+ settle(t,kind,client,kIOReturnSuccess,false);
+ SWEET_LOG_INFO("SWEET RPMH: token=%llu clock cache-hit kind=%s address=%#x level=%u source-token=%llu generation=%llu; same confirmed state, no command sent\n",
+     t,kind==SweetAppsRequestClockVote?"vote":"withdraw",address,level,
+     fClockConfirmedToken,fClockConfirmedGeneration);
+ *token=t;
+ if (cached) *cached=true;
+ return kIOReturnSuccess;
+}
+
+/* C4-05: the only three writers of the confirmed record. A state becomes
+ * confirmed here, from the completion that proved its command landed; it is
+ * dropped when a command to the same address stops completing, because after
+ * that this page no longer knows what the resource holds and must not answer
+ * for the old value; and it is never refreshed by a hit, so the completion
+ * source a cached answer names is always the original command. */
+void SweetRPMh::confirmClockState(uint32_t address,unsigned level,uint64_t token,
+ uint64_t generation)
+{
+ if (fClockConfirmedValid&&fClockConfirmedAddress==address&&
+     fClockConfirmedLevel!=level) {
+  SWEET_LOG_INFO("SWEET RPMH: token=%llu clock cache-miss address=%#x level=%u confirmed-level=%u; state changed, command issued\n",
+      token,address,level,fClockConfirmedLevel);
+ }
+ fClockConfirmedValid=true;
+ fClockConfirmedDrv=fIdentityId;
+ fClockConfirmedAddress=address;
+ fClockConfirmedContext=SweetRPMhContextActive;
+ fClockConfirmedLevel=level;
+ fClockConfirmedToken=token;
+ fClockConfirmedGeneration=generation;
+}
+
+void SweetRPMh::dropClockConfirmation(uint32_t address,const char *why)
+{
+ if (!fClockConfirmedValid||fClockConfirmedAddress!=address) return;
+ SWEET_LOG_INFO("SWEET RPMH: token=%llu clock confirmed-dropped address=%#x level=%u detail=%s; last acknowledged state no longer claimed\n",
+     fClockConfirmedToken,address,fClockConfirmedLevel,why?why:"unknown");
+ fClockConfirmedValid=false;
+ fClockConfirmedDrv=fClockConfirmedAddress=fClockConfirmedContext=0;
+ fClockConfirmedLevel=0;
+ fClockConfirmedToken=fClockConfirmedGeneration=0;
+}
+
 IOReturn SweetRPMh::queueArcStage(void)
 {
  unsigned chosen=0;
@@ -2118,6 +2221,10 @@ bool SweetRPMh::start(IOService *provider)
   * boot - not a generation, not a retained outcome, not a damage marker. */
  fGeneration=fFlightToken=fFlightGeneration=fLaunchToken=0;
  fRetiredToken=fRetiredGeneration=0; fRetiredUncertain=false;
+ /* C4-05: nothing is confirmed by a page that has not run a command yet. */
+ fClockConfirmedValid=false;
+ fClockConfirmedDrv=fClockConfirmedAddress=fClockConfirmedContext=0;
+ fClockConfirmedLevel=0; fClockConfirmedToken=fClockConfirmedGeneration=0;
  fRetainedCount=fRetainedNext=fLateCompletions=0;
  for (unsigned i=0;i<8;++i) fRetained[i]=Transaction{};
  fQuarantine=false; fQuarantineCause=kIOReturnSuccess; fQuarantineTcs=0;
@@ -2537,10 +2644,18 @@ void SweetRPMh::finish(IOReturn result,bool uncertain)
     fClockHeldToken=0; fClockHeldGeneration=0;
     SWEET_LOG_INFO("SWEET RPMH: token=%llu clock WITHDRAW ACK address=%#x level=%u generation=%llu; own vote retired, remote aggregate and physical rate unverified\n",
         s.token,s.address,s.level,s.generation);
+    /* C4-05: the array acknowledged this level for this address, so it is now
+     * the state a repeat may be answered from - and the withdrawal that put it
+     * there cleared the held record above, which is why a repeat withdrawal
+     * cannot reach the cache: there is nothing left for it to be held as. */
+    confirmClockState(fClockAddress,fClockValue,s.token,s.generation);
    } else {
     fPoisoned|=uncertain;
     SWEET_LOG_ERROR("SWEET RPMH: token=%llu clock withdraw failed rc=%#x address=%#x level=%u uncertain=%u; vote still recorded as held, no retry/reset\n",
         s.token,(unsigned)result,fClockAddress,fClockValue,uncertain);
+    /* The command that did not complete may have changed the resource; the
+     * previous confirmation is no longer something this page can answer for. */
+    dropClockConfirmation(fClockAddress,"withdraw-not-completed");
    }
    fClockWithdraw=false;
    settle(s.token,SweetAppsRequestClockWithdraw,fClientIndex,result,uncertain);
@@ -2562,10 +2677,19 @@ void SweetRPMh::finish(IOReturn result,bool uncertain)
     * clock now runs at are all outside what a completion can prove. */
    SWEET_LOG_INFO("SWEET RPMH: token=%llu clock ACTIVE ACK address=%#x level=%u generation=%llu; vote held, physical rate unverified\n",
        s.token,s.address,s.level,s.generation);
+   /* C4-05: the same completion that proves this side's vote is held also
+    * proves which level the array acknowledged for this address, so that is
+    * what a repeat of the same vote will be answered from - never from a
+    * request that was merely admitted, and never from a cached answer itself. */
+   confirmClockState(fClockAddress,fClockValue,s.token,s.generation);
   } else {
    fPoisoned|=uncertain;
    SWEET_LOG_ERROR("SWEET RPMH: token=%llu clock failed rc=%#x address=%#x level=%u uncertain=%u; vote not applied, no retry/reset\n",
        s.token,(unsigned)result,fClockAddress,fClockValue,uncertain);
+   /* A vote that did not complete leaves the resource in a state this page
+    * cannot name, so an earlier confirmation for the same address stops being
+    * usable: the next identical request must be sent again. */
+   dropClockConfirmation(fClockAddress,"vote-not-completed");
   }
   settle(s.token,SweetAppsRequestClockVote,fClientIndex,result,uncertain);
   retireFlight(); return;
@@ -2916,12 +3040,24 @@ IOReturn SweetRPMh::action(OSObject *owner,void *arg,void *,void *,void *)
    *r.clockVoteStatus=self->fClients[i].clockStatus; return kIOReturnSuccess;
   }
   if (r.op==ClockWithdraw) {
+   /* C4-05: the same rung check the ordinary path makes, made here first so a
+    * malformed withdrawal is refused before the cache is asked anything. */
+   if (!r.clockDesc||!r.clockDesc->count||r.clockValue!=r.clockDesc->levels[0])
+    return kIOReturnBadArgument;
+   IOReturn hit=self->offerClockHit(i,SweetAppsRequestClockWithdraw,
+       r.clockDesc->address,r.clockValue,r.idOut,r.cachedOut);
+   if (hit==kIOReturnSuccess) return hit;
+   if (hit!=kIOReturnNotFound) return hit;
    IOReturn result=self->beginClockWithdraw(i,r.rail,*r.clockDesc,
        r.clockDesc->address,r.clockValue);
    if (result==kIOReturnSuccess) *r.idOut=self->fClients[i].clockStatus.token;
    return result;
   }
   if (r.op==ClockVote) {
+   IOReturn hit=self->offerClockHit(i,SweetAppsRequestClockVote,
+       r.clockDesc->address,r.clockValue,r.idOut,r.cachedOut);
+   if (hit==kIOReturnSuccess) return hit;
+   if (hit!=kIOReturnNotFound) return hit;
    IOReturn result=self->beginClockVote(i,r.rail,r.clockDesc->address,r.clockValue);
    if (result==kIOReturnSuccess) *r.idOut=self->fClients[i].clockStatus.token;
    return result;
@@ -2994,15 +3130,16 @@ IOReturn SweetRPMh::copyRegisterBandwidthStatus(uint64_t id,uint64_t token,Sweet
 /* The descriptor is the one this service already answered with, so the level
  * can be checked against the ladder that descriptor declares: a level the
  * resource does not have is refused here rather than encoded into a command. */
-IOReturn SweetRPMh::requestClockVote(uint64_t id,uint32_t resource,const SweetRPMhClockDesc &desc,unsigned level,uint64_t *token)
-{ if (!token) return kIOReturnBadArgument; *token=0;
+IOReturn SweetRPMh::requestClockVote(uint64_t id,uint32_t resource,const SweetRPMhClockDesc &desc,unsigned level,uint64_t *token,bool *cached)
+{ if (!token) return kIOReturnBadArgument; *token=0; if (cached) *cached=false;
   if (!desc.address || !desc.count || level==0 || level>=desc.count) return kIOReturnBadArgument;
   RPMhRequest r={}; r.op=ClockVote; r.client=id; r.rail=resource;
   r.clockDesc=(SweetRPMhClockDesc *)&desc; r.clockValue=level; r.idOut=token;
+  r.cachedOut=cached;
   return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
 IOReturn SweetRPMh::requestClockWithdrawal(uint64_t id,uint32_t resource,
- const SweetRPMhClockDesc &desc,unsigned level,uint64_t *token)
-{ if (!token) return kIOReturnBadArgument; *token=0;
+ const SweetRPMhClockDesc &desc,unsigned level,uint64_t *token,bool *cached)
+{ if (!token) return kIOReturnBadArgument; *token=0; if (cached) *cached=false;
   if (!desc.address || !desc.count) return kIOReturnBadArgument;
   /* The off rung is the descriptor's own first one, exactly as the vote's on
    * rung is one of its declared levels; a caller that names anything else is
@@ -3010,6 +3147,7 @@ IOReturn SweetRPMh::requestClockWithdrawal(uint64_t id,uint32_t resource,
   if (level!=desc.levels[0]) return kIOReturnBadArgument;
   RPMhRequest r={}; r.op=ClockWithdraw; r.client=id; r.rail=resource;
   r.clockDesc=(SweetRPMhClockDesc *)&desc; r.clockValue=level; r.idOut=token;
+  r.cachedOut=cached;
   return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
 IOReturn SweetRPMh::copyClockVoteStatus(uint64_t id,uint64_t token,SweetClockVoteStatus *status)
 { if (!status) return kIOReturnBadArgument; RPMhRequest r={}; r.op=ClockQuery; r.client=id; r.token=token; r.clockVoteStatus=status; return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }

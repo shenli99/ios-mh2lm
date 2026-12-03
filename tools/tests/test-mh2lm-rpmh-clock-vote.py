@@ -48,6 +48,33 @@ assert source.count('friend class IOQcomRPMhCC;') == 1, \
 assert source.index('friend class IOQcomRPMhCC;') > start
 source = source[:private]+'public:'+source[private+len('private:'):]
 
+# Opening the descriptor's block above is not enough to reach the channel: the
+# fixture compiles SweetRPMh itself with `class` rewritten to `struct`, which
+# erases the access control the kernel really enforces. The cache's three
+# helpers are meant to stay private - the only caller is the gate, a member - so
+# that is checked against the raw header text, not against the copy that was
+# opened for this fixture. A rewrite that quietly exposed them to an outside
+# caller would fail here.
+raw = (common['arm']/'SweetRPMh.h').read_text() if 'arm' in common else None
+assert raw is not None, 'the fixture runner no longer publishes the arm directory'
+lines = raw.splitlines()
+classline = next(i for i,l in enumerate(lines) if l.startswith('class SweetRPMh :'))
+def section_of(needle):
+    label = 'private'          # a class body starts private, before any label
+    for line in lines[classline+1:]:
+        stripped = line.strip()
+        if stripped in ('public:', 'protected:', 'private:'):
+            label = stripped[:-1]
+        if needle in line:
+            return label
+    raise AssertionError('no declaration of %s' % needle)
+for helper in ('IOReturn offerClockHit(', 'void confirmClockState(', 'void dropClockConfirmation('):
+    assert section_of(helper) == 'private', '%s is not private in SweetRPMh' % helper
+# The public surface the backend uses is unchanged: two request methods, and the
+# descriptor they hand over is the one block this fixture opens.
+for request in ('IOReturn requestClockVote(', 'IOReturn requestClockWithdrawal('):
+    assert section_of(request) == 'public', '%s is not public in SweetRPMh' % request
+
 tests = r'''
 static constexpr uint32_t CLOCK=0x30008;      /* xo.lvl: slave 3, four levels */
 static bool logged(const std::string &n){
@@ -82,18 +109,23 @@ static unsigned occurrences(const std::string &haystack,const std::string &needl
  unsigned n=0;for(size_t at=haystack.find(needle);at!=std::string::npos;at=haystack.find(needle,at+1))++n;return n;}
 static SweetClockVoteStatus voteStatus(SweetRPMh*s,uint64_t id,uint64_t token){
  SweetClockVoteStatus q{};assert(s->copyClockVoteStatus(id,token,&q)==0);return q;}
+/* C4-05: `cached` is the channel's own statement that it answered from a state
+ * it had already confirmed. The helper defaults it to "no", so every call above
+ * this card keeps meaning what it meant. */
 static void ask(SweetRPMh*s,uint64_t id,uint32_t address,unsigned count,unsigned level,
-                IOReturn expect,uint64_t *token=nullptr){
+                IOReturn expect,uint64_t *token=nullptr,bool *cached=nullptr){
  static uint64_t sink;uint64_t *out=token?token:&sink;*out=0x5a5a5a5a;
+ bool ignored=false;if(!cached)cached=&ignored;*cached=false;
  SweetRPMhClockDesc d;d.address=address;d.count=count;d.slave=3;
- IOReturn rc=s->requestClockVote(id,1,d,level,out);
+ IOReturn rc=s->requestClockVote(id,1,d,level,out,cached);
  if(rc!=expect){fprintf(stderr,"ASK address=%#x count=%u level=%u got=%#x want=%#x token=%#llx busy=%d quar=%d\n",
   address,count,level,(unsigned)rc,(unsigned)expect,(unsigned long long)*out,s->fBusy?1:0,s->fQuarantine?1:0);abort();}}
 static void wd(SweetRPMh*s,uint64_t id,uint32_t address,unsigned count,unsigned level,
-               IOReturn expect,uint64_t *token=nullptr){
+               IOReturn expect,uint64_t *token=nullptr,bool *cached=nullptr){
  static uint64_t sink;uint64_t *out=token?token:&sink;*out=0x5a5a5a5a;
+ bool ignored=false;if(!cached)cached=&ignored;*cached=false;
  SweetRPMhClockDesc d;d.address=address;d.count=count;d.slave=3;
- IOReturn rc=s->requestClockWithdrawal(id,1,d,level,out);
+ IOReturn rc=s->requestClockWithdrawal(id,1,d,level,out,cached);
  if(rc!=expect){fprintf(stderr,"WD address=%#x count=%u level=%u got=%#x want=%#x token=%#llx held=%llu\n",
   address,count,level,(unsigned)rc,(unsigned)expect,(unsigned long long)*out,
   (unsigned long long)s->fClockHeldToken);abort();}}
@@ -377,12 +409,246 @@ int main(){
  assert(vote==0&&storesSince(mark).empty());
  settleDown(s,n);
 
+ /* ============ G: the same state twice, answered once (C4-05) ============ */
+ fixtures();resourceMode=2;
+ messages.clear();
+ n=nub();s=make(n);id=attach(s);
+ /* The key is the channel's own identity, the resource, the context and the
+  * level - four words, no fewer. Each of them alone must break a match, or a
+  * state confirmed for one of them would answer for another. */
+ assert(SweetRPMhClockStateSame(0x11,CLOCK,SweetRPMhContextActive,3,
+                                0x11,CLOCK,SweetRPMhContextActive,3));
+ assert(!SweetRPMhClockStateSame(0x11,CLOCK,SweetRPMhContextActive,3,
+                                 0x12,CLOCK,SweetRPMhContextActive,3));
+ assert(!SweetRPMhClockStateSame(0x11,CLOCK,SweetRPMhContextActive,3,
+                                 0x11,0x30048,SweetRPMhContextActive,3));
+ assert(!SweetRPMhClockStateSame(0x11,CLOCK,SweetRPMhContextActive,3,
+                                 0x11,CLOCK,SweetRPMhContextSleep,3));
+ assert(!SweetRPMhClockStateSame(0x11,CLOCK,SweetRPMhContextActive,3,
+                                 0x11,CLOCK,SweetRPMhContextActive,1));
+ /* Only the clock command class is a candidate. A rail vote, a display corner
+  * and a register-bandwidth proposal are each refused here without being
+  * admitted, so an ordered batch or a BCM commit can never be answered from a
+  * clock confirmation. */
+ uint64_t notClock=7;bool wasCached=true;
+ assert(s->offerClockHit(id,SweetAppsRequestRailVote,CLOCK,3,&notClock,&wasCached)==kIOReturnNotFound);
+ assert(s->offerClockHit(id,SweetAppsRequestDisplayCorner,CLOCK,3,&notClock,&wasCached)==kIOReturnNotFound);
+ assert(s->offerClockHit(id,SweetAppsRequestRegisterBandwidth,CLOCK,3,&notClock,&wasCached)==kIOReturnNotFound);
+ assert(notClock==7&&!wasCached);
+ /* A page that has completed nothing has confirmed nothing: the first vote of
+  * this boot is a command even at the level a later ask will be answered with,
+  * and admission alone does not write the record. */
+ assert(!s->fClockConfirmedValid);
+ size_t hitMark=trace.size();
+ uint64_t first=0;bool cached=true;
+ ask(s,id,CLOCK,4,3,kIOReturnSuccess,&first,&cached);
+ assert(!cached&&first&&s->fBusy&&storesSince(hitMark).empty());
+ assert(!s->fClockConfirmedValid&&!s->fClockConfirmedToken);
+ tick(s);
+ /* Triggered and still unanswered: the record is still empty, and a repeat is
+  * the duplicate the channel already refuses - pending is never an ACK. */
+ uint64_t inFlight=0;
+ ask(s,id,CLOCK,4,3,kIOReturnBusy,&inFlight,&cached);
+ assert(!cached&&inFlight==0&&!s->fClockConfirmedValid);
+ assert(s->fClockConfirmedDrv==0&&s->fClockConfirmedGeneration==0);
+ complete(s);
+ auto confirmed=voteStatus(s,id,first);
+ assert(confirmed.applied&&confirmed.generation&&!confirmed.cached&&!confirmed.sourceToken);
+ /* Exactly the completion writes the record: the level the array acknowledged,
+  * the identity of this channel, the context it was written in, and the command
+  * that proved it. */
+ assert(s->fClockConfirmedValid);
+ assert(s->fClockConfirmedDrv==s->fIdentityId);
+ assert(s->fClockConfirmedDrv!=0);
+ assert(s->fClockConfirmedAddress==CLOCK);
+ assert(s->fClockConfirmedContext==SweetRPMhContextActive);
+ assert(s->fClockConfirmedLevel==3);
+ assert(s->fClockConfirmedToken==first);
+ assert(s->fClockConfirmedGeneration==confirmed.generation);
+
+ /* ---- the same state, asked againHit: answered, not sent ---- */
+ hitMark=trace.size();
+ uint64_t hit=0;cached=false;
+ ask(s,id,CLOCK,4,3,kIOReturnSuccess,&hit,&cached);
+ assert(cached&&hit&&hit!=first);
+ auto answered=voteStatus(s,id,hit);
+ assert(answered.state==SweetRPMhComplete&&answered.applied&&!answered.uncertain);
+ assert(answered.token==hit&&answered.address==CLOCK&&answered.level==3);
+ /* The answer says where it came from: the completing command, named, and a
+  * generation of 0 because this request had no flight of its own. */
+ assert(answered.cached&&answered.sourceToken==first&&answered.generation==0);
+ /* Nothing was sent: no store, no slot, no trigger, no outstanding request. */
+ /* Nothing was sent: no store, no slot, no trigger, no outstanding flight.
+  * (fExecuting is the last flight's record and is only reset when the next
+  * request is admitted, so the flight identity is what says "nothing in
+  * flight" here - fBusy and the retired token.) */
+ assert(storesSince(hitMark).empty()&&!s->fBusy&&!s->fFlightToken&&!s->fCurrentValid);
+ assert(s->fCommandCount==1u);   /* the count this page retired with, unchanged */
+ /* The hit does not refresh the record it was answered from, so a second one
+  * names the same completing command and still costs no command. */
+ uint64_t againHit=0;cached=false;
+ ask(s,id,CLOCK,4,3,kIOReturnSuccess,&againHit,&cached);
+ assert(cached&&againHit!=hit);
+ assert(voteStatus(s,id,againHit).sourceToken==first);
+ assert(storesSince(hitMark).empty()&&!s->fBusy);
+ assert(s->fClockConfirmedToken==first&&s->fClockConfirmedGeneration==confirmed.generation);
+ /* Neither does it move the vote this page holds: the state a withdrawal will
+  * be checked against is still the one the original command established. */
+ assert(s->fClockHeldClient==s->fClients[0].id&&s->fClockHeldAddress==CLOCK&&
+        s->fClockHeldLevel==3);
+ assert(s->fClockHeldToken==first&&s->fClockHeldGeneration==confirmed.generation);
+ assert(logged("clock cache-hit kind=vote address=0x30008 level=3 source-token="));
+ assert(logged("same confirmed state, no command sent"));
+
+ /* ---- a changed value is a real transaction, twice ---- */
+ hitMark=trace.size();
+ uint64_t lower=0;cached=true;
+ ask(s,id,CLOCK,4,1,kIOReturnSuccess,&lower,&cached);
+ assert(!cached&&lower&&s->fBusy&&s->fClockValue==1);
+ /* While that command is in flight the confirmed state is still level 3, and a
+  * caller asks for it againHit. Answering from the record here would claim a state
+  * the outstanding command is about to change, so the channel stands down and
+  * says so rather than answering as applied. */
+ uint64_t refusedBusy=0;
+ ask(s,id,CLOCK,4,3,kIOReturnBusy,&refusedBusy,&cached);
+ assert(!cached&&refusedBusy==0);
+ assert(logged("clock cache-refused kind=vote address=0x30008 level=3 detail=channel-busy"));
+ assert(storesSince(hitMark).empty());
+ tick(s);
+ const unsigned lb=s->fTCSIndex;const uint32_t lbase=lb*0x2a0;
+ /* One command, the whole rail-group word order, this resource and level 1. */
+ assert(storesSince(hitMark)==flightText(lbase,s->fSavedIRQ,lb,CLOCK,1));
+ complete(s);
+ auto changed=voteStatus(s,id,lower);
+ assert(changed.applied&&changed.generation&&!changed.cached);
+ assert(s->fClockConfirmedLevel==1&&s->fClockConfirmedToken==lower);
+ /* The record names the level it replaced, which is what makes the row an
+  * account of a real change rather than a second confirmation. */
+ assert(logged("clock cache-miss address=0x30008 level=1 confirmed-level=3"));
+ /* And level 3 is no longer confirmed, so asking for it againHit sends. */
+ hitMark=trace.size();
+ uint64_t backThree=0;cached=true;
+ ask(s,id,CLOCK,4,3,kIOReturnSuccess,&backThree,&cached);
+ assert(!cached&&backThree&&s->fBusy&&s->fClockValue==3);
+ tick(s);
+ const unsigned bb=s->fTCSIndex;
+ assert(storesSince(hitMark)==flightText(bb*0x2a0,s->fSavedIRQ,bb,CLOCK,3));
+ complete(s);
+ assert(voteStatus(s,id,backThree).generation&&s->fClockConfirmedLevel==3);
+
+ /* ---- another resource's confirmation is not this one's ---- */
+ hitMark=trace.size();
+ uint64_t elsewhere=0;cached=false;
+ ask(s,id,0x30048,4,2,kIOReturnSuccess,&elsewhere,&cached);
+ assert(!cached&&elsewhere&&s->fBusy);
+ tick(s);complete(s);
+ assert(s->fClockConfirmedAddress==0x30048&&s->fClockConfirmedLevel==2);
+ assert(s->fClockConfirmedToken==elsewhere);
+ /* CLOCK was acknowledged at level 3 a moment ago, but this page's record now
+  * stands for another address, so the same request is a command againHit. */
+ hitMark=trace.size();
+ uint64_t notCached=0;cached=true;
+ ask(s,id,CLOCK,4,3,kIOReturnSuccess,&notCached,&cached);
+ assert(!cached&&notCached&&s->fBusy);
+ tick(s);complete(s);
+ assert(!storesSince(hitMark).empty()&&s->fClockConfirmedAddress==CLOCK);
+ assert(s->fClockConfirmedLevel==3);
+ /* A record for another address is replaced rather than compared: there is no
+  * previous state of this resource to name, so this confirmation has no miss row
+  * of its own - the miss rows belong to changes of one address's own level. */
+ assert(voteStatus(s,id,notCached).generation!=0);
+
+ /* ---- the holder's own name is part of what is answered ---- */
+ /* Another consumer asking for the state this page holds for the first one is
+  * not a redundant request: the confirmation belongs to the name that holds it,
+  * so this one is a second demand and costs its own command. */
+ uint64_t otherName=attach(s);
+ hitMark=trace.size();
+ uint64_t foreignHit=0;cached=true;
+ ask(s,otherName,CLOCK,4,3,kIOReturnSuccess,&foreignHit,&cached);
+ assert(!cached&&foreignHit&&s->fBusy&&s->fClockAddress==CLOCK&&s->fClockValue==3);
+ tick(s);complete(s);
+ assert(!storesSince(hitMark).empty());
+ assert(voteStatus(s,otherName,foreignHit).generation!=0);
+ assert(s->fClockConfirmedLevel==3&&s->fClockConfirmedToken==foreignHit);
+ /* The second name is the holder now, so the withdrawal below is its own. */
+ assert(s->fClockHeldToken==foreignHit);
+
+ /* ---- a withdrawal is its own confirmation, and answers nothing ---- */
+ /* Retire the vote: the off rung is confirmed by the same completion that
+  * clears the held record, which is precisely why a repeat withdrawal cannot be
+  * answered from it - there is no held vote left for it to stand for. */
+ uint64_t retire=0;cached=true;
+ wd(s,otherName,CLOCK,4,0,kIOReturnSuccess,&retire,&cached);
+ assert(!cached&&retire);
+ tick(s);complete(s);
+ auto retiredOff=voteStatus(s,otherName,retire);
+ assert(retiredOff.applied&&retiredOff.generation>confirmed.generation&&!retiredOff.cached);
+ assert(s->fClockConfirmedValid&&s->fClockConfirmedLevel==0);
+ assert(!s->fClockHeldClient&&!s->fClockHeldToken);
+ hitMark=trace.size();
+ uint64_t repeatRetire=0;cached=true;
+ wd(s,id,CLOCK,4,0,kIOReturnNotPermitted,&repeatRetire,&cached);
+ assert(!cached&&repeatRetire==0&&storesSince(hitMark).empty()&&!s->fBusy);
+ /* The confirmed off rung is not a licence to send it againHit: nothing in the
+  * ring may claim a withdrawal was answered from a state no name holds. */
+ assert(!logged("clock cache-hit kind=withdraw"));
+ settleDown(s,n);
+
+ /* ============ H: a command that never completes stops being an answer ===== */
+ fixtures();resourceMode=2;
+ messages.clear();
+ n=nub();s=make(n);id=attach(s);
+ uint64_t good=0;cached=false;
+ ask(s,id,CLOCK,4,3,kIOReturnSuccess,&good,&cached);
+ tick(s);complete(s);
+ assert(s->fClockConfirmedValid&&s->fClockConfirmedLevel==3);
+ auto goodStatus=voteStatus(s,id,good);
+ assert(goodStatus.applied&&goodStatus.generation);
+ /* The same value asked again is answered from the record, to show the record
+  * is live before the command that destroys it. */
+ uint64_t proven=0;cached=false;
+ ask(s,id,CLOCK,4,3,kIOReturnSuccess,&proven,&cached);
+ assert(cached&&proven);
+ /* Now a different level is commanded and never completed. The array may have
+  * taken the write, so this page can no longer say what it holds: the record is
+  * dropped, and the row names why. */
+ uint64_t doomed=0;cached=true;
+ ask(s,id,CLOCK,4,2,kIOReturnSuccess,&doomed,&cached);
+ assert(!cached&&s->fBusy);
+ tick(s);
+ fakeTicks+=200ull*1000ull*1000ull;
+ tick(s,0);
+ assert(!s->fBusy&&voteStatus(s,id,doomed).state==SweetRPMhFailed);
+ assert(!s->fClockConfirmedValid&&!s->fClockConfirmedToken);
+ assert(!s->fClockConfirmedGeneration&&!s->fClockConfirmedLevel);
+ assert(logged("clock confirmed-dropped address=0x30008 level=3 detail=vote-not-completed"));
+ /* The same value is not a hit after that: this page is quarantined, so it is
+  * refused outright rather than answered from a state it can no longer vouch
+  * for - and the request costs no token and no store. */
+ unsigned hitsBefore=0;
+ for(auto &m:messages)hitsBefore+=occurrences(m,"clock cache-hit");
+ hitMark=trace.size();
+ uint64_t afterLoss=0;cached=true;
+ ask(s,id,CLOCK,4,3,kIOReturnNotReady,&afterLoss,&cached);
+ assert(!cached&&afterLoss==0&&storesSince(hitMark).empty());
+ /* Nothing answered the request, so nothing new may claim to have. */
+ unsigned hitsAfter=0;
+ for(auto &m:messages)hitsAfter+=occurrences(m,"clock cache-hit");
+ assert(hitsAfter==hitsBefore);
+ settleDown(s,n);
+
  puts("PASS: C4-02/C4-03 engine; one ACTIVE clock vote in the rail group's word "
       "order, applied only after a fresh completion, the same flight with the off "
       "rung retiring it and clearing the ledger on that one exit, a failed "
       "withdrawal keeping the vote it could not retire, 0 refused as a vote, "
       "duplicate address refused before the first store, no ACK fails uncertain "
-      "with no applied bit; no rail ledger moves");
+      "with no applied bit; no rail ledger moves. C4-05: the same confirmed state "
+      "answered again with no store and a named completing command, a pending "
+      "command stood down rather than answered, a changed value and a changed "
+      "resource still real transactions, a name that does not hold it refused, a "
+      "non-clock kind refused before admission, and a command that never "
+      "completes dropping the record it can no longer vouch for");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='mh2lm-clock-vote-') as temp:

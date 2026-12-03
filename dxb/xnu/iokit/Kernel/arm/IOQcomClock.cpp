@@ -1266,7 +1266,7 @@ void IOQcomClockProvider::runDiagnostics(void)
 	consumer->setProperty("sweet,clocks",pairData);
 	nameData->release();
 	pairData->release();
-	unsigned votes=0, withdrawals=0;
+	unsigned votes=0, withdrawals=0, repeats=0;
 	/* C4-04: a backend may say two local IDs are one resource. The pair is then
 	 * demonstrated once, as a pair - two separate single-clock dances would show
 	 * two independent enables and never the shared edge, which is the whole thing
@@ -1304,6 +1304,15 @@ void IOQcomClockProvider::runDiagnostics(void)
 		 * enable with its own handle. */
 		bool paired=infoResult==kIOReturnSuccess&&probes[i].controller==kIOQcomCCRPMh&&
 		 info.sharedWith!=0;
+		/* C4-05: before the pair block shows what sharing does, this name asks
+		 * for the same state a second time. The ask is legal, it is the same
+		 * consumer on the same handle, and the page has just confirmed that
+		 * state - so the channel is expected to answer it without a second
+		 * command. This count says only that the diag made the second ask; which
+		 * way the channel answered is in the C4 rows, never in this number. */
+		if (paired&&enableResult==kIOReturnSuccess) {
+			if (handle->enable()==kIOReturnSuccess) repeats++;
+		}
 		if (paired&&enableResult==kIOReturnSuccess&&!pairCovered) {
 			/* The pair, in the order that makes the aggregation visible: the first
 			 * name casts the vote, the second adds a demand and sends nothing, the
@@ -1364,8 +1373,8 @@ void IOQcomClockProvider::runDiagnostics(void)
 		handle->release();
 	}
 	consumer->release();
-	SWEET_LOG_INFO("SWEET CLOCK: planID=C1 consumer=sweetclock-diag phase=diag-done result=0 detail=%s votes=%u writes=%llu withdrawals=%u controllers=%u probes=%u\n",
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C1 consumer=sweetclock-diag phase=diag-done result=0 detail=%s votes=%u writes=%llu withdrawals=%u controllers=%u probes=%u repeats=%u\n",
 	 votes?"votes-applied":"zero-writes",votes,(unsigned long long)registeredWrites(),
-	 withdrawals,registeredControllers(),count);
+	 withdrawals,registeredControllers(),count,repeats);
 }
 #endif /* ARM64_BOARD_CONFIG_MH2LM */
