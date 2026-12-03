@@ -475,6 +475,70 @@ C4-04 到此在实机上收口：两个的名字共享同一页（`0x30090`）�
 - **预期结果**：省略冗余状态写入，调用者仍取得确定完成来源。
 - **失败归属**：C4-05 key／eligibility／confirmed-hit。
 
+#### 去重放在受理之前（为什么在 `admit` 那一关）
+
+C4-02 起，一次请求在通道里是三段：门禁、受理、完成。门禁看模式、隔离位、在飞命令、token 余量；受理之后请求才进队列、才有 `dispatch` 行、才写 TCS 那几个字、才等那一枚 fresh 中断。本卡要省的正是中间这一段，所以判断放在门禁里、`admit` 之前——命中时连队列条目都不生成，于是"没有 `dispatch`、没有 TCS 字、没有中断、没有新完成"不是事后把行藏起来，是那些事**确实没发生过**。放在 `admit` 之后做就晚了：那时命令已经在队列里，省下来的是日志而不是命令。
+
+命中的代价仍然是一个 token。调用方要凭它查询，C3-07 的事务记录也要有一行可交代，所以 `++fNextToken` 照扣；省掉的是**飞行**——本槽命令、命令计数、中断、自己那一代 generation 一个都没有。这就是"完成"与"由一次写完成"的差别：状态是 `Complete`、`applied=1`、`generation=0`，并用 `sourceToken` 指名是哪条命令供的这份状态，读的人不必只信行文就能分辨。
+
+#### key 的四个字段与白名单
+
+`SweetRPMhClockStateSame()` 比四样东西：**通道身份**（`fIdentityId`，不是 client 号——同一个 client 的两个句柄不是两个通道）、**资源地址**、**context**（`SweetRPMhContextActive`／`SweetRPMhContextSleep`；本卡只写 Active，`_ao` 的 sleep 位仍归 C4-05 之后的那张判词）、**梯级**（`levels` 索引，不是 mV）。请求方的 localID **不参与**：C4-04 之后两个名字可以落在同一个地址上，命中只认资源，不认是谁在问——但下一段接着管。
+
+**白名单按 `op` 划，不按资源名划**：只有 `ClockVote` 与 `ClockWithdraw` 会去问缓存，有序批次、命令组、控制位与 BCM commit 一律走原路。那几类请求本身就带顺序，而"这个地址现在是这一级"这一句话复现不了顺序；把它们也接进来，省下的会是一条别人正等着的命令。拒绝也按同一把尺子：`kind` 不在白名单里，`offerClockHit()` 直接 `NotFound`，等于没问过。
+
+**只有持票的那个名字能被缓存答复**。再加一道持票检查：`fClockHeldClient` 必须是这个 client 自己的 id，地址与梯级也要对得上。否则两个名字会借一次命中凭空多出第二份需求，而通道其实只持着一张票——那正是 C4-04 用聚合挡掉的东西，不能从缓存这一侧放回来。对不上就退回原路，原路由 C4-03 的 `no-held-vote`／地址已被别人载着来拒。
+
+#### requested／pending／confirmed 三分，与三条边界
+
+- **requested**（调用方这一次要什么）从不落账：门禁只拿它跟 confirmed 比，比完就丢。所以"重复请求"不需要一个请求队列去去重。
+- **pending**（已有命令在飞）不能被答复。在飞那条命令正要改的正是这个地址，此时按旧记录回一句"已应用"就是把一件正在被推翻的事说成事实。于是门禁先看 `(fBusy&&fClockRequest)||fQueue.depth()`，命中不了就**明说**：`clock cache-refused … detail=channel-busy`，返回 `Busy`，一个 token 都不发。这条行是"未答复"的证据，不是失败——调用方后来重新问，那时候要么命中、要么发一条真命令。
+- **confirmed**（这一页最后一次**由完成证明**的状态）只有三个写者：完成时 `confirmClockState()` 写它；同一地址的命令不再完成时 `dropClockConfirmation()` 清它；命中**不刷新**它。第三条最要紧：一次命中不产生新的完成源，所以第二次、第三次命中指名的仍是原来那条命令，审计器因此可以要求 `source-token` 始终早于命中 token、且 `generation=0`。
+- **不属于这三个字的两种回答**：模式不对 `NotPermitted`、隔离位 `NotReady`、token 用尽 `NoResources`——都放在命中判定**之后**，因为"这是什么状态"先于"能不能办"；而畸形撤回（`clockValue` 不是描述体第一级）在**问缓存之前**就 `BadArgument`，与 C4-03 的入口口径一致。
+
+#### 记录什么时候被替换、什么时候被丢弃
+
+一个地址一条记录，不是一本缓存表。换梯级的完成会打印 `clock cache-miss … confirmed-level=<旧的>` 再覆盖它——这一行是"同值才是命中"的另一半：改了值仍然是真事务，改动有多大、旧值是什么，都写在行上。丢弃只有一个理由：命令已经发出去却不再完成（超时或失败），此时这一页不知道阵列收到了没有，于是 `confirmed-dropped … detail=vote-not-completed|withdraw-not-completed` 把记录清空，此后本 boot 同值请求一律被隔离位挡在门外（`NotReady`），不重试、不复位、也不再声称任何状态。C4-03 的 `fPoisoned` 是唯一机制，本卡没有第二套。
+
+**记录被丢弃之后不会有"同值命中"**：这是本卡的第四条本地检验，验的正是"软件不拿旧账冒充新证据"。
+
+#### 行形状
+
+| 行 | 何时 | 说什么 |
+|---|---|---|
+| `token=%llu clock cache-hit kind=vote address=%#x level=%u source-token=%llu generation=%llu; same confirmed state, no command sent` | 门禁命中 | 命中的 token、是投票还是撤回、资源与梯级、供出这份状态的那条命令、`generation=0` |
+| `planID=C4 … phase=ack result=0 token=%llu source-token=%llu applied=1 address=%#x level=%u verdict=cache-hit; confirmed state reused, no command sent` | 后端看到 `cached` | 后端自己的那一半：编码检查照做（地址与梯级仍要比对），`phase=submit` **不打印**，因为确实没有受理 |
+| `token=%llu clock cache-miss address=%#x level=%u confirmed-level=%u; state changed, command issued` | 完成改了梯级 | 旧值是什么；本行总是跟在同一 token 的通道 ACK 之后 |
+| `token=%llu clock confirmed-dropped address=%#x level=%u detail=%s; last acknowledged state no longer claimed` | 命令不再完成 | 这一页不再替旧值说话 |
+| `clock cache-refused kind=%s address=%#x level=%u detail=channel-busy; not answered as applied while another command is in flight` | 在飞 | 明确"未答复"，不冒充已应用 |
+
+后端那一侧还有两个字：`phase=encode` 在命中时**照旧打印**（编码是"这一次请求要的是哪一级"，与发不发命令无关），`phase=submit` 只在非命中时打印。聚合行不因命中新增：`alias.held` 已经为真时，这次请求要表达的"这个名字还有需求"账上已经有了，`cast` 不动。
+
+#### 判词边界（一次命中证明什么，不证明什么）
+
+只证明**这一条通道自己确认过、且此刻没有在飞命令推翻它**的那个状态。不证明阵列当前真的持着这个值：别的 master、一次复位、一条本页看不见的写入，都会让记录过期而这里毫无察觉。也不证明物理频率，更不证明 `_ao` 那个 sleep 位该不该有票（那是本卡之后的事）。所以行文说 "same confirmed state, no command sent"，而不是 "state applied"——前者是本页的账，后者是硬件的事实。
+
+#### 本地检验
+
+四件事分开证，因为一条单线程的环证不了并发：
+
+1. **重复 confirmed 无新发送**——引擎 fixture 数写入：命中前后 store 序列为空、`fBusy` 与飞行记录为空、`fCommandCount` 不变、mint 的 token 递增而 `sourceToken` 指向原命令；后端 fixture 钉 `verdict=cache-hit` 那一行逐字、`phase=submit` 缺席；环上追加一条断言：命中的 token 不出现在任何 `dispatch`／`submit`／通道 ACK 里。
+2. **重复 pending 不伪 ACK**——只有 fixture 能证。在飞时同值请求得 `Busy`、`cache-refused` 行、零 token、零写入，随后那条命令完成，账本按完成值更新。
+3. **超时后同值不命中**——fixture：命令不完成 → `confirmed-dropped` → 记录清空且隔离位落下 → 同值请求 `NotReady` 且零写入。
+4. **不同状态集／通道不串缓存**——环上两条 miss（同一地址换梯级）＋ fixture（另一个地址、另一个 client 的两个句柄）各自不命中。
+
+#### 交付时的预期（0163 打包前）
+
+实机环上应该只多出这些：一条 `clock cache-hit`（诊断消费者对主名的那一次重问——`repeats=2` 数的是**问了几次**，其中别名那次根本到不了通道，被 C4-04 的共享规则答在通道之外，所以命中只有一条）、每条 miss 两行（撤回 `level=0` 与重投 `level=3` 各一条），以及后端那条 `verdict=cache-hit`。`phase=submit` 仍是三条，`votes=2 writes=0 withdrawals=2 controls=4 probes=15` 与 0162 逐项相同，收尾行只在末尾多一个 `repeats=2`。工具链上没有新属性：设备树与 0162 逐字节相同，动的只有内核。
+
+#### 失败归属
+
+- **confirmed-hit**：命中该不该发生、命中行的 token／`source-token`／`generation`／`applied` 是否自洽、"没有发命令"是否成立——C4-05。
+- **key**：通道身份、地址、context、梯级四个字段谁填、什么时候刷新——C4-05；记录被丢弃的时机与 `_ao` 的 sleep 上下文归 C4-05 之后的判词。
+- **eligibility**：哪些 `op` 参与去重、哪些一律走原路——C4-05。
+- **聚合没有因命中新增一行**——C4-04 的规则，本卡只负责不去动它。
+- 通道自身的编码、完成判读与一次提交的原子性仍是 C4-02／C4-03 与 C3-04 的事务合同。
+
 ### C4-06 增加单通道缓存失效操作
 
 - **目标**：channel epoch 失效后，旧 confirmed 状态不再被用于省略请求。
