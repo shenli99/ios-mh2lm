@@ -1,6 +1,6 @@
 # C4：RPMhCC 与其他资源客户端
 
-[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：C4-01 已实机收口（0158 默认档四行全中，见下）；C4-02 已实机收口（0159 九段全链同一条 token，见下）；C4-03 代码与本地检验已就位，0160 待实机（见下）。
+[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：C4-01 已实机收口（0158 默认档四行全中，见下）；C4-02 已实机收口（0159 九段全链同一条 token，见下）；C4-03 的 0160 实机环证明三条飞行都在（含撤票），但登记的 `caps` 行仍印着 C4-02 的那一对，与句柄回答不一致——同一处字面量已并成一个常量，0161 重跑收口（见下）。
 
 ## 阶段目标与退出条件
 
@@ -256,6 +256,27 @@ ARC class 的命令只有一个数据字：这条资源在本 master 侧的等�
 - **审计自检**（`scratch/artifact-0128/make-rpmhccwithdraw-ring.py`＋`selftest-rpmhccwithdraw-auditor.py`）：生成器 14 行／2 正例（`ok`、`stale-tail`）／65 负例，自检 **67 例 0 误判**，另 6 条人设边界——无 C4 行／只给 `--c4-01`／只给 `--c4-02` 三种环用 `--c4-03` 必须以缺证据拒，0159 的环（只有开启段）交 `--c4-03` 也必须拒。负例覆盖缺撤票段、撤票等级不是 0、撤票地址漂移、三个 token 里复用同一个、`caps` 仍是 `0x102`、两条 ACK 串位、`withdrawals=0`、以及"把撤票那一行的 verdict 说成物理 clock-off"（`supply stopped` 之外的说法一概不认）。
 - **两条负对照**：0159 环交 `--c4-03` 必须拒（在 `clock` 行就被拒：`caps=0x102` 对不上 `0x302`，还到不了撤票段；"有 caps、缺撤票行"那种半截环由自检里的负例单独覆盖）；本轮环交 `--c4-02` 必须拒（`caps=0x302` 与三条 encode 都对不上旧人格）。人格不互相兜底。
 - **回归**：六个仓库 fixture 串行 rc=0（`rpmhcc-backend`／`gcc-backend`／`rpmh-executor`／`clock-provider`／`dispcc-backend`／`rsc-executor-door`）再加投票引擎 fixture；CI 的六条 C4-03 标记与既有 164 条一起校验，170 条全部在源码里命中。
+
+#### 实机结果（0160）：三条飞行都在，登记行自漂一处
+
+0159 之后的第一张环（`logs/sweetlog-0160-0.bin`，`total=324375 seq=8`）把撤票这一整段走完了，而且走得比本地预演更干净：
+
+| 段 | 行号 | 内容 |
+| --- | --- | --- |
+| 开启票 | 371/376/377/380/381/385 | `encode … kind=vote … level=3 levels=4`、`dispatch kind=clock-vote`、`submit token=1 … level=3`、fresh `commands=1`、`token=1 clock ACTIVE ACK address=0x30090 level=3 generation=1`、`ack token=1 generation=1 applied=1 … verdict=complete` |
+| 撤票 | 388/389/390/391/392/393 | `encode … kind=withdraw … level=0`、`dispatch kind=clock-withdraw`、`submit token=2 … level=0`、**第二条** fresh `commands=1`、`token=2 clock WITHDRAW ACK address=0x30090 level=0 generation=2; own vote retired …`、`ack token=2 generation=2 withdrawn=1 … own retire command complete …` |
+| 恢复 | 395/396/397/398/399/400 | 再一条 `kind=vote … level=3`，`token=3 clock ACTIVE ACK … generation=3`、`ack … applied=1` |
+
+列表侧 `phase=enable result=0`／`phase=disable result=0`／`phase=diag-done result=0 detail=votes-applied votes=1 writes=0 withdrawals=1 controllers=4 probes=14` 三行也都在，`writes=0` 结构性成立。
+
+**但环在第一条单行上就被拒了**：`C4 clock: expected one exact row, got 0`
+（`--c2-03 --c4-03 --allow-baseline-drift`）。第 221 行是
+
+`planID=C4 resource=cc3:0x1 consumer=rpmh phase=clock kind=3 halt=0 caps=0x102 parents=0 domain=0 access=0 pinned=1`
+
+而第 387 行的句柄回答是 `caps=0x302`。这不是审计器认窄了，是后端自己在同一份产物里说了两句不同的话：`publishClocks()` 印的是写死的 `QueryRate|Enable`，`copyClockInfo()` 印的是这一卡的三位。C4-02 那轮两处一起改过（`git show 0d2438e`：发布行与信息结构各改一行），C4-03 只改了 `copyClockInfo()`，于是登记行留在了上一卡。**这类自漂不应该靠人记得成对改**：现在两处都求值同一个 `static const uint32_t kIOQcomRPMhCapabilities`（`IOQcomRPMhCC.cpp`），fixture 也随之换了断言口径——三位在文件里各只出现一次、只在一个表达式里、`caps=%#x` 只有一行、`kIOQcomRPMhCapabilities` 恰好三次（定义＋两个读点），而不是原先的「每处各出现 N 次」。
+
+**其余证据不必等 0161**：把这一处 `0x102` 换成 `0x302` 的副本环（长度不变，`/tmp/ring0160-capsfixed.bin`）交同一人格，整个 `--c4-03` 判词成立且 rc=0——三飞的行号、token 1/2/3、generation 1/2/3、`votes={cast:2,retired:1,held_at_end:1}`、`listing.withdrawals=1` 全部如实记下。也就是说 0161 只有这一行要重证，其余段落是同一份已实测的证据。
 
 #### 失败归属
 

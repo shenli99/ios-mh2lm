@@ -128,9 +128,17 @@ assert 'registerWrites' not in raw and '__asm__' not in raw
 # this backend does not have. setRate and reset stay absent.
 assert raw.count('enableClock') == 1 and raw.count('disableClock') == 1
 assert 'setRate' not in raw and 'resetClock' not in raw
-assert raw.count('kIOQcomCapQueryRate') == 2	# the descriptor row and the info struct
-assert raw.count('kIOQcomCapEnable') == 2	# the info struct and the descriptor row
-assert raw.count('kIOQcomCapDisable') == 1	# claimed once, in that same row
+# One mask, and both rows come out of it. The C4-03 ring found the registration
+# row still printing C4-02's pair while the handle answered with three bits, so
+# the invariant is no longer "each bit appears N times" but "the bits appear
+# once, in one expression, and every row that reports them evaluates it": the
+# file has one definition, two uses, and no row that composes a mask inline.
+assert raw.count('kIOQcomRPMhCapabilities') == 3	# the definition and its two readers
+assert raw.count('kIOQcomCapQueryRate') == 1
+assert raw.count('kIOQcomCapEnable') == 1
+assert raw.count('kIOQcomCapDisable') == 1
+assert raw.count('caps=%#x') == 1	# the one row that prints it
+assert 'capabilities=kIOQcomRPMhCapabilities' in raw
 # The withdrawal is the channel's own retire command, not a second mechanism: one
 # submission through the owner's public entry, and the refusal that names a
 # caller with nothing to give back.
@@ -429,7 +437,7 @@ int main(){
  assert(logged("planID=C4 resource=cc3:0x1 clock=xo.lvl phase=access result=0 slave=3 "
   "address=0x30008 levels=4 offset=0 on=0x3 off=0 declared-hz=19200000 "
   "rate-source=declared readback=none"));
- assert(logged("planID=C4 resource=cc3:0x1 consumer=rpmh phase=clock kind=3 halt=0 caps=0x102 "
+ assert(logged("planID=C4 resource=cc3:0x1 consumer=rpmh phase=clock kind=3 halt=0 caps=0x302 "
   "parents=0 domain=0 access=0 pinned=1"));
  assert(logged("planID=C4 resource=rpmh phase=register result=0 controller=cc3:0x0 clocks=1 writes=0"));
  assert(!logged("result=failed"));

@@ -53,6 +53,19 @@ static const IOQcomRpmClock rpmhClocks[] = {
 	{ "xo.lvl", 3, 0x3, 0x0, kIOQcomRpmXoHz, true },
 };
 
+/* One mask, printed in both places that describe this controller.
+ *
+ * The publication row says what the backend offers when it registers, and
+ * copyClockInfo() says the same thing to whoever asks later; two literals that
+ * were meant to agree did not, and the C4-03 ring caught the registration row
+ * still advertising C4-02's pair while the handle answered with this card's
+ * three bits.  A capability the kernel prints must come from the same expression
+ * the query path returns, because the ring is read as one document: a row that
+ * advertises less than the handle answers makes the handle's answer unaccounted
+ * for, and a row that advertises more would be a promise no path backs. */
+static const uint32_t kIOQcomRPMhCapabilities=
+	kIOQcomCapQueryRate|kIOQcomCapEnable|kIOQcomCapDisable;
+
 /* planID=C4 rows name the controller as "rpmh" and a resource exactly as the
  * provider spells one, "cc3:0x<localID>", the same join DispCC uses. */
 static void
@@ -236,7 +249,7 @@ IOQcomRPMhCC::publishClocks(void)
 	rpmResource(resource,sizeof resource,kIOQcomRpmXoLocalID);
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=%s consumer=rpmh phase=clock kind=%u halt=%u caps=%#x parents=0 domain=%#x access=%#x pinned=%u\n",
 	 resource,(unsigned)kIOQcomClockVote,(unsigned)kIOQcomHaltNone,
-	 (unsigned)(kIOQcomCapQueryRate|kIOQcomCapEnable),0u,0u,1u);
+	 (unsigned)kIOQcomRPMhCapabilities,0u,0u,1u);
 }
 
 bool
@@ -332,7 +345,7 @@ IOQcomRPMhCC::copyClockInfo(uint32_t localID,IOQcomClockInfo *info)
 	 * would each need a lever this backend does not have. */
 	info->kind=kIOQcomClockVote;
 	info->halt=kIOQcomHaltNone;
-	info->capabilities=kIOQcomCapQueryRate|kIOQcomCapEnable|kIOQcomCapDisable;
+	info->capabilities=kIOQcomRPMhCapabilities;
 	info->pinned=true;
 	info->inheritedOn=false;
 	return kIOReturnSuccess;
