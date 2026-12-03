@@ -167,6 +167,10 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/SweetPmicAdc5.cpp 'sweetbattadcconv'
             require_marker xnu/iokit/Kernel/arm/SweetPmicAdc5.cpp 'SWEET_ADC5_EXPIRED'
             require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/SweetPmicAdc5.cpp'
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomRPMhCC.cpp'
+            require_marker xnu/iokit/Kernel/arm/IOQcomRPMhCC.cpp 'SWEET CLOCK: planID=C4 resource=rpmh phase=register result=0 controller=cc'
+            require_marker xnu/iokit/Kernel/arm/IOQcomRPMhCC.cpp 'rate-source=declared readback=none'
+            require_marker xnu/iokit/Kernel/arm/SweetRPMh.cpp 'SWEET RPMH CLOCK: name=%s metadata ready'
             require_marker xnu/bsd/dev/sweet_board.c 'sweet_adc5_init()'
             require_marker xnu/iokit/KernelConfigTables.cpp "'IOProviderClass' = SweetPmicAdc5Device;"
             require_marker xnu/bsd/dev/sweet_spmi_mux.h 'SWEET_MUX_ADC5'

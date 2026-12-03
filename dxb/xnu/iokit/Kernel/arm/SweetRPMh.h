@@ -64,6 +64,23 @@ class SweetBCMInfo {
 public:
  SweetBCMInfo() : address(0), unit(0), width(0), vcd(0), enableMask(0) {}
 };
+/* C4-01: what the command DB says about one clock resource, in the only shape
+ * a vote can use. The address and, for an ARC-class resource, the level table
+ * are what that entry holds; the rate is deliberately absent, because it is a
+ * vendor-table property that this page cannot be asked about. The fields are
+ * private and the only readers are the page's owner and the clock backend that
+ * will own the vote, so no general consumer can build a command or obtain a
+ * raw address: the page keeps one owner and the RPMh block keeps one writer. */
+class IOQcomRPMhCC;
+struct SweetRPMhClockDesc {
+ friend class SweetRPMh;
+ friend class IOQcomRPMhCC;
+private:
+ uint32_t address;          /* Command address; the slave class is bits 16..31. */
+ unsigned slave, count, levels[16];
+public:
+ SweetRPMhClockDesc() : address(0), slave(0), count(0), levels{} {}
+};
 struct SweetRegisterBandwidthStatus {
  uint64_t token, bytesPerSecond;
  unsigned state;
@@ -349,6 +366,10 @@ class SweetRPMh : public IOService {
  bool lookup(unsigned);
  bool lookupArc(unsigned);
  bool lookupBCM(unsigned);
+ /* One ARC aux table, admitted once: the rail lookup and the C4-01 clock
+  * descriptor decode the same bytes through here so the two cannot drift. */
+ bool arcAux(uint32_t,unsigned,unsigned *,unsigned *,unsigned);
+ IOReturn clockResource(const char *,unsigned,SweetRPMhClockDesc *);
  IOReturn beginRegisterBandwidth(unsigned,uint64_t);
  bool loadDisplayPower(void);
  bool displayTargets(SweetDisplayCorner,unsigned *);
@@ -406,6 +427,11 @@ public:
  IOReturn requestDisplayPower(uint64_t,SweetDisplayCorner,uint64_t *);
  IOReturn copyDisplayPowerStatus(uint64_t,uint64_t,SweetDisplayPowerStatus *);
  IOReturn copyBCMInfo(SweetDisplayBCM,SweetBCMInfo *);
+ /* C4-01: the command DB's answer for one clock resource, by the name the
+  * vendor table knows it under. Gate-serialized like every other metadata call
+  * and read-only: no mapping, token or store is involved, and an absent or
+  * malformed entry is refused rather than defaulted. */
+ IOReturn copyClockResource(const char *,unsigned,SweetRPMhClockDesc *);
  /* CN0 config path uses apps RSC; pixel data must use display RSC instead.
   * Same client/gate/completion engine. Bytes/sec, no raw BCM bitfields. */
  IOReturn requestRegisterBandwidth(uint64_t,uint64_t,uint64_t *);

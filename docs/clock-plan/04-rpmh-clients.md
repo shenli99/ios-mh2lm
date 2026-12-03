@@ -1,6 +1,6 @@
 # C4：RPMhCC 与其他资源客户端
 
-[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：未开始。
+[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：C4-01 定义已锁定、实现已完成（本地全绿，见下），待 0158 实机；C4-02 起未开始。
 
 ## 阶段目标与退出条件
 
@@ -15,6 +15,62 @@ RPMhCC 从只读注册到一个时钟票逐步实现；缓存与各资源客户�
 - **实机检验**：clock ID、资源身份、通道和只读查询命中；submit 能力关闭，写计数零。
 - **预期结果**：一个 RPMh clock 已登记，但未声称可以开启。
 - **失败归属**：C4-01 discovery／metadata／registration。
+
+#### 样本选择：`xo.lvl`（ARC，slave 3）
+
+C0-04 清单里**没有任何消费者点名 RPMh clock**，所以本卡的样本不为满足某条需求，而是让"发现／元数据／注册"三段各自可判。理由按证据强度排序：
+
+1. **同命名空间已被本机每 boot 验证。** `cx.lvl`／`mx.lvl`／`mmcx.lvl` 是 C3-02／C3-05 每 boot 实际解码的 ARC 资源：`*.lvl` 命名空间、slave 3、`levels[0]==0` 且严格递增这三条在本机是既成事实，不是推断。
+2. **固件自己点名 `xo.lvl`。** `scratch/charge-history-0119/firmware-decompressed.bin` 的 PDC set-point 表自 0x15a344 起连续给出 `cx.lvl`、`mx.lvl`、`xo.lvl`、`vrm.soc`、`display`，与 vendor 表里的资源名逐字相同。
+3. **rate 可在同一 boot 内互证。** cc1 的 XO 解码给出 19200000（C2-03／0157），C2-08 的计数器测到 19199963 Hz（−1 ppm）。本卡发布的 `rate=19200000` 因此标 `declared`，旁边就有同 boot 的独立见证；`rfclka1`（38.4 MHz）与 `lnbclka2/3` 在本机没有独立见证，选它们会让"rate 已发布"变成不可审计的自证。
+4. **一个资源同时证两条通路。** ARC 的 aux 阶梯走 C3-02 的解析路径，地址走 command DB 的 slave／对齐规则；VRM 样本只证地址，BCM 样本要走 C3-04 的 TCS，都不属本卡。
+
+排除：`lnbclka2/3`（VRM，无需求、无见证）、`rfclka1/2/3`（同上，且本机未用 38.4 MHz）、任何 BCM 资源（需要提交通路，属 C4-02 之后）。
+
+唯一没被既有 ring 证过的环节是"DB 里确有 `xo.lvl` 条目"。若实机显示没有，本卡按 `resource-absent` 明确拒绝并转 C4-01b 换样本；不接受退化成默认值。
+
+#### 三方一致（本卡唯一的新不变式）
+
+一个 clock 资源要三处同时承认才成立：
+
+| 来源 | 提供 | 不一致时 |
+|---|---|---|
+| ADT 节点 `sweet,rpmhcc` | `sweet,rpmh-clock-name`、`-class`、abi、variant | `name-mismatch`／`class-mismatch`／`variant-mismatch`，拒绝启动 |
+| vendor 表（本 backend 内） | name、class、offset、on／off 编码、fixed rate | 表里无该名字 → `unknown-resource` |
+| command DB（SweetRPMh 的页） | address、ARC 阶梯 | 缺条目／阶梯非法／同名多条都汇成一条 `resource-absent`，`result=` 是 DB 自己的判定；DB 侧另有 `SWEET RPMH CLOCK: ... gate=header\|class\|aux\|matches` 一行说明是哪一类 |
+
+DB 页仍只有一个主人：`SweetRPMh::describeClock(name,class,desc)` 按名字回答，描述体字段只对本 backend 开放（friend）。因此**不产生第二个 mapper，也不给普通消费者裸地址接口**。本卡不取通道、不碰 `fTCS`、没有 store：`registerWrites()` 必须为 0。
+
+#### 只读语义（rate 从哪来，state 为什么是 none）
+
+- `clk_rpmh` 没有 halt 位，也没有可回读的寄存器：AP 只写 command array。故 `kind=3 (vote)`、`halt=0 (none)`，`copyClockState` 打印 `readback=none`，**不伪造 enable 位**。
+- rate 不是测量值，是 vendor 表的静态 `.rate`（`clk_rpmh_recalc_rate` 直接返回它，没有寄存器能与之矛盾）。故 `configuredHz=19200000`、`rateKnown=1`，行内必须同时出现 `rate-source=declared`；本卡不声称"测得 19.2 MHz"。
+- `caps=QueryRate` 一项（`0x2`），不含 `Enable`：句柄 enable 因此在任何写入之前以 `capability-absent` 被拒。
+- `pinned=1`：vendor 表把 XO 在 SLEEP 状态也投票（`BIT(WAKE)|BIT(ACTIVE)|BIT(SLEEP)`），即结构上不是可关对象；这是声明，不是观测。
+- `accessDeps=0`、`domain=0`：一次投票不碰任何控制器寄存器，故不声明 CX 依赖；通道要求是**结构性**的——拿不到描述体就不注册，资源根本不出现。
+
+#### 验收（实机）
+
+一次启动的 ring 里应同时出现：
+
+- `planID=C4 resource=cc3:0x1 ... phase=register result=0 controllers=4 writes=0`；
+- `phase=decode result=0 detail=vote-declared slave=3 address=%#x offset=0 on=0x3 off=0x0 levels=N hz=19200000 rate-source=declared readback=none`；
+- diag 行 `resource=cc3:0x1 consumer=xo.lvl ... info=0 state=0 deps=0 enable=-536870201 caps=0x2 parents=0`；
+- `phase=diag-done ... controllers=4 probes=14 writes=0`。
+
+判据：`controllers` 3→4、`probes` 13→14、`writes=0` 不动、`enable` 为 `capability-absent`。任一不符即本卡未过。
+
+#### 本地检验
+
+refusal 矩阵逐条：缺 abi／variant 不符／节点 name 不在表内／class 与表不符／DB 缺条目／DB 阶梯非法——每一条都要求"未注册、无 decode 行、writes 保持 0"。
+
+- **后端 fixture**（`tools/tests/test-mh2lm-rpmhcc-backend.py`，530 行／82 条断言）：编译仓库里的 `IOQcomRPMhCC.cpp` 与真实 `SweetRPMh.cpp`，不改类关键字、不改访问段（否则内核才执行的 private／protected 规则在主机上永远不触发），ASan／UBSan 全绿。三条身份拒绝（缺 abi、variant 不符、表内无该名）发生在任何查表与通道接触之前；DB 的三类不一致（缺条目、阶梯非法、同名多条）都汇成一条 `resource-absent`，`result=` 保留 DB 自己的判定码，DB 侧那一行再点明是 `gate=aux` 还是 `gate=matches`。重入被拒为 `already-started`，stop 行把页面、provider 节点和那一个 owner 引用逐项还清（`released=1 withdrawn=1`），之后 `registeredWrites()` 仍为 0。
+- **增量而不是复制**：opt-in 列表落在 `controllers=2 probes=5`，比同一夹具不注册本后端时各多一条；新那一条的 enable 列就是本后端的 `capability-absent` 拒绝，所以"多一个 controller"同时证明登记与拒绝。
+- **source 断言**：本 backend 的翻译单元内没有对窗口的 store（不覆写 `writeRegister`／`registerWrites`），`registerWrites()` 只有基类的结构性零。
+- **审计自检**（`scratch/artifact-0128/selftest-rpmhcc-auditor.py`）：131 例（5 正／126 负）0 误判，另 4 条人设边界检查——无 C4 行的 ring 用 `--c4-01` 必须拒（`c4-flag-without-rows`），C6-02／C6-01／C3-08 的 ring 被 `--c4-01` 判读必须拒。
+- **负对照**：0157 原始 ring 直接交 `--c2-03 --c4-01`，审计器拒绝（`controllers=3`、无 C4 行）。"4／14 与 `writes=0`"不是盖章就能过的。
+
+以上是本地地面真值；实机判据只认 0158 的 ring。
 
 ### C4-02 提交一个 RPMh clock 的 ACTIVE 开启票
 

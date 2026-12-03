@@ -47,10 +47,12 @@ struct RPMhRequest {
  uint64_t *previous, *aggregate;
  SweetDisplayPowerInfo *displayInfo; SweetDisplayPowerStatus *displayStatus;
  SweetBCMInfo *bcmInfo; uint64_t bandwidth; SweetRegisterBandwidthStatus *registerStatus;
+ const char *clockName; unsigned clockClass; SweetRPMhClockDesc *clockDesc;
  const SweetPanelSupplyFence *panelFence;
 };
 enum { Attach, Detach, Info, Vote, Query, Shutdown, DisplayInfo, DisplayVote, DisplayQuery,
- BCMInfo, RegisterVote, RegisterQuery, PanelVote, PanelCancel, Cancel, Withdraw };
+ BCMInfo, RegisterVote, RegisterQuery, PanelVote, PanelCancel, Cancel, Withdraw,
+ ClockResource };
 
 /* C3-06: the request names where a withdrawal reports what it did. */
 
@@ -284,6 +286,28 @@ bool SweetRPMh::lookup(unsigned rail)
  return true;
 }
 
+/* The ARC aux table is a ladder: it opens at zero and rises strictly, and a
+ * zero wide enough to fill the table's tail is padding rather than a level.
+ * Neither caller may interpret those bytes differently, so both decode here -
+ * the rail lookup, which needs the ladder to select a level, and the C4-01
+ * clock descriptor, which only reports how many levels the entry declares. */
+bool SweetRPMh::arcAux(uint32_t table,unsigned bytes,unsigned *levels,
+ unsigned *out,unsigned capacity)
+{
+ if (!levels || !out || (table&1) || bytes<4 || bytes>32 || (bytes&1) ||
+     !range(table,bytes) || !range(table&~3u,((table&3)+bytes+3)&~3u)) return false;
+ unsigned count=0; bool padding=false;
+ for (unsigned k=0;k<bytes/2;++k) {
+  unsigned level=db16(table+2*k);
+  if (!k) { if (level) return false; }
+  else if (!level) padding=true;
+  else if (padding || level<=levels[count-1]) return false;
+  if (!padding) { if (count>=capacity) return false; levels[count++]=level; }
+ }
+ *out=count;
+ return true;
+}
+
 bool SweetRPMh::lookupArc(unsigned supply)
 {
  uint32_t key[2]={0,0};
@@ -301,17 +325,12 @@ bool SweetRPMh::lookupArc(unsigned supply)
    if (read(fDB,e)!=key[0] || read(fDB,e+4)!=key[1]) continue;
    uint32_t address=read(fDB,e+16), table=aux+db16(e+22);
    unsigned bytes=db16(e+20);
-   if (slave!=3 || (address>>16)!=3 || (address&3) || (table&1) ||
-       bytes<4 || bytes>32 || (bytes&1) || !range(table,bytes) || !range(table&~3u,((table&3)+bytes+3)&~3u)) return false;
+   if (slave!=3 || (address>>16)!=3 || (address&3)) return false;
    ArcResource resource={}; resource.address=address;
-   bool padding=false;
-   for (unsigned k=0;k<bytes/2;++k) {
-    unsigned level=db16(table+2*k);
-    if (!k) { if (level) return false; }
-    else if (!level) padding=true;
-    else if (padding || level<=resource.levels[k-1]) return false;
-    if (!padding) resource.levels[resource.count++]=level;
-   }
+   if (!arcAux(table,bytes,resource.levels,&resource.count,
+       sizeof resource.levels/sizeof resource.levels[0])) return false;
+   /* A rail is selected by moving along its ladder, so one level is not a rail
+    * resource whatever the clock descriptor may accept. */
    if (resource.count<2) return false;
    fArc[supply]=resource; ++matches;
   }
@@ -377,6 +396,74 @@ bool SweetRPMh::lookupBCM(unsigned bcm)
  SWEET_LOG_INFO("SWEET RPMH BCM: name=%s metadata ready address=%#x unit=%u width=%u vcd=%u enable-mask=%#x\n",
   name,found.address,found.unit,found.width,found.vcd,found.enableMask);
  return true;
+}
+
+/* C4-01: one clock resource by name. The same page the rails come from, read
+ * under the same gate, admitted by the same ARC rules; what differs is only
+ * who may hold the answer and that nothing here selects or votes. A name the
+ * page does not know is NotFound, a name it knows in another slave class is
+ * Unsupported, and a header or ladder that fails its range checks is refused:
+ * no default address is ever substituted for missing metadata. */
+IOReturn SweetRPMh::clockResource(const char *name,unsigned slaveClass,
+ SweetRPMhClockDesc *out)
+{
+ if (!name || !*name || !out) return kIOReturnBadArgument;
+ /* Only the ARC class stores a ladder next to its address, and that pairing is
+  * what this descriptor is for. Anything else would be a different decoder. */
+ if (slaveClass!=3) return kIOReturnUnsupported;
+ /* Length first, then the key: reading past the terminator to reject a long
+  * name would read a byte the caller never promised. The key is exactly the
+  * first eight bytes, so a longer name would be matched on its prefix and
+  * could therefore name an entry it does not spell. */
+ unsigned length=0;
+ while (name[length]) { if (length==8) return kIOReturnBadArgument; ++length; }
+ uint32_t key[2]={0,0};
+ for (unsigned i=0;i<length;++i)
+  key[i/4]|=(uint32_t)(uint8_t)name[i] << (8*(i%4));
+ unsigned matches=0; SweetRPMhClockDesc found;
+ for (unsigned i=0;i<8;++i) {
+  uint32_t h=8+16*i; unsigned slave=db16(h);
+  if (!slave) break;
+  uint32_t entries=DBHeader+db16(h+2), aux=DBHeader+db16(h+4);
+  unsigned count=db16(h+6);
+  if (slave<3 || slave>5 || (entries&3) || !range(entries,count*DBEntry) ||
+      !range(aux,0)) {
+   SWEET_LOG_ERROR("SWEET RPMH CLOCK: name=%s gate=header index=%u slave=%u entries=%#x aux=%#x count=%u db-size=%#x\n",
+    name,i,slave,entries,aux,count,fDBSize);
+   return kIOReturnNotReady;
+  }
+  for (unsigned j=0;j<count;++j) {
+   uint32_t e=entries+j*DBEntry;
+   if (read(fDB,e)!=key[0] || read(fDB,e+4)!=key[1]) continue;
+   uint32_t address=read(fDB,e+16), table=aux+db16(e+22);
+   unsigned bytes=db16(e+20);
+   if (slave!=slaveClass || (address>>16)!=slaveClass || (address&3)) {
+    SWEET_LOG_ERROR("SWEET RPMH CLOCK: name=%s gate=class entry=%#x slave=%u address=%#x class=%u\n",
+     name,e,slave,address,slaveClass);
+    return kIOReturnUnsupported;
+   }
+   SweetRPMhClockDesc desc;
+   desc.address=address; desc.slave=slave;
+   if (!arcAux(table,bytes,desc.levels,&desc.count,
+       sizeof desc.levels/sizeof desc.levels[0])) {
+    SWEET_LOG_ERROR("SWEET RPMH CLOCK: name=%s gate=aux entry=%#x address=%#x table=%#x bytes=%u\n",
+     name,e,address,table,bytes);
+    return kIOReturnBadArgument;
+   }
+   found=desc; ++matches;
+  }
+ }
+ if (matches!=1) {
+  SWEET_LOG_ERROR("SWEET RPMH CLOCK: name=%s gate=matches count=%u; not registered\n",
+   name,matches);
+  return matches ? kIOReturnNotReady : kIOReturnNotFound;
+ }
+ *out=found;
+ SWEET_LOG_INFO("SWEET RPMH CLOCK: name=%s metadata ready slave=%u address=%#x levels=%u low=%u high=%u\n",
+  name,found.slave,found.address,found.count,
+  found.count ? found.levels[0] : 0,
+  found.count ? found.levels[found.count-1] : 0);
+ return kIOReturnSuccess;
 }
 
 /* Delegated: no flight may reach the array until the owner's identity and the
@@ -2505,6 +2592,8 @@ IOReturn SweetRPMh::action(OSObject *owner,void *arg,void *,void *,void *)
   if (!self->lookupBCM(r.rail)) return kIOReturnNotFound;
   *r.bcmInfo=self->fBCM[r.rail]; return kIOReturnSuccess;
  }
+ if (r.op==ClockResource)
+  return self->clockResource(r.clockName,r.clockClass,r.clockDesc);
  if (r.op==DisplayInfo) {
   *r.displayInfo={}; r.displayInfo->available=self->loadDisplayPower();
   for (unsigned c=0;c<SweetDisplayCornerCount;++c) {
@@ -2609,6 +2698,9 @@ IOReturn SweetRPMh::copyDisplayPowerStatus(uint64_t id,uint64_t token,SweetDispl
 { if (!status) return kIOReturnBadArgument; RPMhRequest r={}; r.op=DisplayQuery; r.client=id; r.token=token; r.displayStatus=status; return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
 IOReturn SweetRPMh::copyBCMInfo(SweetDisplayBCM bcm,SweetBCMInfo *info)
 { if (!info || (unsigned)bcm>=SweetDisplayBCMCount) return kIOReturnBadArgument; *info=SweetBCMInfo(); RPMhRequest r={}; r.op=BCMInfo; r.rail=(unsigned)bcm; r.bcmInfo=info; return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
+IOReturn SweetRPMh::copyClockResource(const char *name,unsigned slaveClass,
+ SweetRPMhClockDesc *desc)
+{ if (!name || !desc) return kIOReturnBadArgument; *desc=SweetRPMhClockDesc(); RPMhRequest r={}; r.op=ClockResource; r.clockName=name; r.clockClass=slaveClass; r.clockDesc=desc; return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
 IOReturn SweetRPMh::requestRegisterBandwidth(uint64_t id,uint64_t bandwidth,uint64_t *token)
 { if (!token) return kIOReturnBadArgument; *token=0; RPMhRequest r={}; r.op=RegisterVote; r.client=id; r.bandwidth=bandwidth; r.idOut=token; return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
 IOReturn SweetRPMh::copyRegisterBandwidthStatus(uint64_t id,uint64_t token,SweetRegisterBandwidthStatus *status)

@@ -11,9 +11,13 @@
 
 enum IOQcomClockControllerID : uint32_t { kIOQcomCCNone=0, kIOQcomCCGCC=1, kIOQcomCCDispCC=2,
  kIOQcomCCRPMh=3, kIOQcomCCDiagnostic=7, kIOQcomCCMax=8 };
-enum IOQcomClockKind : uint32_t { kIOQcomClockBranch=1, kIOQcomClockRCG=2 };
-/* Halt semantics differ by branch type; HALT_DELAY CLK_OFF is not evidence. */
-enum IOQcomClockHalt : uint32_t { kIOQcomHaltCheck=1, kIOQcomHaltDelay=2 };
+enum IOQcomClockKind : uint32_t { kIOQcomClockBranch=1, kIOQcomClockRCG=2,
+ kIOQcomClockVote=3 };
+/* Halt semantics differ by branch type; HALT_DELAY CLK_OFF is not evidence.
+ * kIOQcomHaltNone is the vote kind's answer: an RPMh clock has no halt bit at
+ * all, so "not checkable" and "not delayed" would both be wrong readings. */
+enum IOQcomClockHalt : uint32_t { kIOQcomHaltNone=0, kIOQcomHaltCheck=1,
+ kIOQcomHaltDelay=2 };
 enum IOQcomClockCap : uint32_t { kIOQcomCapQueryConfig=1u<<0, kIOQcomCapQueryRate=1u<<1,
  kIOQcomCapEnable=1u<<8, kIOQcomCapDisable=1u<<9, kIOQcomCapSetRate=1u<<10, kIOQcomCapReset=1u<<11 };
 /* Parent identity: a local clock, a fixed source or unknown. Never a request. */

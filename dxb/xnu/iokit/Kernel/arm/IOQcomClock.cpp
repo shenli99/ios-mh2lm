@@ -94,10 +94,24 @@ static bool clockDescriptorValid(const IOQcomClockInfo *info)
 {
 	const uint32_t known=kIOQcomCapQueryConfig|kIOQcomCapQueryRate|kIOQcomCapEnable|
 	 kIOQcomCapDisable|kIOQcomCapSetRate|kIOQcomCapReset;
-	if (info->kind!=kIOQcomClockBranch&&info->kind!=kIOQcomClockRCG) return false;
-	if (info->halt!=kIOQcomHaltCheck&&info->halt!=kIOQcomHaltDelay) return false;
 	if (info->possibleCount>kIOQcomMaxParents) return false;
-	if (!(info->capabilities&kIOQcomCapQueryConfig)||(info->capabilities&~known)) return false;
+	if (info->capabilities&~known) return false;
+	/* Two shapes, not one: a register-backed clock decodes a configuration and
+	 * must be able to say so, while a vote-only resource has no register to
+	 * decode and must not claim QueryConfig. A vote that advertised any store
+	 * capability would be advertising C4-02's interface into a card that has
+	 * none, so every write capability is refused for that kind here rather than
+	 * at the first caller. */
+	if (info->kind==kIOQcomClockVote) {
+		if (info->halt!=kIOQcomHaltNone) return false;
+		if (!(info->capabilities&kIOQcomCapQueryRate)) return false;
+		if (info->capabilities&(kIOQcomCapQueryConfig|kIOQcomCapEnable|
+		 kIOQcomCapDisable|kIOQcomCapSetRate|kIOQcomCapReset)) return false;
+	} else {
+		if (info->kind!=kIOQcomClockBranch&&info->kind!=kIOQcomClockRCG) return false;
+		if (info->halt!=kIOQcomHaltCheck&&info->halt!=kIOQcomHaltDelay) return false;
+		if (!(info->capabilities&kIOQcomCapQueryConfig)) return false;
+	}
 	for (unsigned i=0;i<info->possibleCount;i++) {
 		const IOQcomClockParent &parent=info->possible[i];
 		if (parent.source>kIOQcomSourceUnknown) return false;

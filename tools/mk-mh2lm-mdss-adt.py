@@ -44,13 +44,20 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
             clock_vote_probe=False, clock_vote=False, clock_reset=False,
             rsc_channel=False, rsc_query=False, rsc_executor=False,
             rpmh_queue_selftest=False, rpmh_queue_cancel=False,
-            rpmh_transaction_query=False, rpmh_command_group=False):
+            rpmh_transaction_query=False, rpmh_command_group=False,
+            rpmhcc=False):
     # C6-01 names the same physical page the display node already reaches. A page
     # described as 0x3000 in one node and 0x20000 in the other would make the two
     # descriptions of one block disagree, so the wider extent is requested too -
     # and that has to happen before the display node's window list is built.
     if dispcc:
         display_resources = True
+    # C4-01's node names one command-DB resource and takes no window: it is
+    # matched against the entry the RPMh owner already mapped, so the tree needs
+    # both that owner (display resources) and the clock entry it registers into.
+    if rpmhcc:
+        display_resources = True
+        clock_provider = True
     # C2-05 stands on both cards below it, so the two switch it needs are implied
     # here rather than trusted to every caller: a share node without them would be
     # refused at start and the image would carry a property that can do nothing.
@@ -356,6 +363,21 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
                              ('sweet,dispcc-variant', 0, struct.pack('<I', 0x8150)),
                              ('reg', 0, encode(((0x0af00000, 0x20000),)))]
         arm.children.append(dispcc_node)
+    if rpmhcc and not any(n.name == 'rpmhcc' for n in arm.children):
+        # C4-01: the vote backend. It declares no reg range at all - the only
+        # page it needs is the command DB, which the RPMh owner maps and keeps,
+        # and a second mapper would be a second owner. The name and class are
+        # the node's own claim and must agree with both the vendor table and the
+        # DB entry, so carrying them here is what makes a disagreement visible
+        # instead of silent.
+        rpmhcc_node = adt.Node()
+        rpmhcc_node.props = [('name', 0, b'rpmhcc\0'),
+                             ('compatible', 0, b'sweet,rpmhcc\0'),
+                             ('sweet,rpmhcc-abi', 0, struct.pack('<I', 1)),
+                             ('sweet,rpmhcc-variant', 0, struct.pack('<I', 0x8150)),
+                             ('sweet,rpmhcc-clock-name', 0, b'xo.lvl\0'),
+                             ('sweet,rpmhcc-clock-class', 0, struct.pack('<I', 3))]
+        arm.children.append(rpmhcc_node)
     return adt.serialize(root)
 
 
@@ -373,6 +395,7 @@ if __name__ == '__main__':
     parser.add_argument('--clock-diag', action='store_true', help='append the C1 clock entry with the diagnostic opt-in property (implies --clock-provider)')
     parser.add_argument('--gcc', action='store_true', help='append the read-only C2 GCC backend windows and variant ABI (implies --clock-provider)')
     parser.add_argument('--dispcc', action='store_true', help='append the read-only C6-01 DISPCC backend window and variant ABI (implies --clock-provider and --display-resources; maps the page, never stores)')
+    parser.add_argument('--rpmhcc', action='store_true', help='append the C4-01 read-only RPMh vote backend node (name + ARC class only, no window; implies --clock-provider and --display-resources)')
     parser.add_argument('--clock-measure', action='store_true', help='append the C2-08 measurement opt-in gate (implies --gcc); the default image stays zero-write')
     parser.add_argument('--clock-gate', action='store_true', help='append the C2-03 branch gate opt-in (implies --gcc); stores one enable bit and keeps it on until reboot')
     parser.add_argument('--clock-disable', action='store_true', help='append the C2-04 verified disable opt-in (implies --clock-gate); withdraws that enable, proves the halt and releases the demand')
@@ -398,4 +421,5 @@ if __name__ == '__main__':
                       args.clock_vote, args.clock_reset, args.rsc_channel,
                       args.rsc_query, args.rsc_executor,
                       args.rpmh_queue_selftest, args.rpmh_queue_cancel,
-                      args.rpmh_transaction_query, args.rpmh_command_group))
+                      args.rpmh_transaction_query, args.rpmh_command_group,
+                      args.rpmhcc))
