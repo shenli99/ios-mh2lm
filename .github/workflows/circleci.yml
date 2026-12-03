@@ -248,6 +248,14 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/SweetSpmiInterruptMux.cpp 'nub->registerService(kIOServiceSynchronous)'
             require_marker xnu/iokit/KernelConfigTables.cpp "'IOProviderClass' = SweetSpmiMuxDevice;"
             require_marker xnu/iokit/KernelConfigTables.cpp "'IOProviderClass' = SweetPmicKeysDevice;"
+            # C4-02: the one command this plan's vote submits has to reach the
+            # tree that builds it, with the encoding it was given and the answer
+            # it refuses to overstate.
+            require_marker xnu/iokit/Kernel/arm/IOQcomRPMhCC.cpp 'phase=encode result=0 kind=vote halt=0 slave=%u'
+            require_marker xnu/iokit/Kernel/arm/IOQcomRPMhCC.cpp 'verdict=complete; own command complete, remote aggregate and physical rate unverified'
+            require_marker xnu/iokit/Kernel/arm/IOQcomRPMhCC.cpp 'phase=stop result=0 released=%u withdrawn=%u detached=%u applied=%u'
+            require_marker xnu/iokit/Kernel/arm/SweetRPMh.cpp 'clock ACTIVE ACK address=%#x level=%u generation=%llu'
+            require_marker xnu/iokit/Kernel/arm/IOQcomClock.cpp 'detail=%s votes=%u writes=%llu'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1
