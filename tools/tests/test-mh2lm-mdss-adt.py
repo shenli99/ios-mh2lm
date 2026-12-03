@@ -1082,3 +1082,64 @@ print('PASS: C2 GCC windows are a separate opt-in node, low-alias encoded, order
       'removable to the C3-05 bytes, and the C3-07 transaction query, which is '
       'one property that implies neither demonstration, sits last when a boot '
       'carries all three, and is exactly removable to the C3-04 bytes, and the C3-08 command-group boundary, which is one property that implies nothing, writes no register, sits last when a boot carries all four, and is exactly removable to the C3-04 bytes')
+
+# C4-01 registers a vote clock and takes no window at all, so its node is the
+# least one in the tree: no reg, no child, and four properties on top of the two
+# every node carries.  The clock is named, and the ARC class is stated, because
+# the backend compares both against the vendor table and the command DB before it
+# registers anything; a node that named a clock without saying which class it
+# speaks would leave that third of the agreement with nothing to check.
+rpmhcc = m.derive(blob, rpmhcc=True)
+assert rpmhcc == m.derive(blob, clock_provider=True, display_resources=True, rpmhcc=True)
+plain = m.derive(blob, clock_provider=True, display_resources=True)
+assert rpmhcc != plain
+tree, end = adt.parse(rpmhcc)
+assert end == len(rpmhcc)
+arm = tree.children[1]
+assert arm.children[-1].name == 'rpmhcc'
+assert sum(1 for n in arm.children if n.name == 'rpmhcc') == 1
+node = arm.children[-1]
+assert node.prop('name') == b'rpmhcc\0'
+assert node.prop('compatible') == b'sweet,rpmhcc\0'
+assert node.prop('reg') is None, 'an RPMh clock has no window to map'
+assert node.children == []
+assert node.prop('sweet,rpmhcc-abi') == struct.pack('<I', 1)
+assert node.prop('sweet,rpmhcc-variant') == struct.pack('<I', 0x8150)
+assert node.prop('sweet,rpmhcc-clock-name') == b'xo.lvl\0'
+assert node.prop('sweet,rpmhcc-clock-class') == struct.pack('<I', 3)
+assert len(node.props) == 6, [k for k, _f, _v in node.props]
+arm.children = [n for n in arm.children if n.name != 'rpmhcc']
+assert adt.serialize(tree) == plain, 'the node must be exactly removable'
+# Nothing older carries it, and it implies neither of the modules a vote would
+# need - this card registers a clock, it does not queue a command.
+assert b'sweet,rpmhcc' not in blob
+assert b'sweet,rpmhcc' not in plain
+assert b'sweet,rpmhcc' not in m.derive(blob, gcc=True)
+assert b'sweet,rpmhcc' not in m.derive(blob, dispcc=True)
+assert b'sweet,rpmh-command-group' not in rpmhcc
+assert b'sweet,rsc-channel' not in rpmhcc
+# On the tree this round actually ships, the RPMh node comes after the display
+# one: that order is what makes the acceptance rows name cc3, so it is pinned
+# here rather than left to the order two flags happen to be written in.
+both_nodes = m.derive(blob, dispcc=True, rpmhcc=True)
+tree, end = adt.parse(both_nodes)
+assert end == len(both_nodes)
+arm = tree.children[1]
+assert [n.name for n in arm.children[-2:]] == ['dispcc', 'rpmhcc'], [n.name for n in arm.children]
+tree, end = adt.parse(m.derive(blob, rpmhcc=True, dispcc=True))
+assert tree.children[1].children[-1].name == 'rpmhcc', 'flag order must not move the node'
+with tempfile.TemporaryDirectory(prefix='mh2lm-rpmhcc-adt-') as temp:
+    source, output = Path(temp)/'base.adt', Path(temp)/'rpmhcc.adt'
+    source.write_bytes(blob)
+    subprocess.run([sys.executable, str(Path(m.__file__)), '--rpmhcc',
+                    str(source), str(output)], check=True)
+    assert output.read_bytes() == rpmhcc
+    assert source.read_bytes() == blob
+    stacked = Path(temp)/'stacked.adt'
+    subprocess.run([sys.executable, str(Path(m.__file__)), '--rpmhcc', '--dispcc',
+                    str(source), str(stacked)], check=True)
+    assert stacked.read_bytes() == both_nodes
+print('PASS: C4-01 RPMh vote node is opt-in, carries no reg and no child, states the '
+      'name and the ARC class the three-way agreement checks, is appended after the '
+      'display node whatever order the flags take, is exactly removable to the '
+      'clock-provider bytes, and drags in neither the command group nor the channel')
