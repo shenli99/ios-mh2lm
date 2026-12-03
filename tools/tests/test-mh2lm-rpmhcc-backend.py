@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Actual C4-02 RPMhCC backend, driven against the real SweetRPMh owner and a
+"""Actual C4-03 RPMhCC backend, driven against the real SweetRPMh owner and a
 command DB built the way the device's page is laid out.
 Usage: test-mh2lm-rpmhcc-backend.py EXTRACTED_XNU
 
@@ -14,6 +14,11 @@ What this proves, and why it is the whole card:
    is complete only when the channel reports its own command complete: a
    mismatched echo, a deadline that passes, and an answer without a completion
    each end in their own refusal with applied left alone;
+ * one disable request retires exactly that vote by submitting one more command
+   carrying the descriptor's declared off rung, and nothing else: a withdrawal
+   with no held vote is refused before the channel is touched, a withdrawal the
+   channel does not confirm leaves the vote recorded as held, and the write sum
+   this file reports stays zero throughout;
  * the provider sees exactly one more controller and one more probe, the opt-in
    listing shows the vote it cast, and the registered write sum stays zero.
 """
@@ -118,15 +123,23 @@ raw = (arm/'IOQcomRPMhCC.cpp').read_text()
 assert '*(volatile' not in raw and 'volatile' not in raw
 assert 'mapDeviceMemoryWithIndex' not in raw and 'getPhysicalAddress' not in raw
 assert 'registerWrites' not in raw and '__asm__' not in raw
-# C4-02 turns the descriptor's Enable claim into one real method. Withdrawal
-# (disable) and setRate stay absent: they are other cards, and the file must not
-# grow an interface it cannot honour.
-assert raw.count('enableClock') == 1 and 'disableClock' not in raw and 'setRate' not in raw
+# C4-02 turned the descriptor's Enable claim into one real method and C4-03 does
+# the same for retiring that vote: one method each, and neither grows a lever
+# this backend does not have. setRate and reset stay absent.
+assert raw.count('enableClock') == 1 and raw.count('disableClock') == 1
+assert 'setRate' not in raw and 'resetClock' not in raw
 assert raw.count('kIOQcomCapQueryRate') == 2	# the descriptor row and the info struct
-assert raw.count('kIOQcomCapEnable') == 2 and 'kIOQcomCapDisable' not in raw
-# Three bounded waits, each an IOSleep loop with a fixed try count: the owner
-# lookup, the provider lookup, and the one vote this controller may be waiting on.
-assert raw.count('IOSleep(') == 3 and raw.count('copyMatchingService(') == 1
+assert raw.count('kIOQcomCapEnable') == 2	# the info struct and the descriptor row
+assert raw.count('kIOQcomCapDisable') == 1	# claimed once, in that same row
+# The withdrawal is the channel's own retire command, not a second mechanism: one
+# submission through the owner's public entry, and the refusal that names a
+# caller with nothing to give back.
+assert raw.count('requestClockWithdrawal(') == 1
+assert raw.count('no-held-vote') == 1 and 'kind=withdraw' in raw
+# Four bounded waits, each an IOSleep loop with a fixed try count: the owner
+# lookup, the provider lookup, and the one vote or withdrawal this controller
+# may be waiting on.
+assert raw.count('IOSleep(') == 4 and raw.count('copyMatchingService(') == 1
 # One class lookup, one call: the owner is an independent service and this
 # backend never creates one.
 assert raw.count('serviceMatching(') == 1
@@ -140,7 +153,7 @@ code = re.sub(r'//[^\n]*', '', code)
 assert '19200000' not in code and '19200000ULL' in rpmhcc_header
 assert code.count('kIOQcomRpmXoHz') == 1	# the table entry, and nothing re-derives it
 assert rpmhcc_header.count('kIOQcomRpmClockCount=1') == 1
-assert rpmhcc_header.count('APPLE_KEXT_OVERRIDE') == 8
+assert rpmhcc_header.count('APPLE_KEXT_OVERRIDE') == 9
 assert 'bool pinned;' in rpmhcc_header
 assert raw.count('#if defined(ARM64_BOARD_CONFIG_MH2LM)') == 1
 assert raw.count('#endif /* ARM64_BOARD_CONFIG_MH2LM */') == 1
@@ -256,9 +269,15 @@ static unsigned addressWords(uint32_t value){unsigned n=0;
  * the independent comparison can be seen to bite; sleepBadAck latches the line
  * without a completion, which is what an unverifiable ACK looks like. */
 static SweetRPMh *sleepOwner=nullptr;
+static uint64_t sleepFlight=0;
 static int sleepTicksLeft=-1,sleepLatched=0,sleepCorrupt=0,sleepBadAck=0;
 static void sleepStep(){
  SweetRPMh*s=sleepOwner;if(!s)return;
+ /* One flight, one latch: a listing walks more than one command through the
+  * same page, and this machine has to answer each of them. The command's own
+  * token is the identity that changes, so it is what re-arms the latch. */
+ const uint64_t flight=s->fClients[s->fClientIndex].clockStatus.token;
+ if(flight!=sleepFlight){sleepFlight=flight;sleepLatched=0;}
  if(sleepTicksLeft==0)return;
  if(sleepTicksLeft>0)--sleepTicksLeft;
  if(!sleepLatched&&s->fExecuting){
@@ -313,6 +332,7 @@ int main(){
  const std::string busy=std::to_string(kIOReturnBusy);
  const std::string timeout=std::to_string(kIOReturnTimeout);
  const std::string ioError=std::to_string(kIOReturnIOError);
+ const std::string notPermitted=std::to_string(kIOReturnNotPermitted);
 
  /* --- identity and name, before anything is looked up ------------------- */
  refused(rpmhccNub("xo.lvl",0x8150,3,false),badArgument,"missing-rpmhcc-abi");
@@ -417,12 +437,13 @@ int main(){
   * during registration. */
  assert(writes()==0);
 
- /* Descriptor: a vote with no halt bit and a declared rate, and nothing else. */
+ /* Descriptor: a vote with no halt bit, a declared rate, and the two commands
+  * this backend can actually place on the wire - cast one, give it back. */
  IOQcomClockInfo info;
  assert(backend->copyClockInfo(1,&info)==kIOReturnSuccess);
  assert(info.controller==kIOQcomCCRPMh&&info.localID==1);
  assert(info.kind==kIOQcomClockVote&&info.halt==kIOQcomHaltNone);
- assert(info.capabilities==(kIOQcomCapQueryRate|kIOQcomCapEnable));
+ assert(info.capabilities==(kIOQcomCapQueryRate|kIOQcomCapEnable|kIOQcomCapDisable));
  assert(info.possibleCount==0&&info.accessDeps==0&&info.domain==0);
  for(unsigned i=0;i<kIOQcomCornerCount;++i)assert(info.cornerMaxHz[i]==0);
  assert(info.pinned&&!info.inheritedOn);
@@ -470,10 +491,15 @@ int main(){
   assert(provider->acquireClock(cns,key,&h)==kIOReturnSuccess&&h);
   IOQcomClockInfo held;
   assert(h->copyInfo(&held)==kIOReturnSuccess&&held.kind==kIOQcomClockVote);
-  /* Enable is claimed from this card on; disable still is not, so a handle that
-   * never withdrew cannot be asked to. */
-  assert(held.capabilities==(kIOQcomCapQueryRate|kIOQcomCapEnable));
-  assert(h->disable()==kIOReturnNotPermitted);
+  /* Enable and Disable are both claimed from C4-02/C4-03 on; what Disable means
+   * for a vote is this backend's to say, and it says it by refusing a request
+   * that has nothing to retire - before the channel is touched, so the refusal
+   * is provable by the absence of a submission. */
+  assert(held.capabilities==(kIOQcomCapQueryRate|kIOQcomCapEnable|kIOQcomCapDisable));
+  {messages.clear();const unsigned idle=writes();
+   assert(h->disable()==kIOReturnNotPermitted);
+   assert(logged("phase=encode result="+notPermitted+" detail=no-held-vote handle="));
+   assert(!logged("phase=submit")&&writes()==idle);}
 
   /* --- one ACTIVE vote, all the way to the ACK -------------------------- */
   const unsigned before=addressWords(0x30008);
@@ -531,9 +557,77 @@ int main(){
   assert(h->enable()==kIOReturnBusy);
   assert(logged("phase=submit result="+busy+" detail=not-accepted token="));
   assert(writes()==beforeDup);
-  /* Retire the flight the timeout abandoned, so the listing below starts from a
+   /* Retire the flight the timeout abandoned, so the listing below starts from a
    * quiet array. Its own completion is not read by anyone: nobody waited. */
   ack(owner);
+
+  /* --- C4-03: giving the vote back ------------------------------------- */
+  /* The vote cast above is still this backend's: every attempt since then either
+   * failed before it reached the array or was refused by admission, and none of
+   * them was a withdrawal. So this is one real held vote being retired, and the
+   * row has to say exactly that - the address, the declared off rung, and a
+   * generation from the command that retired it. */
+  sleepOwner=owner;sleepLatched=0;sleepTicksLeft=-1;
+  messages.clear();
+  const unsigned beforeWithdrawWords=addressWords(0x30008);
+  assert(h->disable()==kIOReturnSuccess);
+  assert(logged("phase=encode result=0 kind=withdraw halt=0 slave=3 address=0x30008 "
+   "offset=0 level=0 levels=4 hz=19200000 rate-source=declared readback=none handle="));
+  assert(logged("phase=submit result=0 token=")&&
+   logged("kind=clock-withdraw address=0x30008 level=0; admitted, not yet triggered"));
+  assert(logged("phase=ack result=0 token=")&&
+   logged("withdrawn=1 address=0x30008 level=0 verdict=complete; own retire command "
+    "complete, remote aggregate and physical rate unverified"));
+  assert(logged("clock WITHDRAW ACK address=0x30008 level=0 generation="));
+  /* The off rung really went out, once, as its own command - and this file still
+   * counted no store of its own. */
+  assert(addressWords(0x30008)==beforeWithdrawWords+1);
+  assert(backend->registerWrites()==0&&provider->registeredWrites()==0);
+
+  /* The ledger is clear now, so a second withdrawal has nothing to retire: it is
+   * refused by this backend's own hold check, with no submission behind it. */
+  messages.clear();
+  const unsigned afterWithdraw=writes();
+  assert(h->disable()==kIOReturnNotPermitted);
+  assert(logged("phase=encode result="+notPermitted+" detail=no-held-vote handle="));
+  assert(!logged("phase=submit")&&writes()==afterWithdraw);
+
+  /* A withdrawal that never completes is not a withdrawal: the deadline passes
+   * with the vote still recorded as held, and neither the ACK row nor the local
+   * clear may happen. That is the whole difference between a refusal and a
+   * retirement, so the absence of the clear is asserted, not assumed. */
+  messages.clear();sleepLatched=0;
+  assert(h->enable()==kIOReturnSuccess);
+  messages.clear();sleepLatched=0;sleepTicksLeft=1;
+  assert(h->disable()==kIOReturnTimeout);
+  assert(logged("phase=ack result="+timeout+" detail=ack-timeout state="));
+  assert(!logged("withdrawn=1")&&!logged("verdict=complete"));
+  /* The abandoned flight still occupies the array, so the next request is
+   * refused by admission rather than by the ledger - which is why the refusal
+   * here is the channel's, not this backend's no-held-vote. */
+  messages.clear();sleepTicksLeft=1;
+  assert(h->disable()==kIOReturnBusy);
+  assert(logged("phase=submit result="+busy+" detail=not-accepted token="));
+  assert(!logged("no-held-vote"));
+  /* Now let the flight the timeout abandoned answer. A caller's deadline is not
+   * the page's verdict: the command did go out and the array did complete it, so
+   * the channel retires the vote on its own ACK row - after the caller stopped
+   * waiting, and without the caller's participation. That is the one way a
+   * withdrawal completes without a caller reading it, and it is asserted so the
+   * second attempt below cannot be mistaken for a second retirement. */
+  sleepTicksLeft=-1;sleepLatched=0;
+  messages.clear();
+  ack(owner);
+  assert(logged("clock WITHDRAW ACK address=0x30008 level=0 generation="));
+  /* The ledger the late ACK cleared is the ledger the next request is judged
+   * against: nothing is held, so nothing is sent. */
+  messages.clear();
+  const unsigned afterLate=writes();
+  assert(h->disable()==kIOReturnNotPermitted);
+  assert(logged("phase=encode result=0 kind=withdraw"));
+  assert(logged("phase=refuse kind=clock-withdraw")&&!logged("withdrawn=1"));
+  assert(writes()==afterLate);
+
   sleepOwner=nullptr;sleepTicksLeft=-1;
   h->release();cns->release();}
 
@@ -553,9 +647,14 @@ int main(){
  fireDelayed();
  assert(logged("planID=C1 resource=cc3:0x1 consumer=xo.lvl "));	/* the name is the DB key */
  assert(logged("phase=diag result=0 info=0 state=0 deps=0 depReason=ready enable=0 "
-  "caps=0x102 parents=0 domain=0"));
+  "caps=0x302 parents=0 domain=0"));
+ /* The probe gives its vote back and takes it again, so the listing ends holding
+  * what it found instead of leaving the page without a vote it had cast: the
+  * consumer names the disable, and the channel names the retirement. */
+ assert(logged("phase=disable result=0"));
+ assert(logged("clock WITHDRAW ACK address=0x30008 level=0 generation="));
  assert(logged("phase=diag-done result=0 detail=votes-applied votes=1 writes=0 "
-  "controllers=2 probes=5"));
+  "withdrawals=1 controllers=2 probes=5"));
  assert(!logged("result=failed"));
  assert(writes()>beforeListing);	/* the channel wrote; this backend counted nothing */
  sleepOwner=nullptr;
@@ -657,12 +756,14 @@ int main(){
  dropOwner();
  node->release();pn->release();
  assert(!live&&!liveMaps);
- printf("PASS: actual C4-02 RPMhCC backend; identity/name/class refusals before any lookup, "
+ printf("PASS: actual C4-03 RPMhCC backend; identity/name/class refusals before any lookup, "
         "a bounded owner wait, one declared rate with rate-source=declared and no readback, "
         "the three-way agreement's own rows for every DB disagreement, one ACTIVE vote per "
         "request completing only on the channel's own ACK, a mismatched echo, a deadline that "
-        "is never read as success, a quarantine that is reported and not retried, one extra "
-        "controller and probe in the opt-in listing, and no store counted by this file\n");
+        "is never read as success, a quarantine that is reported and not retried, one more "
+        "command carrying the declared off rung that retires that vote (refused with nothing "
+        "held, kept held when the channel does not confirm it), a listing that withdraws and "
+        "re-votes, one extra controller and probe, and no store counted by this file\n");
  return 0;
 }
 '''

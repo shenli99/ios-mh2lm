@@ -98,15 +98,16 @@ static bool clockDescriptorValid(const IOQcomClockInfo *info)
 	if (info->capabilities&~known) return false;
 	/* Two shapes, not one: a register-backed clock decodes a configuration and
 	 * must be able to say so, while a vote-only resource has no register to
-	 * decode and must not claim QueryConfig. From C4-02 a vote may also claim
-	 * Enable - one command submitted through the shared channel - but nothing
-	 * else: withdrawal is C4-03 and a vote has no register to write, so a Store,
-	 * Disable, SetRate or Reset claim is refused for that kind here rather than
-	 * at the first caller. */
+	 * decode and must not claim QueryConfig. A vote may also claim Enable (C4-02)
+	 * and Disable (C4-03) - one command each, submitted through the shared
+	 * channel - but nothing else: a vote has no register to write, so a QueryConfig,
+	 * SetRate or Reset claim is refused for that kind here rather than at the
+	 * first caller. What Disable means for this kind is the backend's to state:
+	 * giving back a vote, not switching a clock off. */
 	if (info->kind==kIOQcomClockVote) {
 		if (info->halt!=kIOQcomHaltNone) return false;
 		if (!(info->capabilities&kIOQcomCapQueryRate)) return false;
-		if (info->capabilities&(kIOQcomCapQueryConfig|kIOQcomCapDisable|
+		if (info->capabilities&(kIOQcomCapQueryConfig|
 		 kIOQcomCapSetRate|kIOQcomCapReset)) return false;
 	} else {
 		if (info->kind!=kIOQcomClockBranch&&info->kind!=kIOQcomClockRCG) return false;
@@ -293,7 +294,13 @@ IOReturn IOQcomClockHandle::disable(void)
 	clockResource(resource,sizeof resource,fController,fLocalID);
 	result=fProvider->admit(controller,fLocalID,clockConsumerName(fConsumer),&info,&reason,false);
 	if (result==kIOReturnSuccess) {
-		if (info.pinned) {
+		/* Pinned means the clock's own state is not a consumer's to switch off,
+		 * and that is exactly what a vote withdrawal does not attempt: it retires
+		 * this master's request through the channel the vote was cast on. So the
+		 * pinned refusal is asked for every other kind, and a vote reaches its
+		 * backend's own hold check instead of being stopped by a rule aimed at
+		 * register-backed clocks. */
+		if (info.pinned&&info.kind!=kIOQcomClockVote) {
 			result=kIOReturnNotPermitted;
 			SWEET_LOG_WARN("SWEET CLOCK: planID=C1 resource=%s consumer=%s token=%llu generation=%llu phase=disable result=%d detail=pinned-clock\n",
 			 resource,clockConsumerName(fConsumer),(unsigned long long)fToken,
@@ -1259,7 +1266,7 @@ void IOQcomClockProvider::runDiagnostics(void)
 	consumer->setProperty("sweet,clocks",pairData);
 	nameData->release();
 	pairData->release();
-	unsigned votes=0;
+	unsigned votes=0, withdrawals=0;
 	for (unsigned i=0;i<pairCount;i++) {
 		IOQcomClockHandle *handle=NULL;
 		char resource[kIOQcomLogBuf];
@@ -1287,11 +1294,24 @@ void IOQcomClockProvider::runDiagnostics(void)
 		 (unsigned long long)handle->generation(),infoResult,stateResult,
 		 depResult,clockDepName(reason),enableResult,info.capabilities,
 		 info.possibleCount,info.domain);
+		/* C4-03: when this probe actually cast a vote and its backend says it can
+		 * take one back, the same handle gives it back and then takes it again.
+		 * The withdraw proves the retirement path on a real resource with a real
+		 * held vote behind it; the second enable puts the boot back in the state
+		 * the diag found it in, so a probe cannot be the reason this page ends up
+		 * holding something different from what it held before. Both are the
+		 * handle's own calls, so both are admission-checked like any consumer's. */
+		if (enableResult==kIOReturnSuccess&&(info.capabilities&kIOQcomCapDisable)) {
+			if (handle->disable()==kIOReturnSuccess) {
+				withdrawals++;
+				(void)handle->enable();
+			}
+		}
 		handle->release();
 	}
 	consumer->release();
-	SWEET_LOG_INFO("SWEET CLOCK: planID=C1 consumer=sweetclock-diag phase=diag-done result=0 detail=%s votes=%u writes=%llu controllers=%u probes=%u\n",
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C1 consumer=sweetclock-diag phase=diag-done result=0 detail=%s votes=%u writes=%llu withdrawals=%u controllers=%u probes=%u\n",
 	 votes?"votes-applied":"zero-writes",votes,(unsigned long long)registeredWrites(),
-	 registeredControllers(),count);
+	 withdrawals,registeredControllers(),count);
 }
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

@@ -256,6 +256,16 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomRPMhCC.cpp 'phase=stop result=0 released=%u withdrawn=%u detached=%u applied=%u'
             require_marker xnu/iokit/Kernel/arm/SweetRPMh.cpp 'clock ACTIVE ACK address=%#x level=%u generation=%llu'
             require_marker xnu/iokit/Kernel/arm/IOQcomClock.cpp 'detail=%s votes=%u writes=%llu'
+            # C4-03: the same page giving its vote back. The descriptor now
+            # offers Disable, the retirement crosses the channel under its own
+            # words, and the two refusals that keep the ledger honest have to be
+            # in the tree that builds it.
+            require_marker xnu/iokit/Kernel/arm/IOQcomRPMhCC.cpp 'phase=encode result=0 kind=withdraw halt=0 slave=%u'
+            require_marker xnu/iokit/Kernel/arm/IOQcomRPMhCC.cpp 'verdict=complete; own retire command complete, remote aggregate and physical rate unverified'
+            require_marker xnu/iokit/Kernel/arm/IOQcomRPMhCC.cpp 'detail=no-held-vote handle=%llu'
+            require_marker xnu/iokit/Kernel/arm/IOQcomRPMhCC.cpp 'kIOQcomCapQueryRate|kIOQcomCapEnable|kIOQcomCapDisable'
+            require_marker xnu/iokit/Kernel/arm/SweetRPMh.cpp 'clock WITHDRAW ACK address=%#x level=%u generation=%llu'
+            require_marker xnu/iokit/Kernel/arm/IOQcomClock.cpp 'detail=%s votes=%u writes=%llu withdrawals=%u'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

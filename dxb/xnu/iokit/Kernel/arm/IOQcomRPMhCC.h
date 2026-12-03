@@ -1,4 +1,5 @@
-/* SM8150 RPMhCC backend: C4-01's registration, C4-02's single ACTIVE vote.
+/* SM8150 RPMhCC backend: C4-01's registration, C4-02's single ACTIVE vote,
+ * C4-03's retirement of that same vote.
  *
  * Contract of this candidate, in one place:
  *  - It registers one votable clock resource and the facts the vendor tree
@@ -26,18 +27,29 @@
  *    channel rather than to a register this backend owns: a vote's progress is
  *    counted by the channel as token and generation, not by this file.
  *  - The resource is declared pinned: an ARC vote is cast with the SLEEP mask
- *    on, so the clock is inherited/critical and never a disable candidate.
- *    inheritedOn stays false because no register was read; claiming otherwise
- *    would turn the absence of a readback into an observation.
+ *    on, so the clock is inherited/critical and never a consumer-controlled
+ *    on/off switch. inheritedOn stays false because no register was read;
+ *    claiming otherwise would turn the absence of a readback into an
+ *    observation.
  *  - enableClock is overridden and advertised: it encodes the resource's own
  *    on-state, submits exactly one command, and reports success only once the
  *    channel's completion echoes that same address and level back. Applied
  *    means this side's command completed; the remote aggregate, any other
  *    master's vote and the rate the clock physically runs at are unverified.
- *    disableClock/setRate/reset are neither overridden nor advertised: giving a
- *    vote back is C4-03's card, and handle admission refuses the remaining two
- *    with capability-absent rather than an Unsupported that could be mistaken
- *    for a hardware answer.
+ *  - disableClock is overridden and advertised from C4-03 on, and what it does
+ *    is narrower than its name: it retires the ACTIVE vote this backend is
+ *    recorded as holding, by submitting one more command that carries the
+ *    descriptor's declared off rung. It is not a request for the clock to stop
+ *    and never claims one - the same address, the same word order, the same
+ *    completion judgement as the vote, so the only new thing on the wire is
+ *    which rung travels in the data word. A withdrawal with no applied vote is
+ *    refused before it reaches the channel (no-held-vote), and a failed or
+ *    uncertain one leaves the held record standing so the next attempt asks the
+ *    same question instead of assuming the ledger is clear.
+ *  - setRate and reset are neither overridden nor advertised: each would need a
+ *    lever this backend does not have, and handle admission refuses them with
+ *    capability-absent rather than an Unsupported that could be mistaken for a
+ *    hardware answer.
  *  - No parent, access dependency or supply domain is declared. The rate is
  *    the resource's own declared property rather than something derived from
  *    a parent, and reading the command DB needs no controller to be up. A
@@ -104,6 +116,7 @@ public:
 	uint32_t clockControllerID(void) const APPLE_KEXT_OVERRIDE;
 	IOReturn copyClockInfo(uint32_t localID,IOQcomClockInfo *info) APPLE_KEXT_OVERRIDE;
 	IOReturn enableClock(uint32_t localID,uint64_t token) APPLE_KEXT_OVERRIDE;
+	IOReturn disableClock(uint32_t localID,uint64_t token) APPLE_KEXT_OVERRIDE;
 	IOReturn copyClockState(uint32_t localID,IOQcomClockState *state) APPLE_KEXT_OVERRIDE;
 	bool copyClockName(uint32_t localID,char *buffer,unsigned size) APPLE_KEXT_OVERRIDE;
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;

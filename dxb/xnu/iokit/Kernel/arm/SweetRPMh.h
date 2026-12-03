@@ -161,7 +161,8 @@ extern "C" bool sweet_rpmh_irq(unsigned int);
  * behind a vote that may never retire. */
 enum SweetAppsRequestKind : unsigned { SweetAppsRequestNone,
  SweetAppsRequestRailVote, SweetAppsRequestDisplayCorner,
- SweetAppsRequestRegisterBandwidth, SweetAppsRequestClockVote };
+ SweetAppsRequestRegisterBandwidth, SweetAppsRequestClockVote,
+ SweetAppsRequestClockWithdraw };
 
 class SweetRPMh : public IOService {
  friend bool sweet_rpmh_irq(unsigned int);
@@ -381,6 +382,20 @@ class SweetRPMh : public IOService {
  bool fClockRequest;
  uint32_t fClockAddress;
  unsigned fClockValue;
+ /* C4-03: which clock vote this page is holding, and the identity of the
+  * command that took it. Written only in the vote's own completion branch and
+  * cleared only by a withdrawal that completed, so an exit, a refusal or an
+  * uncertain failure cannot make the page forget a vote it may still hold.
+  * Keyed by the consumer's id rather than by its slot: the slot is reused by
+  * the next client. */
+ uint64_t fClockHeldClient;
+ uint32_t fClockHeldAddress;
+ unsigned fClockHeldLevel;
+ uint64_t fClockHeldToken, fClockHeldGeneration;
+ /* C4-03: the same flight, told to retire that vote. The payload is the
+  * descriptor's own off rung instead of its on rung, so the two markers must be
+  * mutually exclusive and the completion rows can say which one landed. */
+ bool fClockWithdraw;
  static uint32_t read(vm_offset_t,uint32_t);
  static void write(vm_offset_t,uint32_t,uint32_t);
  /* MMIO ports handed to the executor; they never outlive one call. */
@@ -397,8 +412,11 @@ class SweetRPMh : public IOService {
  bool arcAux(uint32_t,unsigned,unsigned *,unsigned *,unsigned);
  IOReturn clockResource(const char *,unsigned,SweetRPMhClockDesc *);
  IOReturn beginClockVote(unsigned,uint32_t,uint32_t,unsigned);
+ IOReturn beginClockWithdraw(unsigned client,uint32_t resource,
+  const SweetRPMhClockDesc &desc,uint32_t address,unsigned level);
  IOReturn selectClockTCS(uint32_t,unsigned *);
  IOReturn launchClockVote(const SweetAppsRequest &);
+ IOReturn launchClockWithdraw(const SweetAppsRequest &);
  IOReturn beginRegisterBandwidth(unsigned,uint64_t);
  bool loadDisplayPower(void);
  bool displayTargets(SweetDisplayCorner,unsigned *);
@@ -471,6 +489,16 @@ public:
   * were read back: not another master's vote, not the remote aggregate, and no
   * statement about the rate the clock physically runs at. */
  IOReturn requestClockVote(uint64_t,uint32_t,const SweetRPMhClockDesc &,unsigned,uint64_t *);
+ /* C4-03: give back the ACTIVE vote this service is holding for this client.
+  * The caller names the same descriptor the vote was taken with and the
+  * descriptor's own off rung; the page refuses when it is not holding a vote
+  * for this client, when the address is not the one it holds, or when the rung
+  * is not that descriptor's first one. A withdrawal is a command like any
+  * other: it is queued, it takes a token, and it is only complete once its own
+  * completion and fresh IRQ have been read back. Success says this side's vote
+  * is retired - not that the remote aggregate fell, and not that the clock
+  * physically stopped. A failure leaves the held record exactly as it was. */
+ IOReturn requestClockWithdrawal(uint64_t,uint32_t,const SweetRPMhClockDesc &,unsigned,uint64_t *);
  IOReturn copyClockVoteStatus(uint64_t,uint64_t,SweetClockVoteStatus *);
  /* CN0 config path uses apps RSC; pixel data must use display RSC instead.
   * Same client/gate/completion engine. Bytes/sec, no raw BCM bitfields. */

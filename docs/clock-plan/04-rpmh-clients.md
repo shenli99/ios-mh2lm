@@ -1,6 +1,6 @@
 # C4：RPMhCC 与其他资源客户端
 
-[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：C4-01 已实机收口（0158 默认档四行全中，见下）；C4-02 已实机收口（0159 九段全链同一条 token，见下）；C4-03 起未开始。
+[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：C4-01 已实机收口（0158 默认档四行全中，见下）；C4-02 已实机收口（0159 九段全链同一条 token，见下）；C4-03 代码与本地检验已就位，0160 待实机（见下）。
 
 ## 阶段目标与退出条件
 
@@ -194,6 +194,74 @@ refusal 矩阵逐条：缺 abi／variant 不符／节点 name 不在表内／cla
 - **预期结果**：本方票生命周期闭合，不推导物理 clock-off。
 - **失败归属**：C4-03 ownership／withdraw／completion。
 
+#### 撤票在这棵树里是什么
+
+ARC class 的命令只有一个数据字：这条资源在本 master 侧的等级声明。C4-02 写的是厂商表声明的 on 值（`xo.lvl` 的 level 3），**撤票写的是同一张表声明的 off 值**（level 0，也就是命令 DB 阶梯的第一级 `levels[0]`）。对 RPMh 的 clock 资源来说，0 不是"把这条资源关掉"，而是"本 master 不再对它提要求"：聚合是各 master 取大，我们的 0 不改变别的 master 的声明，也不改变这条 clock 在物理上继续跑的事实。所以本卡的撤票有三个要件：
+
+- **是一条真命令**：与开启票同样的字序、同样 1 条命令、同样要本槽完成位与 fresh IRQ，不是本地把记录擦掉就算撤了。AC 行只证明本方这条 retire 命令完成，行尾照旧把话说完。
+- **不强制 aggregate OFF**：我们只撤自己这一票。别的 master 若还举着这条资源，聚合值由它决定；本卡既不改写也不推导，`physical clock-off` 要等能观测其他 master 的卡。
+- **不替调用方恢复**：撤票成功后本方不再持票，要不要重新开启是调用方的语义（本轮 diag 会再开一次，把这只 boot 末端的持票状态恢复成 0159 的样子）。
+
+#### 持票账本（谁的票，凭什么能撤）
+
+通道在 `finish()` 的投票成功分支里记下这条资源当前**由谁持票**：`fClockVoteClient`（消费者 id）、`fClockVoteAddress`／`fClockVoteLevel`（写进数组的那一对）、`fClockVoteToken`／`fClockVoteGeneration`（取票那条命令的身份）。**只有写这笔账的消费者能撤它**，而且只能撤一次：
+
+- 没持票（从未取过票，或已经撤过）→ 拒，`no-held-vote`；
+- 持票者是别人 → 拒（本卡里结构与 `selectClockTCS` 同源：一条资源同时只有一条命令在数组里，所以"别人的票"在本轮不可达，拒绝保留是为了让 C4-04 的别名复用接上它）；
+- 描述体与持票不符（地址不同，或撤票等级不是该描述体的 `levels[0]`）→ 拒，`BadArgument`，行里写 `not-accepted`；
+- 撤票本身失败 → **持票记录原样留着**，下一次撤票从头问，不重试、不复位；`uncertain` 失败照 C4-02 的合同置 `fPoisoned`。
+
+账本只在撤票完成时清：`fClockVoteClient=0`，四个字段归零。撤票完成的判断和开启完全同形——`state==Complete` 且 `applied`，回显的 `address`／`level` 与提交的一致。
+
+#### 被拒的形状（拒绝词表）
+
+| 场景 | 行（`planID=C4 resource=cc3:0x1 clock=xo.lvl` 之后） | 返回 |
+|---|---|---|
+| 不是本卡的样本 | 无行（`localID!=1` 或未解析） | `kIOReturnNotFound` |
+| 本方没有持票 | `phase=encode result=-536870174 detail=no-held-vote handle=%llu` | `NotPermitted` |
+| 通道不在（防御） | `phase=encode result=-536870184 detail=channel-absent` | `NotReady` |
+| off 值不是声明过的 off 状态（防御） | `phase=encode result=-536870201 detail=encoding-absent level=%u levels=%u` | `Unsupported` |
+| 通道拒撤（没持票／不是持票者／描述体不符／重复／隔离） | `phase=submit result=%d detail=not-accepted token=%llu` | 通道的码 |
+| 读不到撤票状态 | `phase=ack result=%d detail=status-absent token=%llu` | 通道的码 |
+| 等满仍 Pending | `phase=ack result=-536870186 detail=ack-timeout state=%u token=%llu; no local withdrawal` | `Timeout` |
+| 有答案但不是完成 | `phase=ack result=%d detail=ack-failed state=%u rc=%#x uncertain=%u token=%llu` | 通道的码，没有则 `IOError` |
+| 完成但编码不符 | `phase=ack result=-536870198 detail=encoding-mismatch asked=%#x/%u wrote=%#x/%u token=%llu` | `IOError` |
+
+`no-held-vote` 与 `encoding-absent` 在实机上不可达，理由是结构性的：句柄侧 `disable()` 之前一定先 `enable()` 成功过（本轮 diag 的次序就是它），而 ADT／DB 门禁只放行 `offValue==levels[0]==0` 的样本。它们留在 encode 里，是为了让"撤的是自己那条票、撤的是声明过的 off 值"成为本后端自己的判断，而不是默认前提。
+
+#### 与 C3-04／07 的关系
+
+- **模式前置**同 C4-02：通道要 `sweetdisplayresources=2` 才拥有 trigger 与完成 IRQ；不是 mode 2 时提交在 `launchClockWithdraw` 里以 `NotPermitted` 拒，后端转成 `not-accepted`。
+- **一条命令的最小形状**与开启票逐字同形（mask → clear latched → `Message=WriteACK` → `Address` → `Data=off` → `Wait=1` → `Enable=1` → `Control=0` → `Control=AMC` → 放开 IRQ 线），`fCommandCount=1`、`fCommandMask=1`、100 ms 事务期限。本卡不新增任何字序，只换载荷与账本。
+- **底层不可用仍记在 C3-04**：完成路径判 `invalid-completion`／`incomplete-irq` 时 `blockedBy=C3-04`；本卡自己的失败只算 ownership／withdraw／completion 三段。
+
+#### 验收（实机）
+
+一次启动的 ring 里，撤票要证明的是**一条票的完整生命周期**：取票 → 撤票 → 已验开启恢复。三段是三条命令、三个不同的 token（`T1<T2<T3`）与三个 generation（`G1<G2<G3`）；消费者 id（`N`）与槽位（`S`）只用来把队列行和列表行对到同一次启动，不参与连接。
+
+- 取票段与 0159 逐字相同：`phase=encode … kind=vote … level=3 …`、`phase=attach result=0 client=N`、`dispatch kind=clock-vote … token=T1`、`submit … kind=clock-vote address=0x30090 level=3`、fresh 完成、`clock ACTIVE ACK address=0x30090 level=3 generation=G1; vote held, physical rate unverified`、`phase=ack … applied=1 … verdict=complete`、`phase=enable result=0`；
+- 撤票段：`phase=encode result=0 kind=withdraw halt=0 slave=3 address=0x30090 offset=0 level=0 levels=4 hz=19200000 rate-source=declared readback=none handle=N`、`dispatch kind=clock-withdraw client=S resource=1 token=T2`、`submit … kind=clock-withdraw address=0x30090 level=0`、又一条 fresh 完成（本 boot 的第二条）、通道 `SWEET RPMH: token=T2 clock WITHDRAW ACK address=0x30090 level=0 generation=G2; own vote retired, remote aggregate and physical rate unverified`、后端 `phase=ack result=0 token=T2 generation=G2 withdrawn=1 address=0x30090 level=0 verdict=complete; own retire command complete, remote aggregate and physical rate unverified`、列表 `phase=disable result=0`（**无 detail**）；
+- 恢复段：再一条 `phase=encode … kind=vote … level=3`、`dispatch`／`submit`／fresh 完成／`clock ACTIVE ACK … level=3`／`phase=ack … applied=1`、列表 `phase=enable result=0`；
+- 列表侧：`… consumer=xo.lvl … phase=diag result=0 … enable=0 caps=0x302 parents=0 domain=0`；收尾 `planID=C1 consumer=sweetclock-diag phase=diag-done result=0 detail=votes-applied votes=1 writes=0 withdrawals=1 controllers=4 probes=14`；
+- 停止：`planID=C4 resource=rpmh phase=stop result=0 released=1 withdrawn=1 detached=1 applied=1`（恢复过的票仍在手上）。
+
+判据：`encode` 三条（`vote`／`withdraw`／`vote`）、`submit` 三条、`ack` 三条、`attach` 一条、`enable` 两条、`disable` 一条、`diag` 一条；三条命令的 token 互不相同且递增，`withdraw` 那条的 `level=0`、`address` 与开启票相同；两条 fresh 完成属于同一 boot 且命令数各为 1；`caps=0x302`（`QueryRate|Enable|Disable`），`writes=0` 仍是结构性零。**`withdrawn=1` 只说明本方 retire 命令完成**：远端聚合、别的 master、物理频率一概不宣称。
+
+#### 本地检验
+
+- **投票引擎 fixture**（`tools/tests/test-mh2lm-rpmh-clock-vote.py`，只驱动 `SweetRPMh` 这一层）：持票后撤票走的是同一条飞行、同一个字序，只有 `Data` 字是描述体的 off 梯级（`0`），地址与开启票逐字相同；**飞行中账本仍是开启票的**（`fClockHeldToken` 指着旧 token），清账只发生在 `WITHDRAW ACK` 那一个分支——成功退出后五个 `fClockHeld*` 字段与 `fClockWithdraw` 全归零，而旧 token 的查询已经变成 `NotFound`（一个消费者只留一个答案，撤票是它的新飞行）。拒法四种都不落字也不动账本：无票 `NotPermitted`、非持票人 `NotPermitted`、持票人报了别的地址 `BadArgument`、报的不是描述体第一级（含 `level=3`——那是开启值）`BadArgument`，外加 `count=0`／地址为空在入口就被挡。失败路径单独一段：撤票等满超时 → `Failed`／`uncertain`／没有 applied，`clock withdraw failed rc=…` 与 `vote still recorded as held, no retry/reset` 两行都在，账本原封不动，随后撤票与开启票一律 `NotReady`（`fPoisoned` 之后本 boot 什么都不起）。轨道账本一分不动。
+- **后端 fixture**（`tools/tests/test-mh2lm-rpmhcc-backend.py`，编译仓库原文 + 真实 `SweetRPMh` + 按设备页布局搭的 command DB，ASan／UBSan）：成功例走 `enable → disable → enable`，断言 `caps==0x302`、`disable()` 返回 0、`kind=withdraw`／`clock-withdraw … level=0; admitted, not yet triggered`／`ack … withdrawn=1 … own retire command complete, remote aggregate and physical rate unverified` 三条行文逐字命中、列表 `phase=disable result=0`（无 detail）、收尾 `detail=votes-applied votes=1 writes=0 withdrawals=1 controllers=2 probes=5`、`stop … released=1 withdrawn=1`。失败例覆盖 `no-held-vote`（未开启直接 `disable()`，本文件自己的拒绝）、等满超时（`ack-timeout` 且**没有** `withdrawn=1`／`verdict=complete`）、坏 ACK → `ack-failed`／`uncertain` 之后提交一律 `not-accepted`、以及通道侧拒绝不冒充本文件词表（`phase=refuse kind=clock-withdraw`，不带 `no-held-vote`）。
+- **列表 fixture**（`tools/tests/test-mh2lm-clock-provider.py`）：provider 层只钉它自己那一半——`pinned` 时钟的 `disable()` 是 `NotPermitted` 且后端 `disables==0`，非 pinned 的 `disable()` 成功并打印 `phase=disable result=0`；`caps=0x302` 与 `withdrawals=1` 属于后端 fixture（provider 的 TestController 自报 caps）。`detail=zero-writes` 的旧锚 `detail=zero-writes votes=0 writes=0 withdrawals=0` 在 gcc／dispcc 两条 fixture 里改钉。
+- **审计人格 `--c4-03`**（叠在 `--c2-03` 上，隐含 `--c4-02`）：把时钟行改钉 `caps=0x302`，要求三条 `encode`（`vote`／`withdraw`／`vote`）、三条 `submit`、三条 `ack`、一条 `attach`、两条 `enable`、一条 `disable`，十条单行严格递增（`owner,declared,provider,channel,clock,register,bind,decode,attach,handle`），三次飞行按窗口 join 而不按「恰好一行」（窗内 `encode<dispatch<submit<fresh 完成<通道 ACK<ack`），`withdraw` 段 `level=0` 且地址与开启票相同，三个 token 严格递增、三个 generation 严格递增，每条 `submit↔ack` 之间恰好一条 fresh 完成与一条通道 ACK（撤票段必须是 `WITHDRAW ACK`），收尾 `withdrawals=1`；账本口径 `votes={cast:2,retired:1,held_at_end:1}`——第二次开启票是恢复，不是第三条新票。
+- **审计自检**（`scratch/artifact-0128/make-rpmhccwithdraw-ring.py`＋`selftest-rpmhccwithdraw-auditor.py`）：生成器 14 行／2 正例（`ok`、`stale-tail`）／65 负例，自检 **67 例 0 误判**，另 6 条人设边界——无 C4 行／只给 `--c4-01`／只给 `--c4-02` 三种环用 `--c4-03` 必须以缺证据拒，0159 的环（只有开启段）交 `--c4-03` 也必须拒。负例覆盖缺撤票段、撤票等级不是 0、撤票地址漂移、三个 token 里复用同一个、`caps` 仍是 `0x102`、两条 ACK 串位、`withdrawals=0`、以及"把撤票那一行的 verdict 说成物理 clock-off"（`supply stopped` 之外的说法一概不认）。
+- **两条负对照**：0159 环交 `--c4-03` 必须拒（在 `clock` 行就被拒：`caps=0x102` 对不上 `0x302`，还到不了撤票段；"有 caps、缺撤票行"那种半截环由自检里的负例单独覆盖）；本轮环交 `--c4-02` 必须拒（`caps=0x302` 与三条 encode 都对不上旧人格）。人格不互相兜底。
+- **回归**：六个仓库 fixture 串行 rc=0（`rpmhcc-backend`／`gcc-backend`／`rpmh-executor`／`clock-provider`／`dispcc-backend`／`rsc-executor-door`）再加投票引擎 fixture；CI 的六条 C4-03 标记与既有 164 条一起校验，170 条全部在源码里命中。
+
+#### 失败归属
+
+- **ownership**：撤的是不是自己那条票、持票账本有没有被别人覆盖——C4-03。
+- **withdraw**：off 编码、命令字序、通道受理——C4-03。
+- **completion**：本槽完成位与 fresh IRQ 的判读——C3-04 的事务合同（本卡只负责把结果如实记成 `ack-timeout`／`ack-failed`／`status-absent`，不改判据）。
 ### C4-04 聚合两个指向同一资源的 clock 别名
 
 - **目标**：两个时钟句柄共享一个底层 RPMh 资源账本而不互相覆盖。

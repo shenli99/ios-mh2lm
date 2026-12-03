@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""C4-02 engine side: one ACTIVE clock vote through the shared apps channel.
+"""C4-02/C4-03 engine side: one ACTIVE clock vote, and giving it back.
 Usage: test-mh2lm-rpmh-clock-vote.py EXTRACTED_XNU
 
 The card asks for one resource, one encoding, through the interface the channel
@@ -16,7 +16,11 @@ builds - and holds it to the four statements the ring will be read against:
   * an address another enabled slot already carries is refused before a byte is
     written, and a different address still goes;
   * a vote whose completion never arrives fails with uncertain=1 and no
-    applied bit, quarantines the array and starts nothing new.
+    applied bit, quarantines the array and starts nothing new;
+  * C4-03: the withdrawal is the same flight with the descriptor's first rung in
+    the data word, it is refused when this client is not the holder or the
+    address is not the one held, and the held record clears on that completion
+    alone - a withdrawal that times out leaves the vote standing.
 
 What a completion cannot prove is asserted as text: the ACK row says the vote is
 held and the physical rate is unverified, and no rail ledger moves.
@@ -85,6 +89,22 @@ static void ask(SweetRPMh*s,uint64_t id,uint32_t address,unsigned count,unsigned
  IOReturn rc=s->requestClockVote(id,1,d,level,out);
  if(rc!=expect){fprintf(stderr,"ASK address=%#x count=%u level=%u got=%#x want=%#x token=%#llx busy=%d quar=%d\n",
   address,count,level,(unsigned)rc,(unsigned)expect,(unsigned long long)*out,s->fBusy?1:0,s->fQuarantine?1:0);abort();}}
+static void wd(SweetRPMh*s,uint64_t id,uint32_t address,unsigned count,unsigned level,
+               IOReturn expect,uint64_t *token=nullptr){
+ static uint64_t sink;uint64_t *out=token?token:&sink;*out=0x5a5a5a5a;
+ SweetRPMhClockDesc d;d.address=address;d.count=count;d.slave=3;
+ IOReturn rc=s->requestClockWithdrawal(id,1,d,level,out);
+ if(rc!=expect){fprintf(stderr,"WD address=%#x count=%u level=%u got=%#x want=%#x token=%#llx held=%llu\n",
+  address,count,level,(unsigned)rc,(unsigned)expect,(unsigned long long)*out,
+  (unsigned long long)s->fClockHeldToken);abort();}}
+/* The one completion a flight waits for: this slot's fresh IRQ, this slot's
+ * status word with both ACK bits, then the two ticks that retire it. */
+static void complete(SweetRPMh*s){
+ assert(s->fExecuting);
+ const unsigned bit=s->fTCSIndex;
+ const uint32_t base=s->fTCSIndex*0x2a0;
+ regs[TCS+4]|=1u<<bit;regs[TCS+base+0x18]=1;regs[TCS+base+0x3c]=(1u<<8)|(1u<<16);
+ tick(s);tick(s);assert(!s->fBusy);}
 static void settleDown(SweetRPMh*s,IOService*n){
  destroy(s,n);dropNub(n);assert(!live&&!liveMaps&&subscriptions.empty());
  queued.clear();reboot();}
@@ -249,10 +269,120 @@ int main(){
  uint64_t after=0;ask(s,id,CLOCK,4,3,kIOReturnNotReady,&after);
  assert(after==0&&storesSince(mark).empty());
  settleDown(s,n);
- puts("PASS: C4-02 engine; one ACTIVE clock vote in the rail group's word order, "
-      "applied only after a fresh completion, 0 refused as withdrawal, duplicate "
-      "address refused before the first store, no ACK fails uncertain with no "
-      "applied bit; no rail ledger moves");
+ /* ============ E: the vote given back, and the ledger that survives ============ */
+ fixtures();resourceMode=2;
+ messages.clear();
+ n=nub();s=make(n);id=attach(s);
+ /* Hold one vote first: a withdrawal with nothing held is a refusal the next
+  * block asks about, and this one needs something real to retire. */
+ uint64_t held=0;ask(s,id,CLOCK,4,3,kIOReturnSuccess,&held);
+ tick(s);assert(s->fExecuting);
+ assert(s->fClockHeldToken==0);   /* admitted is not held */
+ complete(s);
+ auto heldStatus=voteStatus(s,id,held);
+ assert(heldStatus.applied&&heldStatus.level==3);
+ assert(s->fClockHeldClient==s->fClients[0].id&&s->fClockHeldAddress==CLOCK);
+ assert(s->fClockHeldLevel==3&&s->fClockHeldToken==held&&s->fClockHeldGeneration);
+ /* The withdrawal is the same flight with the descriptor's off rung in the data
+  * word: the ledger is still the vote's while the command is in the array, and
+  * the array has not been written yet. */
+ mark=trace.size();
+ uint64_t back=0;wd(s,id,CLOCK,4,0,kIOReturnSuccess,&back);
+ assert(back&&back!=held);
+ assert(s->fBusy&&s->fClockRequest&&s->fClockWithdraw);
+ assert(s->fClockAddress==CLOCK&&s->fClockValue==0);
+ assert(s->fClockHeldToken==held);
+ assert(storesSince(mark).empty());
+ auto queuedBack=voteStatus(s,id,back);
+ assert(queuedBack.state==SweetRPMhPending&&!queuedBack.applied);
+ tick(s);
+ assert(s->fExecuting);
+ const unsigned wbit=s->fTCSIndex;
+ const uint32_t wbase=s->fTCSIndex*0x2a0;
+ /* Identical word order, identical address, and 0 in the ladder word: a
+  * withdrawal is not a second kind of command, only another value of this one. */
+ assert(storesSince(mark)==flightText(wbase,s->fSavedIRQ,wbit,CLOCK,0));
+ assert(regs[TCS+wbase+0x38]==0u);
+ regs[TCS+4]|=1u<<wbit;regs[TCS+wbase+0x18]=1;regs[TCS+wbase+0x3c]=(1u<<8)|(1u<<16);
+ tick(s);tick(s);
+ auto retired=voteStatus(s,id,back);
+ assert(retired.state==SweetRPMhComplete&&retired.applied&&!retired.uncertain);
+ assert(retired.address==CLOCK&&retired.level==0&&retired.generation>heldStatus.generation);
+ assert(logged("clock WITHDRAW ACK address=0x30008 level=0"));
+ assert(logged("own vote retired, remote aggregate and physical rate unverified"));
+ /* The ledger clears on this exit and only this exit. */
+ assert(!s->fClockHeldClient&&!s->fClockHeldAddress&&!s->fClockHeldLevel);
+ assert(!s->fClockHeldToken&&!s->fClockHeldGeneration&&!s->fClockWithdraw);
+ /* One client keeps one answer: the vote's own token is no longer the identity's
+  * current flight, and asking about it is a miss rather than a stale success. */
+ SweetClockVoteStatus stale{};
+ assert(s->copyClockVoteStatus(id,held,&stale)==kIOReturnNotFound);
+ assert(voteStatus(s,id,back).state==SweetRPMhComplete);
+
+ /* Nothing held now, so the same request is refused before it costs a token. */
+ mark=trace.size();
+ uint64_t none=0;wd(s,id,CLOCK,4,0,kIOReturnNotPermitted,&none);
+ assert(none==0&&storesSince(mark).empty()&&!s->fBusy);
+ /* The off rung is the descriptor's, read back rather than assumed: the vote's
+  * on value in that slot is not a withdrawal of anything. */
+ wd(s,id,CLOCK,4,3,kIOReturnBadArgument);
+ wd(s,id,CLOCK,4,16,kIOReturnBadArgument);
+ wd(s,id,CLOCK,0,0,kIOReturnBadArgument);
+ wd(s,id,0,4,0,kIOReturnBadArgument);
+ assert(storesSince(mark).empty());
+
+ /* Hold again, then ask as someone else and as the holder with the wrong
+  * address: neither answer may move the ledger. */
+ uint64_t again=0;ask(s,id,CLOCK,4,3,kIOReturnSuccess,&again);
+ tick(s);complete(s);
+ assert(s->fClockHeldToken==again);
+ uint64_t other2=attach(s);
+ mark=trace.size();
+ wd(s,other2,CLOCK,4,0,kIOReturnNotPermitted);
+ assert(s->fClockHeldToken==again&&storesSince(mark).empty());
+ wd(s,id,0x30048,4,0,kIOReturnBadArgument);
+ assert(s->fClockHeldToken==again&&storesSince(mark).empty());
+ /* And the holder's own request still goes, with the ledger it claimed. */
+ uint64_t final=0;wd(s,id,CLOCK,4,0,kIOReturnSuccess,&final);
+ assert(s->fClockHeldToken==again&&final!=again);
+ tick(s);complete(s);
+ assert(voteStatus(s,id,final).applied&&!s->fClockHeldToken);
+ settleDown(s,n);
+
+ /* ============ F: a withdrawal that fails keeps the vote it could not retire ============ */
+ fixtures();resourceMode=2;
+ messages.clear();
+ n=nub();s=make(n);id=attach(s);
+ uint64_t stuck=0;ask(s,id,CLOCK,4,3,kIOReturnSuccess,&stuck);
+ tick(s);complete(s);
+ mark=trace.size();
+ uint64_t lost=0;wd(s,id,CLOCK,4,0,kIOReturnSuccess,&lost);
+ tick(s);assert(s->fExecuting);
+ /* Past the deadline with no completion: the page cannot prove the vote is
+  * gone, so it must not act as if it were. */
+ fakeTicks+=200ull*1000ull*1000ull;
+ tick(s,0);
+ auto dead=voteStatus(s,id,lost);
+ assert(dead.state==SweetRPMhFailed&&dead.result==kIOReturnTimeout&&dead.uncertain);
+ assert(!dead.applied);
+ assert(logged("clock withdraw failed rc="));
+ assert(logged("vote still recorded as held, no retry/reset"));
+ assert(s->fClockHeldToken==stuck&&s->fClockHeldAddress==CLOCK&&s->fClockHeldLevel==3);
+ assert(s->fQuarantine);
+ /* Uncertain poisons the page: nothing else is started this boot. */
+ mark=trace.size();
+ uint64_t refused=0;wd(s,id,CLOCK,4,0,kIOReturnNotReady,&refused);
+ assert(refused==0&&storesSince(mark).empty());
+ uint64_t vote=0;ask(s,id,CLOCK,4,3,kIOReturnNotReady,&vote);
+ assert(vote==0&&storesSince(mark).empty());
+ settleDown(s,n);
+
+ puts("PASS: C4-02/C4-03 engine; one ACTIVE clock vote in the rail group's word "
+      "order, applied only after a fresh completion, the same flight with the off "
+      "rung retiring it and clearing the ledger on that one exit, a failed "
+      "withdrawal keeping the vote it could not retire, 0 refused as a vote, "
+      "duplicate address refused before the first store, no ACK fails uncertain "
+      "with no applied bit; no rail ledger moves");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='mh2lm-clock-vote-') as temp:

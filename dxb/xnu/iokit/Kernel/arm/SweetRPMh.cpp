@@ -53,7 +53,7 @@ struct RPMhRequest {
 };
 enum { Attach, Detach, Info, Vote, Query, Shutdown, DisplayInfo, DisplayVote, DisplayQuery,
  BCMInfo, RegisterVote, RegisterQuery, PanelVote, PanelCancel, Cancel, Withdraw,
- ClockResource, ClockVote, ClockQuery };
+ ClockResource, ClockVote, ClockQuery, ClockWithdraw };
 
 /* C3-06: the request names where a withdrawal reports what it did. */
 
@@ -498,6 +498,7 @@ static const char *sweetRequestName(unsigned kind)
  case SweetAppsRequestDisplayCorner: return "display-corner";
  case SweetAppsRequestRegisterBandwidth: return "register-bandwidth";
  case SweetAppsRequestClockVote: return "clock-vote";
+ case SweetAppsRequestClockWithdraw: return "clock-withdraw";
  default: return "unknown";
  }
 }
@@ -1246,6 +1247,31 @@ SweetRPMh::validate(const SweetAppsRequest &request)
   if (!address || !(address>>16)) return kIOReturnBadArgument;
   if (!level || level>=16u) return kIOReturnBadArgument;
   return kIOReturnSuccess; }
+ case SweetAppsRequestClockWithdraw: {
+  /* C4-03: the same command, carrying the rung that means "give it back". Two
+   * things are asked here that a vote never asks: this client must be the one
+   * that took the vote being retired, and the address must be the one that vote
+   * was cast on. The ownership question is asked in this screen for the same
+   * reason the shape is - a caller with nothing to withdraw is refused before
+   * it costs a token, and the refusal names the reason instead of leaving the
+   * caller to guess - but it is state, not request data, so it is asked after
+   * everything the request can be judged on by itself.
+   *
+   * Which rung is the off rung is not asked here: that answer lives in the
+   * command DB's descriptor, which the caller holds and this queue's own record
+   * does not copy, so the caller's entry point refuses a rung that is not the
+   * descriptor's first one before it builds this request at all. What reaches
+   * this screen is therefore already the caller's declared off rung, and level 0
+   * is legal here where a vote refuses it. */
+  uint32_t address=(uint32_t)request.param[0];
+  unsigned level=(unsigned)request.param[1];
+  if (!address || !(address>>16)) return kIOReturnBadArgument;
+  if (level>=16u) return kIOReturnBadArgument;
+  if (!fClockHeldClient) return kIOReturnNotPermitted;
+  if (request.client<8 && fClockHeldClient!=fClients[request.client].id)
+   return kIOReturnNotPermitted;
+  if (fClockHeldAddress!=address) return kIOReturnBadArgument;
+  return kIOReturnSuccess; }
  default: return kIOReturnBadArgument;
  }
 }
@@ -1274,7 +1300,8 @@ SweetRPMh::admit(SweetAppsRequest &request)
  if (!fAccepting || isInactive()) return kIOReturnNotReady;
  if (request.kind!=SweetAppsRequestRailVote && request.kind!=SweetAppsRequestDisplayCorner &&
      request.kind!=SweetAppsRequestRegisterBandwidth &&
-     request.kind!=SweetAppsRequestClockVote) return kIOReturnBadArgument;
+     request.kind!=SweetAppsRequestClockVote &&
+     request.kind!=SweetAppsRequestClockWithdraw) return kIOReturnBadArgument;
  /* A request that cannot run is refused before it costs a token, so the
   * caller's previous completion stays readable and its sequence number does
   * not advance - the contract the single-flight path already had. */
@@ -1340,6 +1367,7 @@ SweetRPMh::launch(const SweetAppsRequest &request)
  case SweetAppsRequestDisplayCorner: result=launchDisplayPower(request); break;
  case SweetAppsRequestRegisterBandwidth: result=launchRegisterBandwidth(request); break;
  case SweetAppsRequestClockVote: result=launchClockVote(request); break;
+ case SweetAppsRequestClockWithdraw: result=launchClockWithdraw(request); break;
  default: result=kIOReturnUnsupported; break;
  }
  /* A request that completed without a flight owns nothing any more. A
@@ -1561,6 +1589,14 @@ SweetRPMh::markPending(const SweetAppsRequest &request)
   status={}; status.token=request.token; status.state=SweetRPMhPending;
   status.result=kIOReturnSuccess;
   status.address=(uint32_t)request.param[0]; status.level=(unsigned)request.param[1]; break; }
+ case SweetAppsRequestClockWithdraw: {
+  /* A waiting withdrawal reads exactly like a waiting vote - Pending, with the
+   * word it will write - so the caller can tell "queued behind something" from
+   * "refused" without asking a second question. */
+  SweetClockVoteStatus &status=fClients[request.client].clockStatus;
+  status={}; status.token=request.token; status.state=SweetRPMhPending;
+  status.result=kIOReturnSuccess;
+  status.address=(uint32_t)request.param[0]; status.level=(unsigned)request.param[1]; break; }
  default: break;
  }
 }
@@ -1595,6 +1631,15 @@ SweetRPMh::markFailure(const SweetAppsRequest &request,IOReturn result)
   /* Refused before the array was touched: the caller's own token answers with
    * the reason, and the encoding it asked for is echoed so the refusal can be
    * read against it. Nothing was triggered, so nothing is uncertain. */
+  SweetClockVoteStatus &status=fClients[request.client].clockStatus;
+  status={}; status.token=request.token; status.state=SweetRPMhFailed;
+  status.result=result; status.uncertain=false;
+  status.address=(uint32_t)request.param[0]; status.level=(unsigned)request.param[1]; break; }
+ case SweetAppsRequestClockWithdraw: {
+  /* Same shape as the vote's refusal, with one difference that matters: the
+   * page's held record is not touched here. A withdrawal that never reached the
+   * array leaves the vote exactly as it was, so the caller still owns what it
+   * owns and the next attempt asks the same question again. */
   SweetClockVoteStatus &status=fClients[request.client].clockStatus;
   status={}; status.token=request.token; status.state=SweetRPMhFailed;
   status.result=result; status.uncertain=false;
@@ -1752,6 +1797,48 @@ IOReturn SweetRPMh::launchClockVote(const SweetAppsRequest &request)
  if (irq==~0u || !emptyTCS(chosen)) return kIOReturnBusy;
  fTCSIndex=chosen; fSavedIRQ=irq;
  fArcRequest=false; fRegisterRequest=false; fClockRequest=true;
+ fClockWithdraw=false;
+ fClockAddress=address; fClockValue=level; fClientIndex=client;
+ armFlight(request.token);
+ fClients[client].clockStatus={}; fClients[client].clockStatus.token=request.token;
+ fClients[client].clockStatus.state=SweetRPMhPending;
+ fBusy=true; fExecuting=false; fIRQObserved=false; fOperation=fOperationCount=0; fWriteIssued=false;
+ fCommandCount=1; fCommandMask=1;
+ uint32_t b=chosen*Stride, bit=1u<<chosen;
+ addOperation(IRQEnable,irq&~bit); addOperation(IRQClear,bit,true);
+ addOperation(b+Message,WriteACK);
+ addOperation(b+Address,address);
+ addOperation(b+Data,level);
+ addOperation(b+Wait,1); addOperation(b+Enable,1);
+ addOperation(b+Control,0); addOperation(b+Control,AMC); addOperation(IRQEnable,0);
+ fDeadline=nowNS()+100000000ULL;
+ fTimer->setTimeoutUS(1); return kIOReturnSuccess;
+}
+
+/* C4-03: one command, the same word order and the same trigger as the vote it
+ * retires. Only the data word differs - the descriptor's first rung instead of
+ * its on rung - because that is what the array is being told: this master no
+ * longer asks for the resource. Writing that as a differently shaped command
+ * would be a second mechanism to prove; writing it as this one keeps the
+ * completion judgement identical to the vote's, which this boot already
+ * exercised once on the very resource being retired. */
+IOReturn SweetRPMh::launchClockWithdraw(const SweetAppsRequest &request)
+{
+ unsigned client=request.client;
+ uint32_t address=(uint32_t)request.param[0];
+ unsigned level=(unsigned)request.param[1];
+ if (client>=8 || !fClients[client].id) return kIOReturnNotPermitted;
+ if (fMode!=2) return kIOReturnNotPermitted;
+ if (fPoisoned) return kIOReturnNotReady;
+ if (!ensureExecutor()) return kIOReturnNotReady;
+ unsigned chosen=0;
+ IOReturn result=selectClockTCS(address,&chosen);
+ if (result!=kIOReturnSuccess) return result;
+ uint32_t irq=tcsRead(IRQEnable);
+ if (irq==~0u || !emptyTCS(chosen)) return kIOReturnBusy;
+ fTCSIndex=chosen; fSavedIRQ=irq;
+ fArcRequest=false; fRegisterRequest=false; fClockRequest=true;
+ fClockWithdraw=true;
  fClockAddress=address; fClockValue=level; fClientIndex=client;
  armFlight(request.token);
  fClients[client].clockStatus={}; fClients[client].clockStatus.token=request.token;
@@ -1776,6 +1863,26 @@ IOReturn SweetRPMh::beginClockVote(unsigned client,uint32_t resource,uint32_t ad
  /* The resource tag is the clock's own local ID, the same number the backend
   * publishes, so the queue row, the duplicate check and the ACK row all name
   * one resource instead of three spellings of it. */
+ request.rail=resource;
+ request.param[0]=address; request.param[1]=level;
+ return admit(request);
+}
+
+/* C4-03: same identity, same resource tag, same payload slots. The descriptor
+ * travels with the request because the screen needs the declared ladder to know
+ * whether the rung is the first one, and because the page's own held record is
+ * checked against the address the caller claims to be retiring. */
+IOReturn SweetRPMh::beginClockWithdraw(unsigned client,uint32_t resource,
+ const SweetRPMhClockDesc &desc,uint32_t address,unsigned level)
+{
+ /* The rung is checked against the descriptor here, while the caller's copy is
+  * still in hand: the queued request keeps only what it can re-read later, and
+  * an off rung this resource does not declare would otherwise travel as though
+  * it meant something. Nothing of the descriptor outlives this call. */
+ if (!desc.count) return kIOReturnBadArgument;
+ if (level!=desc.levels[0]) return kIOReturnBadArgument;
+ SweetAppsRequest request={};
+ request.kind=SweetAppsRequestClockWithdraw; request.client=client;
  request.rail=resource;
  request.param[0]=address; request.param[1]=level;
  return admit(request);
@@ -2419,8 +2526,36 @@ void SweetRPMh::finish(IOReturn result,bool uncertain)
   s.result=result; s.uncertain=uncertain;
   s.state=result==kIOReturnSuccess ? SweetRPMhComplete : SweetRPMhFailed;
   s.applied=(result==kIOReturnSuccess);
+  if (fClockWithdraw) {
+   if (result==kIOReturnSuccess) {
+    s.address=fClockAddress; s.level=fClockValue; s.generation=fFlightGeneration;
+    /* The completion retires this master's vote and nothing else. The held
+     * record is cleared here and only here: every other exit from a
+     * withdrawal - refused, timed out, answered without completing - leaves it
+     * standing, because this page cannot prove the vote is gone. */
+    fClockHeldClient=0; fClockHeldAddress=0; fClockHeldLevel=0;
+    fClockHeldToken=0; fClockHeldGeneration=0;
+    SWEET_LOG_INFO("SWEET RPMH: token=%llu clock WITHDRAW ACK address=%#x level=%u generation=%llu; own vote retired, remote aggregate and physical rate unverified\n",
+        s.token,s.address,s.level,s.generation);
+   } else {
+    fPoisoned|=uncertain;
+    SWEET_LOG_ERROR("SWEET RPMH: token=%llu clock withdraw failed rc=%#x address=%#x level=%u uncertain=%u; vote still recorded as held, no retry/reset\n",
+        s.token,(unsigned)result,fClockAddress,fClockValue,uncertain);
+   }
+   fClockWithdraw=false;
+   settle(s.token,SweetAppsRequestClockWithdraw,fClientIndex,result,uncertain);
+   retireFlight(); return;
+  }
   if (result==kIOReturnSuccess) {
    s.address=fClockAddress; s.level=fClockValue; s.generation=fFlightGeneration;
+   /* This is the moment the page starts holding something, so it is also the
+    * moment the held record is written: the identity of the client that owns
+    * the vote, the exact pair of words that went into the array, and the
+    * identity of the command that put them there. A later withdrawal is checked
+    * against these four fields, not against what a caller claims. */
+   fClockHeldClient=fClientIndex<8 ? fClients[fClientIndex].id : 0;
+   fClockHeldAddress=fClockAddress; fClockHeldLevel=fClockValue;
+   fClockHeldToken=s.token; fClockHeldGeneration=s.generation;
    /* The row names only what the array answered. This side's command was
     * triggered and its own completion bit and fresh IRQ were read back, so its
     * vote is held; another master's vote, the remote aggregate and the rate the
@@ -2482,10 +2617,13 @@ void SweetRPMh::finish(IOReturn result,bool uncertain)
 }
 
 /* One retirement path: the flight is over, the request that owned it is no
- * longer current, and the next waiting request may start. */
+ * longer current, and the next waiting request may start. What the flight was
+ * ends here too - a withdrawn vote is a property of the command in flight, and
+ * nothing outside one may read as a withdrawal. */
 void SweetRPMh::retireFlight(void)
 {
  fBusy=false; fCurrentValid=false;
+ fClockWithdraw=false;
  /* Nothing is in flight from here on, so the attempt's identity moves to the
   * retired slot: a completion that still arrives can be named as that
   * attempt's instead of being mistaken for whatever runs next. */
@@ -2777,6 +2915,12 @@ IOReturn SweetRPMh::action(OSObject *owner,void *arg,void *,void *,void *)
    if (!r.token || self->fClients[i].clockStatus.token!=r.token) return kIOReturnNotFound;
    *r.clockVoteStatus=self->fClients[i].clockStatus; return kIOReturnSuccess;
   }
+  if (r.op==ClockWithdraw) {
+   IOReturn result=self->beginClockWithdraw(i,r.rail,*r.clockDesc,
+       r.clockDesc->address,r.clockValue);
+   if (result==kIOReturnSuccess) *r.idOut=self->fClients[i].clockStatus.token;
+   return result;
+  }
   if (r.op==ClockVote) {
    IOReturn result=self->beginClockVote(i,r.rail,r.clockDesc->address,r.clockValue);
    if (result==kIOReturnSuccess) *r.idOut=self->fClients[i].clockStatus.token;
@@ -2854,6 +2998,17 @@ IOReturn SweetRPMh::requestClockVote(uint64_t id,uint32_t resource,const SweetRP
 { if (!token) return kIOReturnBadArgument; *token=0;
   if (!desc.address || !desc.count || level==0 || level>=desc.count) return kIOReturnBadArgument;
   RPMhRequest r={}; r.op=ClockVote; r.client=id; r.rail=resource;
+  r.clockDesc=(SweetRPMhClockDesc *)&desc; r.clockValue=level; r.idOut=token;
+  return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
+IOReturn SweetRPMh::requestClockWithdrawal(uint64_t id,uint32_t resource,
+ const SweetRPMhClockDesc &desc,unsigned level,uint64_t *token)
+{ if (!token) return kIOReturnBadArgument; *token=0;
+  if (!desc.address || !desc.count) return kIOReturnBadArgument;
+  /* The off rung is the descriptor's own first one, exactly as the vote's on
+   * rung is one of its declared levels; a caller that names anything else is
+   * asking for a write whose meaning it has not read back from the descriptor. */
+  if (level!=desc.levels[0]) return kIOReturnBadArgument;
+  RPMhRequest r={}; r.op=ClockWithdraw; r.client=id; r.rail=resource;
   r.clockDesc=(SweetRPMhClockDesc *)&desc; r.clockValue=level; r.idOut=token;
   return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
 IOReturn SweetRPMh::copyClockVoteStatus(uint64_t id,uint64_t token,SweetClockVoteStatus *status)

@@ -326,13 +326,13 @@ IOQcomRPMhCC::copyClockInfo(uint32_t localID,IOQcomClockInfo *info)
 	info->localID=localID;
 	/* A vote: no halt bit exists, so None rather than a check class that would
 	 * imply a status register; QueryRate is declared because the vendor table's
-	 * rate can be answered without hardware; Enable is claimed from C4-02 on
-	 * because one resource's on-state can now be submitted through the channel.
-	 * Disable, SetRate and Reset stay unclaimed: withdrawing the vote is C4-03,
-	 * and the other two would each need a lever this backend does not have. */
+	 * rate can be answered without hardware; Enable and Disable are claimed from
+	 * C4-02/C4-03 on because one resource's on-state and its retirement can both
+	 * be submitted through the channel. SetRate and Reset stay unclaimed: they
+	 * would each need a lever this backend does not have. */
 	info->kind=kIOQcomClockVote;
 	info->halt=kIOQcomHaltNone;
-	info->capabilities=kIOQcomCapQueryRate|kIOQcomCapEnable;
+	info->capabilities=kIOQcomCapQueryRate|kIOQcomCapEnable|kIOQcomCapDisable;
 	info->pinned=true;
 	info->inheritedOn=false;
 	return kIOReturnSuccess;
@@ -456,6 +456,95 @@ IOQcomRPMhCC::enableClock(uint32_t localID,uint64_t token)
 	fVoteToken=status.token;
 	fVoteGeneration=status.generation;
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=ack result=0 token=%llu generation=%llu applied=1 address=%#x level=%u verdict=complete; own command complete, remote aggregate and physical rate unverified\n",
+	 resource,fVendor->name,(unsigned long long)status.token,
+	 (unsigned long long)status.generation,status.address,status.level);
+	return kIOReturnSuccess;
+}
+
+/* C4-03: give back the ACTIVE vote this backend took. The word being written is
+ * the vendor table's own off value - the descriptor's first rung - because that
+ * is what "this master no longer asks for the resource" looks like in an ARC
+ * class command; it is not a request for the clock to stop, and this backend
+ * never says it was one. The withdrawal is checked against the state this
+ * backend actually holds rather than against the caller's intent: a disable with
+ * no applied vote is refused before it touches the channel, because there is
+ * nothing to retire and a write would be a vote wearing the opposite name.
+ * Applied is cleared only from a completion that proved the command landed, so
+ * every other exit leaves the ledger exactly as it was and the next attempt
+ * asks the same question again. The stores are still the channel's: this
+ * backend owns no clock register and its write count stays zero. */
+IOReturn
+IOQcomRPMhCC::disableClock(uint32_t localID,uint64_t token)
+{
+	if (localID!=kIOQcomRpmXoLocalID||!fResolved||!fVendor) return kIOReturnNotFound;
+	char resource[kIOQcomLogBuf];
+	rpmResource(resource,sizeof resource,localID);
+	if (!fApplied) {
+		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=encode result=%d detail=no-held-vote handle=%llu\n",
+		 resource,fVendor->name,kIOReturnNotPermitted,(unsigned long long)token);
+		return kIOReturnNotPermitted;
+	}
+	if (!fBackend||!fDesc.address||!fDesc.count||!fVoteClient) {
+		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=encode result=%d detail=channel-absent\n",
+		 resource,fVendor->name,kIOReturnNotReady);
+		return kIOReturnNotReady;
+	}
+	unsigned level=(unsigned)fVendor->offValue;
+	if (level>=fDesc.count) {
+		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=encode result=%d detail=encoding-absent level=%u levels=%u\n",
+		 resource,fVendor->name,kIOReturnUnsupported,level,fDesc.count);
+		return kIOReturnUnsupported;
+	}
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=encode result=0 kind=withdraw halt=0 slave=%u address=%#x offset=0 level=%u levels=%u hz=%llu rate-source=declared readback=none handle=%llu\n",
+	 resource,fVendor->name,fDesc.slave,fDesc.address,level,fDesc.count,
+	 (unsigned long long)fVendor->declaredHz,(unsigned long long)token);
+	uint64_t withdraw=0;
+	IOReturn submitted=fBackend->requestClockWithdrawal(fVoteClient,localID,fDesc,level,&withdraw);
+	if (submitted!=kIOReturnSuccess) {
+		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=submit result=%d detail=not-accepted token=%llu\n",
+		 resource,fVendor->name,submitted,(unsigned long long)withdraw);
+		return submitted;
+	}
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=submit result=0 token=%llu kind=clock-withdraw address=%#x level=%u; admitted, not yet triggered\n",
+	 resource,fVendor->name,(unsigned long long)withdraw,fDesc.address,level);
+	SweetClockVoteStatus status;
+	memset(&status,0,sizeof status);
+	IOReturn polled=kIOReturnNotReady;
+	for (unsigned i=0;i<kIOQcomRpmVoteWaitTries;i++) {
+		polled=fBackend->copyClockVoteStatus(fVoteClient,withdraw,&status);
+		if (polled!=kIOReturnSuccess) break;
+		if (status.state!=SweetRPMhPending) break;
+		IOSleep(kIOQcomRpmVoteWaitMs);
+	}
+	if (polled!=kIOReturnSuccess) {
+		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=ack result=%d detail=status-absent token=%llu\n",
+		 resource,fVendor->name,polled,(unsigned long long)withdraw);
+		return polled;
+	}
+	if (status.state==SweetRPMhPending) {
+		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=ack result=%d detail=ack-timeout state=%u token=%llu; no local withdrawal\n",
+		 resource,fVendor->name,kIOReturnTimeout,status.state,(unsigned long long)withdraw);
+		return kIOReturnTimeout;
+	}
+	if (status.state!=SweetRPMhComplete||!status.applied) {
+		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=ack result=%d detail=ack-failed state=%u rc=%#x uncertain=%u token=%llu\n",
+		 resource,fVendor->name,(unsigned)status.result,status.state,
+		 (unsigned)status.result,status.uncertain?1u:0u,(unsigned long long)withdraw);
+		return status.result!=kIOReturnSuccess ? status.result : kIOReturnIOError;
+	}
+	if (status.address!=fDesc.address||status.level!=level) {
+		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=ack result=%d detail=encoding-mismatch asked=%#x/%u wrote=%#x/%u token=%llu\n",
+		 resource,fVendor->name,kIOReturnIOError,fDesc.address,level,
+		 status.address,status.level,(unsigned long long)withdraw);
+		return kIOReturnIOError;
+	}
+	/* Cleared only here: the ledger now says this backend holds nothing, and the
+	 * token/generation kept are the ones that proved it. */
+	fApplied=false;
+	fAppliedLevel=0;
+	fVoteToken=status.token;
+	fVoteGeneration=status.generation;
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=ack result=0 token=%llu generation=%llu withdrawn=1 address=%#x level=%u verdict=complete; own retire command complete, remote aggregate and physical rate unverified\n",
 	 resource,fVendor->name,(unsigned long long)status.token,
 	 (unsigned long long)status.generation,status.address,status.level);
 	return kIOReturnSuccess;
