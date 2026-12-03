@@ -169,6 +169,13 @@ public:
 	IOReturn copyClockInfo(uint32_t localID,IOQcomClockInfo *info) APPLE_KEXT_OVERRIDE;
 	IOReturn enableClock(uint32_t localID,uint64_t token) APPLE_KEXT_OVERRIDE;
 	IOReturn disableClock(uint32_t localID,uint64_t token) APPLE_KEXT_OVERRIDE;
+	/* C4-06: this backend owns no cache of its own - the confirmed state lives in
+	 * the channel - so this forwards one explicit invalidation to it and reports
+	 * the epoch the channel is now in. The holder counts this backend keeps are
+	 * demand and are deliberately left alone: the resource is still voted for by
+	 * these names, and re-casting that vote would be a decision this call does
+	 * not make. */
+	IOReturn invalidateCache(unsigned *epoch) APPLE_KEXT_OVERRIDE;
 	IOReturn copyClockState(uint32_t localID,IOQcomClockState *state) APPLE_KEXT_OVERRIDE;
 	bool copyClockName(uint32_t localID,char *buffer,unsigned size) APPLE_KEXT_OVERRIDE;
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;

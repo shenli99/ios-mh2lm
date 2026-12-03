@@ -177,7 +177,10 @@ code = re.sub(r'//[^\n]*', '', code)
 assert '19200000' not in code and '19200000ULL' in rpmhcc_header
 assert code.count('kIOQcomRpmXoHz') == 2	# one table entry per vendor name, nothing re-derives it
 assert rpmhcc_header.count('kIOQcomRpmClockCount=2') == 1
-assert rpmhcc_header.count('APPLE_KEXT_OVERRIDE') == 9
+# Nine of these are the controller's own surface; the tenth is C4-06's
+# invalidation, which is overridden for the same reason the rest are - this
+# backend has something specific to do and the base class's answer is not it.
+assert rpmhcc_header.count('APPLE_KEXT_OVERRIDE') == 10
 assert 'bool pinned;' in rpmhcc_header
 assert raw.count('#if defined(ARM64_BOARD_CONFIG_MH2LM)') == 1
 assert raw.count('#endif /* ARM64_BOARD_CONFIG_MH2LM */') == 1
@@ -927,21 +930,59 @@ int main(){
   "partner=cc3:0x2 detail=aggregate-demonstrated"));
  assert(logged("planID=C1 resource=cc3:0x2 consumer=xo.lvl.ao phase=diag-pair result=0 "
   "partner=cc3 detail=dance-covered"));
- /* Three commands: two ACTIVE and one WITHDRAW. The two shared enables are
-  * counted demands that never reached the wire. */
- /* Three commands reached the wire - two ACTIVE and one WITHDRAW - and the two
-  * shared enables are counted demands that never reached it. The four answers
-  * are not four commands: the listing enables the first name twice, and the
+ /* Four commands reached the wire - three ACTIVE and one WITHDRAW - and the two
+  * shared enables are counted demands that never reached it. The five answers
+  * are not five commands: the listing enables the first name twice, and the
   * second request is the same state the first one confirmed, so it is answered
   * from the record (C4-05) instead of being sent again. */
- assert(counted("phase=submit result=0")==3&&counted("verdict=cache-hit")==1);
- assert(counted("phase=ack result=0")==4);
+ assert(counted("phase=submit result=0")==4&&counted("verdict=cache-hit")==1);
+ assert(counted("phase=ack result=0")==5);
  assert(!logged("result=failed"));
- /* Both names repeat their enable and both are answered without a command: the
-  * first from the state it confirmed (one cache-hit row), the second from the
-  * vote it shares with it, which is a counted demand and nothing more. */
+ /* C4-06: between the two asks of the first name the diag invalidates, once.
+  * The row names the era it left, the state it retired, and - because an
+  * invalidation is not a withdrawal - the demand still standing. */
+ assert(logged("clock cache-invalidated epoch=1->2 had=level-3 held=1 detail=explicit; "
+  "transport confirmation unknown, demand untouched"));
+ assert(logged("planID=C4 resource=cc3:0x1 clock=xo.lvl phase=invalidate result=0 epoch=2 "
+  "detail=explicit; confirmed state unknown, demand untouched"));
+ /* What the same-value request meets on the other side of that row is a real
+  * command, not a cached answer: it is admitted, it is triggered, it takes its
+  * own token, and the channel says nothing about a changed state - the record it
+  * could not use was erased rather than left sitting at a different level, so
+  * there is no cache-miss row between the invalidation and this ACK. */
+ {
+  int invalidate=-1,submit=-1,stale=-1;
+  for (size_t i=0;i<messages.size();i++) {
+   if (messages[i].find("phase=invalidate result=0")!=std::string::npos) { invalidate=(int)i; continue; }
+   if (invalidate<0) continue;
+   if (submit<0&&messages[i].find("phase=submit result=0")!=std::string::npos) submit=(int)i;
+   if (stale<0&&messages[i].find("clock cache-miss")!=std::string::npos) stale=(int)i;
+   if (submit>=0) break;
+  }
+  assert(invalidate>=0&&submit>invalidate);
+  assert(stale<0||stale>submit);
+  assert(messages[(size_t)submit].find("kind=clock-vote address=0x30008 level=3; admitted")!=
+   std::string::npos);
+  /* The command that follows the invalidation completes as its own command -
+   * a fresh generation and a real ACK - not as a re-read of the old one. */
+  int complete=-1;
+  for (size_t i=(size_t)submit+1;i<messages.size();i++)
+   if (messages[i].find("phase=ack result=0")!=std::string::npos) { complete=(int)i; break; }
+  assert(complete>submit);
+  assert(messages[(size_t)complete].find("verdict=complete")!=std::string::npos);
+  assert(messages[(size_t)complete].find("level=3")!=std::string::npos);
+ }
+ /* Two names, and only the first one's asks are counted: the second is answered
+  * from the vote it shares (a counted demand and nothing more), and its own
+  * repeat is the same answer again. The last four numbers say what the diag did
+  * - invalidated once, asked once more - not how the channel answered. */
  assert(logged("phase=diag-done result=0 detail=votes-applied votes=2 writes=0 "
-  "withdrawals=2 controllers=2 probes=6 repeats=2"));
+  "withdrawals=2 controllers=2 probes=6 repeats=2 invalidations=1 reattempts=1"));
+ /* Idle invalidation never races a command, so the stale-epoch guard has
+  * nothing to say on this path: it exists for the completion that lands after
+  * an epoch has turned under it, and is proven separately in the engine
+  * fixture. */
+ assert(!logged("epoch-stale"));
  assert(!logged("result=failed"));
  assert(writes()>beforeListing);	/* the channel wrote; this backend counted nothing */
  sleepOwner=nullptr;

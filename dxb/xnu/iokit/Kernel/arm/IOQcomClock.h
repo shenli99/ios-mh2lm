@@ -96,6 +96,13 @@ public:
  /* Default for every operation not explicitly implemented and verified. */
  virtual IOReturn enableClock(uint32_t,uint64_t);
  virtual IOReturn disableClock(uint32_t,uint64_t);
+ /* C4-06: make this controller's transport-confirmation cache unknown. Not a
+  * state change and not a power event: the demand this controller's consumers
+  * placed stays exactly as it is, nothing is re-issued or withdrawn, and only
+  * what the channel confirmed - the fact a repeat could be answered from - is
+  * retired. Controllers without such a cache refuse. `epoch` reports the era
+  * now in force so the caller can name which one the next request belongs to. */
+ virtual IOReturn invalidateCache(unsigned *epoch);
  virtual uint64_t registerWrites(void) const { return 0; }
  /* Optional human-readable name for a local ID. The diagnostics use it so a
   * device log identifies a resource without a second name table; false means
@@ -122,6 +129,10 @@ public:
  IOReturn copyState(IOQcomClockState *state);
  IOReturn enable(void);
  IOReturn disable(void);
+ /* C4-06: the controlled invalidation entry, reachable through a handle the
+  * consumer already legitimately holds, so it cannot be used against a
+  * controller this consumer never bound. */
+ IOReturn invalidateCache(unsigned *epoch);
 };
 
 class IOQcomClockProvider : public IOService {

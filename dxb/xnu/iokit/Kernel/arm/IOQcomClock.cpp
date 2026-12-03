@@ -195,6 +195,15 @@ IOReturn IOQcomClockController::disableClock(uint32_t,uint64_t)
 	return kIOReturnUnsupported;
 }
 
+/* C4-06: a controller that keeps no transport-confirmation cache has nothing to
+ * invalidate, and says so instead of pretending the call succeeded. That is not
+ * a failure of the invalidation feature - it is the feature's scope stated by
+ * the default it leaves in place. */
+IOReturn IOQcomClockController::invalidateCache(unsigned *)
+{
+	return kIOReturnUnsupported;
+}
+
 bool IOQcomClockController::copyClockName(uint32_t,char *,unsigned)
 {
 	return false;
@@ -317,6 +326,27 @@ IOReturn IOQcomClockHandle::disable(void)
 			 (unsigned long long)fGeneration,result);
 		}
 	}
+	controller->release();
+	return result;
+}
+
+/* C4-06: the explicit invalidation, reached through a bound handle.
+ *
+ * No admission check, no capability bit and no dependency walk: this call does
+ * not change a clock, so none of the questions that guard a state change apply
+ * to it. What it does need is the controller to still be this handle's - the
+ * retention below is the same one enable/disable take, so a handle whose
+ * provider has stopped cannot invalidate somebody else's cache. A backend
+ * without a confirmation cache refuses and the caller prints that refusal
+ * rather than a verdict about a cache that does not exist. */
+IOReturn IOQcomClockHandle::invalidateCache(unsigned *epoch)
+{
+	if (epoch) *epoch=0;
+	if (!fProvider) return kIOReturnBadArgument;
+	IOQcomClockController *controller=NULL;
+	IOReturn result=fProvider->retainController(fController,fGeneration,&controller,NULL);
+	if (result!=kIOReturnSuccess) return result;
+	result=controller->invalidateCache(epoch);
 	controller->release();
 	return result;
 }
@@ -1266,7 +1296,11 @@ void IOQcomClockProvider::runDiagnostics(void)
 	consumer->setProperty("sweet,clocks",pairData);
 	nameData->release();
 	pairData->release();
-	unsigned votes=0, withdrawals=0, repeats=0;
+	unsigned votes=0, withdrawals=0, repeats=0, invalidations=0, reattempts=0;
+	/* C4-06: the invalidation below is a boot-wide event, not a per-probe one.
+	 * Asked once, it says what the card says; asked for every probe it would
+	 * turn a demonstrated epoch change into a habit of the diagnostic. */
+	bool invalidated=false;
 	/* C4-04: a backend may say two local IDs are one resource. The pair is then
 	 * demonstrated once, as a pair - two separate single-clock dances would show
 	 * two independent enables and never the shared edge, which is the whole thing
@@ -1312,6 +1346,27 @@ void IOQcomClockProvider::runDiagnostics(void)
 		 * way the channel answered is in the C4 rows, never in this number. */
 		if (paired&&enableResult==kIOReturnSuccess) {
 			if (handle->enable()==kIOReturnSuccess) repeats++;
+		}
+		/* C4-06: now the same name asks for the same state once more, with one
+		 * explicit invalidation between the two asks. The invalidation is the
+		 * controlled entry and nothing else happens through it - the demand this
+		 * diag placed is still standing, so nothing is withdrawn, and nothing is
+		 * re-issued on the consumer's behalf. The ask that follows is a fresh
+		 * consumer request like any other; because the page has just declared it
+		 * does not know what the resource holds, that request cannot be answered
+		 * from the cache and has to be admitted and triggered again. Which of the
+		 * two happened is in the C4 rows; the counts here say only that the diag
+		 * invalidated once and asked once more. */
+		if (paired&&enableResult==kIOReturnSuccess&&!invalidated) {
+			unsigned epoch=0;
+			IOReturn invalidateResult=handle->invalidateCache(&epoch);
+			SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=invalidate result=%d epoch=%u detail=explicit; confirmed state unknown, demand untouched\n",
+			 resource,probes[i].name,invalidateResult,epoch);
+			if (invalidateResult==kIOReturnSuccess) {
+				invalidations++;
+				if (handle->enable()==kIOReturnSuccess) reattempts++;
+			}
+			invalidated=true;
 		}
 		if (paired&&enableResult==kIOReturnSuccess&&!pairCovered) {
 			/* The pair, in the order that makes the aggregation visible: the first
@@ -1373,8 +1428,8 @@ void IOQcomClockProvider::runDiagnostics(void)
 		handle->release();
 	}
 	consumer->release();
-	SWEET_LOG_INFO("SWEET CLOCK: planID=C1 consumer=sweetclock-diag phase=diag-done result=0 detail=%s votes=%u writes=%llu withdrawals=%u controllers=%u probes=%u repeats=%u\n",
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C1 consumer=sweetclock-diag phase=diag-done result=0 detail=%s votes=%u writes=%llu withdrawals=%u controllers=%u probes=%u repeats=%u invalidations=%u reattempts=%u\n",
 	 votes?"votes-applied":"zero-writes",votes,(unsigned long long)registeredWrites(),
-	 withdrawals,registeredControllers(),count,repeats);
+	 withdrawals,registeredControllers(),count,repeats,invalidations,reattempts);
 }
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

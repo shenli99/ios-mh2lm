@@ -860,6 +860,32 @@ IOQcomRPMhCC::disableClock(uint32_t localID,uint64_t token)
 	return kIOReturnSuccess;
 }
 
+/* C4-06: one explicit invalidation, forwarded to the channel that holds the
+ * confirmed state.
+ *
+ * The whole point of putting this here rather than in the channel's public
+ * surface is the word "controlled": the caller has to be bound to this resource
+ * through a handle, and what it reaches is exactly the one channel this backend
+ * votes on. Nothing else is reachable - not another controller's cache, not the
+ * PMIC's, not a resource this backend never resolved - because the call carries
+ * no address at all and asks the channel to forget what it confirmed as a
+ * whole.
+ *
+ * The holder counts stay untouched. They are demand, the channel's record is
+ * transport, and an invalidation that also dropped a holder would be a
+ * withdrawal in disguise - the one thing this card says it is not. */
+IOReturn
+IOQcomRPMhCC::invalidateCache(unsigned *epoch)
+{
+	if (epoch) *epoch=0;
+	if (!fBackend||!fResolved) return kIOReturnNotReady;
+	unsigned now=0;
+	IOReturn result=fBackend->invalidateClockCache("explicit",&now);
+	if (result!=kIOReturnSuccess) return result;
+	if (epoch) *epoch=now;
+	return kIOReturnSuccess;
+}
+
 bool
 IOQcomRPMhCC::copyClockName(uint32_t localID,char *buffer,unsigned size)
 {

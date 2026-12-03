@@ -54,11 +54,16 @@ struct RPMhRequest {
   * synchronously: a hit is not queued, so there is no dispatch row to read it
   * from, and the caller must not print a submission that never happened. */
  bool *cachedOut;
+ /* C4-06: the invalidation's reason and where the new epoch is reported. Both
+  * travel through the gate like any other metadata call, so an invalidation
+  * cannot overtake or be overtaken by a command. */
+ const char *invalidateWhy;
+ unsigned *epochOut;
  const SweetPanelSupplyFence *panelFence;
 };
 enum { Attach, Detach, Info, Vote, Query, Shutdown, DisplayInfo, DisplayVote, DisplayQuery,
  BCMInfo, RegisterVote, RegisterQuery, PanelVote, PanelCancel, Cancel, Withdraw,
- ClockResource, ClockVote, ClockQuery, ClockWithdraw };
+ ClockResource, ClockVote, ClockQuery, ClockWithdraw, ClockInvalidate };
 
 /* C3-06: the request names where a withdrawal reports what it did. */
 
@@ -1805,6 +1810,10 @@ IOReturn SweetRPMh::launchClockVote(const SweetAppsRequest &request)
  fClockWithdraw=false;
  fClockAddress=address; fClockValue=level; fClientIndex=client;
  armFlight(request.token);
+ /* C4-06: the era this command was admitted in travels with it, so a completion
+  * that lands after the epoch has turned cannot be mistaken for an answer in
+  * the new one. */
+ fClockFlightEpoch=fClockEpoch;
  fClients[client].clockStatus={}; fClients[client].clockStatus.token=request.token;
  fClients[client].clockStatus.state=SweetRPMhPending;
  fBusy=true; fExecuting=false; fIRQObserved=false; fOperation=fOperationCount=0; fWriteIssued=false;
@@ -1846,6 +1855,10 @@ IOReturn SweetRPMh::launchClockWithdraw(const SweetAppsRequest &request)
  fClockWithdraw=true;
  fClockAddress=address; fClockValue=level; fClientIndex=client;
  armFlight(request.token);
+ /* C4-06: the era this command was admitted in travels with it, so a completion
+  * that lands after the epoch has turned cannot be mistaken for an answer in
+  * the new one. */
+ fClockFlightEpoch=fClockEpoch;
  fClients[client].clockStatus={}; fClients[client].clockStatus.token=request.token;
  fClients[client].clockStatus.state=SweetRPMhPending;
  fBusy=true; fExecuting=false; fIRQObserved=false; fOperation=fOperationCount=0; fWriteIssued=false;
@@ -1963,9 +1976,22 @@ IOReturn SweetRPMh::offerClockHit(unsigned client,unsigned kind,uint32_t address
  * that this page no longer knows what the resource holds and must not answer
  * for the old value; and it is never refreshed by a hit, so the completion
  * source a cached answer names is always the original command. */
-void SweetRPMh::confirmClockState(uint32_t address,unsigned level,uint64_t token,
- uint64_t generation)
+void SweetRPMh::confirmClockState(const char *kind,uint32_t address,unsigned level,
+ uint64_t token,uint64_t generation)
 {
+ /* C4-06: a completion is only an answer for the era its command started in.
+  * When the epoch has turned underneath it, the write still happened and is
+  * still this client's outcome - the caller keeps the ACK and the held record -
+  * but it cannot become the state a repeat is answered from, because the page
+  * has since declared that it does not know what the resource holds. The row
+  * says exactly that, and says which two eras are in question. Nothing here
+  * re-issues the command: a re-application is a caller's decision, and a
+  * power-collapse one is C8's. */
+ if (fClockFlightEpoch!=fClockEpoch) {
+  SWEET_LOG_INFO("SWEET RPMH: token=%llu clock epoch-stale kind=%s address=%#x level=%u flight-epoch=%u epoch=%u; own completion kept, not cached\n",
+      token,kind?kind:"clock",address,level,fClockFlightEpoch,fClockEpoch);
+  return;
+ }
  if (fClockConfirmedValid&&fClockConfirmedAddress==address&&
      fClockConfirmedLevel!=level) {
   SWEET_LOG_INFO("SWEET RPMH: token=%llu clock cache-miss address=%#x level=%u confirmed-level=%u; state changed, command issued\n",
@@ -1989,6 +2015,38 @@ void SweetRPMh::dropClockConfirmation(uint32_t address,const char *why)
  fClockConfirmedDrv=fClockConfirmedAddress=fClockConfirmedContext=0;
  fClockConfirmedLevel=0;
  fClockConfirmedToken=fClockConfirmedGeneration=0;
+}
+
+/* C4-06: the explicit invalidation. One row, one epoch step, one erased record.
+ *
+ * The record is erased rather than merely out-voted by the epoch, because "this
+ * page does not know what the resource holds" is a fact about the record and
+ * not just about its age: keeping a stamped-and-stale entry would leave every
+ * reader of fClockConfirmed* to re-apply the epoch test, and the one that
+ * forgets is the one that omits a command. The epoch is kept for the case the
+ * erasure cannot cover - a command admitted before this call and completing
+ * after it - and that command's completion is stamped with the era it started
+ * in rather than the one it lands in.
+ *
+ * What is not touched is the demand: fClockHeld* is this page's record of the
+ * vote its client still owns, and an invalidation is not a withdrawal. The row
+ * carries that count so a ring shows the two facts side by side - the transport
+ * state is unknown, the demand is not. */
+IOReturn SweetRPMh::invalidateClockCacheLocked(const char *why,unsigned *epoch)
+{
+ char had[24];
+ if (fClockConfirmedValid) snprintf(had,sizeof had,"level-%u",fClockConfirmedLevel);
+ else snprintf(had,sizeof had,"none");
+ unsigned before=fClockEpoch;
+ ++fClockEpoch;
+ fClockConfirmedValid=false;
+ fClockConfirmedDrv=fClockConfirmedAddress=fClockConfirmedContext=0;
+ fClockConfirmedLevel=0;
+ fClockConfirmedToken=fClockConfirmedGeneration=0;
+ SWEET_LOG_INFO("SWEET RPMH: clock cache-invalidated epoch=%u->%u had=%s held=%u detail=%s; transport confirmation unknown, demand untouched\n",
+     before,fClockEpoch,had,fClockHeldClient?1u:0u,why?why:"unspecified");
+ if (epoch) *epoch=fClockEpoch;
+ return kIOReturnSuccess;
 }
 
 IOReturn SweetRPMh::queueArcStage(void)
@@ -2225,6 +2283,9 @@ bool SweetRPMh::start(IOService *provider)
  fClockConfirmedValid=false;
  fClockConfirmedDrv=fClockConfirmedAddress=fClockConfirmedContext=0;
  fClockConfirmedLevel=0; fClockConfirmedToken=fClockConfirmedGeneration=0;
+ /* C4-06: this boot starts in the first era it will ever have, and no command
+  * is in flight in it. */
+ fClockEpoch=fClockFlightEpoch=1;
  fRetainedCount=fRetainedNext=fLateCompletions=0;
  for (unsigned i=0;i<8;++i) fRetained[i]=Transaction{};
  fQuarantine=false; fQuarantineCause=kIOReturnSuccess; fQuarantineTcs=0;
@@ -2648,7 +2709,7 @@ void SweetRPMh::finish(IOReturn result,bool uncertain)
      * the state a repeat may be answered from - and the withdrawal that put it
      * there cleared the held record above, which is why a repeat withdrawal
      * cannot reach the cache: there is nothing left for it to be held as. */
-    confirmClockState(fClockAddress,fClockValue,s.token,s.generation);
+    confirmClockState("withdraw",fClockAddress,fClockValue,s.token,s.generation);
    } else {
     fPoisoned|=uncertain;
     SWEET_LOG_ERROR("SWEET RPMH: token=%llu clock withdraw failed rc=%#x address=%#x level=%u uncertain=%u; vote still recorded as held, no retry/reset\n",
@@ -2681,7 +2742,7 @@ void SweetRPMh::finish(IOReturn result,bool uncertain)
     * proves which level the array acknowledged for this address, so that is
     * what a repeat of the same vote will be answered from - never from a
     * request that was merely admitted, and never from a cached answer itself. */
-   confirmClockState(fClockAddress,fClockValue,s.token,s.generation);
+   confirmClockState("vote",fClockAddress,fClockValue,s.token,s.generation);
   } else {
    fPoisoned|=uncertain;
    SWEET_LOG_ERROR("SWEET RPMH: token=%llu clock failed rc=%#x address=%#x level=%u uncertain=%u; vote not applied, no retry/reset\n",
@@ -2989,6 +3050,12 @@ IOReturn SweetRPMh::action(OSObject *owner,void *arg,void *,void *,void *)
  }
  if (r.op==ClockResource)
   return self->clockResource(r.clockName,r.clockClass,r.clockDesc);
+ if (r.op==ClockInvalidate) {
+  /* C4-06: no client and no descriptor - this is about the channel's own
+   * transport memory, not about anybody's demand. It is therefore answered
+   * before the client table is consulted and touches no client's status. */
+  return self->invalidateClockCacheLocked(r.invalidateWhy,r.epochOut);
+ }
  if (r.op==DisplayInfo) {
   *r.displayInfo={}; r.displayInfo->available=self->loadDisplayPower();
   for (unsigned c=0;c<SweetDisplayCornerCount;++c) {
@@ -3149,6 +3216,12 @@ IOReturn SweetRPMh::requestClockWithdrawal(uint64_t id,uint32_t resource,
   r.clockDesc=(SweetRPMhClockDesc *)&desc; r.clockValue=level; r.idOut=token;
   r.cachedOut=cached;
   return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
+IOReturn SweetRPMh::invalidateClockCache(const char *why,unsigned *epoch)
+{
+ if (epoch) *epoch=0;
+ RPMhRequest r={}; r.op=ClockInvalidate; r.invalidateWhy=why; r.epochOut=epoch;
+ return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady;
+}
 IOReturn SweetRPMh::copyClockVoteStatus(uint64_t id,uint64_t token,SweetClockVoteStatus *status)
 { if (!status) return kIOReturnBadArgument; RPMhRequest r={}; r.op=ClockQuery; r.client=id; r.token=token; r.clockVoteStatus=status; return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
 

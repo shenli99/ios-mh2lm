@@ -638,6 +638,162 @@ int main(){
  assert(hitsAfter==hitsBefore);
  settleDown(s,n);
 
+/* ============ I: an era that turns under the record (C4-06) ============ */
+ /* A confirmed state, a hit that proves the record is live, and then one
+  * explicit invalidation: the state the record vouched for is no longer known,
+  * while the demand that produced it is still standing. */
+ fixtures();resourceMode=2;
+ messages.clear();
+ n=nub();s=make(n);id=attach(s);
+ uint64_t kept=0;cached=true;
+ ask(s,id,CLOCK,4,3,kIOReturnSuccess,&kept,&cached);
+ assert(!cached&&kept&&s->fClockEpoch==1&&s->fClockFlightEpoch==1);
+ tick(s);complete(s);
+ assert(s->fClockConfirmedValid&&s->fClockConfirmedToken==kept);
+ uint64_t proof=0;cached=false;
+ ask(s,id,CLOCK,4,3,kIOReturnSuccess,&proof,&cached);
+ assert(cached&&proof&&s->fClockConfirmedToken==kept);
+ const uint64_t heldToken=s->fClockHeldToken;
+ const unsigned heldLevel=s->fClockHeldLevel;
+ const unsigned commandsBefore=s->fCommandCount;
+ /* The invalidation is not a command and not a withdrawal: it stores nothing,
+  * admits nothing, costs no token, and reports the era it left behind. */
+ size_t invMark=trace.size();
+ unsigned epoch=0;
+ assert(s->invalidateClockCache("explicit",&epoch)==kIOReturnSuccess);
+ assert(epoch==2&&s->fClockEpoch==2&&s->fClockFlightEpoch==1);
+ assert(storesSince(invMark).empty()&&!s->fBusy&&s->fCommandCount==commandsBefore);
+ /* What it erases is the record, not the demand: the name still holds the vote
+  * it cast, which is why the off rung below is still its to withdraw. */
+ assert(!s->fClockConfirmedValid&&!s->fClockConfirmedToken);
+ assert(!s->fClockConfirmedGeneration&&!s->fClockConfirmedLevel&&!s->fClockConfirmedDrv);
+ assert(s->fClockHeldToken==heldToken&&s->fClockHeldLevel==heldLevel&&heldLevel==3);
+ assert(logged("clock cache-invalidated epoch=1->2 had=level-3 held=1 detail=explicit; "
+  "transport confirmation unknown, demand untouched"));
+ /* The same value after the turn is a real command againAsk - admitted, triggered,
+  * its own token, its own generation - and it is not reported as a change of
+  * level, because the state it would have changed from was erased rather than
+  * left standing at another value. */
+ unsigned missesBefore=0;
+ for(auto &m:messages)missesBefore+=occurrences(m,"clock cache-miss");
+ size_t reMark=trace.size();
+ uint64_t resent=0;cached=true;
+ ask(s,id,CLOCK,4,3,kIOReturnSuccess,&resent,&cached);
+ assert(!cached&&resent&&resent!=kept&&resent!=proof&&s->fBusy&&s->fClockValue==3);
+ assert(storesSince(reMark).empty()&&!s->fClockConfirmedValid);
+ tick(s);
+ assert(storesSince(reMark)==flightText(s->fTCSIndex*0x2a0,s->fSavedIRQ,s->fTCSIndex,CLOCK,3));
+ complete(s);
+ auto resentStatus=voteStatus(s,id,resent);
+ assert(resentStatus.applied&&resentStatus.generation&&!resentStatus.cached);
+ unsigned missesAfter=0;
+ for(auto &m:messages)missesAfter+=occurrences(m,"clock cache-miss");
+ assert(missesAfter==missesBefore);
+ assert(s->fClockConfirmedValid&&s->fClockConfirmedLevel==3&&
+        s->fClockConfirmedToken==resent);
+ /* The demand was the same one all along, so the retried command rewrote the
+  * held record instead of opening a second demand for it. */
+ assert(s->fClockHeldToken==resent&&s->fClockHeldGeneration==resentStatus.generation);
+ /* And it is retired exactly as it would have been without the invalidation:
+  * the era turned under a cache entry, not under the vote. */
+ uint64_t retiredC6=0;cached=true;
+ wd(s,id,CLOCK,4,0,kIOReturnSuccess,&retiredC6,&cached);
+ assert(!cached&&retiredC6);
+ tick(s);complete(s);
+ assert(s->fClockConfirmedLevel==0&&!s->fClockHeldToken&&!s->fClockHeldClient);
+ settleDown(s,n);
+
+ /* ---- an invalidation with nothing to erase still turns the era ---- */
+ fixtures();resourceMode=2;
+ messages.clear();
+ n=nub();s=make(n);id=attach(s);
+ assert(!s->fClockConfirmedValid&&s->fClockEpoch==1);
+ unsigned emptyEpoch=0;
+ assert(s->invalidateClockCache("explicit",&emptyEpoch)==kIOReturnSuccess&&emptyEpoch==2);
+ assert(!s->fClockConfirmedValid&&!s->fBusy&&s->fClockEpoch==2);
+ assert(logged("clock cache-invalidated epoch=1->2 had=none held=0 detail=explicit; "
+  "transport confirmation unknown, demand untouched"));
+ /* A page that has confirmed nothing has nothing to forget, so its first vote
+  * is the command it always was - and it has no state to name as replaced. */
+ size_t firstMark=trace.size();
+ uint64_t firstAsk=0;cached=true;
+ ask(s,id,CLOCK,4,3,kIOReturnSuccess,&firstAsk,&cached);
+ assert(!cached&&firstAsk&&s->fBusy);
+ tick(s);complete(s);
+ assert(!storesSince(firstMark).empty()&&s->fClockConfirmedValid);
+ assert(!logged("clock cache-miss address=0x30008 level=3"));
+ settleDown(s,n);
+
+ /* ---- a record made by another channel answers nothing here ---- */
+ fixtures();resourceMode=2;
+ messages.clear();
+ n=nub();s=make(n);id=attach(s);
+ uint64_t mine=0;cached=false;
+ ask(s,id,CLOCK,4,3,kIOReturnSuccess,&mine,&cached);
+ tick(s);complete(s);
+ assert(s->fClockConfirmedValid&&s->fClockConfirmedDrv==s->fIdentityId);
+ /* The channel's own identity is part of the state key, so a record stamped by
+  * somebody else is not a candidate: it is refused before a token exists and
+  * before the row that would claim a hit. On this array a second channel cannot
+  * own the command memory at all - the resource fixture holds the one-owner
+  * rejection - so this is the shape isolation has here: one channel, one slot,
+  * one identity, and an entry that says whose it is. */
+ const uint64_t owner=s->fClockConfirmedDrv;
+ s->fClockConfirmedDrv=owner+1;
+ uint64_t notMine=7;bool wasCachedC6=true;
+ assert(s->offerClockHit(id,SweetAppsRequestClockVote,CLOCK,3,&notMine,&wasCachedC6)==kIOReturnNotFound);
+ assert(notMine==7&&!wasCachedC6&&!logged("clock cache-hit"));
+ s->fClockConfirmedDrv=owner;
+ /* An invalidation speaks for this page's transport memory alone: it moves this
+  * page's era, erases this page's record, and prints the demand this page is
+  * holding - which is the vote the name cast, not the confirmation. */
+ unsigned ownEpoch=0;
+ assert(s->invalidateClockCache("explicit",&ownEpoch)==kIOReturnSuccess&&ownEpoch==2);
+ assert(!s->fClockConfirmedValid&&s->fClockEpoch==2&&s->fClockHeldToken==mine);
+ assert(logged("clock cache-invalidated epoch=1->2 had=level-3 held=1 detail=explicit"));
+ settleDown(s,n);
+
+ /* ---- a completion that lands after the turn is kept, not cached ---- */
+ fixtures();resourceMode=2;
+ messages.clear();
+ n=nub();s=make(n);id=attach(s);
+ uint64_t base3=0;cached=false;
+ ask(s,id,CLOCK,4,3,kIOReturnSuccess,&base3,&cached);
+ tick(s);complete(s);
+ /* A change is put in flight: the caller has its token and the array may
+  * already carry the write. */
+ uint64_t change=0;cached=true;
+ ask(s,id,CLOCK,4,1,kIOReturnSuccess,&change,&cached);
+ assert(!cached&&change&&s->fBusy&&s->fClockFlightEpoch==s->fClockEpoch);
+ tick(s);
+ assert(s->fExecuting&&s->fClockFlightEpoch==1);
+ /* The era turns under that outstanding command - which is exactly the case
+  * the erasure alone cannot cover, because this command is about to write a
+  * state the page has just declared it does not know. */
+ unsigned flightEpoch=0;
+ assert(s->invalidateClockCache("explicit",&flightEpoch)==kIOReturnSuccess&&flightEpoch==2);
+ assert(s->fClockEpoch==2&&s->fClockFlightEpoch==1&&s->fBusy);
+ /* The command still completes: its write happened and the caller keeps its
+  * own answer. What it does not get is the right to answer a repeat. */
+ complete(s);
+ auto staleStatus=voteStatus(s,id,change);
+ assert(staleStatus.state==SweetRPMhComplete&&staleStatus.applied&&staleStatus.generation&&!staleStatus.cached);
+ assert(!s->fClockConfirmedValid&&!s->fClockConfirmedToken);
+ assert(logged("clock epoch-stale kind=vote address=0x30008 level=1 flight-epoch=1 epoch=2; "
+  "own completion kept, not cached"));
+ assert(s->fClockHeldLevel==1&&s->fClockHeldToken==change);
+ /* Nothing was recorded, so the level it just wrote is a command againAsk rather
+  * than a hit - the page cannot answer for a state it refused to record. */
+ size_t afterStale=trace.size();
+ uint64_t againAsk=0;cached=true;
+ ask(s,id,CLOCK,4,1,kIOReturnSuccess,&againAsk,&cached);
+ assert(!cached&&againAsk&&againAsk!=change&&s->fBusy);
+ tick(s);complete(s);
+ assert(!storesSince(afterStale).empty());
+ assert(s->fClockConfirmedValid&&s->fClockConfirmedLevel==1&&
+        s->fClockConfirmedToken==againAsk);
+ settleDown(s,n);
+
  puts("PASS: C4-02/C4-03 engine; one ACTIVE clock vote in the rail group's word "
       "order, applied only after a fresh completion, the same flight with the off "
       "rung retiring it and clearing the ledger on that one exit, a failed "
@@ -648,7 +804,14 @@ int main(){
       "command stood down rather than answered, a changed value and a changed "
       "resource still real transactions, a name that does not hold it refused, a "
       "non-clock kind refused before admission, and a command that never "
-      "completes dropping the record it can no longer vouch for");
+      "completes dropping the record it can no longer vouch for. C4-06: one "
+      "explicit invalidation that stores nothing, admits nothing and erases the "
+      "record while leaving the demand standing, the same value re-sent as a real "
+      "command whose token and generation are its own rather than named as a "
+      "change of level, a record that was never written still costing an era, a "
+      "record stamped by another channel answering nothing here, and a completion "
+      "that lands after the era turned keeping its own answer without becoming "
+      "the state a repeat is served from");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='mh2lm-clock-vote-') as temp:

@@ -437,6 +437,14 @@ class SweetRPMh : public IOService {
  uint32_t fClockConfirmedDrv, fClockConfirmedAddress, fClockConfirmedContext;
  unsigned fClockConfirmedLevel;
  uint64_t fClockConfirmedToken, fClockConfirmedGeneration;
+ /* C4-06: which era the confirmation above belongs to. fClockEpoch is this
+  * channel's current one and is bumped only by the explicit invalidation entry;
+  * fClockFlightEpoch is the era the command now in flight was admitted in.
+  * Their disagreement is the in-flight case: the completion that follows is
+  * real and is kept as its own outcome, but it is not allowed to become the
+  * answer for an epoch it was not started in. Both are 1 at start - 0 is not an
+  * era, it is "this page has never had one". */
+ unsigned fClockEpoch, fClockFlightEpoch;
  static uint32_t read(vm_offset_t,uint32_t);
  static void write(vm_offset_t,uint32_t,uint32_t);
  /* MMIO ports handed to the executor; they never outlive one call. */
@@ -463,11 +471,19 @@ class SweetRPMh : public IOService {
   * either serves the request from the confirmed record (returning Success and
   * minting a token that will never be armed) or declines, in which case the
   * request takes the ordinary path and the ordinary rows. confirmClockState and
-  * dropClockConfirmation are the only writers of the record. */
+  * dropClockConfirmation are the only writers of the record, and from C4-06 the
+  * explicit invalidation is the one entry that erases it without a command
+  * having failed. */
  IOReturn offerClockHit(unsigned client,unsigned kind,uint32_t address,unsigned level,
   uint64_t *token,bool *cached);
- void confirmClockState(uint32_t address,unsigned level,uint64_t token,uint64_t generation);
+ void confirmClockState(const char *kind,uint32_t address,unsigned level,uint64_t token,
+  uint64_t generation);
  void dropClockConfirmation(uint32_t address,const char *why);
+ /* C4-06: the invalidation itself, run inside the gate. It bumps the epoch and
+  * erases the record in one step; a completion that arrives afterwards is
+  * judged against the epoch its command was admitted in, not against the one in
+  * force when it lands. */
+ IOReturn invalidateClockCacheLocked(const char *why,unsigned *epoch);
  IOReturn beginRegisterBandwidth(unsigned,uint64_t);
  bool loadDisplayPower(void);
  bool displayTargets(SweetDisplayCorner,unsigned *);
@@ -552,6 +568,29 @@ public:
   * physically stopped. A failure leaves the held record exactly as it was. */
  IOReturn requestClockWithdrawal(uint64_t,uint32_t,const SweetRPMhClockDesc &,unsigned,uint64_t *,
   bool *cached=0);
+ /* C4-06: make this channel's transport-confirmation cache unknown.
+  *
+  * This is the explicit, controlled entry the card asks for and nothing more.
+  * It starts a new epoch for this channel, and with it retires the one state a
+  * repeat could have been answered from. It deliberately does not touch
+  * consumer demand: the held vote, the backend's own holder count and the queue
+  * are exactly as they were, and nothing is re-issued or withdrawn on the
+  * caller's behalf. What follows is only the ordinary consequence of having
+  * nothing confirmed - the next legal request of the same value is admitted and
+  * becomes a command with its own token and generation instead of being
+  * answered from a state this page can no longer vouch for.
+  *
+  * It is a software epoch event and not power-collapse recovery. After a real
+  * collapse the array, not this page, has forgotten the vote, and re-applying
+  * the demand is C8's subject; nothing here may be read as having done that.
+  * `why` is the caller's reason and travels into the row, so a ring can tell a
+  * diagnostic invalidation from one that observed a loss.
+  *
+  * A command already in flight when the epoch turns does not become an answer
+  * for the new epoch: its completion is still kept as its own outcome, but it
+  * is stamped with the epoch it was admitted in and therefore never enters the
+  * cache. That is what keeps an old generation from completing a new era. */
+ IOReturn invalidateClockCache(const char *why,unsigned *epoch);
  IOReturn copyClockVoteStatus(uint64_t,uint64_t,SweetClockVoteStatus *);
  /* CN0 config path uses apps RSC; pixel data must use display RSC instead.
   * Same client/gate/completion engine. Bytes/sec, no raw BCM bitfields. */

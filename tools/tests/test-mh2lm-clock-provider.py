@@ -175,6 +175,24 @@ struct TestController : IOQcomClockController {
  IOReturn disableClock(uint32_t,uint64_t)APPLE_KEXT_OVERRIDE{
   ++disables;return disableResult;}
 };
+/* C4-06: a controller that does keep a confirmation cache and can be told to
+ * forget it. It reports the era it moved to, which is the only thing the handle
+ * passes back to the caller. */
+struct EpochController : TestController {
+ unsigned epoch=1;int invalidations=0;IOReturn invalidateResult=kIOReturnSuccess;
+ IOReturn invalidateCache(unsigned *out)APPLE_KEXT_OVERRIDE{
+  ++invalidations;
+  if(invalidateResult!=kIOReturnSuccess)return invalidateResult;
+  if(out)*out=++epoch;
+  return kIOReturnSuccess;
+ }
+};
+static EpochController*addEpochController(IOQcomClockProvider*p,uint32_t id){
+ auto*c=fixtureAlloc<EpochController>();c->id=id;
+ assert(p->registerController(c)==kIOReturnSuccess);
+ c->release();
+ return c;
+}
 static TestController*addController(IOQcomClockProvider*p,uint32_t id){
  auto*c=fixtureAlloc<TestController>();c->id=id;
  assert(p->registerController(c)==kIOReturnSuccess);
@@ -608,6 +626,61 @@ int main(){
   h->release();
   p->stop(n);p->release();n->release();c->release();assert(!live);
  }
+ /* ---- C4-06: the handle's invalidation entry ---- */
+ {
+  auto*n=nub();auto*p=startProvider(n);
+  auto*g=addController(p,kIOQcomCCGCC);addClock(g,5);
+  auto*c=consumer("forgets");bindings(c,{"gcc5"},{{kIOQcomCCGCC,5}});
+  IOQcomClockHandle*h=NULL;
+  assert(acquire(p,c,"gcc5",&h)==kIOReturnSuccess);
+  /* A controller with no confirmation cache refuses, and says so by result
+   * rather than by an epoch: the caller must not read a number out of a cache
+   * that does not exist. The out parameter is cleared before the call, so a
+   * stale value cannot be mistaken for an answer. */
+  unsigned epoch=0xdead;
+  assert(h->invalidateCache(&epoch)==kIOReturnUnsupported&&epoch==0);
+  h->release();
+  p->stop(n);p->release();n->release();c->release();assert(!live);
+ }
+ {
+  auto*n=nub();auto*p=startProvider(n);
+  auto*e=addEpochController(p,kIOQcomCCRPMh);
+  addClock(e,2);
+  auto*c=consumer("forgets2");bindings(c,{"rpmh2"},{{kIOQcomCCRPMh,2}});
+  IOQcomClockHandle*h=NULL;
+  assert(acquire(p,c,"rpmh2",&h)==kIOReturnSuccess);
+  /* No admission, no capability bit, no dependency walk: an invalidation
+   * changes no clock, so it is not held to the questions that guard a state
+   * change. It is only held to reaching the controller this handle was bound
+   * to, and to reporting that controller's own answer. */
+  unsigned epoch=0;
+  assert(h->invalidateCache(&epoch)==kIOReturnSuccess&&e->invalidations==1);
+  assert(epoch==2&&e->epoch==2&&e->enables==0&&e->disables==0);
+  /* The row belongs to the diagnostic walk, not to this entry: a handle that
+   * invalidates says nothing about a plan, and a boot that never runs the walk
+   * never prints one. */
+  assert(!logged("phase=invalidate"));
+  /* The era is the controller's, not a constant: a second call reports the
+   * next one, and a controller that refuses reports its own refusal with no
+   * epoch at all. */
+  assert(h->invalidateCache(&epoch)==kIOReturnSuccess&&epoch==3);
+  e->invalidateResult=kIOReturnNotReady;
+  epoch=0xdead;
+  assert(h->invalidateCache(&epoch)==kIOReturnNotReady&&epoch==0);
+  assert(!logged("phase=invalidate result=0 epoch=4"));
+  e->invalidateResult=kIOReturnSuccess;
+  /* A handle whose provider has stopped reaches no controller, so it cannot
+   * invalidate somebody else's cache: the retention is the same one enable and
+   * disable take. */
+  p->stop(n);
+  epoch=0xdead;
+  assert(h->invalidateCache(&epoch)==kIOReturnNotReady&&epoch==0);
+  /* The controller is gone with the provider, which is why the count is not
+   * read here: the call reached nothing to count. */
+  h->release();
+  p->release();n->release();c->release();assert(!live);
+  assert(!writes());
+ }
  /* ---- opt-in diagnostics: registered, queryable, still zero writes ---- */
  {
   auto*n=nub();auto*p=fixtureAlloc<IOQcomClockProvider>();
@@ -806,7 +879,10 @@ int main(){
         "generation restart, opt-in diagnostics from the argument list or the device tree, "
         "truthful declared-binding count, the multi-consumer demand ledger (one transition per "
         "shared demand, verdict-gated confirmation, owed demand when the clock cannot be stopped, "
-        "generation voiding, withdrawal cleanup, holder and table caps), zero MMIO writes\n");
+        "generation voiding, withdrawal cleanup, holder and table caps), zero MMIO writes, "
+        "and C4-06: an invalidation through a bound handle that reaches that handle's "
+        "own controller and reports its era, refusing through a controller with no "
+        "confirmation cache and through a stopped provider without inventing an epoch\n");
  return 0;
 }
 '''

@@ -578,6 +578,74 @@ C4-05 到此在实机上收口：一条已确认的状态被第二次问到时�
 - **预期结果**：失效语义可验；不把软件失效测试当成硬件掉电恢复。
 - **失败归属**：C4-06 invalidate／epoch／resubmit。
 
+#### 为什么清掉记录还不够：一次会被下一条完成推翻的清空
+
+C4-05 的记录只有三个写者：完成时写、命令不再完成时丢、命中不刷新。本卡要的第四件事——"这一页现在不知道这个资源是什么了"——不能只是第三个写者的反面。**清空是这一页的动作，完成是硬件回来的消息，两者不在同一条时间线上。**清掉之后，那条早已受理、正在飞的命令照样会完成；它一完成就按 C4-05 的规则写记录——于是"我不知道"只成立到下一次完成之前。失效若只做清空，一条在途命令就能把它撤销，而撤销它的正是失效要防的东西：一份从旧纪元来的证据。
+
+所以失效不是一次擦写，而是**一次纪元切换**。通道带一个 `fClockEpoch`，每条时钟命令被受理时把当时那一代记进 `fClockFlightEpoch`；完成时先问"我这一代还是当前那一代吗"，不是就打印 `clock epoch-stale … flight-epoch=%u epoch=%u`，把完成**当成它自己的结果**交还调用方（ACK 与持票都留着），但不写记录。两个数在 `start()` 里都从 1 起——0 不是纪元，是"这一页还从来没有过一个"。
+
+#### 擦掉，而不是盖一个旧戳
+
+也可以留着条目、只把它的纪元盖旧，让每个读者自己比一次。这里没有那样做：`fClockConfirmed*` 的读者不止一个，凡是忘掉再比一次的地方，就是将来某天会省掉一条命令的地方；而"不知道"是关于记录的**事实**，不只是关于它的**年龄**。所以失效把七个字段一并清零（`Valid`／`Drv`／`Address`／`Context`／`Level`／`Token`／`Generation`），此后任何比较都读不到旧值；纪元只负责擦不掉的那一件事——在途的那一条。这与 C4-05 的"命中不刷新"是同一把尺子的两面：记录只在被完成证明时才前进，只在被证明不再成立时才后退。
+
+#### 失效不是撤票
+
+`fClockHeld*` 一个字节都不动：那是这一页替客户端记下的**需求**，而失效说的是**传输**（这个资源现在是什么，这一页不知道了）。两件事都真实，且不互相改写，所以行上把它们并排印出来——`held=%u` 是清完之后仍在的持票（通道仍持票时为 1），`detail=%s` 是调用方给的理由（本卡只有 `explicit`）。不投、不撤、不重发：纪元那句话不是替调用方做的决定；重投是调用方的下一次请求，撤票是 C4-03 的 `disable`，两者都不能由一次失效代劳。真正的掉电恢复（阵列真丢了写入、或整条 RSC 复位）是 C8 的题目，这里一次都不许拿软件的纪元去顶它。
+
+#### 受控入口：没有地址，只有一条通道
+
+入口分三层，每层只回答一个问题：
+
+- `IOQcomClockHandle::invalidateCache(unsigned *epoch)`——**这是哪个控制器的缓存**。先 `*epoch=0`（被拒绝时不许漏出一个旧纪元），再走 `enable`／`disable` 同一条路 `retainController(fController,fGeneration,…)`：句柄的 provider 停了或被顶掉了，它就无权失效别人的缓存。
+- `IOQcomClockController::invalidateCache(unsigned *)`——默认 `kIOReturnUnsupported`。**没有确认缓存的控制器明说自己没有**，而不是假装成功：GCC、DISPCC 这些后端本就不缓存传输确认，让它们回 Success 只会让环上多一条"失效成功"的假话。
+- `IOQcomRPMhCC::invalidateCache(unsigned *)`——转发给**它投票的那一条通道**。调用里不带地址、不带 client、不带 localID：失效是关于通道自己的传输记忆，不是关于某个人的需求，所以门禁里它在**客户端表之前**就被回答（放到客户端表之后会被 `NotFound` 挡掉，那是入口位置的事故，不是语义选择），也不碰任何 client 的 `clockStatus`。
+
+`epoch` 出参是这次失效之后的纪元；拒绝路径（`NotReady`／`Unsupported`）一律是 0，读的人凭"epoch 是不是 0"就知道有没有真的发生过。
+
+#### "另一通道"在本机是什么
+
+SM8150 上时钟只有一条 `SweetRPMh` 通道，本卡不改这一点：`xo.lvl` 与 `xo.lvl.ao` 是同一个资源页的两个**名字**（C4-04），不是两条通道。所以"另一通道缓存不变"在本机只能这样证：
+
+- 环上失效行只有一条，位置在主名的重问之后、成对块之前；别名在同一个窗口里的行（`phase=clock`、`aggregate … shares-held-vote`、`enable`）既没有 `clock cache-invalidated` 也没有 `phase=invalidate`——别名那条路在持票时根本到不了通道，C4-04 就把话答在通道之外了，失效连见都见不到它。
+- 键上的隔离由 resources fixture 证：`fIdentityId` 进 key，同一个 client 的两个句柄、两个地址、两个 context 都不互相命中。而失效是**整条通道一个纪元**、不是按地址清——这正好把"指定通道"的粒度说清楚：它清的是这条通道的传输确认，不是某一页。
+
+#### 行形状
+
+| 行 | 何时 | 说什么 |
+|---|---|---|
+| `clock cache-invalidated epoch=%u->%u had=%s held=%u detail=%s; transport confirmation unknown, demand untouched` | 失效真正发生 | 前后两代、被擦掉的梯级（`level-N`，本来就没有时是 `none`）、仍在的持票、调用方给的理由 |
+| `planID=C4 … clock=%s phase=invalidate result=%d epoch=%u detail=explicit; confirmed state unknown, demand untouched` | 诊断收到返回 | 后端把结果交回调用方的这一半；`result` 非 0 时不往下问，`epoch` 为 0 |
+| `token=%llu clock epoch-stale kind=%s address=%#x level=%u flight-epoch=%u epoch=%u; own completion kept, not cached` | 在途命令越代完成 | 保住自己的完成、不进记录；两个纪元都在行上 |
+| `… phase=diag-done … repeats=%u invalidations=%u reattempts=%u` | 列举收尾 | 问了几次、失效了几次、因失效被重新受理了几次 |
+
+命中行、miss 行、`cache-refused`、`confirmed-dropped` 一个字都没动——本卡没有改动 C4-05 的任何一行形状。
+
+#### 判词边界（一次失效证明什么，不证明什么）
+
+只证明**这一页不再拿旧记录去省命令**：此后的同值请求必须被受理、被触发、拿到一条新的 ACK。不证明阵列忘了那个值（很可能还持着它），不证明别的 master 的看法，更不证明复位或掉电之后的重建——那是 C8。所以行文说 `transport confirmation unknown, demand untouched`，而不是 "cache cleared and vote re-established"：前者两件事都精确，后者两件都不对。
+
+#### 本地检验
+
+三件事各自独立证，因为它们落在三个不同的层：
+
+1. **失效前后同值请求**——引擎 fixture 的 I 段（`/* I: an era that turns under the record (C4-06) */`）：同值重问在失效前命中、失效后不再命中，mint 的 token 继续递增而飞行记录重新出现。后端 fixture 按环的形状钉 `phase=invalidate` 行与 `clock cache-invalidated` 行、重投的 `submit`／ACK／`verdict=complete`，并钉"重投那条命令**没有** miss 行"——记录已空，没有旧梯级可指名，这是本卡与"换梯级"最容易混淆的地方。
+2. **另一通道隔离**——resources fixture 的键（`fIdentityId`／地址／context／梯级）加两条负例：没有缓存的控制器回 `Unsupported`、`epoch` 保持 0、环上不出现 `phase=invalidate`；provider 停掉之后同一个句柄回 `NotReady`、`epoch` 仍是 0。
+3. **在途 generation 不能被新纪元误完成**——引擎 fixture 把飞行纪元改旧之后再让它完成：状态结构体里的 generation 仍是它自己那一代，记录仍为空，`epoch-stale` 行逐字出现。这条证的是"完成属于它开始的那一代"，不是"完成被丢弃"——行文写的就是 `own completion kept, not cached`。
+
+环上是第四件事：纪元只转一次（`epoch=2`，且 `after==before+1`），审计器见到第二条失效行直接报错；正确的一次 boot 里 `epoch-stale` 应该是零行，那条行由 fixture 用伪造的飞行纪元证。
+
+#### 交付时的预期（0164 打包前）
+
+列举里多一段，而不是多一条无人认领的命令：主名先投票（token 1）→ C4-05 的重问命中（token 2）→ `planID=C4 … phase=invalidate result=0 epoch=2` 与通道的 `clock cache-invalidated epoch=1->2 had=level-3 held=1 detail=explicit` → 同一个值再问一次，这一次是**真命令**：`encode`、`dispatch`、`submit`（token 3）、通道 `ACTIVE ACK level=3 generation=2`、句柄 `phase=enable`，**没有 miss 行**（记录已空，没有旧梯级可比）→ 成对块照旧（别名撤回 `WITHDRAW ACK … level=0 generation=3`、回投 `ACTIVE ACK level=3 generation=4`，两条 miss 各一）。计数：`phase=encode` 5、`phase=submit` 4、通道 ACK 4、`phase=ack` 5（第四条是那次命中）、聚合仍 6 行且 `holders` 轨迹 1,2,1,0,1,2 与 0163 逐字相同、`epoch-stale` 零行，收尾行 `votes=2 writes=0 withdrawals=2 controllers=4 probes=15 repeats=2 invalidations=1 reattempts=1`。工具链不新增属性：设备树与 0163 逐字节相同，动的只有内核。
+
+#### 失败归属
+
+- **invalidate**：入口该不该被接受、失效有没有真的发生、行上的前后纪元与 `had=`／`held=` 是否自洽——C4-06。
+- **epoch**：纪元何时转、谁读它、`epoch-stale` 该不该出现、状态结构体的 generation 有没有被改写——C4-06。
+- **resubmit**：失效之后的同值请求是不是一条真命令（`dispatch`／`submit`／新 ACK／更大的一代）、有没有被记录误答成 `cache-hit`——C4-06；入口位置造成的 `NotFound` 归本卡的入口实现，不归调用方。
+- 记录本身的写入、替换与丢弃仍是 C4-05；聚合与共享仍是 C4-04；通道编码、完成判读与一次提交的原子性仍是 C4-02／C4-03 与 C3-04 的事务合同。
+- 掉电之后的恢复不在本卡：C8。
+
 ### C4-07 迁移一个现有 VRM rail 的资源语义
 
 - **目标**：让一个已用 rail 的聚合／编码归属 VRM 客户端，继续使用公共 channel。
