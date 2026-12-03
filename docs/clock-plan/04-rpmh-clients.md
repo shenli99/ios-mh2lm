@@ -364,10 +364,10 @@ C1-05 的账本键是 **(controller, localID)**，它为"一个资源被多个�
 新增／改形的行（其余行逐字不动，尤其 C4-01 的主名声明行与主名登记行）：
 
 ```
-SWEET CLOCK: planID=C4 resource=cc3:0x2 clock=xo.lvl.ao phase=access result=0 role=alias alias-of=cc3:0x1 slave=3 address=0x30090 levels=4 offset=0 on=0x3 off=0x0 declared-hz=19200000 rate-source=declared readback=none
+SWEET CLOCK: planID=C4 resource=cc3:0x2 clock=xo.lvl.ao phase=access result=0 role=alias alias-of=cc3:0x1 slave=3 address=0x30090 levels=4 offset=0 on=0x3 off=0 declared-hz=19200000 rate-source=declared readback=none
 SWEET CLOCK: planID=C4 resource=cc3:0x2 clock=xo.lvl.ao phase=pair result=0 primary=cc3:0x1 address=0x30090 voted=active primary-states=active,wake-only,sleep alias-states=active,wake-only detail=sleep-difference-declared-not-voted
 SWEET CLOCK: planID=C4 resource=cc3:0x2 consumer=rpmh phase=clock kind=3 halt=0 caps=0x302 parents=0 domain=0 access=0 pinned=1 alias-of=cc3:0x1
-SWEET CLOCK: planID=C4 resource=cc3:0x0 phase=register result=0 controller=cc3:0x0 clocks=2 writes=0     （原 clocks=1）
+SWEET CLOCK: planID=C4 resource=rpmh phase=register result=0 controller=cc3:0x0 clocks=2 writes=0     （原 clocks=1）
 SWEET CLOCK: planID=C4 resource=<cc3:0x1|cc3:0x2> clock=<主名|别名> phase=aggregate result=0 action=<enable|disable> address=0x30090 holders=<u> alias-held=<u> cast=<vote|withdraw|none> detail=<first-holder|shares-held-vote|still-held|last-holder>
 ```
 
@@ -391,6 +391,8 @@ SWEET CLOCK: planID=C4 resource=<cc3:0x1|cc3:0x2> clock=<主名|别名> phase=ag
 
 配对只做一次：后到的探针 `xo.lvl.ao` 自己那条 `enable()` 仍会执行（它是再持者，正好再证一次"共享开启不发命令"），但单时钟舞跳过并留一行 `phase=diag-pair detail=dance-covered`。配对过程留一行 `phase=diag-pair result=0 partner=… detail=aggregate-demonstrated`。
 
+**别名被绑两次**：配对块开头取一个 `xo.lvl.ao` 句柄（`bind … token=15 bindings=15`），配对结束就释放；随后别名自己那条探针再取一个（`token=16`）。因此一行 `phase=bind` 在环上有三处 —— 主名探针一次、别名两次 —— 而 `probes` 数的是**被问过的时钟**（15），不是绑定次数（16）；`bindings=15` 是登记表里时钟的个数，每次绑定都印同一个数，因为它说的是"这次解析用的是整张表"。
+
 统计口径**不变**：`votes`／`withdrawals` 数的是"被应用的句柄调用"（C4-03 起就是这样，0161 的 `votes=1` 对两条命令即为例证），物理命令条数由 `submit`／ACK 行给出。本轮 `votes=2`（`xo.lvl` 开启、`xo.lvl.ao` 开启）、`withdrawals=2`（前者非末位撤回、后者末位撤票），命令 3 条（两条 ACTIVE + 一条 WITHDRAW）；配对块的恢复开启与 C4-03 的恢复一样不计入 `votes`。
 
 #### 本地检验
@@ -400,7 +402,7 @@ SWEET CLOCK: planID=C4 resource=<cc3:0x1|cc3:0x2> clock=<主名|别名> phase=ag
 - **审计人格 `--c4-04`**（叠在 `--c4-03` 上）：两条 `clock` 行、两条 `access` 声明行、一条 `phase=pair`、六条 `phase=aggregate`（`holders` 轨迹 1,2,1,0,1,2：主名探针开启、配对块里别名开启／主名撤回／别名撤回／主名恢复、别名探针自己那次开启）、一条 `attach`、三条 `submit`／三条 ACK、两条 `enable`／两条 `disable`、两条 `phase=diag-pair`；要求 `cast=vote` 恰好是两条 `holders` 由 0 变 1 的行、`cast=withdraw` 恰好一条且 `holders` 归 0、`cast=none` 的三条没有对应的 `submit` 行（六行里两票、三静、一撤）；`detail` 与 `cast` 的对应表逐条校验；结尾 `diag-done … votes=2 … withdrawals=2 … probes=15`。`stop` 行**不进环**（本 boot 走不到后端 stop），由 fixture 判。生成器与自检放在 `scratch/artifact-0128/`（`make-rpmhalias-ring.py`、`selftest-rpmhalias-auditor.py`）。
 - **人格隔离**：本轮环交 `--c4-03` 应在 `C4 clock: expected one exact row` 处拒（两行 `phase=clock`），交 `--c4-02` 同理；反向不变。
 
-#### 实机检验（0162）
+#### 交付时的预期（0162 打包前）
 
 同一只 demo 档（`--clock-diag` 默认开）开机即跑，环上应看到**与上面顺序一致**的十五个探针，其中 `cc3` 两个探针之间夹着配对块：
 
@@ -414,6 +416,47 @@ SWEET CLOCK: planID=C4 resource=<cc3:0x1|cc3:0x2> clock=<主名|别名> phase=ag
 `stop` 行本 boot 走不到（后端在主名探针结束时并不 stop），它由 fixture 判：`phase=stop … released=1 withdrawn=1 detached=1 applied=0`——停了也不投票。
 
 判词边界照旧：整条链只证明 **AP 侧这一条票与其聚合变化**，不证明 XO 物理频率、不证明其他 master 的声明、也不证明 sleep 状态下这条资源的行为（那一位本卡没有实现，行里已写明它只是被声明）。
+
+#### 实机结果（0162）
+
+环文件 `logs/sweetlog-0162-0.bin`（`43e46754…`，4,198,400 B；`total=324244`、`seq=8`、3,944 行）。第 **1** 行就是启动 banner，全环一处 banner，末行是 SpringBoard 之后的收尾，一次启动的头尾都在——取环没有回卷。原样的环交 `--c2-03 --c4-04 --allow-baseline-drift` 第一次就 rc=0。
+
+**预测的那十五个探针和它们之间那一段，逐行都在**（行号取自本环）：
+
+| 行 | 内容 |
+| --- | --- |
+| 225／226／227 | 主名 `access`、别名 `access`（`role=alias alias-of=cc3:0x1`，223 B）、`phase=pair`（238 B） |
+| 230／231／232 | 两条 `clock` 登记行（别名带 `alias-of=cc3:0x1`）、`resource=rpmh phase=register … clocks=2 writes=0` |
+| 364 | `bind … token=14`（主名探针） |
+| 366 → 367 → 371 → 372 | `encode kind=vote level=3 handle=14` → `attach client=2` → `dispatch kind=clock-vote token=1` → `submit token=1` |
+| 375／376／380 | `IRQ: fresh ACTIVE completion` → 通道 `token=1 clock ACTIVE ACK … generation=1` → `ack … applied=1` |
+| 381 | `aggregate action=enable holders=1 alias-held=1 cast=vote detail=first-holder` |
+| 384 | `bind … token=15`（别名，配对块自己的句柄） |
+| 385 | `aggregate action=enable holders=2 alias-held=1 cast=none detail=shares-held-vote` |
+| 387／388 | `aggregate action=disable holders=1 alias-held=0 cast=none detail=still-held` → `disable … token=14`（`result=0`，无错误） |
+| 389 → 390 → 391 | `encode kind=withdraw level=0 handle=15` → `dispatch kind=clock-withdraw token=2` → `submit token=2` |
+| 392／393／394 | 第二条 `fresh ACTIVE completion` → `token=2 clock WITHDRAW ACK … level=0 generation=2` → `ack … withdrawn=1` |
+| 395 | `aggregate action=disable holders=0 alias-held=0 cast=withdraw detail=last-holder` |
+| 397 → 398 → 399 → 401／402 | 恢复那条票：`encode kind=vote handle=14` → `dispatch token=3` → `submit token=3` → 通道 `generation=3` → `ack applied=1` |
+| 403 | `aggregate action=enable holders=1 alias-held=1 cast=vote detail=first-holder` |
+| 405 | `diag-pair … partner=cc3:0x2 detail=aggregate-demonstrated` |
+| 406 | `bind … token=16`（别名自己的探针，绑第二次） |
+| 408／409／410 | `aggregate action=enable holders=2 alias-held=1 cast=none` → `enable … token=16 result=0` → `diag … token=16 caps=0x302 enable=0` |
+| 411／412 | `diag-pair … partner=cc3 detail=dance-covered` → `diag-done … votes=2 writes=0 withdrawals=2 controllers=4 probes=15` |
+
+**六条聚合行的 `holders` 轨迹是 1,2,1,0,1,2**，`cast` 依次 `vote,none,none,withdraw,vote,none`：命令 3 条（两条 ACTIVE + 一条 WITHDRAW），与三条 `submit`／三条 ACK 一一对应；中间三条一行命令都没发，正是本卡的断言——**再持者与非末位撤回不碰通道**。别名那条 `enable` 拿到的 `result=0` 不是"发了一条命令"，是"记了一笔、命令由前面那条持着的票代表"；主名第三行的 `disable` 返回 `0` 而 `holders` 仍是 1，同一句话的另一个方向。
+
+**三处与预测不同，都是设备的真实形状，已写进审计器**：
+
+1. **别名绑两次**（15／16）。预测里只写了一个别名句柄，实际是配对块开一个、探针再开一个。审计器因此要求：`phase=bind` 恰好 `len(expected)+1` 行、`bindings=15` 逐行成立、被绑两次的时钟集合只能是 `{(3,2)}`，而 `probes=15` 仍数时钟数。
+2. **`dispatch` 在 `submit` 之前**。预测没规定两者次序（C4-02 起就没有），本环三条飞行一律先 `dispatch` 后 `submit`；审计器只要求四者（`dispatch`／`submit`／`IRQ`／通道 ACK）同窗口且 ACK 夹在 `submit` 与后端 `ack` 之间，不钉先后。
+3. **`SWEET RPMH GROUP` 那三行只出现在第一条飞行里**（377～379：`selftest ncpt=16 ledger=20 limit=4`、`refuse kind=selftest-over count=5 limit=4`、`selftest count=5 limit=4 result=0xe00002c7`）。它是通道自测的每 boot 一条，落在第一次真正提交之后；后面两条飞行不再打。取窗口时这三行必须被排除，否则"四条说话人"的窗口就被撑破了。
+
+**人格双向不兜底也验了**：0162 环交 `--c4-03` 在 `C4 register: expected one exact row, got 0` 处拒（两条 `phase=clock`），交 `--c4-02`／`--c4-01` 都在 `C4 clock: expected one exact row, got 0` 处拒；反过来 0158／0159／0161 三只环交 `--c4-04` 全部在 `phase=pair` 处拒（缺别名那一段）。一卡的锚只有它自己那一轮能命中。
+
+**能力位与登记**：两条 `phase=clock` 都是 `caps=0x302`，两条 `diag` 行也是 `caps=0x302`（`enable=0`），与 C4-03 的 0161 同口径；`register` 行 `clocks=2 writes=0`。别名没有自己的能力位——它是结构，不是一种操作。
+
+C4-04 到此在实机上收口：两个的名字共享同一页（`0x30090`），一条票的账本在后端、聚合只发一次命令、非末位撤回静默，别名多出来的那一行 `phase=clock`／`phase=decode`／`phase=aggregate` 就是本卡与前三张卡的全部区别。判词边界照旧：整条链只证明 **AP 侧这一条票与其聚合变化**，不证明 XO 物理频率、不证明其他 master 的声明、也不证明 sleep 状态下这条资源的行为。
 
 #### 失败归属
 
