@@ -5,6 +5,7 @@
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 #include "SweetRPMh.h"
 #include "IOQcomRPMhVRM.h"
+#include "IOQcomRPMhARC.h"
 #include "SweetAppsDoor.h"
 #include "SweetAppsLine.h"
 #include "SweetPanelPins.h"
@@ -31,7 +32,6 @@ static const SweetRailInfo railLimits[]={
  {1800,1880,10000,false,false},{2856,3008,1,false,false},
  {1200,1200,1,false,true},{880,880,1,false,true}};
 static const char *const displaySupplies[]={"cx.lvl","mx.lvl","mmcx.lvl"};
-static const unsigned displayMinimums[]={0,64,128,256,384};
 /* Resource policy is independent of raw command DB width. ACV is an enable
  * vote (LG BCM_TCS_CMD_ACV_APPS encoding X=0/Y=8), not a bandwidth ratio.
  * Apply the same explicit mask to display ACV; never fabricate a DB width. */
@@ -338,7 +338,7 @@ bool SweetRPMh::lookupArc(unsigned supply)
    uint32_t address=read(fDB,e+16), table=aux+db16(e+22);
    unsigned bytes=db16(e+20);
    if (slave!=3 || (address>>16)!=3 || (address&3)) return false;
-   ArcResource resource={}; resource.address=address;
+   SweetArcSupply resource={}; resource.address=address;
    if (!arcAux(table,bytes,resource.levels,&resource.count,
        sizeof resource.levels/sizeof resource.levels[0])) return false;
    /* A rail is selected by moving along its ladder, so one level is not a rail
@@ -1241,14 +1241,10 @@ SweetRPMh::validate(const SweetAppsRequest &request)
  case SweetAppsRequestDisplayCorner: {
   SweetDisplayCorner corner=(SweetDisplayCorner)request.param[0];
   if ((unsigned)corner>=SweetDisplayCornerCount) return kIOReturnBadArgument;
+  /* C4-08: this chain's admission screen and aggregate belong to its client,
+   * asked through the same rule the dispatch asks again. */
   if (!loadDisplayPower()) return kIOReturnNotReady;
-  SweetDisplayCorner aggregate=corner;
-  for (unsigned i=0;i<8;++i)
-   if (i!=request.client && fClients[i].id && fClients[i].displayVote>aggregate)
-    aggregate=fClients[i].displayVote;
-  unsigned target[SweetDisplaySupplyCount]={};
-  if (!displayTargets(aggregate,target)) return kIOReturnBadArgument;
-  return kIOReturnSuccess; }
+  return fARC->veto(request.client,corner,NULL,NULL); }
  case SweetAppsRequestRegisterBandwidth: {
   uint64_t target=request.param[0];
   for (unsigned i=0;i<8;++i)
@@ -1530,7 +1526,9 @@ SweetRPMh::detachClient(unsigned client,unsigned *cancelled)
  /* C4-07: the migrated rail's vote is no longer in this service's client row,
   * so the same retain rule has to be asked of the client that holds it. */
  if (!detail && fVRM && fVRM->holds(client)) detail="rail-program-retained";
- if (!detail && (fClients[client].displayVote!=SweetDisplayOff ||
+ /* C4-08: the corner vote is the client's now, so the same retain rule is
+  * asked of it; an uncertain status still keeps this service's own screen. */
+ if (!detail && ((fARC && fARC->holds(client)) ||
      fClients[client].displayStatus.uncertain)) detail="display-vote-retained";
  if (!detail && (fClients[client].registerVote || fClients[client].registerStatus.uncertain))
   detail="register-vote-retained";
@@ -1541,6 +1539,7 @@ SweetRPMh::detachClient(unsigned client,unsigned *cancelled)
  }
  const unsigned withdrawn=cancelClientQueue(client,"exit");
  if (fVRM) fVRM->forget(client);
+ if (fARC) fARC->forget(client);
  fClients[client]={};
  if (cancelled) *cancelled=withdrawn;
  SWEET_LOG_INFO("SWEET APPS QUEUE: phase=detach client=%u cancelled=%u depth=%u result=ok\n",
@@ -1737,33 +1736,13 @@ bool SweetRPMh::loadDisplayPower(void)
    if (!lookupArc(r)) { fArcAvailable=false; break; }
   if (!fArcAvailable)
    SWEET_LOG_WARN("SWEET RPMH: display ARC chain unavailable/malformed; requests rejected, no fallback\n");
+  /* C4-08: the corner client is bound from these rows and only then; an
+   * unbound client refuses instead of inventing level tables. */
+  if (fArcAvailable && fARC) fARC->init(fArc);
  }
- return fArcAvailable;
+ return fArcAvailable && fARC && fARC->bound();
 }
 
-bool SweetRPMh::displayTargets(SweetDisplayCorner corner,unsigned *selectors)
-{
- if ((unsigned)corner>=SweetDisplayCornerCount || !fArcAvailable) return false;
- for (unsigned r=0;r<SweetDisplaySupplyCount;++r) selectors[r]=0;
- if (corner==SweetDisplayOff) return true;
- /* LG MMCX has min-dropout=-1 in its level ABI (raw DB level+1).
-  * Select MMCX first, then MX >= selected raw MMCX-1, minimum retention16.
-  * The MX display-supply has no dropout propagation; its CX supply has a
-  * fixed MIN_SVS48 floor. Do not invent a CX=MMCX voltage relationship. */
- unsigned required=displayMinimums[corner];
- for (unsigned step=0;step<SweetDisplaySupplyCount;++step) {
-  unsigned r=SweetDisplayMMCX-step;
-  if (r==SweetDisplayMX) {
-   required=fArc[SweetDisplayMMCX].levels[selectors[SweetDisplayMMCX]]-1;
-   if (required<16) required=16;
-  } else if (r==SweetDisplayCX) required=48;
-  unsigned index=1;
-  while (index<fArc[r].count && fArc[r].levels[index]<required) ++index;
-  if (index==fArc[r].count) return false;
-  selectors[r]=index;
- }
- return true;
-}
 
 IOReturn SweetRPMh::selectArcTCS(unsigned *selected)
 {
@@ -2079,11 +2058,12 @@ IOReturn SweetRPMh::queueArcStage(void)
  fExecuting=false; fIRQObserved=false; fOperation=fOperationCount=0; fWriteIssued=false;
  fCommandCount=1; fCommandMask=1;
  uint32_t b=chosen*Stride, bit=1u<<chosen;
- const ArcStage &stage=fArcStages[fArcStage];
+ uint32_t address=0, selector=0;
+ fARC->entry(fARC->stage(),&address,&selector);
  addOperation(IRQEnable,irq&~bit); addOperation(IRQClear,bit,true);
  addOperation(b+Message,WriteACK);
- addOperation(b+Address,fArc[stage.supply].address);
- addOperation(b+Data,stage.selector);
+ addOperation(b+Address,address);
+ addOperation(b+Data,selector);
  addOperation(b+Wait,1); addOperation(b+Enable,1);
  addOperation(b+Control,0); addOperation(b+Control,AMC); addOperation(IRQEnable,0);
  fStageDeadline=nowNS()+100000000ULL;
@@ -2107,61 +2087,40 @@ IOReturn SweetRPMh::launchDisplayPower(const SweetAppsRequest &request)
  if (fPoisoned) return kIOReturnNotReady;
  if (!ensureExecutor()) return kIOReturnNotReady;
  if (!loadDisplayPower()) return kIOReturnNotReady;
+ /* C4-08: the aggregate, the level map, the guard/raise/lower plan and the
+  * applied ledger all come from the chain's client now. What stays here is the
+  * flight: which TCS may carry the stages, the command shape, the fresh ACK and
+  * the deadline. The client commits its ledger when the array ACKs a stage, so
+  * an empty plan commits at plan() and prints no stage rows at all. */
+ if (!fARC) return kIOReturnNotReady;
  SweetDisplayCorner aggregate=proposal;
- for (unsigned i=0;i<8;++i) if (i!=client && fClients[i].id && fClients[i].displayVote>aggregate)
-  aggregate=fClients[i].displayVote;
  unsigned target[SweetDisplaySupplyCount]={};
- if (!displayTargets(aggregate,target)) return kIOReturnBadArgument;
- fArcStage=fArcStageCount=0;
- /* An inherited child may still be at a high corner. First guard unknown
-  * parents at their highest DB-supported selector before changing the child.
-  * Once the child ACKs, lower the guards to its actual requirements. This is
-  * at most five stages, not a retry or a guess about inherited vote levels. */
- unsigned planned[SweetDisplaySupplyCount]={};
- for (unsigned r=0;r<SweetDisplaySupplyCount;++r) planned[r]=fArcApplied[r];
- if (aggregate!=SweetDisplayOff) for (unsigned r=SweetDisplayCX;r<SweetDisplayMMCX;++r)
-  if (!fArcOwned[r]) {
-   planned[r]=fArc[r].count-1;
-   fArcStages[fArcStageCount++]={r,planned[r]};
-  }
- /* Raises ACK parent->child; lowers ACK child->parent. An empty ledger's OFF
-  * never disables inherited resources. Each stage has independent completion. */
- for (unsigned r=0;r<SweetDisplaySupplyCount;++r)
-  if (target[r]>planned[r]) {
-   fArcStages[fArcStageCount++]={r,target[r]}; planned[r]=target[r];
-  }
- for (unsigned step=0;step<SweetDisplaySupplyCount;++step) {
-  unsigned r=SweetDisplayMMCX-step;
-  if (target[r]<planned[r]) fArcStages[fArcStageCount++]={r,target[r]};
- }
- if (fArcStageCount) {
+ IOReturn screened=fARC->veto(client,proposal,&aggregate,target);
+ if (screened!=kIOReturnSuccess) return screened;
+ const unsigned stages=fARC->plan(client,request.token,proposal,aggregate,target);
+ if (stages) {
   IOReturn result=queueArcStage();
   if (result!=kIOReturnSuccess) return result; /* No write/status/token change. */
  }
  SweetDisplayPowerStatus status={};
  status.token=request.token; status.state=SweetRPMhPending; status.corner=aggregate;
  status.result=kIOReturnSuccess; status.enabled=aggregate!=SweetDisplayOff;
- for (unsigned r=0;r<SweetDisplaySupplyCount;++r) {
-  status.levels[r]=fArc[r].levels[target[r]];
-  if (fArcOwned[r]) { status.known|=1u<<r; status.appliedLevels[r]=fArc[r].levels[fArcApplied[r]]; }
- }
+ fARC->describe(status);
  fClients[client].displayStatus=status;
- fArcProposal=proposal; fArcNext=aggregate; fArcRequest=true; fRegisterRequest=false; fClockRequest=false; fClientIndex=client;
+ fArcRequest=true; fRegisterRequest=false; fClockRequest=false; fClientIndex=client;
  fBusy=true; fDeadline=nowNS()+500000000ULL;
- if (!fArcStageCount) finish(kIOReturnSuccess,false);
+ if (!stages) finish(kIOReturnSuccess,false);
  return kIOReturnSuccess;
 }
 
 void SweetRPMh::completeTransaction(void)
 {
  if (!fArcRequest) { finish(kIOReturnSuccess,false); return; }
- const ArcStage &stage=fArcStages[fArcStage];
- unsigned supply=stage.supply;
- fArcApplied[supply]=stage.selector; fArcOwned[supply]=true;
- SweetDisplayPowerStatus &status=fClients[fClientIndex].displayStatus;
- status.acknowledged|=1u<<supply; status.known|=1u<<supply;
- status.appliedLevels[supply]=fArc[supply].levels[stage.selector];
- if (++fArcStage==fArcStageCount) { finish(kIOReturnSuccess,false); return; }
+ /* C4-08: one stage ACKed. The client commits that stage only, and reports
+  * whether the chain has another stage to ask for. */
+ fARC->retire(fARC->stage(),kIOReturnSuccess);
+ fARC->describe(fClients[fClientIndex].displayStatus);
+ if (!fARC->more()) { finish(kIOReturnSuccess,false); return; }
  IOReturn result=queueArcStage();
  /* Earlier stages already ACKed: retain their ledger and poison on failure.
   * No automatic rollback may lower a parent after an uncertain child write. */
@@ -2365,7 +2324,9 @@ bool SweetRPMh::start(IOService *provider)
   * the compatibility path: a silent fallback would leave the ring unable to say
   * which owner decided. */
  fVRM=new IOQcomRPMhVRM;
+ fARC=new IOQcomRPMhARC;
  if (!fVRM) { SWEET_LOG_ERROR("SWEET RPMH VRM: client allocation failed; no vote path for the migrated rail\n"); return false; }
+ if (!fARC) { SWEET_LOG_ERROR("SWEET RPMH ARC: client allocation failed; no corner path for the display chain\n"); return false; }
  fVRM->init(kRailClientRail,&railLimits[kRailClientRail],fAddresses[kRailClientRail],
      railNames[kRailClientRail]);
  fRailClientRequest=false;
@@ -2907,7 +2868,8 @@ void SweetRPMh::finish(IOReturn result,bool uncertain)
   s.result=result; s.uncertain=uncertain;
   s.state=result==kIOReturnSuccess ? SweetRPMhComplete : SweetRPMhFailed;
   if (result==kIOReturnSuccess) {
-   fClients[fClientIndex].displayVote=fArcProposal; fArcAggregate=fArcNext;
+   /* C4-08: the ledger moved with each acknowledged stage inside the client,
+    * so this row reports the array's answer and commits nothing of its own. */
    SWEET_LOG_INFO("SWEET RPMH: token=%llu display ARC ACTIVE ACK corner=%u cx=%u mx=%u mmcx=%u mask=%#x; physical state unverified\n",
        s.token,(unsigned)s.corner,s.levels[0],s.levels[1],s.levels[2],s.acknowledged);
   } else {
@@ -3028,7 +2990,7 @@ void SweetRPMh::advance(void)
    * Keep this common path independent of client/stage/payload array indexing. */
   SWEET_LOG_ERROR("SWEET RPMH SNAPSHOT: reason=%s phase=%s request=%s rail=%u arc-stage=%u tcs=%u commands=%u mask=%#x executing=%u irq-observed=%u written=%u operation=%u/%u posted=%u deadline-late-us=%llu stage-late-us=%llu write-late-us=%llu\n",
    reason,phase,fArcRequest ? "ARC" : (fRegisterRequest ? "CN0" : (fClockRequest ? "CLOCK" : "VRM")),
-   fRail,fArcRequest ? fArcStage : 0u,fTCSIndex,fCommandCount,fCommandMask,fExecuting,fIRQObserved,fEverWritten,
+   fRail,fArcRequest && fARC ? fARC->stage() : 0u,fTCSIndex,fCommandCount,fCommandMask,fExecuting,fIRQObserved,fEverWritten,
    fOperation,fOperationCount,fWriteIssued,now>fDeadline ? (now-fDeadline)/1000 : 0ULL,
    fArcRequest && now>fStageDeadline ? (now-fStageDeadline)/1000 : 0ULL,
    fWriteIssued && now>fWriteDeadline ? (now-fWriteDeadline)/1000 : 0ULL);
@@ -3220,10 +3182,8 @@ IOReturn SweetRPMh::action(OSObject *owner,void *arg,void *,void *,void *)
  }
  if (r.op==DisplayInfo) {
   *r.displayInfo={}; r.displayInfo->available=self->loadDisplayPower();
-  for (unsigned c=0;c<SweetDisplayCornerCount;++c) {
-   unsigned selectors[SweetDisplaySupplyCount]={};
-   r.displayInfo->supported[c]=self->displayTargets((SweetDisplayCorner)c,selectors);
-  }
+  for (unsigned c=0;c<SweetDisplayCornerCount;++c)
+   r.displayInfo->supported[c]=self->fARC && self->fARC->supports((SweetDisplayCorner)c);
   return kIOReturnSuccess;
  }
  if (r.op==Attach) {
@@ -3421,6 +3381,7 @@ void SweetRPMh::free(void)
  OSSafeReleaseNULL(fTimer); OSSafeReleaseNULL(fGate); OSSafeReleaseNULL(fLoop);
  for (unsigned i=0;i<4;++i) OSSafeReleaseNULL(fMaps[i]);
  delete fVRM; fVRM=NULL;
+ delete fARC; fARC=NULL;
  if (fClaimed) { __atomic_store_n(&rpmhOwner,fEverWritten ? 2u : 0u,__ATOMIC_RELEASE); fClaimed=false; }
  IOService::free();
 }

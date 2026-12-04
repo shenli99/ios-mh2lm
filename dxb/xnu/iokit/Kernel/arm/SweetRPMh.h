@@ -49,6 +49,15 @@ struct SweetDisplayPowerStatus {
  unsigned acknowledged; /* Supplies ACKed in this request; not voltage proof. */
  unsigned appliedLevels[SweetDisplaySupplyCount], known; /* Last confirmed votes. */
 };
+/* C4-08: one display supply as the command DB describes it - the ARC address
+ * the array is written at, and the raw level table a semantic corner is mapped
+ * into. It is promoted out of the service because the corner client owns that
+ * map and receives these rows, instead of reaching back into the service for
+ * them; the rows stay the channel's facts, read from the DB once per boot. */
+struct SweetArcSupply {
+ uint32_t address;
+ unsigned count, levels[16];
+};
 
 enum SweetDisplayBCM : unsigned { SweetBCMCN0, SweetBCMMM1, SweetBCMMM0,
  SweetBCMSH0, SweetBCMMC0, SweetBCMACV, SweetDisplayBCMCount };
@@ -169,6 +178,9 @@ class SweetTouchPanel;
 /* C4-07: the one migrated rail's owner. Declared here, defined in its own
  * translation unit, created and destroyed with this service. */
 class IOQcomRPMhVRM;
+/* C4-08: the display corner chain's owner. Same rule: declared here, defined
+ * in its own translation unit, created and destroyed with this service. */
+class IOQcomRPMhARC;
 /* Exact exclusive leaf-provider leases for ONE panel vote. The caller owns
  * these references for admission; RPMh retains them only while pending.
  * IDs/tokens are issued by the actual providers, never raw MMIO or callbacks.
@@ -212,7 +224,7 @@ class SweetRPMh : public IOService {
  bool fGateAdded, fTimerAdded, fAccepting, fClaimed, fEverWritten, fPoisoned;
  struct Client {
   uint64_t id; SweetRailVote votes[SweetRailCount]; SweetRPMhStatus status;
-  SweetDisplayCorner displayVote; SweetDisplayPowerStatus displayStatus;
+  SweetDisplayPowerStatus displayStatus;
   uint64_t registerVote; SweetRegisterBandwidthStatus registerStatus;
   /* C4-02: what this client's last clock vote was worth. Kept per client so the
    * backend that cast the vote owns that answer, and so C4-04's aliases can hold
@@ -396,15 +408,16 @@ class SweetRPMh : public IOService {
   * readback/completion they produce. */
  SweetRPMhWord fOperations[SweetRPMhExecutor::kCapacity];
  bool fExecutorReported;
- struct ArcResource { uint32_t address; unsigned count, levels[16]; };
- ArcResource fArc[SweetDisplaySupplyCount];
+ /* C4-08: the corner chain's aggregation, level map, stage plan and applied
+  * ledger were migrated out of this service. The channel keeps what it cannot
+  * delegate - the DB rows above, the TCS choice that reserves every rail the
+  * plan names, the command shape, the fresh-ACK IRQ and the per-stage deadline -
+  * and fARC is the client that decides *which* selector and in what order. So
+  * fArcOwned[]/fArcApplied[]/fArcStages[]/fClients[].displayVote are the
+  * client's now, and the detach screen asks the client instead. */
+ SweetArcSupply fArc[SweetDisplaySupplyCount];
  bool fArcMetadataTried, fArcAvailable, fArcRequest;
- bool fArcOwned[SweetDisplaySupplyCount];
- unsigned fArcApplied[SweetDisplaySupplyCount];
- struct ArcStage { unsigned supply, selector; };
- ArcStage fArcStages[5]; /* Two inherited-parent guards + up to three targets. */
- unsigned fArcStage, fArcStageCount;
- SweetDisplayCorner fArcProposal, fArcAggregate, fArcNext;
+ IOQcomRPMhARC *fARC;
  uint64_t fStageDeadline;
  SweetBCMInfo fBCM[SweetDisplayBCMCount];
  unsigned fBCMTried, fBCMAvailable;
@@ -504,7 +517,6 @@ class SweetRPMh : public IOService {
  IOReturn invalidateClockCacheLocked(const char *why,unsigned *epoch);
  IOReturn beginRegisterBandwidth(unsigned,uint64_t);
  bool loadDisplayPower(void);
- bool displayTargets(SweetDisplayCorner,unsigned *);
  IOReturn beginDisplayPower(unsigned,SweetDisplayCorner);
  IOReturn selectArcTCS(unsigned *);
  IOReturn queueArcStage(void);

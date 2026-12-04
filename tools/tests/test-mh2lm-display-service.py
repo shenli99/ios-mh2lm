@@ -98,6 +98,9 @@ apps_queue_source = (arm/'SweetAppsQueue.cpp').read_text() if apps_queue_header 
 # which is the order a build gives them.
 vrm_header = (arm/'IOQcomRPMhVRM.h').read_text() if (arm/'IOQcomRPMhVRM.h').exists() else ''
 vrm_source = (arm/'IOQcomRPMhVRM.cpp').read_text() if vrm_header else ''
+# C4-08: the display corner chain's own client, same arrangement.
+arc_header = (arm/'IOQcomRPMhARC.h').read_text() if (arm/'IOQcomRPMhARC.h').exists() else ''
+arc_source = (arm/'IOQcomRPMhARC.cpp').read_text() if arc_header else ''
 # The rail fixtures read the migrated rail's ledger to say what the rail is
 # aggregating, so this copy opens that one class's block the same way `class`
 # is opened to `struct` above. The product keeps those members private, which
@@ -107,11 +110,18 @@ if vrm_header:
     _private = vrm_header.index('private:', _start)
     vrm_header = (vrm_header[:_private] + 'public:' +
                   vrm_header[_private+len('private:'):])
+# Same for the corner client: its level map, applied ledger and ACK mask are
+# what the fixture has to read to prove the migration kept every old value.
+if arc_header:
+    _start = arc_header.index('class IOQcomRPMhARC {')
+    _private = arc_header.index('private:', _start)
+    arc_header = (arc_header[:_private] + 'public:' +
+                  arc_header[_private+len('private:'):])
 apps_line_source = re.sub(r'__asm__ volatile\("(dmb|dsb)[^"]*" ::: "memory"\);', '(void)0;', apps_line_source)
 source = re.sub(r'^#include.*\n', '', apps_door_header+apps_line_header+apps_queue_header+
                 apps_line_source+apps_door_source+apps_queue_source+
-                rpmh_executor_header+rpmh_header+vrm_header+rpmh_source+vrm_source+
-                rpmh_executor_source, flags=re.M)+source
+                rpmh_executor_header+rpmh_header+vrm_header+arc_header+
+                rpmh_source+vrm_source+arc_source+rpmh_executor_source, flags=re.M)+source
 if (arm/'SweetPanelPins.h').exists():
     pins_header = (arm/'SweetPanelPins.h').read_text().replace('class SweetPanelPins :', 'struct SweetPanelPins :').replace('class SweetPanelPinsClient :', 'struct SweetPanelPinsClient :')
     pins_source = (arm/'SweetPanelPins.cpp').read_text()

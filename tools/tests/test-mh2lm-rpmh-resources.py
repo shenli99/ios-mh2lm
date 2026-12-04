@@ -124,7 +124,7 @@ static void arcStage(SweetRPMh*s,unsigned supply,unsigned selector){
  assert(s->fExecuting&&s->fCommandCount==1);
  assert(regs[TCS+b+0x34]==0x30000+4*supply&&regs[TCS+b+0x38]==selector);
  // Old issued/complete bits alone cannot advance this or a subsequent stage.
- tick(s);assert(s->fBusy&&s->fArcStages[s->fArcStage].supply==supply);
+ tick(s);assert(s->fBusy&&s->fARC->fPlan[s->fARC->fStage].supply==supply);
  regs[TCS+4]|=1u<<s->fTCSIndex;regs[TCS+b+0x18]=1;
  regs[TCS+b+0x3c]=(1<<8)|(1<<16);tick(s);tick(s);
 }
@@ -362,19 +362,19 @@ int main(){
  destroy(s,n);reboot();resourceMode=2;
  // Owned dependency sequence, per-stage fresh ACK and aggregate/no-op rules.
  arcFixtures();s=make(n);id=attach(s);other=attach(s);
- token=displayVote(s,id,SweetDisplayOff);assert(!writes()&&!s->fBusy&&!s->fArcOwned[0]);
+ token=displayVote(s,id,SweetDisplayOff);assert(!writes()&&!s->fBusy&&!s->fARC->fOwned[0]);
  token=displayVote(s,id,SweetDisplayLowSVS);first=token;
  assert(s->detachConsumer(id)==kIOReturnBusy);
  // C3-05: what is refused while a chain runs is the resource already in flight,
  // not an unrelated one (that one waits, see test-mh2lm-apps-queue.py).
  for(unsigned c=0;c<2;++c)assert(s->requestDisplayPower(id,SweetDisplayLowSVS,&denied)==
      kIOReturnBusy&&!denied&&!writes());
- arcStage(s,0,6);assert(s->fBusy&&s->fClients[0].displayVote==SweetDisplayOff);
+ arcStage(s,0,6);assert(s->fBusy&&s->fARC->fVotes[0]==SweetDisplayOff);
  assert(displayStatus(s,id,token).acknowledged==1);
- arcStage(s,1,6);assert(s->fBusy&&s->fClients[0].displayVote==SweetDisplayOff);
- arcStage(s,2,1);assert(s->fBusy&&s->fClients[0].displayVote==SweetDisplayOff);
+ arcStage(s,1,6);assert(s->fBusy&&s->fARC->fVotes[0]==SweetDisplayOff);
+ arcStage(s,2,1);assert(s->fBusy&&s->fARC->fVotes[0]==SweetDisplayOff);
  assert(displayStatus(s,id,token).appliedLevels[0]==384&&displayStatus(s,id,token).appliedLevels[1]==384);
- arcStage(s,1,3);arcStage(s,0,2);assert(!s->fBusy&&s->fClients[0].displayVote==SweetDisplayLowSVS);
+ arcStage(s,1,3);arcStage(s,0,2);assert(!s->fBusy&&s->fARC->fVotes[0]==SweetDisplayLowSVS);
  auto pq=displayStatus(s,id,token);assert(pq.state==SweetRPMhComplete&&pq.acknowledged==7&&!pq.uncertain);
  assert(pq.known==7&&pq.appliedLevels[0]==48&&pq.appliedLevels[1]==64&&pq.appliedLevels[2]==64);
  assert(pq.levels[0]==48&&pq.levels[1]==64&&pq.levels[2]==64&&regs[TCS]==0x41);
@@ -473,8 +473,8 @@ int main(){
   tick(s);tick(s,100001);pq=displayStatus(s,id,token);
   const unsigned masks[]={0,1,3,7,7};
   assert(pq.state==SweetRPMhFailed&&pq.uncertain&&pq.acknowledged==masks[stage]&&pq.known==masks[stage]);
-  assert(s->fPoisoned&&s->fClients[0].displayVote==SweetDisplayOff);
-  for(unsigned r=0;r<3;++r)if(masks[stage]&(1u<<r))assert(s->fArcOwned[r]&&s->fArcApplied[r]!=0);
+  assert(s->fPoisoned&&s->fARC->fVotes[0]==SweetDisplayOff);
+  for(unsigned r=0;r<3;++r)if(masks[stage]&(1u<<r))assert(s->fARC->fOwned[r]&&s->fARC->fApplied[r]!=0);
   if(stage>2)assert(pq.appliedLevels[0]==384&&pq.appliedLevels[1]==(stage==4?64u:384u)&&pq.appliedLevels[2]==64);
   assert(s->detachConsumer(id)==kIOReturnBusy);
   trace.clear();assert(s->requestDisplayPower(id,SweetDisplayOff,&denied)==kIOReturnNotReady&&!writes());
@@ -492,7 +492,7 @@ int main(){
  arcFixtures();s=make(n);id=attach(s);token=displayVote(s,id,SweetDisplayLowSVS);tick(s);
  regs[TCS+0x2a0+0x1c]=1;regs[TCS+0x2a0+0x34]=0x30008;regs[TCS+4]=1;tick(s);tick(s);
  pq=displayStatus(s,id,token);assert(pq.state==SweetRPMhFailed&&pq.result==kIOReturnBusy&&pq.acknowledged==1&&pq.uncertain);
- assert(s->fArcOwned[0]&&!s->fArcOwned[1]&&!s->fArcOwned[2]);destroy(s,n);reboot();
+ assert(s->fARC->fOwned[0]&&!s->fARC->fOwned[1]&&!s->fARC->fOwned[2]);destroy(s,n);reboot();
  // Stop before/after writes and between stages; late timer performs no MMIO.
  for(unsigned stage=0;stage<3;++stage){arcFixtures();s=make(n);id=attach(s);token=displayVote(s,id,SweetDisplayLowSVS);
   if(stage==1)tick(s);if(stage==2)arcStage(s,0,6);
