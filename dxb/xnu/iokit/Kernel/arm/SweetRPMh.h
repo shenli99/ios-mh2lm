@@ -66,6 +66,10 @@ enum SweetDisplayBCM : unsigned { SweetBCMCN0, SweetBCMMM1, SweetBCMMM0,
 class SweetBCMInfo {
  friend class SweetRPMh;
  friend class SweetMDSS;
+ /* C4-09: the migrated CN0 vote's owner builds the word from this row, so the
+  * row's scale rule and geometry are readable by exactly that one client and
+  * nobody else. */
+ friend class IOQcomRPMhBCM;
  uint32_t address, unit;
  unsigned width, vcd, enableMask;
  bool encode(uint64_t,uint64_t,unsigned,unsigned,uint32_t *) const;
@@ -181,6 +185,10 @@ class IOQcomRPMhVRM;
 /* C4-08: the display corner chain's owner. Same rule: declared here, defined
  * in its own translation unit, created and destroyed with this service. */
 class IOQcomRPMhARC;
+/* C4-09: the CN0 config-bandwidth vote's owner. Same rule again: declared here,
+ * defined in its own translation unit, created and destroyed with this
+ * service. */
+class IOQcomRPMhBCM;
 /* Exact exclusive leaf-provider leases for ONE panel vote. The caller owns
  * these references for admission; RPMh retains them only while pending.
  * IDs/tokens are issued by the actual providers, never raw MMIO or callbacks.
@@ -225,7 +233,7 @@ class SweetRPMh : public IOService {
  struct Client {
   uint64_t id; SweetRailVote votes[SweetRailCount]; SweetRPMhStatus status;
   SweetDisplayPowerStatus displayStatus;
-  uint64_t registerVote; SweetRegisterBandwidthStatus registerStatus;
+  SweetRegisterBandwidthStatus registerStatus;
   /* C4-02: what this client's last clock vote was worth. Kept per client so the
    * backend that cast the vote owns that answer, and so C4-04's aliases can hold
    * the same resource without one overwriting the other's record. */
@@ -363,6 +371,12 @@ class SweetRPMh : public IOService {
  unsigned cancelClientQueue(unsigned,const char *);
  IOReturn detachClient(unsigned,unsigned *);
  IOReturn withdrawRegisterVote(unsigned,uint64_t *,uint64_t *);
+ /* C4-09: the two facts this service still has to state about the CN0 ledger -
+  * what the array is being told and whether it has ever been told anything -
+  * now come from the client that owns it. A boot that never bound the client
+  * has cast no such vote, which is the zero an unbound ledger reports. */
+ uint64_t cn0Aggregate(void) const;
+ bool cn0Owned(void) const;
  IOReturn launchRail(const SweetAppsRequest &);
  IOReturn launchDisplayPower(const SweetAppsRequest &);
  IOReturn launchRegisterBandwidth(const SweetAppsRequest &);
@@ -421,8 +435,20 @@ class SweetRPMh : public IOService {
  uint64_t fStageDeadline;
  SweetBCMInfo fBCM[SweetDisplayBCMCount];
  unsigned fBCMTried, fBCMAvailable;
- bool fRegisterRequest, fRegisterOwned;
- uint64_t fRegisterProposal, fRegisterTarget, fRegisterAggregate;
+ /* C4-09: the CN0 config-bandwidth vote's aggregation, encoding, aggregate,
+  * idempotence decision and per-consumer ledger were migrated out of this
+  * service. The channel keeps what it cannot delegate - the DB row, the TCS
+  * choice and its conflict screen, the one command's write order, the fresh-ACK
+  * IRQ, the token and the 100 ms deadline - and fBCMClient is the client that
+  * decides *what that one command is* and whether there is one at all. So the
+  * aggregate, the owned flag and the per-consumer ledger are the client's now,
+  * and nothing of them is left in this object; fRegisterProposal/fRegisterTarget
+  * stay here as the echo of the flight that is in the channel's hands - the
+  * client is handed both back at retire(), which is the only place its ledger
+  * moves. */
+ bool fRegisterRequest, fBCMBindTried;
+ uint64_t fRegisterProposal, fRegisterTarget;
+ IOQcomRPMhBCM *fBCMClient;
  /* C4-02: the one clock vote this service carries. fClockRequest marks the
   * flight as a clock vote - the command shape is neither a rail group nor the
   * display chain - and the address/level pair is exactly what was queued, so
@@ -487,6 +513,10 @@ class SweetRPMh : public IOService {
  bool lookup(unsigned);
  bool lookupArc(unsigned);
  bool lookupBCM(unsigned);
+ /* C4-09: bind the CN0 client to this boot's row, once, and only from a row
+  * the command DB actually answered. An unbound client refuses; it never falls
+  * back to an inline fold. */
+ bool loadBCMClient(void);
  /* One ARC aux table, admitted once: the rail lookup and the C4-01 clock
   * descriptor decode the same bytes through here so the two cannot drift. */
  bool arcAux(uint32_t,unsigned,unsigned *,unsigned *,unsigned);

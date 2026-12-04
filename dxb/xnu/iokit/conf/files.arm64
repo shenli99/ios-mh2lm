@@ -44,6 +44,7 @@ iokit/Kernel/arm/IOQcomDispCC.cpp                                  optional ioki
 iokit/Kernel/arm/IOQcomRPMhCC.cpp                                  optional iokitcpp
 iokit/Kernel/arm/IOQcomRPMhVRM.cpp                                 optional iokitcpp
 iokit/Kernel/arm/IOQcomRPMhARC.cpp                                 optional iokitcpp
+iokit/Kernel/arm/IOQcomRPMhBCM.cpp                                 optional iokitcpp
 iokit/Kernel/arm/IOQcomRSC.cpp                                     optional iokitcpp
 iokit/Kernel/arm/SweetRSCDatabase.cpp                              optional iokitcpp
 

@@ -88,7 +88,7 @@ int main(){
    assert(!sourceWritten());}
   assert(secondRequest>=vddiAck+20000000ULL);
   h.finish();assert(h.m->fManagedState==SweetMDSS::ManagedReady&&h.m->fManagedRails==15);
-  assert(h.r->fARC->fVotes[0]==SweetDisplayTurbo&&h.r->fClients[0].registerVote==300000000);
+  assert(h.r->fARC->fVotes[0]==SweetDisplayTurbo&&h.r->fBCMClient->vote(0)==300000000);
   for(unsigned i=0;i<4;++i)assert(h.r->fClients[0].votes[i].enabled);
   auto ns=nstatus(h.m,h.m->fManagedBandwidth);assert(ns.state==SweetNoCHeld);
   SweetClockLease cs{};assert(h.m->localClockStatus(h.m->fManagedClock,&cs)==0&&cs.state==SweetClockHeld);

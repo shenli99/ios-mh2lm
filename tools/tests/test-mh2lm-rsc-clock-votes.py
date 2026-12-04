@@ -157,7 +157,7 @@ int main(){
   assert(h.m->releaseBandwidth(dataToken)==0);
   for(unsigned j=0;j<4000&&h.m->noCBusy();++j)stepRSC(h);
   assert(!h.m->noCBusy()&&!h.m->fNoCFault&&!h.m->fNoCClockToken);
-  assert(nstatus(h.m,dataToken).state==SweetNoCReleased&&h.r->fClients[0].registerVote==0);
+  assert(nstatus(h.m,dataToken).state==SweetNoCReleased&&h.r->fBCMClient->vote(0)==0);
   assert(!(h.m->fClockOwnedMask&0x380)&&!(regs[bases[1]+0x4004]&0x80000000u));
   auto v=demand();v.registerPeak=300000000;uint64_t next=0;
   assert(h.m->retainBandwidth(v,&next)==0);

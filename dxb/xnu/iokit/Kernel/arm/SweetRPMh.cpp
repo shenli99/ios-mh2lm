@@ -6,6 +6,7 @@
 #include "SweetRPMh.h"
 #include "IOQcomRPMhVRM.h"
 #include "IOQcomRPMhARC.h"
+#include "IOQcomRPMhBCM.h"
 #include "SweetAppsDoor.h"
 #include "SweetAppsLine.h"
 #include "SweetPanelPins.h"
@@ -410,6 +411,32 @@ bool SweetRPMh::lookupBCM(unsigned bcm)
  return true;
 }
 
+/* C4-09: the CN0 client is bound from the row the command DB answered and only
+ * then. Binding is lazy on purpose: a boot that never votes CN0 config
+ * bandwidth must not gain a row about a resource nothing asked for, and the
+ * row it binds is the very row the channel will check the write against. */
+bool SweetRPMh::loadBCMClient(void)
+{
+ if (!fBCMBindTried) {
+  fBCMBindTried=true;
+  if (lookupBCM(SweetBCMCN0) && fBCMClient)
+   fBCMClient->init(&fBCM[SweetBCMCN0],displayBCMs[SweetBCMCN0].name);
+ }
+ return fBCMClient && fBCMClient->bound();
+}
+
+uint64_t
+SweetRPMh::cn0Aggregate(void) const
+{
+ return fBCMClient ? fBCMClient->aggregate() : 0;
+}
+
+bool
+SweetRPMh::cn0Owned(void) const
+{
+ return fBCMClient && fBCMClient->owned();
+}
+
 /* C4-01: one clock resource by name. The same page the rails come from, read
  * under the same gate, admitted by the same ARC rules; what differs is only
  * who may hold the answer and that nothing here selects or votes. A name the
@@ -562,15 +589,16 @@ SweetRPMh::queueSelfTest(void)
  if (fBusy || !fQueue.empty()) return false;
  if (fQueueTestTries++ >= 6) return true;
  if (fNextClient==~0ULL) return false;
- if (!lookupBCM(SweetBCMCN0)) return false;
+ if (!loadBCMClient()) return false;
  uint64_t step=cn0Step();
  if (!step) return false;
- uint64_t base=fRegisterOwned ? fRegisterAggregate : 0;
+ /* Both the rate the ledger is at and the rates the two members will ask for
+  * are the client's numbers now, and the representability screen is asked of
+  * it rather than re-derived from the row here. */
+ uint64_t base=fBCMClient->aggregate();
  uint64_t proposal[2]={base+step,base+2*step};
- for (unsigned k=0;k<2;++k) {
-  unsigned y=0;
-  if (!fBCM[SweetBCMCN0].scale(proposal[k],4,1,&y)) return false;
- }
+ for (unsigned k=0;k<2;++k)
+  if (!fBCMClient->representable(proposal[k])) return false;
  int clients[2]={-1,-1};
  for (unsigned i=0;i<8 && clients[1]<0;++i) {
   if (fClients[i].id) continue;
@@ -630,11 +658,13 @@ SweetRPMh::cancelSelfTest(void)
  if (fBusy || !fQueue.empty()) return false;
  uint64_t step=cn0Step();
  if (!step) return true;
- uint64_t base=fRegisterAggregate;
+ /* The trio is cast against the ledger the CN0 client owns, and the client has
+  * to be bound before it can answer what that ledger holds. */
+ if (!loadBCMClient()) return true;
+ uint64_t base=fBCMClient->aggregate();
  uint64_t proposal[3]={base+3*step,base+4*step,base+5*step};
  for (unsigned k=0;k<3;++k) {
-  unsigned y=0;
-  if (!fBCM[SweetBCMCN0].scale(proposal[k],4,1,&y)) {
+  if (!fBCMClient->representable(proposal[k])) {
    SWEET_LOG_ERROR("SWEET APPS QUEUE: phase=cancel-selftest step=1 result=failed detail=scale-refused\n");
    return true;
   }
@@ -704,7 +734,7 @@ SweetRPMh::cancelSelfTestCancel(void)
   for (unsigned k=0;k<2 && ok;++k) {
    const unsigned i=fSelfClients[k];
    uint64_t previous=0, aggregate=0;
-   if (i>=8 || !fClients[i].id || !fClients[i].registerVote) { ok=false; break; }
+   if (i>=8 || !fClients[i].id || !fBCMClient || !fBCMClient->holds(i)) { ok=false; break; }
    if (withdrawRegisterVote(i,&previous,&aggregate)==kIOReturnSuccess) withdrew++;
    else { ok=false; break; }
    if (detachClient(i,NULL)==kIOReturnSuccess) exited++;
@@ -723,7 +753,7 @@ SweetRPMh::cancelSelfTestCancel(void)
  unsigned exitedWith=0;
  const IOReturn detached=ok ? detachClient(b2,&exitedWith) : kIOReturnBusy;
  ok=ok && detached==kIOReturnSuccess && exitedWith==1;
- const uint64_t told=fRegisterAggregate;
+ const uint64_t told=cn0Aggregate();
  uint64_t lowered=0;
  if (ok) {
   const IOReturn result=beginRegisterBandwidth(a,0);
@@ -768,11 +798,11 @@ SweetRPMh::cancelSelfTestFinish(void)
  ok=ok && detached==kIOReturnSuccess && !fClients[a].id && !exitedWith;
  if (!ok) {
   SWEET_LOG_ERROR("SWEET APPS QUEUE: phase=cancel-selftest step=3 result=failed detail=state-%u bytes=%llu detach-%#x aggregate=%llu\n",
-      status.state,status.bytesPerSecond,(unsigned)detached,fRegisterAggregate);
+      status.state,status.bytesPerSecond,(unsigned)detached,cn0Aggregate());
   return true;
  }
  SWEET_LOG_INFO("SWEET APPS QUEUE: phase=cancel-selftest step=3 result=ok exited=%u aggregate=%llu owned=%u depth=%u cancelled=%u; two waits never dispatched, every ledger entry handed back\n",
-     a,fRegisterAggregate,fRegisterOwned?1u:0u,fQueue.depth(),fQueue.cancelled());
+     a,cn0Aggregate(),cn0Owned()?1u:0u,fQueue.depth(),fQueue.cancelled());
  return true;
 }
 
@@ -1004,9 +1034,9 @@ SweetRPMh::querySelfTest(void)
 bool
 SweetRPMh::querySelfTestRaise(uint64_t step)
 {
- fQueryBase=fRegisterOwned ? fRegisterAggregate : 0;
- unsigned y=0;
- if (!fBCM[SweetBCMCN0].scale(fQueryBase+step,4,1,&y)) return false;
+ if (!loadBCMClient()) return false;
+ fQueryBase=cn0Aggregate();
+ if (!fBCMClient->representable(fQueryBase+step)) return false;
  int slot=-1;
  for (unsigned i=0;i<8;++i) if (!fClients[i].id) { slot=(int)i; break; }
  if (slot<0) return true;
@@ -1067,9 +1097,8 @@ SweetRPMh::querySelfTestRetired(void)
   * already being told, so it settles without a flight of its own and takes the
   * client row's token with it. That is what makes the next step able to say
   * "answered from the record" instead of "answered from whoever holds the row". */
- unsigned y=0;
- if (!fBCM[SweetBCMCN0].scale(fRegisterAggregate,4,1,&y)) return false;
- const IOReturn restored=beginRegisterBandwidth(fQuerySlot,fRegisterAggregate);
+ if (!fBCMClient || !fBCMClient->representable(cn0Aggregate())) return false;
+ const IOReturn restored=beginRegisterBandwidth(fQuerySlot,cn0Aggregate());
  fQueryRestore=fClients[fQuerySlot].registerStatus.token;
  const bool later=restored==kIOReturnSuccess && fQueryRestore && fQueryRestore!=fQueryToken;
  if (!later) {
@@ -1120,7 +1149,7 @@ SweetRPMh::querySelfTestSettle(void)
   * one for zero. It is a real transaction (the boot's own holders keep the
   * value up, this client stops being one of them), so the answer about the
   * record after the exit waits for its retirement. */
- const uint64_t told=fRegisterAggregate;
+ const uint64_t told=cn0Aggregate();
  const IOReturn given=beginRegisterBandwidth(fQuerySlot,0);
  const uint64_t back=fClients[fQuerySlot].registerStatus.token;
  if (given!=kIOReturnSuccess || !back || back==fQueryToken || back==fQueryRestore) {
@@ -1148,7 +1177,7 @@ SweetRPMh::querySelfTestLeave(void)
  SweetTransactionStatus after={};
  unsigned tcs=0, refused=0; IOReturn cause=kIOReturnSuccess;
  quarantineInfo(&tcs,&cause,&refused);
- const uint64_t told=fRegisterAggregate;
+ const uint64_t told=cn0Aggregate();
  const IOReturn last=detached==kIOReturnSuccess ?
      copyTransactionStatus(fQueryClient,fQueryToken,fQueryGeneration,&after) : kIOReturnNotPermitted;
  /* A client that never asked for this attempt may not read it even though the
@@ -1246,13 +1275,12 @@ SweetRPMh::validate(const SweetAppsRequest &request)
   if (!loadDisplayPower()) return kIOReturnNotReady;
   return fARC->veto(request.client,corner,NULL,NULL); }
  case SweetAppsRequestRegisterBandwidth: {
-  uint64_t target=request.param[0];
-  for (unsigned i=0;i<8;++i)
-   if (i!=request.client && fClients[i].id && fClients[i].registerVote>target)
-    target=fClients[i].registerVote;
-  if (!lookupBCM(SweetBCMCN0)) return kIOReturnNotReady;
-  unsigned y=0;
-  return fBCM[SweetBCMCN0].scale(target,4,1,&y) ? kIOReturnSuccess : kIOReturnBadArgument; }
+  /* C4-09: the fold, the aggregate and the rule that a rate the CN0 field
+   * cannot carry is refused all belong to the client now, asked through the
+   * same screen the dispatch asks again. Binding is lazy and happens here, so
+   * a boot that never votes CN0 config bandwidth gains no row about it. */
+  if (!loadBCMClient()) return kIOReturnNotReady;
+  return fBCMClient->veto(request.client,request.param[0],NULL,NULL); }
  case SweetAppsRequestClockVote: {
   /* The class is the command address' own top byte and a clock vote never
    * carries a zero address or a zero level: level 0 is the withdrawn encoding
@@ -1530,8 +1558,10 @@ SweetRPMh::detachClient(unsigned client,unsigned *cancelled)
   * asked of it; an uncertain status still keeps this service's own screen. */
  if (!detail && ((fARC && fARC->holds(client)) ||
      fClients[client].displayStatus.uncertain)) detail="display-vote-retained";
- if (!detail && (fClients[client].registerVote || fClients[client].registerStatus.uncertain))
-  detail="register-vote-retained";
+ /* C4-09: the CN0 vote is the client's now, so the same retain rule is asked
+  * of it; an uncertain status still keeps this service's own screen. */
+ if (!detail && ((fBCMClient && fBCMClient->holds(client)) ||
+     fClients[client].registerStatus.uncertain)) detail="register-vote-retained";
  if (detail) {
   SWEET_LOG_INFO("SWEET APPS QUEUE: phase=detach client=%u cancelled=0 depth=%u detail=%s result=%#x\n",
       client,fQueue.depth(),detail,(unsigned)kIOReturnBusy);
@@ -1540,6 +1570,7 @@ SweetRPMh::detachClient(unsigned client,unsigned *cancelled)
  const unsigned withdrawn=cancelClientQueue(client,"exit");
  if (fVRM) fVRM->forget(client);
  if (fARC) fARC->forget(client);
+ if (fBCMClient) fBCMClient->forget(client);
  fClients[client]={};
  if (cancelled) *cancelled=withdrawn;
  SWEET_LOG_INFO("SWEET APPS QUEUE: phase=detach client=%u cancelled=%u depth=%u result=ok\n",
@@ -1549,39 +1580,40 @@ SweetRPMh::detachClient(unsigned client,unsigned *cancelled)
 
 /* Drop this client's own CN0 vote from the ledger.
  *
- * The array is being told fRegisterAggregate. Removing a vote is a pure ledger
- * edit only while somebody else still holds that value up; if this client is
- * what holds it, then the hardware would have to be told something lower, and
- * that is a transaction - a new vote - not a side effect of a withdrawal. So
- * the lowering case is refused instead of silently retargeted, and a refusal
- * changes nothing. No reverse vote is ever produced here. */
+ * The ledger is the CN0 client's, so the answer to "may this vote be dropped
+ * without moving hardware" is the client's too: it is a pure ledger edit only
+ * while somebody else still holds that value up, and if this client is what
+ * holds it then the array would have to be told something lower, which is a
+ * transaction - a new vote - and not a side effect of a withdrawal. The client
+ * refuses that case and changes nothing. The rows stay here, because they are
+ * this service's queue talking about one of its clients, and the card keeps
+ * them byte-identical. */
 IOReturn
 SweetRPMh::withdrawRegisterVote(unsigned client,uint64_t *previous,uint64_t *aggregate)
 {
  if (client>=8 || !fClients[client].id) return kIOReturnNotFound;
- const uint64_t held=fClients[client].registerVote;
- const uint64_t told=fRegisterAggregate;
- uint64_t others=0;
- for (unsigned i=0;i<8;++i)
-  if (i!=client && fClients[i].id && fClients[i].registerVote>others)
-   others=fClients[i].registerVote;
- if (!held) {
+ /* A boot that never voted has no entry to hand back, and a boot whose client
+  * was never bound is exactly that: the ledger is empty, so the answer is the
+  * same NotFound it always was, printed by the same row. Only a missing client
+  * object - which start() would already have refused - is NotReady. */
+ if (!fBCMClient) return kIOReturnNotReady;
+ SweetBCMWithdrawal w={};
+ const IOReturn result=fBCMClient->withdraw(client,&w);
+ if (!w.previous) {
   SWEET_LOG_INFO("SWEET APPS QUEUE: phase=withdraw kind=register-bandwidth client=%u previous=0 aggregate=%llu detail=no-vote\n",
-      client,told);
+      client,w.aggregate);
   return kIOReturnNotFound;
  }
- if (others<told) {
+ if (result==kIOReturnNotPermitted) {
   SWEET_LOG_ERROR("SWEET APPS QUEUE: phase=withdraw kind=register-bandwidth client=%u previous=%llu aggregate=%llu others=%llu result=%#x detail=would-change-hardware; lower it with a vote\n",
-      client,held,told,others,(unsigned)kIOReturnNotPermitted);
+      client,w.previous,w.aggregate,w.others,(unsigned)kIOReturnNotPermitted);
   return kIOReturnNotPermitted;
  }
- /* others == told by the refusal above, so the array keeps being told exactly
-  * what it was told before this call: only the ledger moves. */
- fClients[client].registerVote=0;
- if (previous) *previous=held;
- if (aggregate) *aggregate=told;
+ if (result!=kIOReturnSuccess) return result;
+ if (previous) *previous=w.previous;
+ if (aggregate) *aggregate=w.aggregate;
  SWEET_LOG_INFO("SWEET APPS QUEUE: phase=withdraw kind=register-bandwidth client=%u previous=%llu aggregate=%llu others=%llu hardware=unchanged\n",
-     client,held,told,others);
+     client,w.previous,w.aggregate,w.others);
  return kIOReturnSuccess;
 }
 
@@ -1691,13 +1723,26 @@ IOReturn SweetRPMh::launchRegisterBandwidth(const SweetAppsRequest &request)
  if (fPoisoned) return kIOReturnNotReady;
  /* NotReady keeps the client's retry semantics, never polling. */
  if (!ensureExecutor()) return kIOReturnNotReady;
- if (!lookupBCM(SweetBCMCN0)) return kIOReturnNotReady;
- uint64_t target=proposal;
- for (unsigned i=0;i<8;++i) if (i!=client && fClients[i].id && fClients[i].registerVote>target)
-  target=fClients[i].registerVote;
- unsigned y=0;
- if (!fBCM[SweetBCMCN0].scale(target,4,1,&y)) return kIOReturnBadArgument;
- bool noWrite=(!target && !fRegisterOwned) || (fRegisterOwned && target==fRegisterAggregate);
+ /* C4-09: what the fold is, what it encodes to, what word that is and whether
+  * anything needs writing at all belong to the client that owns this ledger.
+  * Bind first: an unbound client refuses instead of folding here. */
+ if (!loadBCMClient()) return kIOReturnNotReady;
+ uint64_t target=0;
+ SweetRegisterBandwidthStatus status={};
+ uint32_t address=0, value=0;
+ unsigned count=0;
+ const IOReturn decided=fBCMClient->encode(client,request.token,proposal,&target,
+     &status,&address,&value,&count);
+ if (decided!=kIOReturnSuccess) return decided;
+ /* One word, in this resource's own block: a client that answers with another
+  * address - or with a second word - would be writing somebody else's vote, so
+  * the channel refuses it before any command, exactly as the rail path does. */
+ if (count>1 || (count && address!=fBCM[SweetBCMCN0].address)) {
+  SWEET_LOG_ERROR("SWEET RPMH BCM: token=%llu CN0 refused count=%u address=%#x expected=%#x; outside this resource, no command\n",
+      request.token,count,address,fBCM[SweetBCMCN0].address);
+  return kIOReturnBadArgument;
+ }
+ const bool noWrite=count==0;
  unsigned chosen=0;
  if (!noWrite) {
   int empty=-1;
@@ -1705,25 +1750,27 @@ IOReturn SweetRPMh::launchRegisterBandwidth(const SweetAppsRequest &request)
    uint32_t b=t*Stride, enabled=tcsRead(b+Enable);
    if (enabled&~((1u<<fNCPT)-1u)) return kIOReturnIOError;
    for (unsigned c=0;c<fNCPT;++c)
-    if ((enabled&(1u<<c)) && tcsRead(b+Address+c*CommandStride)==fBCM[SweetBCMCN0].address) return kIOReturnBusy;
+    if ((enabled&(1u<<c)) && tcsRead(b+Address+c*CommandStride)==address) return kIOReturnBusy;
    if (empty<0 && emptyTCS(t)) empty=(int)t;
   }
   if (empty<0 || (fSavedIRQ=tcsRead(IRQEnable))==~0u) return kIOReturnBusy;
   chosen=(unsigned)empty;
   if (!emptyTCS(chosen)) return kIOReturnBusy;
  }
- SweetRegisterBandwidthStatus status={request.token,target,SweetRPMhPending,kIOReturnSuccess,false};
  fClients[client].registerStatus=status;
  fClientIndex=client; fRegisterProposal=proposal; fRegisterTarget=target;
  fArcRequest=false; fRegisterRequest=true; fClockRequest=false; fBusy=true;
+ /* The client's ledger is committed by the ACK that follows, on both paths:
+  * a request that needed no command still completes, and its vote still moves
+  * the ledger, in the same place and the same way as one that did. */
  if (noWrite) { finish(kIOReturnSuccess,false); return kIOReturnSuccess; }
  fTCSIndex=chosen; fExecuting=false; fIRQObserved=false; fOperation=fOperationCount=0; fWriteIssued=false;
  armFlight(request.token);
  fCommandCount=fCommandMask=1;
  uint32_t b=chosen*Stride, bit=1u<<chosen;
  addOperation(IRQEnable,fSavedIRQ&~bit); addOperation(IRQClear,bit,true); addOperation(b+Message,WriteACK);
- addOperation(b+Address,fBCM[SweetBCMCN0].address);
- addOperation(b+Data,(1u<<30)|(y ? 1u<<29 : 0u)|y);
+ addOperation(b+Address,address);
+ addOperation(b+Data,value);
  addOperation(b+Wait,1); addOperation(b+Enable,1); addOperation(b+Control,0); addOperation(b+Control,AMC); addOperation(IRQEnable,0);
  fDeadline=nowNS()+100000000ULL; fTimer->setTimeoutUS(1); return kIOReturnSuccess;
 }
@@ -2325,8 +2372,14 @@ bool SweetRPMh::start(IOService *provider)
   * which owner decided. */
  fVRM=new IOQcomRPMhVRM;
  fARC=new IOQcomRPMhARC;
+ fBCMClient=new IOQcomRPMhBCM;
  if (!fVRM) { SWEET_LOG_ERROR("SWEET RPMH VRM: client allocation failed; no vote path for the migrated rail\n"); return false; }
  if (!fARC) { SWEET_LOG_ERROR("SWEET RPMH ARC: client allocation failed; no corner path for the display chain\n"); return false; }
+ /* C4-09: the CN0 config-bandwidth client is allocated here and bound from its
+  * row on the first request that needs it. Allocation failure stops the service
+  * for the same reason the other two do: a silent fallback would leave the ring
+  * unable to say which owner decided, and this one cannot even fall back. */
+ if (!fBCMClient) { SWEET_LOG_ERROR("SWEET RPMH BCM: client allocation failed; no path for CN0 config bandwidth\n"); return false; }
  fVRM->init(kRailClientRail,&railLimits[kRailClientRail],fAddresses[kRailClientRail],
      railNames[kRailClientRail]);
  fRailClientRequest=false;
@@ -2852,9 +2905,12 @@ void SweetRPMh::finish(IOReturn result,bool uncertain)
   s.result=result; s.uncertain=uncertain;
   s.state=result==kIOReturnSuccess ? SweetRPMhComplete : SweetRPMhFailed;
   if (result==kIOReturnSuccess) {
-   fClients[fClientIndex].registerVote=fRegisterProposal;
-   fRegisterAggregate=fRegisterTarget;
-   if (fRegisterTarget) fRegisterOwned=true;
+   /* C4-09: the ledger moved inside the client, on this ACK and on no other
+    * event, and this row reports the array's answer without committing
+    * anything of its own. Both paths retire here - a request that needed no
+    * command is completed by the same shortcut - so a vote is committed
+    * exactly once either way. */
+   fBCMClient->retire(fClientIndex,s.token,fRegisterProposal,fRegisterTarget,result);
    SWEET_LOG_INFO("SWEET RPMH: token=%llu CN0 ACTIVE ACK bytes/s=%llu; apps RSC, not pixel bandwidth\n",s.token,s.bytesPerSecond);
   } else {
    fPoisoned|=uncertain;
@@ -3382,6 +3438,7 @@ void SweetRPMh::free(void)
  for (unsigned i=0;i<4;++i) OSSafeReleaseNULL(fMaps[i]);
  delete fVRM; fVRM=NULL;
  delete fARC; fARC=NULL;
+ delete fBCMClient; fBCMClient=NULL;
  if (fClaimed) { __atomic_store_n(&rpmhOwner,fEverWritten ? 2u : 0u,__ATOMIC_RELEASE); fClaimed=false; }
  IOService::free();
 }

@@ -616,21 +616,21 @@ int main(){
  tick(s);ack(s);
  assert(s->requestRegisterBandwidth(other,40000,&bw2)==0&&bw2&&bw2!=bw1);
  tick(s);ack(s);
- assert(s->fRegisterAggregate==40000&&s->fRegisterOwned&&s->fClients[0].registerVote==20000);
+ assert(s->fBCMClient->aggregate()==40000&&s->fBCMClient->owned()&&s->fBCMClient->vote(0)==20000);
  trace.clear();prev=agg=0;
  assert(s->withdrawRegisterBandwidth(id,&prev,&agg)==0);
  assert(prev==20000&&agg==40000&&!writes());
- assert(s->fClients[0].registerVote==0&&s->fRegisterAggregate==40000);
+ assert(s->fBCMClient->vote(0)==0&&s->fBCMClient->aggregate()==40000);
  // other holds the aggregate: a withdrawal would have to lower the array.
  prev=agg=0;
  assert(s->withdrawRegisterBandwidth(other,&prev,&agg)==kIOReturnNotPermitted);
- assert(!prev&&!agg&&!writes()&&s->fClients[1].registerVote==40000);
+ assert(!prev&&!agg&&!writes()&&s->fBCMClient->vote(1)==40000);
  // It leaves by saying zero as a vote, which is a flight like any other.
  assert(s->detachConsumer(id)==0);
  uint64_t bw3=0;
  assert(s->requestRegisterBandwidth(other,0,&bw3)==0&&bw3);
  tick(s);ack(s);
- assert(!s->fRegisterAggregate&&s->fClients[1].registerVote==0);
+ assert(!s->fBCMClient->aggregate()&&s->fBCMClient->vote(1)==0);
  assert(s->detachConsumer(other)==0);
  destroy(s,n);reboot();
 // C3-06 on hardware, 0150: the driver's first step needs a window of its own.
@@ -669,8 +669,8 @@ int main(){
  uint64_t pair=0;
  assert(s->requestRegisterBandwidth(id,40000,&pair)==0&&pair);
  tick(s);ack(s);
- assert(s->fRegisterAggregate==40000&&!s->fBusy&&s->fQueue.empty());
- assert(s->fClients[1].registerVote==20000&&s->fClients[0].registerVote==40000);
+ assert(s->fBCMClient->aggregate()==40000&&!s->fBusy&&s->fQueue.empty());
+ assert(s->fBCMClient->vote(1)==20000&&s->fBCMClient->vote(0)==40000);
  s->fSelfClients[0]=1;s->fSelfClients[1]=0;
  s->fQueueCancel=true;
  messages.clear();

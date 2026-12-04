@@ -152,7 +152,7 @@ int main(){
  assert(m->fNoCValues[3]==(0x20000000u|(32<<14)|256));
  assert(m->fNoCValues[4]==(0x20000000u|(16<<14)|128));
  assert(m->fNoCValues[5]==0x20000008u); // ACV width=0, VCD11: X=0/Y=8
- assert(r->fClients[0].registerVote==76800000&&m->localClocksReady());
+ assert(r->fBCMClient->vote(0)==76800000&&m->localClocksReady());
  assert(m->releaseLocalClocks(m->fNoCClockToken)==kIOReturnBusy);
  assert(regs[DT]==0x05&&regs[DT+4]==0x80);
  // Only ACTIVE2/3; each VCD ends in COMMIT+response, no ACK on other entries.
@@ -171,7 +171,7 @@ int main(){
  trace.clear();regs[bases[4]+0x288]=1u<<20;
  assert(m->releaseBandwidth(second)==kIOReturnBusy&&!writes()&&nstatus(m,second).state==SweetNoCHeld);
  regs[bases[4]+0x288]=0;trace.clear();assert(m->releaseBandwidth(second)==0);drive(m,r);
- assert(nstatus(m,second).state==SweetNoCReleased&&!m->fNoCClockToken&&r->fClients[0].registerVote==0);
+ assert(nstatus(m,second).state==SweetNoCReleased&&!m->fNoCClockToken&&r->fBCMClient->vote(0)==0);
 
  unsigned lastData=0,zeroCN0=0;
  for(unsigned i=0;i<trace.size();++i){auto op=trace[i];if(!op.write)continue;
@@ -217,7 +217,7 @@ int main(){
   assert(acvPayloads().empty()&&m->fNoCValues[SweetBCMACV]==0x20000008u);
   trace.clear();assert(m->releaseBandwidth(second)==0);drive(m,r);
   assert(acvPayloads()==std::vector<uint32_t>{0x40000000u});
-  assert(!m->fNoCValues[SweetBCMACV]&&r->fClients[0].registerVote==76800000);
+  assert(!m->fNoCValues[SweetBCMACV]&&r->fBCMClient->vote(0)==76800000);
   trace.clear();token=retain(m);drive(m,r);
   assert(acvPayloads()==std::vector<uint32_t>{0x60000008u});
   trace.clear();assert(m->releaseBandwidth(token)==0);drive(m,r);
@@ -237,15 +237,15 @@ int main(){
  assert(m->releaseBandwidth(token)==0);turns=0;
  while(!(m->fNoCPhase==NClockRelease&&m->fClockWaiting)&&turns++<128)step(m,r);
  assert(m->fClockWaiting&&nstatus(m,token).state==SweetNoCReleasing);
- assert(r->fClients[0].registerVote==76800000); // config bus retained through clock OFF
+ assert(r->fBCMClient->vote(0)==76800000); // config bus retained through clock OFF
  regs[bases[1]+0x4008]|=0x80000000u;drive(m,r);
- assert(!m->fNoCClockToken&&!(m->fClockOwnedMask&(1u<<9))&&r->fClients[0].registerVote==0);cleanup(m,d,r,n);
+ assert(!m->fNoCClockToken&&!(m->fClockOwnedMask&(1u<<9))&&r->fBCMClient->vote(0)==0);cleanup(m,d,r,n);
  // CN0's provider ledger aggregates independent clients and protects an
  // inherited request that appears after admission, before its payload write.
  nocFixtures();n=nub();r=make(n);uint64_t a=attach(r),b=attach(r),rt=0;
  assert(r->requestRegisterBandwidth(a,76800000,&rt)==0);tick(r);ack(r);
  assert(r->requestRegisterBandwidth(b,150000000,&rt)==0);tick(r);ack(r);
- assert(r->requestRegisterBandwidth(a,0,&rt)==0&&!r->fBusy&&r->fRegisterAggregate==150000000);
+ assert(r->requestRegisterBandwidth(a,0,&rt)==0&&!r->fBusy&&r->fBCMClient->aggregate()==150000000);
  assert(r->detachConsumer(a)==0&&r->detachConsumer(b)==kIOReturnBusy);
  assert(r->requestRegisterBandwidth(b,0,&rt)==0);tick(r);ack(r);assert(r->detachConsumer(b)==0);
  destroy(r,n);dropNub(n);reboot();
@@ -259,9 +259,9 @@ int main(){
  assert(r->requestRegisterBandwidth(a,76800000,&rt)==0);
  step(r);assert(r->fQueueTestRun&&r->fBusy&&r->fQueue.depth()==1&&r->fQueue.highWater()==1);
  assert(r->fClients[1].registerStatus.state==SweetRPMhPending);
- assert(r->fClients[1].registerStatus.bytesPerSecond==77800000&&!r->fClients[1].registerVote);
+ assert(r->fClients[1].registerStatus.bytesPerSecond==77800000&&!r->fBCMClient->vote(1));
  assert(r->fClients[2].registerStatus.state==SweetRPMhPending);
- assert(r->fClients[2].registerStatus.bytesPerSecond==78800000&&!r->fClients[2].registerVote);
+ assert(r->fClients[2].registerStatus.bytesPerSecond==78800000&&!r->fBCMClient->vote(2));
  assert(r->fClients[1].registerStatus.token&&r->fClients[2].registerStatus.token);
  assert(r->fClients[1].registerStatus.token!=r->fClients[2].registerStatus.token);
  // A consumer whose request is already parked is still refused a second one,
@@ -271,11 +271,11 @@ int main(){
  assert(r->requestRegisterBandwidth(r->fClients[2].id,demo,&dupe)==kIOReturnBusy&&dupe==0);
  step(r);assert(r->fBusy&&r->fQueue.empty()&&r->fCurrentValid);
  assert(r->fCurrent.kind==SweetAppsRequestRegisterBandwidth&&r->fCurrent.client==2&&r->fCurrent.seq);
- assert(r->fClients[1].registerStatus.state==SweetRPMhComplete&&r->fClients[1].registerVote==77800000);
+ assert(r->fClients[1].registerStatus.state==SweetRPMhComplete&&r->fBCMClient->vote(1)==77800000);
  // The dispatched request is the current one, so a duplicate is refused now too.
  assert(r->requestRegisterBandwidth(r->fClients[2].id,demo,&dupe)==kIOReturnBusy&&dupe==0);
  step(r);assert(!r->fBusy&&!r->fCurrentValid&&r->fQueue.empty());
- assert(r->fClients[2].registerVote==78800000&&r->fRegisterAggregate==78800000);
+ assert(r->fBCMClient->vote(2)==78800000&&r->fBCMClient->aggregate()==78800000);
  assert(r->fClients[2].registerStatus.state==SweetRPMhComplete);
  unsigned seen=0;
  for(auto&m:messages){

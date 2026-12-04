@@ -101,6 +101,13 @@ vrm_source = (arm/'IOQcomRPMhVRM.cpp').read_text() if vrm_header else ''
 # C4-08: the display corner chain's own client, same arrangement.
 arc_header = (arm/'IOQcomRPMhARC.h').read_text() if (arm/'IOQcomRPMhARC.h').exists() else ''
 arc_source = (arm/'IOQcomRPMhARC.cpp').read_text() if arc_header else ''
+# C4-09: the CN0 config-bandwidth client. Its block stays closed here on purpose:
+# the channel may only reach it through the published methods, so a fixture that
+# reads the ledger through vote()/aggregate() is checking the same door the
+# product uses - unlike the two above, whose ledgers the rail fixtures read
+# directly to compare every old value.
+bcm_header = (arm/'IOQcomRPMhBCM.h').read_text() if (arm/'IOQcomRPMhBCM.h').exists() else ''
+bcm_source = (arm/'IOQcomRPMhBCM.cpp').read_text() if bcm_header else ''
 # The rail fixtures read the migrated rail's ledger to say what the rail is
 # aggregating, so this copy opens that one class's block the same way `class`
 # is opened to `struct` above. The product keeps those members private, which
@@ -117,11 +124,18 @@ if arc_header:
     _private = arc_header.index('private:', _start)
     arc_header = (arc_header[:_private] + 'public:' +
                   arc_header[_private+len('private:'):])
+# C4-09: the CN0 client's own rules are pinned against a row the fixture builds,
+# so the one-row metadata class is opened the same way. The row is otherwise a
+# published fact only the channel may write: the product keeps its fields behind
+# `private:`, and test-mh2lm-rpmh-bcm-cn0.py checks that on this header's text
+# rather than on this copy - a `struct` here would hide a leaked writer.
+if 'class SweetBCMInfo {' in rpmh_header:
+    rpmh_header = rpmh_header.replace('class SweetBCMInfo {', 'struct SweetBCMInfo {', 1)
 apps_line_source = re.sub(r'__asm__ volatile\("(dmb|dsb)[^"]*" ::: "memory"\);', '(void)0;', apps_line_source)
 source = re.sub(r'^#include.*\n', '', apps_door_header+apps_line_header+apps_queue_header+
                 apps_line_source+apps_door_source+apps_queue_source+
-                rpmh_executor_header+rpmh_header+vrm_header+arc_header+
-                rpmh_source+vrm_source+arc_source+rpmh_executor_source, flags=re.M)+source
+                rpmh_executor_header+rpmh_header+vrm_header+arc_header+bcm_header+
+                rpmh_source+vrm_source+arc_source+bcm_source+rpmh_executor_source, flags=re.M)+source
 if (arm/'SweetPanelPins.h').exists():
     pins_header = (arm/'SweetPanelPins.h').read_text().replace('class SweetPanelPins :', 'struct SweetPanelPins :').replace('class SweetPanelPinsClient :', 'struct SweetPanelPinsClient :')
     pins_source = (arm/'SweetPanelPins.cpp').read_text()
