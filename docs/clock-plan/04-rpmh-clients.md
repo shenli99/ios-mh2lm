@@ -638,6 +638,37 @@ SM8150 上时钟只有一条 `SweetRPMh` 通道，本卡不改这一点：`xo.lv
 
 列举里多一段，而不是多一条无人认领的命令：主名先投票（token 1）→ C4-05 的重问命中（token 2）→ `planID=C4 … phase=invalidate result=0 epoch=2` 与通道的 `clock cache-invalidated epoch=1->2 had=level-3 held=1 detail=explicit` → 同一个值再问一次，这一次是**真命令**：`encode`、`dispatch`、`submit`（token 3）、通道 `ACTIVE ACK level=3 generation=2`、句柄 `phase=enable`，**没有 miss 行**（记录已空，没有旧梯级可比）→ 成对块照旧（别名撤回 `WITHDRAW ACK … level=0 generation=3`、回投 `ACTIVE ACK level=3 generation=4`，两条 miss 各一）。计数：`phase=encode` 5、`phase=submit` 4、通道 ACK 4、`phase=ack` 5（第四条是那次命中）、聚合仍 6 行且 `holders` 轨迹 1,2,1,0,1,2 与 0163 逐字相同、`epoch-stale` 零行，收尾行 `votes=2 writes=0 withdrawals=2 controllers=4 probes=15 repeats=2 invalidations=1 reattempts=1`。工具链不新增属性：设备树与 0163 逐字节相同，动的只有内核。
 
+#### 实机结果（0164）
+
+环文件 `logs/sweetlog-0164-0.bin`（`7bfeb8a5…`，4,198,400 B；`total=331265`、`seq=8`、4,000 行，不回卷，`nul=0`、`replacement=0`）。原样的环交 `--c2-03 --c4-06 --allow-baseline-drift` **第一次就 rc=0**，没有返工判据。时钟行 131 条（0163 是 126），`warn` 4、`err` 0，与合成环的 131 条逐项同形。收尾行 194 B（0163 的同一行 165 B，这次长 29 B，正好是 ` invalidations=1 reattempts=1`），本环最长的一行仍是 238 B 的成对行——两条新行都远在 254 B 之内。
+
+**交付时预测的那几行，一条不多一条不少**（行号取自本环）：
+
+| 行 | 内容 |
+| --- | --- |
+| 384 → 388 | 第一条飞行：通道 `ACTIVE ACK level=3 generation=1` → `phase=ack … verdict=complete` |
+| 389 | `aggregate action=enable holders=1 alias-held=1 cast=vote detail=first-holder`——命中的前提还在这行上 |
+| 392 → 393 → 394 | C4-05 的重问命中：`encode kind=vote level=3` → `token=2 clock cache-hit … source-token=1 generation=1; same confirmed state, no command sent` → `phase=ack … verdict=cache-hit` |
+| 395 | 紧跟的是 `enable token=14`，**中间没有聚合行**：命中不动账（0163 的老规矩没变） |
+| 396 | 通道：`clock cache-invalidated epoch=1->2 had=level-3 held=1 detail=explicit; transport confirmation unknown, demand untouched` |
+| 397 | 调用方那一半：`phase=invalidate result=0 epoch=2 detail=explicit; confirmed state unknown, demand untouched` |
+| 398 → 399 → 400 → 402 → 403 | 同值**再问**，这一次是真命令：`encode` → `dispatch kind=clock-vote token=3` → `submit` → `ACTIVE ACK level=3 generation=2` → `phase=ack … verdict=complete`；403 前面**没有 miss 行** |
+| 406 | 别名的重问：`aggregate … holders=2 alias-held=1 cast=none detail=shares-held-vote`，通道一行都没见着它 |
+| 408 | 主名撤票之前：`aggregate action=disable holders=1 cast=none detail=still-held` |
+| 410 → 414 → 415 | 别名撤回：`encode kind=withdraw level=0` → `WITHDRAW ACK level=0 generation=3` → `cache-miss level=0 confirmed-level=3` |
+| 417 | 最后一个持票者撤走：`aggregate action=disable holders=0 cast=withdraw detail=last-holder` |
+| 419 → 423 → 424 | 回投：`encode kind=vote level=3` → `ACTIVE ACK level=3 generation=4` → `cache-miss level=3 confirmed-level=0` |
+| 426 | `aggregate action=enable holders=1 cast=vote detail=first-holder` |
+| 436 | `diag-done … votes=2 writes=0 withdrawals=2 controllers=4 probes=15 repeats=2 invalidations=1 reattempts=1` |
+
+计数与预测逐项相同：`phase=encode` 5 条（首发、命中那次的重问、失效后的再问、撤票、回投各一），`phase=submit` 4 条，通道 ACK 4 条（`generation` 1,2,3,4），`phase=ack` **5** 条——与 C4-05 一样的算术形状：`ack` 比 `submit` 多一，多出来的正是那次命中。聚合仍 6 行，`holders` 轨迹 1,2,1,0,1,2、`cast` 依次 `vote,none,none,withdraw,vote,none`，与 0162／0163 逐字相同：**一次失效一个新账都没有**。`cache-hit` 1、`cache-miss` 2、`phase=invalidate` 1、`epoch-stale` **0**、`cache-refused` 0、`confirmed-dropped` 0。纪元只转一次且 `after==before+1`（1→2），审计器见到第二条失效行会直接报错。
+
+**设备这一次证到的是"重新变成命令"这一步**：失效之后同值请求没有命中、也没有被判成"换梯级"，它被重新受理并拿到新的一代（`generation=2` 严格大于命中引用的 `generation=1`）。反过来，402 之前那条 `generation=1` 的完成并没有被 396 的纪元抹掉——它早已交回调用方，只是不再被当成可答复的状态。两件只在主机上能证的事说清楚：**在途越代**（在飞的命令在失效之后完成、打 `epoch-stale` 且不进记录）与**另一通道隔离**（同地址换 context／换 client 不互相命中）本机的单线程列举造不出来，由引擎 fixture 的 I 段与 resources fixture 的键证；设备上对应的观察是别名那条路在持票时根本到不了通道（406 行），失效行只出现在主名窗口（396 一条），且它清的是**整条通道**的纪元而不是某一页。
+
+**人格双向不兜底**：0163／0162 两只环交 `--c4-06` 都在收尾行处拒——四计数器的收尾行不满足本卡的五计数器形状，C4-06 的判据不接受一只没有失效段的环；0164 环交 `--c4-05` 则在第 396 行拒（`C4-06 rows require --c4-06`）。一卡的锚只有它自己那一轮。
+
+C4-06 到此在实机上收口：一次显式失效之后，同一个值再问一次是**一条真命令**（受理、触发、新 ACK、更大的一代），而需求、持票、账本与聚合一个字节没动。它证明的是"这一页不再拿旧记录去省命令"，不证明阵列忘了那个值，也不证明掉电之后还能重建成什么样——那两句话留给 C8。
+
 #### 失败归属
 
 - **invalidate**：入口该不该被接受、失效有没有真的发生、行上的前后纪元与 `had=`／`held=` 是否自洽——C4-06。
