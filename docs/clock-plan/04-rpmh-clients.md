@@ -1,6 +1,6 @@
 # C4：RPMhCC 与其他资源客户端
 
-[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：C4-01 已实机收口（0158 默认档四行全中，见下）；C4-02 已实机收口（0159 九段全链同一条 token，见下）；C4-03 已实机收口（0161 环 rc=0：三飞全链，登记/句柄/diag 三处 `caps=0x302` 一致；0160 那一处登记行自漂已并成同一个常量，见下）；C4-04 已实机收口（0162 六条聚合行、三条飞行）；C4-05 已实机收口（0163 命中一条／miss 两条，`submit` 仍 3）；C4-06 已实机收口（0164 失效一次、同值重问成为真命令）；C4-07 已实机收口（0165 环 rc=0：一条 rail 的聚合与编码归 VRM 客户端，另三条仍走兼容层）；**C4-08 已实现、待 0166 实机收口**（corner 三段链的映射／折叠／guard／顺序／账本归 ARC 客户端，通道保留 TCS、一段一条命令、100 ms 期限与那条逐字不变的 ACK 行）。
+[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：C4-01 已实机收口（0158 默认档四行全中，见下）；C4-02 已实机收口（0159 九段全链同一条 token，见下）；C4-03 已实机收口（0161 环 rc=0：三飞全链，登记/句柄/diag 三处 `caps=0x302` 一致；0160 那一处登记行自漂已并成同一个常量，见下）；C4-04 已实机收口（0162 六条聚合行、三条飞行）；C4-05 已实机收口（0163 命中一条／miss 两条，`submit` 仍 3）；C4-06 已实机收口（0164 失效一次、同值重问成为真命令）；C4-07 已实机收口（0165 环 rc=0：一条 rail 的聚合与编码归 VRM 客户端，另三条仍走兼容层）；**C4-08 已实机收口**（0166 环 rc=0：corner 三段链的映射／折叠／guard／顺序／账本归 ARC 客户端，五段 `cx7→mx7→mmcx6→mx6→cx2`、ACK 与 0165-1 逐字节相同；通道保留 TCS、一段一条命令、100 ms 期限与那条逐字不变的 ACK 行）。
 
 ## 阶段目标与退出条件
 
@@ -800,7 +800,7 @@ C4-06 到此在实机上收口：一次显式失效之后，同一个值再问�
 - **证明**：其余三条 rail 的语义层没有被顺手改到——它们仍走 `rail-vote`，仍由服务自己记账。
 - **不证明**：第二种 VRM 类型（第二条 rail 若形状不同，需要另一张卡）。
 - **不证明**：真关一次共享 rail 会怎样。handoff 规则是被**问**到的，不是被实验到的。
-- **不证明**：ARC（C4-08）与 CN0（C4-09）的迁移；三张卡的接口刻意互不重叠。
+- **不证明**：CN0（C4-09）的迁移——ARC 那条链（C4-08）此后已由 0166 单独收口，两张卡的接口刻意互不重叠。
 
 #### 本地检验
 
@@ -952,26 +952,27 @@ VRM 卡能"同一句话两种走法"地对账，是因为另外三条 rail 还�
 
 #### 行形状
 
-下面每一行都取自合成环 2263–2281（就是把 0165 那次启动的自有 corner 请求原地换成新客户端的写法）：
+下面每一行取自 `sweetlog-0166-0.bin` 的第 1308、2176–2193 行（`48266dd3…`，`total=331474`／`seq=8`／未回卷，4007 行）：
 
 | 时刻 | 行 |
 | --- | --- |
-| 绑定 | `SWEET RPMH ARC: supplies=3 cx=0x30000/7 mx=0x30004/7 mmcx=0x30008/6 owner=arc-corner; one chain, no new corner` |
+| 绑定 | `SWEET RPMH ARC: supplies=3 cx=0x30000/8 mx=0x30010/8 mmcx=0x30080/7 owner=arc-corner; one chain, no new corner` |
 | 派发 | `SWEET APPS QUEUE: phase=dispatch kind=display-corner client=0 resource=0 token=10 seq=0 depth=0 wait=direct` |
-| 计划 | `SWEET RPMH ARC: token=10 corner=4->4 stages=5 guards=2 targets=2/5/5 applied=0/0/0; order=guard,raise,lower` |
-| 段 | `SWEET RPMH ARC: token=10 stage=1/5 supply=cx selector=6 address=0x30000; one command, no aggregate` |
-| 退休 | `SWEET RPMH ARC: stage=1/5 supply=cx selector=6 acked=0x1; this stage only, parents unproven` |
+| 计划 | `SWEET RPMH ARC: token=10 corner=4->4 stages=5 guards=2 targets=2/6/6 applied=0/0/0; order=guard,raise,lower` |
+| 段 | `SWEET RPMH ARC: token=10 stage=1/5 supply=cx selector=7 address=0x30000; one command, no aggregate` |
+| 退休 | `SWEET RPMH ARC: stage=1/5 supply=cx selector=7 acked=0x1; this stage only, parents unproven` |
 | 完成 | `SWEET RPMH IRQ: fresh ACTIVE completion tcs=0 commands=1 entries=0; cleanup pending` |
 | ACK | `SWEET RPMH: token=10 display ARC ACTIVE ACK corner=4 cx=64 mx=384 mmcx=384 mask=0x7; physical state unverified` |
 | 拒绝 | `SWEET RPMH ARC: token=N phase=refuse detail=unbound corner=M; no plan, ledger unchanged` |
 
-绑定行每次启动一条，`owner=arc-corner` 是这行唯一的所有者声明；计划行必须先于任何命令，也必须晚于它折的那张表被绑定；段行与退休行成对，中间恰有一次 fresh completion；`acked` 只增不减。最长的一条 ARC 行 117 字节，离 254 字节的控制台行上限很远。
+绑定行每次启动一条，`owner=arc-corner` 是这行唯一的所有者声明；计划行必须先于任何命令，也必须晚于它折的那张表被绑定；第 n 条段行与第 n 条退休行成对，中间恰有一次 fresh completion（五条段行在计划那一刻一次印完，五条退休行则各自等自己那趟回来——2178–2182 之后才是 2183/2185/2187/2189/2191）；`acked` 只增不减，最后一行就是累积。最长的一条 ARC 行 117 字节，离 254 字节的控制台行上限很远。
 
 #### 判词边界（一次迁移证明什么，不证明什么）
 
 - **证明**：这条链的等级映射、折叠、guard、升／降序、已应用账本与部分 ACK mask 由一个独立对象给出，且与冻结的迁移前合同**同轨迹**（选择子、地址、写序、mask、拒绝码）。
 - **证明**：通道没有顺手把不该委托的东西交出去——TCS 仍由通道选、一段仍是一条命令、IRQ 仍是 fresh 的、token 与 100 ms 期限仍是通道的。
-- **不证明**：DB 表的内容与三个基址。任何一只环（迁移前也没有）都不印表，环里只有三段等级；合成环的表是我按"最短升序、且能同时复现 ACK 的 `cx=64/mx=384/mmcx=384` 与五次飞行"编出来的，脚本开头就点名了这一点。
+- **证明到哪为止**：三段的**地址与表长**由绑定行自证（`0x30000/8`、`0x30010/8`、`0x30080/7`，0166 环第 1308 行）；`cx`／`mx` 的**等级值**由早期 `arc cx.lvl`／`arc mx.lvl` 探针 dump 自证（`0 16 64 128 192 256 384 416` 与 `0 16 128 192 256 320 384 416`，NOTES.md:9116–9118），与绑定行报的长度一致；`mmcx` 中间各级从未 dump，只有最后一项（选择子 6 = 384）由 ACK 行自证。合成环现在按这张表重放，十二行 ARC 行与 0166 真环**逐字节相同**——迁移前它是我按"最短升序、能同时复现 `cx=64/mx=384/mmcx=384` 与五次飞行"编的，真环一到就把它改正了。
+- **不证明**：等级到物理量的换算。环里印的是 DB 下标与等级，没有任何一行说某个等级等于多少伏——本卡把 corner 当下标用，也不把 corner 数值当毫伏。
 - **不证明**：物理状态。一段 ACK 只说明本方命令被触发、自己那一位被读回，这正是 `physical state unverified` 要说的。
 - **不证明**：新 corner、自动 DVFS、冷上电——这三件都不在本卡。
 - **不证明**：C4-09 的 CN0 配置带宽票；两张卡的接口刻意不重叠。
@@ -993,7 +994,9 @@ VRM 卡能"同一句话两种走法"地对账，是因为另外三条 rail 还�
 
 `--c4-08` 人格对 0165-1 那只真环**被拒**，判词是 "expected exactly one corner client bound to the chain, found 0"——0165 的环里有这条链、没有它的人。同一只环交 `--c4-07` 和 `--c3-08` 仍然接受：一卡的锚只有它自己那一轮。
 
-`selftest-arc-auditor.py` **30 个变体 + 28 只跨人格环全绿**（约 15 s）。除该拒的拒、该收的收，最要紧的仍是**非冗余**：`nobind`／`earlybind`／`stages`／`guards`／`guardedmmcx`／`order`／`applied`／`addr`／`outside`／`acked`／`jumped`／`lateplan`／`twoplan`／`stray` 这十四只坏在**本卡新增的行里**，`--c4-07` 与 `--c3-08` 全部接受、`--c4-08` 全部拒——一只"合法组／合法迁移"的环过不了本卡。
+`selftest-arc-auditor.py` **31 个变体 + 28 只跨人格环全绿**（约 15 s）。除该拒的拒、该收的收，最要紧的仍是**非冗余**：`nobind`／`sameaddr`／`earlybind`／`stages`／`guards`／`guardedmmcx`／`order`／`applied`／`addr`／`outside`／`acked`／`jumped`／`lateplan`／`twoplan`／`stray` 这十五只坏在**本卡新增的行里**，`--c4-07` 与 `--c3-08` 全部接受、`--c4-08` 全部拒——一只"合法组／合法迁移"的环过不了本卡。
+
+真环第一次交上来时先打红的是审计器，不是内核：人格里写着"三址相邻、步长 4"（`addresses == [addresses[0] + 4*r for r in range(3)]`），它来自我给合成环编的那张表，设备印的却是 `0x30000/0x30010/0x30080`。这条断言删掉了，换成两条真能证的：三个地址互不相同（`sameaddr` 变体钉住它）、每条段行印的地址必须等于绑定行给该段注册的地址（`addr` 变体钉住它）。教训写在代码里——**DB 行间距是设备的布局，不是本卡的合同**。
 
 审计器不钉设备等级值：ACK 行印的是等级，人格只拿绑定行印的表长度去判选择子越界，剩下的全部靠**自洽**（计划与账本对得上、段序与地址对得上、mask 只增、ACK 等于累积）。这条边界是刻意的——把 `64/384/384` 写进审计器，就等于把一次观察当成合同。
 
@@ -1014,11 +1017,27 @@ mangle 与抄来的表逐个相符（`plan` 的 `Ejy`、`veto` 的 `S0_`、五�
 
 #### 0166 环上要看到的
 
-- 每次启动 `SWEET RPMH ARC:` 绑定行 1 条，三段的表长度由设备 DB 决定（不预设 7/7/6）。
+- 每次启动 `SWEET RPMH ARC:` 绑定行 1 条，三段的表长度由设备 DB 决定（实测 8/8/7，地址 `0x30000`／`0x30010`／`0x30080`）。
 - 那次自有 corner 请求（token 10、`corner=4`、`wait=direct`）：计划 1 条（`stages>0`、`order=guard,raise,lower`）、段行与退休行各 `stages` 条、fresh completion `stages` 条、通道 ACK 1 条，且 ACK 的 `corner`／三段等级／`mask` 与 0165 完全一致。
-- 干净启动里 `phase=refuse` 为 0；`arc-stage=`（期限快照）为 0。
+- 干净启动里 `SWEET RPMH ARC:` 的 `phase=refuse` 为 0（`GROUP` 那条每 boot 一条的自测行不算）；`arc-stage=`（期限快照）为 0。
 - 所有 `SWEET RPMH ARC:` 行 ≤254 字节。
 - 不出现证据声称"某段电压已到位"或"共享 rail 已关断"。
+
+#### 0166 实机结果：一条链、五段、和迁移前同一行 ACK
+
+`logs/sweetlog-0166-0.bin`（`48266dd3…`，4,198,400 B，头 `total=331474`／`seq=8`／环 4 MiB 未回卷，4007 行、`nul=0`／`replacement=0`）刷的是 `boot-16k-0166-gpioirq-panel-pipeline-dispcc.img`（`80f02ba3…`）。六旗标规范链再加 `--c4-08` 一次过，rc=0：
+
+- 绑定行只 1 条，在第 1308 行——**早于**那次请求（派发在 2176 行），因为它发生在启动装配期，不是请求期。
+- 计划 1 条（2177 行）：`stages=5 guards=2 targets=2/6/6 applied=0/0/0; order=guard,raise,lower`。`targets=2/6/6` 是这张表下的映射结果：corner 4 要 384，MMCX 取 6（表长 7 的最后一项）、MX 取 6（384）、CX 取 2（64，固定 48 地板的第一个 `>=`）。
+- 段行 2178–2182：`cx/7`、`mx/7`、`mmcx/6`、`mx/6`、`cx/2`——两条 guard 抬到各自表的最后下标（7、7），然后按 `CX→MX→MMCX` 抬、按 `MMCX→MX→CX` 降，MMCX 一次也没被 guard。
+- 五趟 fresh completion（2183／2185／2187／2189／2191）与五条退休行（2184／2186／2188／2190／2192）一一交错，`acked` 依次 `0x1`／`0x3`／`0x7`／`0x7`／`0x7`，只增不减。
+- ACK（2193 行）：`token=10 display ARC ACTIVE ACK corner=4 cx=64 mx=384 mmcx=384 mask=0x7; physical state unverified`——与 0165-1 那只**迁移前**的环里的那一行**逐字节相同**。
+- 干净启动：ARC 拒绝行 0 条（全环唯一一条 `phase=refuse` 是第 387 行 C3-08 自测故意超限的 `kind=selftest-over count=5 limit=4`，每 boot 一条、与本卡无关）、`arc-stage=`（期限快照）0 条、`display ARC failed` 0 条；最长 `SWEET RPMH ARC:` 行 117 B。
+- 全环 fresh ACTIVE completion 18 条，0165-1 也是 18 条：迁移**没有多飞一趟，也没有少飞一趟**。
+
+审计器落地判词：`addresses={cx:0x30000, mx:0x30010, mmcx:0x30080}`、`tables={cx:8, mx:8, mmcx:7}`、一条链 `line=2177 token=10 corner=4->4 stages=[cx7, mx7, mmcx6, mx6, cx2] guards=2 acked=0x7 ack_line=2193`。把 0165-1 那只历史环交给 `--c4-08` 仍被判 "expected exactly one corner client bound to the chain, found 0"，反向也成立——**一卡的锚只有它自己那一轮**。
+
+这一轮证到的是：等级映射、折叠、guard、升降序、已应用账本与部分 ACK mask 已经由一个独立对象给出，而通道那一侧一个字节没变（ACK 行逐字节相同、命令数相同、TCS 仍是 `tcs=0`）。没证的是物理状态——ACK 行那半句 `physical state unverified` 原样留着，本卡既没有真关掉过共享 rail，也没有声称做过一次冷上电。
 
 ### C4-09 迁移 apps CN0 到配置带宽客户端
 
