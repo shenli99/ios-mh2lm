@@ -1108,7 +1108,23 @@ C4-09 的代码提交（`f096a89`）和文档提交（`8561346`）推上去之�
 - `SWEET RPMH BCM:` 绑定行每 boot 恰好 1 条，`name=CN0`、地址与 `unit`／`width` 取自这一轮 DB 自己答的那条 `metadata ready` 行（0166 环上是 `0x500a8`／`20000`／`4`），不是写死的常量。
 - 那次自然请求：`kind=register-bandwidth` 派发 1 条、encode 行 1 条（`y=15000 per-unit=80000`，速率 300000000）、TCS 里 `Address` 与 `Data` 各写 1 次、fresh completion 1 条、落账行 1 条，且落账行**正好在** ACK 行上一行。
 - ACK 行与迁移前（0166 环上 `token=11`）逐字节相同：`CN0 ACTIVE ACK bytes/s=300000000; apps RSC, not pixel bandwidth`。
-- 第二个同速请求：no-write 行 1 条、`count=0`、没有 TCS 写、没有 completion，ACK 仍是那一条。
+- 第二个同速请求：no-write 行 1 条、`count=0`、没有 TCS 写、没有 completion；它自己那条 ACK 与第一条**逐字节相同**（两个 token 各回一行同样的句子）。
 - `SWEET RPMH BCM:` 的 `phase=refuse` 0 条、`refused` 0 条、`client allocation failed` 0 条；所有 `SWEET RPMH BCM:` 行 ≤254 字节。
 - 不出现新的 display 数据票：`SWEET MDSS NOC:`／display RSC 的票条数与 0166 相同。
 - 不出现证据声称"某资源现在跑在某速率上"或"共享 rail 已关断"。
+
+#### 0168 实机结果：五条新行、同一条 ACK、第二个请求零命令
+
+`logs/sweetlog-0168-0.bin`（`6688b4ea…`，4,198,400 B，`total=349725`／`seq=10`／未回卷，4229 行）跑七旗标规范链再加 `--c4-09`，rc=0：`clock_error=0`、`error_inventory` 空、`clock_warn=4`（`SWEET FB SCANOUT` ×3 与 `SWEET USB` ×2，与 0166 同一份基线漂移）。同一串旗标对 0166 那只环只能走到 `expected exactly one CN0 client bound … found 0`——这正是本卡要的对照：**有票没客户端的那一轮，交本卡的人格必须被拒**。
+
+- 第 1352 行 `SWEET RPMH BCM: name=CN0 metadata ready address=0x500a8 unit=20000 width=4 vcd=5 enable-mask=0`：DB 自己答的那条，与 0166 逐字节相同。
+- 第 2312 行绑定行，**每 boot 恰好 1 条**：`owner=bcm-cn0 address=0x500a8 unit=20000 bus=4 ports=1`。地址与 `unit`／`width` 不是常量，是上一条 DB 行给的；这一行是**懒绑定**的产物，所以它紧贴在第一次用到它的派发之前，而不是像 ARC 那样落在装配期。
+- 第 2313 行派发行与 0166 **逐字节相同**（`kind=register-bandwidth client=0 resource=0 token=11 seq=0 depth=0 wait=direct`）：请求种类刻意没动，动的是它前面多了三行。
+- 第 2314 行 encode：`y=15000 per-unit=80000 address=0x500a8 data=0x60003a98`。分母是这一行自己的几何（`unit=20000 × width=4`），`300000000×4/80000` 向上取整恰好 15000，14 位字段装得下。
+- 第 2315 行 fresh completion 1 条，第 2316 行落账 `slot=0 owned=1`，第 2317 行 ACK——**2316+1==2317**：账本只因为通道自己那条 ACK 才移动。第 2317 行与迁移前（0166 环 `token=11` 那行）**逐字节相同**：`CN0 ACTIVE ACK bytes/s=300000000; apps RSC, not pixel bandwidth`。
+- 第 2334～2337 行是第二个同速请求：派发 → no-write（`count=0`）→ 落账 → ACK，中间**没有 fresh completion**（2318～2333 全是 MDSS 的行）。第二张票一次都没飞，可它照样落账——"没有命令"不等于"没有账"。
+- `SWEET RPMH BCM:` 全环 11 行 = 6 条 DB metadata ＋ 5 条本客户端的行（绑定 1、encode 1、no-write 1、落账 2）；最长一行 157 B；`phase=refuse` 与 `client allocation failed` 各 0 条。全环唯一一条 `phase=refuse` 是 C3-08 的 `SWEET RPMH GROUP` 自测行（第 387 行，0166 同位置同字），不属本客户端。
+- 没动别的：`fresh ACTIVE completion` 全环 18 条（0166 也是 18）、`SWEET MDSS NOC:` 1 条（0166 也是 1）、`kind=rail-vote` 15 条、`kind=vrm-rail` 5 条、`refused` 2 条，全与 0166 相同；`clock_phase_counts` 九个相位逐键相同（`submit=4 ack=5 aggregate=6 bind=16 enable=20 encode=5 invalidate=1 disable=2 diag=16`）。
+- 与 0166 逐行多重集差分（只比时钟／RPMh／MDSS 判决行）：净多 6 行 = 本卡的 5 行 ＋ 1 条多采到的 MDSS IRQ `stats partial=0`；其余差异都是同形不同数的启动噪声（帧计数 936 vs 932、命令缓冲物理地址、`elapsed-ns`、`tear-line-phase`、`rsc-wrapper-init` 的诊断值）。**没有一条时钟票换了形状。**
+
+这一轮证到哪儿、没证到哪儿，与前面"判词边界"那节一致：ACK 只说明"本方那条命令被触发过、它自己那个位被读回"，`physical state unverified`；数据带宽仍在 display RSC（`SWEET MDSS NOC:` 一条没多），没有对任何共享 rail 做过关断，也没有这样声称。
