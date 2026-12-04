@@ -687,6 +687,164 @@ C4-06 到此在实机上收口：一次显式失效之后，同一个值再问�
 - **预期结果**：一条供电资源可迁移；没有新增电压策略。
 - **失败归属**：C4-07 aggregation／encoding／fence；TCS 错误保留底层 phase。
 
+#### 为什么是 ldoc3
+
+四条 rail 里，只有这一条同时满足本卡要的四件事，且不需要本卡去造一个请求：
+
+| rail | 名字 | 限 | 阈值 | handoff | 谁在投 |
+| --- | --- | --- | --- | --- | --- |
+| `SweetRailVDDI` | ldoa14 | 1800..1880 | 10000 | 0 | 面板链 |
+| `SweetRailVPNL` | ldoa17 | 2856..3008 | 1 | 0 | 面板链 |
+| **`SweetRailHost`** | **ldoc3** | **1200..1200** | **1** | **1** | **MDSS 托管链，每次启动自然投** |
+| `SweetRailPHY` | ldoa5 | 880..880 | 1 | 1 | 显示 PHY |
+
+- **它每次启动都被投**：MDSS 那条托管链开机就会为一屏 1200 mV 投一票，所以实机检验不需要新请求、也不需要改调用方——"该 rail 一次现有自然合法请求"这句话才有东西可指。
+- **它不是面板的那两条**：面板供电 fence 只落在 `ldoa14`／`ldoa17` 上。迁移 `ldoc3` 让"wiring 换人"和"fence 那条路"互不重叠，一次失败能归到一边。
+- **它的手递规则是真的**：`lastDisableRequiresHandoff=1`，最后一张票不能靠撤票把 rail 关掉。本卡要的"最后撤票规则不弱化"因此有一条可执行的拒绝规则可查，而不是只能靠"没人这么干"来保证。
+- **下限等于上限**：`min==max==1200`，唯一的自由度是 mode 字和 enable 位，轨迹好认；聚合的 floor 不可能被别家的票抬高，也就不需要一个电压策略来兜。
+
+选它就意味着：本卡**不**拿关掉共享 rail 当证据。真关一次 `ldoc3` 会连带 UFS／USB，那既不是本卡的题目（C8），也会让一条原本只该证明"归属搬家"的卡变成一次供电实验。
+
+#### 客户端是一个普通对象，不是 IOService
+
+`IOQcomRPMhVRM` 是纯 C++ 类：`start()` 里 `new`、`free()` 里 `delete`，没有 `IOService`、没有 workloop、没有锁、不碰寄存器、不映射内存、不分配内存。它只做两件纯事——**算聚合**、**编命令**——外加一本自己记得的账。
+
+它也不是一个"门"（door）。通道在四个固定时刻问四句话，顺序由通道决定：
+
+| 时刻 | 问什么 | 谁调用 |
+| --- | --- | --- |
+| 受理 | 这一票该不该被接受（`veto`，只出判词） | `validate()` 在发 token 之前 |
+| 派发 | 这一票要写哪几个字（`encode`，出地址／值／条数） | `launchRailProgram()` |
+| 完成 | 这次飞行算不算数（`retire`，只有 ACK 才落账） | `finish()` |
+| 退出 | 这个消费者不在了（`forget`） | `detachClient()` |
+
+这四句话全部在通道的同一个工作线程上发生，所以客户端自己不需要锁——如果它自带线程或回调，它就会变成第二个写 MMIO 的人，也会多一套生命周期要解释。这是本卡最愿意写进文档的一条取舍：**迁移的是语义，不是执行权**。
+
+#### 账本在哪一边
+
+迁移之后，这条 rail 的账**只**在客户端里：
+
+- 客户端：`fVotes[8]`／`fHeld[8]`／`fOwned`／`fAggregate`。八个槽就是通道的八个客户端槽，同一套编号。
+- 通道：`fClients[].status` 仍然由通道写（两个路径都用它发布每客户端状态），`fAggregate[Host]`／`fOwned[Host]`／`fClients[].votes[Host]` 从此**一个字节都不写**。剩下三条 rail 照旧全在通道里。
+- 被 `forget()` 过的槽贡献为零，`holds()` 只认"持票且票是使能"——一条投过"关"的槽不会因为记账残留而把消费者钉在 detach 上。
+
+账本分开而不共用，是因为"谁决定"和"谁记载"必须是同一个对象：如果两边各记一半，环上那行 `client=vrm` 就只能证明写行的人是谁，证明不了做决定的是谁。
+
+#### 折叠：谁替谁说话
+
+客户端折叠的规则与原语义层逐字相同，只是写在自己的账上：
+
+- **调用方的提案替它自己的槽说话**：账本记的是"已经完成过的票"，第一票还没完成，所以不能从账本里读自己。
+- 其余槽只贡献**已落账**的票（`fHeld[i]`）；没有投过的槽既不加下限也不加负载。
+- 使能的票按 **max-of-mins / min-of-maxes** 折叠，负载相加；有任意一张使能，聚合就是使能。
+- 负载和超过 32 位 → 按 `aggregate-order` 拒（这是这条 rail 唯一会溢出的数）。
+- 下限按 8 mV 网格从 `info->minMV` 起向上取整；取整后越过上限 → `floor-unrepresentable`。`ldoc3` 的 1200 本来就在网格上，这一步在设备上是一次空操作，但规则留着：换了 rail 不会因为"这条恰好对齐"而少一条检查。
+
+#### 三种长度：0、1、3
+
+**0 条——聚合没变。** 两种情形：还没人使能过、软件对这条继承来的 rail 本就没有票（不许因为账本是空的就去关它）；或者已落账、且 enable／floor／mode 三段都没变。此时不发 TCS、不触发、不会有完成，票就在**这里**落账——因为不会有一次完成来替它落账。这沿用通道原有的短路，不是本卡新发明的优化。
+
+**1 条——把 rail 留在关的状态。** 一个字：`base+4` 写 0，没有组。在 `ldoc3` 上这条长度**到不了**：唯一能让它变关的是最后一次撤票，而那条被 handoff 规则拒掉；不是最后一次的撤票要么改变了剩下的负载和 mode 字（于是是三条），要么什么都没说（于是是零条）。所以这条长度在 fixture 里用一个 `handoff=0` 的合成 rail 行来证，而不是靠"设备上大概不会出现"。
+
+**3 条——已批的形状。** floor→`base+0`、mode→`base+8`、enable→`base+4`。**顺序就是写序，不是偏移的数字序**，所以这里写死而不是按偏移排序推。mode 只取 4 或 7，判据是聚合负载是否越过 `modeThresholdUA`。
+
+#### 拒绝写在命令之前
+
+五个 `detail`，一条规则一行，全是"先拒后写"，账本不变：
+
+| detail | 条件 | 结果 |
+| --- | --- | --- |
+| `unbound` | 还没 `init()`，或槽号／地址非法 | `NotReady` |
+| `illegal-voltage` | 使能票的 `min>max`，或越出 `info->min..max` | `BadArgument` |
+| `aggregate-order` | 折叠后 `min>max`，或负载和越 32 位 | `BadArgument` |
+| `last-disable-handoff` | 结果会关掉一条需要手递的 rail，而它已被持票 | `NotPermitted` |
+| `floor-unrepresentable` | 8 mV 取整后越过上限 | `BadArgument` |
+
+行上同时印提案（`enable/min/max/load`）、rail 的限（`limit=..`）和结果码——读的人不必去查表就知道是"请求非法"还是"合法请求被已落账的账挡住"，这两种失败的原因不同，不能读起来一样。
+
+`veto()` 在受理那一关就被问一次（`validate()` 里，token 之前），所以在实机上一条非法请求的代价是：一行 `phase=refuse`，零个 token，零次写。
+
+#### 通道仍然守着自己那几条
+
+客户端出字，但**通道仍然是那条 rail 的唯一写者**，所以通道仍要自己查一遍它不能委托的规则：
+
+- 每个字的块内归属：`(address & ~15u) == fAddresses[rail]`，否则 `outside this rail's block`，一个字都不写。
+- 条数只能是 1 或 3；其它值一律 `BadArgument`。
+- 同一组内低四位不得重复（纵深防御：客户端今天只出 `{0,8,4}`，这条判据现在到不了，留着是因为"客户端可以换"这句话不该由通道假设）。
+- 组的容量（`checkGroup`）、空 TCS 的选择、以及"这条 rail 已经有命令在别的 TCS 里"一律 `Busy`，都在 `armFlight` 之前。
+
+通道也不再自己决定用哪一套语义：`begin()` 里 `rail==kRailClientRail` 就换成 `SweetAppsRequestRailProgram`（环上叫 `vrm-rail`），否则仍是 `rail-vote`；`launchRailProgram` 遇到未迁移的 rail 或未绑定的客户端直接 `NotReady`，**不回落到兼容路径**——回落会让环上的 owner 列变成代码并不持有的一句声明。
+
+#### 行形状
+
+新增的行都能与既有行分开读，且都不替代通道自己的 ACK 行：
+
+| 时刻 | 行 |
+| --- | --- |
+| 绑定 | `SWEET RPMH VRM: rail=ldoc3 address=0x40200 limits=1200..1200 threshold=1 handoff=1; aggregation and encoding owned by the client, other rails unchanged` |
+| 派发 | `SWEET APPS QUEUE: phase=dispatch kind=vrm-rail client=0 resource=2 token=3 seq=0 depth=0 wait=direct` |
+| 三字票 | `SWEET RPMH VRM: rail=ldoc3 slot=0 vote enable=1 min=1200 max=1200 load=1000 aggregate enable=1 floor=1200 mode=7 count=3 addresses=0x40200,0x40208,0x40204; one TCS, one trigger, write order` |
+| 一字释放 | `… vote enable=0 load=0 aggregate enable=0 count=1 address=0x40204 data=0; one command, no group` |
+| 零字 | `… slot=0 aggregate unchanged enable=1 floor=1200 mode=7 count=0; no command, no TCS, vote committed here` |
+| 成员 | `SWEET RPMH GROUP: token=N kind=vrm-rail member=1/3 slot=0 address=0x40200 data=0x4b0 wait=1; one TCS, one trigger, slot order is write order` |
+| 组判词 | `SWEET RPMH GROUP: phase=done token=N kind=vrm-rail count=3 acked=3/3 wait=0x7 enable=0x7; batch complete, members separate` |
+| 完成 | `SWEET RPMH: token=N ldoc3 ACTIVE ACK enable=1 mv=1200 mode=7 client=vrm; aggregate committed by the VRM client, physical state unverified` |
+| 失败 | `SWEET RPMH: token=N ldoc3 failed rc=… uncertain=1 client=vrm; ledger unchanged, no reset/retry` |
+| 保留 | `SWEET APPS QUEUE: phase=detach client=0 cancelled=0 depth=0 detail=rail-program-retained result=0xe` |
+
+组判词那一行是本卡在自检里**改掉**的一处：它原先写死 `kind=rail-vote`，迁移之后就成了一行假话——一条客户端的组会被读成服务自己的票。现在它按 `fRailClientRequest` 印 owner。这条改动不是本卡的设计目标，是本卡**逼出来**的：一个只在"两种所有者共存"时才显形的错误。
+
+#### 判词边界（一次迁移证明什么，不证明什么）
+
+- **证明**：一条 rail 的聚合、编码、落账、拒绝与退出保留，已经由一个独立对象给出，且与兼容路径**逐字同轨迹**（地址、值、写序、mask、状态、聚合、拒绝码）。
+- **证明**：其余三条 rail 的语义层没有被顺手改到——它们仍走 `rail-vote`，仍由服务自己记账。
+- **不证明**：第二种 VRM 类型（第二条 rail 若形状不同，需要另一张卡）。
+- **不证明**：真关一次共享 rail 会怎样。handoff 规则是被**问**到的，不是被实验到的。
+- **不证明**：ARC（C4-08）与 CN0（C4-09）的迁移；三张卡的接口刻意互不重叠。
+
+#### 本地检验
+
+- `test-mh2lm-rpmh-vrm-rail.py` 六节：① 同一串九步请求分别经兼容路径与新客户端，比对 `rc`／是否飞行／16 个 TCS 写／状态（除 token）／聚合／持有——**逐字相同**；② 客户端自身的规则矩阵（未绑定、8 mV 网格、两种非法范围、负载溢出、handoff 拒绝、失败退休不落账、`forget` 掉票、非槽号）；③ 通道不肯委托的那几条（块外地址、未迁移的 rail、非法请求不耗 token）；④ 持票保留、非最后撤票同时放票与放槽、复用槽从零开始、detach 行点名新规则；⑤ 行文（绑定行、成员行、ACK 行、其余 rail 仍 `rail-vote`、零字票不印地址）；⑥ 无 ACK 的飞行：不确定、两边账都不动、之后不再写、下一次请求被隔离拒绝且不发 token。
+- 同链回归：`test-mh2lm-rpmh-resources.py`、`test-mh2lm-rpmh-clock-vote.py`、`test-mh2lm-rpmh-completion-irq.py`、`test-mh2lm-display-service.py`、`test-mh2lm-rsc-executor-door.py` 全绿。
+- 源码门禁写进 fixture 本身：客户端只有一个 `public:`／一个 `private:`、无 `friend`／无 `IOService`、`.cpp` 里没有 `tcsRead`／`tcsWrite`／`mapDeviceMemory`／`setProperty`／任何通道私有字段、`kRailClientRail` 只在头文件里拼一次、`SweetRailHost` 在两个 `.cpp` 里都不出现（迁移靠名字而不是靠散落的常量）。
+
+#### 交付时的预期（0165 打包前）
+
+- 绑定行每次启动一条，且 `rail=ldoc3`。
+- 该 rail 的一次自然 1200 mV 票：`kind=vrm-rail` 派发 1 条、成员 3 条、组判词 1 条（`kind=vrm-rail`）、ACK 1 条（`client=vrm`）。
+- `ldoa14`／`ldoa17`／`ldoa5`：仍是 `kind=rail-vote`，成员与 ACK 文形不变。
+- 干净启动里 `phase=refuse` 为 0；`rail-program-retained` 一般 0（只有消费者持票退出时才有 1）。
+- `SWEET RPMH VRM:` 行全部 ≤254 字节。
+- 不出现 `count=1`（这条 rail 到不了），也不出现真实关断 `ldoc3` 的证据行。
+
+`ci-0164` 的产物是**迁移之前**的内核，里面还没有 `IOQcomRPMhVRM.*`，所以 fixture 现在只能指向源码树（`test-mh2lm-rpmh-vrm-rail.py dxb/xnu`）；等 0165 的 CI 产物回来，同一个脚本指 `ci-0165` 就是"编进内核里的那两个文件"，那时才能核对源树与产物一致——本卡不把"源树里写了"当成"内核里有"。
+
+#### 主机侧判词（0165 打包前）
+
+这一卡在主机上收口的是"两个所有者写出的字逐字相同"，而不是"设备上看着像跑通了"。三层证据各管一件事：
+
+- **同一串请求两种走法**：`test-mh2lm-rpmh-vrm-rail.py` 六节全绿（约 4.4 s）。第一节把同一批请求（首发、同值重问、第二位持票人、非最后撤票、最后一次撤票被拒、非法范围、聚合越界）分别交给兼容路径和新客户端，每一跳比 `rc`、是否飞行、16 个 TCS 字（抹掉块的基址后**逐字**比）、状态结构体（除 token）、聚合与持有。**被比的是两个不同的账本对象**（兼容侧 `fAggregate[]`／`fClients[].votes[]`，客户端侧 `fVRM` 的 `fVotes[]`／`fHeld[]`／`fAggregate`），不是同一个东西读两遍——否则证的是"它等于它自己"。
+- **客户端自己的规则**：未绑定回 `NotReady` 且一字不出；8 mV 取整；两种非法范围按名拒；已落账的票参与折叠；负载溢出；`last-disable-handoff` 拒；失败退休不动账；`forget()` 掉票；非槽号被拒。每一条都同时断言**账本没变**，而不只是返回码。
+- **通道不肯委托的那几条**：块外地址在第一次写之前就被拒、未迁移的 rail 被拒而兼容路径仍是另外三条的主人、非法请求不耗 token。这三条属于 `launchRailProgram`，所以断言写在通道那一侧。
+
+审计器侧：`--c4-07` 人格对合成环与真环都跑过，`selftest-rpmhvrm-auditor.py` **36 个变体全绿**（约 9.5 s）。除"该拒的拒、该收的收"之外，最要紧的是**非冗余**：`limits`／`handoff`／`kindkept`／`addr`／`mode`／`novoterow`／`latevote`／`countzero`／`release` 这九个变体 `--c3-08` 全部接受、`--c4-07` 全部拒——一只"合法组"的环过不了本卡，本卡不是给 C3-08 换个名字。反向锚也在：0164 那只环（迁移之前的那次启动）交 `--c4-07` **被拒**，判词是"the boot that carried the migration has no client row in it"，同一只环交 `--c3-08` 仍然接受——一卡的锚只有它自己那一轮。
+
+打包门禁 `out-bs/mk16k-0165.sh`：404 条字面量、115 个符号。用上一轮内核（`ci-0164`，`b03e2c23…`）干跑，**停在第一个新符号** `__ZN13IOQcomRPMhVRM4initEjPK13SweetRailInfojPKc` 上，在此之前 109 个符号与全部字面量一条不差——门禁确实在核内核，而不是看文件在不在。6 个新符号的 mangle 是在主机 fixture 的 translation unit 上编出来核对的：arm64 的 `uint64_t` 是 `unsigned long long`，所以 `encode` 是 `…6encodeEjyRK…`，不是主机上的 `…6encodeEjmRK…`（同一个坑在 C4-02 的 `requestClockWithdrawalEyj…` 上踩过一次）。再把 0165 形状的字符串表与"0164 内核 + 6 个新符号"的符号表交给全部 25 个门禁块，一次全过。
+
+**留在实机上的只有一条**：`ldoc3` 的一次自然 1200 mV 票走 `kind=vrm-rail`（派发 1、成员 3、组判词 1、ACK 1），其余三条 rail 仍 `kind=rail-vote`。0165 的环回来之前，这一卡的状态是"主机侧收口、实机待定"——不写成已收口。
+
+#### 实机结果（0165）
+
+（待拉环。）
+
+#### 失败归属
+
+- **aggregation**：折叠的值、8 mV 取整、负载溢出、`mode` 4／7 的判据、零字短路该不该命中——C4-07。
+- **encoding**：三个字的地址／值／写序、一字释放的地址、条数——C4-07；但"字落在别人的块里"这条拒绝是通道的，归 C4-07 的通道门（`launchRailProgram` 的块内检查）。
+- **fence**：`lastDisableRequiresHandoff` 的拒绝该不该出现、detach 是否因为持票而被保留——C4-07；真正的供电顺序与共享用户保护仍是 C3-08。
+- **TCS 错误**（容量不足、TCS 不空、触发后无 ACK）保留底层 phase：`checkGroup`／`armFlight`／完成判读归 C3-04 与 C2 的事务合同，本卡不改写它们的判词。
+- 不迁移的其余三条 rail 的语义仍是原有的兼容层；C4-08／C4-09 各自另算。
+
 ### C4-08 迁移现有显示 corner 请求到 ARC 客户端
 
 - **目标**：把现有显示 corner 的资源语义从混合服务分离，保持既有依赖链。
