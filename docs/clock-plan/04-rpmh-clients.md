@@ -1004,7 +1004,15 @@ VRM 卡能"同一句话两种走法"地对账，是因为另外三条 rail 还�
 都过了——它读的是产物，不是树。第一次真机打包会自己回答这份表对不对：门禁若停在某个符号上，
 是表错了，不是内核错了。
 
-#### 交付时的预期（0166 打包前）
+0166 内核到货（`bb6fb2cc…`，18,088,904 B，`SHA256SUMS` 一致）后打包一次过：`llvm-nm-19 -n --defined-only` 里
+`IOQcomRPMhARC` 符号 13 个，连续落在 `0x7b155fc`～`0x7b161a4`（`C1`／`C2`、`init`、私有 `name`／`map`、
+`supports`、`veto`、`plan`、`entry`、`retire`、`describe`、`forget`、`holds`），门禁钉的九个一个不少，
+mangle 与抄来的表逐个相符（`plan` 的 `Ejy`、`veto` 的 `S0_`、五个 `__ZNK`）；五条字面量在产物里各数到 1
+（包括那条必须逐字不变的 ACK 行）。19 张镜像同尺寸 35,545,088 B，DISPCC 树 ADT 仍是 `8d69b945…`
+（与 0161／0162／0165 落地那族逐字节相同），`unixnu.toml` 与 0165 只差标题里的轮次。
+要刷的是 `boot-16k-0166-gpioirq-panel-pipeline-dispcc.img`（`80f02ba3…`）。
+
+#### 0166 环上要看到的
 
 - 每次启动 `SWEET RPMH ARC:` 绑定行 1 条，三段的表长度由设备 DB 决定（不预设 7/7/6）。
 - 那次自有 corner 请求（token 10、`corner=4`、`wait=direct`）：计划 1 条（`stages>0`、`order=guard,raise,lower`）、段行与退休行各 `stages` 条、fresh completion `stages` 条、通道 ACK 1 条，且 ACK 的 `corner`／三段等级／`mask` 与 0165 完全一致。
