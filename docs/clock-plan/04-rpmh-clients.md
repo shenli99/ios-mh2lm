@@ -1048,3 +1048,59 @@ mangle 与抄来的表逐个相符（`plan` 的 `Ejy`、`veto` 的 `S0_`、五�
 - **实机检验**：原有 CN0 自然请求命中新客户端和 apps IRQ；没有新增 display 数据票。
 - **预期结果**：配置带宽客户端独立，但未声称整个 interconnect 框架完成。
 - **失败归属**：C4-09 scale／encode／commit／channel-route。
+
+#### 迁移的边界（0167 落地）
+
+这一张卡搬的是**语义**，不是资源集：上一条（C4-08）一次搬三条 supply 的等级链，这一条只搬 apps 侧那一条配置带宽票——它本来就在服务里，是 `kind=register-bandwidth` 那一路，请求里带一个 `bytes/s` 速率，落在 CN0 这个 slave 上，全树只有它一条。
+
+搬走的是三件事，全都只跟数有关：
+
+- **聚**：每个 consumer 一格的票账本，以及"取最大"这条折叠规则。通道不再自己 `max`。
+- **编码**：从 `bytes/s` 折到数组收的那个 14 位字段。分母是这个资源自己的几何——DB 行答的 `unit=20000`、`width=4`，加上这条路一直在用的 4 字节总线、1 个端口，分母 80000，商**向上取整**。14 位在这个分母下最多带 `327660000`，超过就**拒绝**，不截断、不夹到上限；速率 0 编成 `0x40000000`，那是"别再整形"的说法。
+- **要不要写**：折出来的聚合等于数组已经在被告诉的那个值，就不发命令。这条判断也搬走了，因为它同样是这张账本的函数。
+
+留在通道里的照旧是通道才能负责的：DB 行与走表的 `lookupBCM`、TCS 的选择与冲突筛选、那条命令的写序（先 `Address` 后 `Data`，其余字位置不变）、fresh completion、token、100 ms 期限。客户端不映射寄存器、不发 IRQ、不耗 token、不碰硬件。
+
+一处刻意的形状：请求种类还是 `SweetAppsRequestRegisterBandwidth`，没有新增 kind。这样派发行与 ACK 行一个字节都不用动，迁移的证据就落在"同一行 ACK 前面多了一行落账"上，而不是落在"行变样了"。ACK 那句字面量仍留在通道里。
+
+#### 行形（0167 环上新增的四处）
+
+| 时刻 | 行 |
+| --- | --- |
+| 绑定（每 boot 一条） | `SWEET RPMH BCM: name=CN0 owner=bcm-cn0 address=0x500a8 unit=20000 bus=4 ports=1; one resource, aggregate and encoding folded here` |
+| 要写 | `SWEET RPMH BCM: token=N CN0 encode bytes/s=300000000 aggregate=300000000 y=15000 per-unit=80000 address=0x500a8 data=0x60003a98; one command, one TCS` |
+| 不用写 | `SWEET RPMH BCM: token=N CN0 no-write bytes/s=300000000 aggregate=300000000 owned=1 count=0; nothing to tell the array, no TCS` |
+| 落账 | `SWEET RPMH BCM: token=N slot=0 commit bytes/s=300000000 aggregate=300000000 owned=1; ledger moved on this ACK only` |
+| ACK（**未改**） | `SWEET RPMH: token=N CN0 ACTIVE ACK bytes/s=300000000; apps RSC, not pixel bandwidth` |
+| 拒绝：越界地址 | `SWEET RPMH BCM: token=N CN0 refused count=1 address=0x50000 expected=0x500a8; outside this resource, no command` |
+| 拒绝：编不出来 | `SWEET RPMH BCM: name=CN0 slot=0 phase=refuse detail=scale bytes/s=… result=0xe00002c2; refused before any command, ledger unchanged` |
+| 失败：没客户端 | `SWEET RPMH BCM: client allocation failed; no path for CN0 config bandwidth` |
+
+落账行由 `finish()` 印，**紧贴在 ACK 行上面**——中间不许有别的行。这条位置关系是本卡的一条审计规则：账本只能因为通道自己那条 ACK 而移动，挪到 completion 上、挪到 ACK 之后、或者一条 ACK 配两次落账，都说明它动了别的东西。
+
+#### 判词边界（一次迁移证明什么，不证明什么）
+
+- **证明**：CN0 那一条配置带宽票的折叠、编码、词形、落账、拒绝与退出，已经由一个独立对象给出；带与不带客户端，写进 TCS 的地址与值、命令条数、ACK 行文逐字相同。
+- **证明**：账本只在 ACK 上移动。no-write 那次也走同一条 ACK 路径，所以"没有命令"不等于"没有落账"。
+- **不证明**：整个 interconnect 框架完成。这一张卡是一条票，不是求解器。
+- **不证明**：数组真按 `bytes/s` 整形。ACK 只证明这一侧的命令被触发、自己那一位被读回，行里写的是 `ACTIVE`，不是"跑在某速率上"。
+- **不证明**：display 的数据带宽。那条票还在 display RSC 与 MDSS NOC 里，本卡一行都没碰，环上也不许出现新的数据票。
+- **不做**：任意 BCM 统一取最大、或把两个资源同值去重。一个客户端只认一行、一个地址、一个聚合。
+- **不靠关共享 rail 证明**：不真关、也不声称关过。
+
+#### 本地检验
+
+- `test-mh2lm-rpmh-bcm-cn0.py` 四段：① `clientRules`——客户端自己的规则（未绑定拒绝、8 格之外拒绝、14 位上限恰好可带与恰好越界、0 编 `0x40000000`、`forget` 掉票、`holds`／`aggregate`，且一次拒绝不留下任何状态）；② `channelVote`——一整场票的全程：绑定行先于派发、一条命令 `0x60000f00` 落在这一行的地址、encode／commit／ACK 三行齐全而 ACK 是迁移前那句、状态回读；同一值的第二个消费者得到 no-write 行且 `trace` 为空、不进 `fBusy`（不 `armFlight`）；仍持票的消费者 detach 被留成 `register-vote-retained`；把非聚合槽降到 0 也只是 no-write；把聚合降到 0 才是真命令 `0x40000000`；两个零票之后两次 detach 都只是账本编辑；③ `wrongChannel`——客户端指向另一行、编码给出的地址不属于 CN0，通道拒绝、不发命令、不落账（token 已经发出去，但这一场从没起飞），随后把同一客户端指回 CN0 仍能正常记票；④ `noVote`——没有 CN0 消费者的启动不长绑定行，撤一张从未投过的票仍是它一直是的 NotFound 行。
+- 源码门禁写进 fixture：客户端只有一个 `public:`／一个 `private:`、无 `friend`／无 `IOService`、`.cpp` 里没有 `tcsRead`／`tcsWrite`／`mapDeviceMemory`／`setProperty`／任何通道私有字段、`kBusWidth`／`kPorts` 只在类里出现一次、`SweetBCMInfo` 的访问规则按文本断言（它没有显式 `private:`，靠"只有一个 `public:`"锁住）。
+- `selftest-bcm-auditor.py` 37 个变体＋75 次跨卡组合，全部落在该落的地方：接受的行必须过，每一个被点名的假话必须被拒，且**只**破坏 BCM 行的假话必须仍被 `--c4-07`／`--c4-08`／`--c3-08` 接受（一卡的锚只有它自己那一轮：0166 那只环有票没有客户端，交 `--c4-09` 必须被判"found 0"；0165 那只 corner 环同样被拒）。
+- 同链回归：`test-mh2lm-rpmh-resources.py`、`test-mh2lm-rpmh-clock-vote.py`、`test-mh2lm-rpmh-completion-irq.py`、`test-mh2lm-display-service.py`、`test-mh2lm-rpmh-arc-corner.py` 全绿。
+
+#### 0167 环上要看到的
+
+- `SWEET RPMH BCM:` 绑定行每 boot 恰好 1 条，`name=CN0`、地址与 `unit`／`width` 取自这一轮 DB 自己答的那条 `metadata ready` 行（0166 环上是 `0x500a8`／`20000`／`4`），不是写死的常量。
+- 那次自然请求：`kind=register-bandwidth` 派发 1 条、encode 行 1 条（`y=15000 per-unit=80000`，速率 300000000）、TCS 里 `Address` 与 `Data` 各写 1 次、fresh completion 1 条、落账行 1 条，且落账行**正好在** ACK 行上一行。
+- ACK 行与迁移前（0166 环上 `token=11`）逐字节相同：`CN0 ACTIVE ACK bytes/s=300000000; apps RSC, not pixel bandwidth`。
+- 第二个同速请求：no-write 行 1 条、`count=0`、没有 TCS 写、没有 completion，ACK 仍是那一条。
+- `SWEET RPMH BCM:` 的 `phase=refuse` 0 条、`refused` 0 条、`client allocation failed` 0 条；所有 `SWEET RPMH BCM:` 行 ≤254 字节。
+- 不出现新的 display 数据票：`SWEET MDSS NOC:`／display RSC 的票条数与 0166 相同。
+- 不出现证据声称"某资源现在跑在某速率上"或"共享 rail 已关断"。
