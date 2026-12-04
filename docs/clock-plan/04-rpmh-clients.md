@@ -829,7 +829,26 @@ C4-06 到此在实机上收口：一次显式失效之后，同一个值再问�
 
 审计器侧：`--c4-07` 人格对合成环与真环都跑过，`selftest-rpmhvrm-auditor.py` **36 个变体全绿**（约 9.5 s）。除"该拒的拒、该收的收"之外，最要紧的是**非冗余**：`limits`／`handoff`／`kindkept`／`addr`／`mode`／`novoterow`／`latevote`／`countzero`／`release` 这九个变体 `--c3-08` 全部接受、`--c4-07` 全部拒——一只"合法组"的环过不了本卡，本卡不是给 C3-08 换个名字。反向锚也在：0164 那只环（迁移之前的那次启动）交 `--c4-07` **被拒**，判词是"the boot that carried the migration has no client row in it"，同一只环交 `--c3-08` 仍然接受——一卡的锚只有它自己那一轮。
 
-打包门禁 `out-bs/mk16k-0165.sh`：404 条字面量、115 个符号。用上一轮内核（`ci-0164`，`b03e2c23…`）干跑，**停在第一个新符号** `__ZN13IOQcomRPMhVRM4initEjPK13SweetRailInfojPKc` 上，在此之前 109 个符号与全部字面量一条不差——门禁确实在核内核，而不是看文件在不在。6 个新符号的 mangle 是在主机 fixture 的 translation unit 上编出来核对的：arm64 的 `uint64_t` 是 `unsigned long long`，所以 `encode` 是 `…6encodeEjyRK…`，不是主机上的 `…6encodeEjmRK…`（同一个坑在 C4-02 的 `requestClockWithdrawalEyj…` 上踩过一次）。再把 0165 形状的字符串表与"0164 内核 + 6 个新符号"的符号表交给全部 25 个门禁块，一次全过。
+打包门禁 `out-bs/mk16k-0165.sh`：404 条字面量、115 个符号。用上一轮内核（`ci-0164`，`b03e2c23…`）干跑，**停在第一个新符号** `__ZN13IOQcomRPMhVRM4initEjPK13SweetRailInfojPKc` 上，在此之前 109 个符号与全部字面量一条不差——门禁确实在核内核，而不是看文件在不在。6 个新符号的 mangle 是在主机 fixture 的 translation unit 上编出来核对的：arm64 的 `uint64_t` 是 `unsigned long long`，所以 `encode` 是 `…6encodeEjyRK…`，不是主机上的 `…6encodeEjmRK…`（同一个坑在 C4-02 的 `requestClockWithdrawalEyj…` 上踩过一次）。再把 0165 形状的字符串表与"0164 内核 + 6 个新符号"的符号表交给全部 25 个门禁块，一次全过——但那次"全过"是拿我自己抄的那份符号表喂的，抄错就跟着一起错。
+
+真内核到货后第一次打包就露了：门禁停在
+
+```
+kernel is missing __ZN13IOQcomRPMhVRM4vetoEjRK13SweetRailVotePS0_
+```
+
+内核里当然有这个函数，缺的是 mangle 里的那个 `K`——`veto()` 是 const 成员函数，符号是 `__ZNK13IOQcomRPMhVRM4vetoEjRK13SweetRailVotePS0_`。**门禁是对的，抄门禁的人错了**：干跑那一次停在更前面的 `init` 上，这条根本没走到，而合成符号表里的错名与合成字符串表里的错名一致，于是自证了个空。改的是门禁文本，不是内核，也不是判据；`holds()` 一开始就带 `K`，所以这个坑只咬了一处。这条写进脚本注释，理由和 C4-02 那次"少一个 `j`"一样：门禁抓自己抄错，是它应该做的事。
+
+**0165 的产物**（`out-bs/mk16k-0165.sh`，19 张镜像全部 35,545,088 B）：
+
+| 项 | 值 |
+| --- | --- |
+| 内核 | `297189830f1f398d070d486bc3d53ff6158f3ee4e836a57224cb7ea84694c9b9`，18,088,224 B（CI `SHA256SUMS` 一致） |
+| 要启动的那张 | `boot-16k-0165-gpioirq-panel-pipeline-clockvote.img`，`92f7bcdce1078bf652b70c2ffedd3b16fc0d9c6b24dba4a73f2c6d698352691a` |
+| 树 | ADT `1405ff45…`，与 0164 那张 `-clockvote` 的 ADT **逐字节相同**；`unixnu.toml` 只差标题里的轮次 |
+| 符号增量 | 9 个新符号（6 个门禁的 + `C1`／`C2`／`limits`），旧符号一个不少；少掉的三个是两个局部跳转表与一个 switch 表的重编号，属代码布局变化 |
+
+顺带修掉一处非本卡、但会咬到每一轮的毛病：打包脚本两次跑同一内核，镜像 sha 不一样。熵只在 FAT 目录项的时间戳上——`mcopy` 默认把落地文件的时间写成**当时钟点**，而镜像头里的 `id` 是 kernel／ramdisk／尺寸的 SHA1，跟着一起动。内容字节两次完全相同（ADT、toml、kernel 逐一比过），变的只有那两三个字节。修法是 `mcopy -m` 加一个固定时间戳（`stamp`），改完连跑两次，19 张镜像 sha 全部相同。这不改变任何判据，但让"你刷的那个文件"与"我产出的那个文件"可以互相对得上——此前每一轮记在文档里的镜像 sha 都只在"那份文件还在"的前提下有意义。
 
 **留在实机上的只有一条**：`ldoc3` 的一次自然 1200 mV 票走 `kind=vrm-rail`（派发 1、成员 3、组判词 1、ACK 1），其余三条 rail 仍 `kind=rail-vote`。0165 的环回来之前，这一卡的状态是"主机侧收口、实机待定"——不写成已收口。
 
