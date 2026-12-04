@@ -1,6 +1,6 @@
 # C4：RPMhCC 与其他资源客户端
 
-[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：C4-01 已实机收口（0158 默认档四行全中，见下）；C4-02 已实机收口（0159 九段全链同一条 token，见下）；C4-03 已实机收口（0161 环 rc=0：三飞全链，登记/句柄/diag 三处 `caps=0x302` 一致；0160 那一处登记行自漂已并成同一个常量，见下）。
+[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：C4-01 已实机收口（0158 默认档四行全中，见下）；C4-02 已实机收口（0159 九段全链同一条 token，见下）；C4-03 已实机收口（0161 环 rc=0：三飞全链，登记/句柄/diag 三处 `caps=0x302` 一致；0160 那一处登记行自漂已并成同一个常量，见下）；C4-04 已实机收口（0162 六条聚合行、三条飞行）；C4-05 已实机收口（0163 命中一条／miss 两条，`submit` 仍 3）；C4-06 已实机收口（0164 失效一次、同值重问成为真命令）；C4-07 已实机收口（0165 环 rc=0：一条 rail 的聚合与编码归 VRM 客户端，另三条仍走兼容层）；**C4-08 已实现、待 0166 实机收口**（corner 三段链的映射／折叠／guard／顺序／账本归 ARC 客户端，通道保留 TCS、一段一条命令、100 ms 期限与那条逐字不变的 ACK 行）。
 
 ## 阶段目标与退出条件
 
@@ -924,6 +924,93 @@ python3 scratch/artifact-0128/audit-clock-log.py logs/sweetlog-0165-1.bin \
 - **实机检验**：一个原有显示 corner 获取／撤回场景命中新客户端，逐级票值和 ACK 次序符合原合同；普通显示路径保持。
 - **预期结果**：ARC 语义独立，原有能力与未证边界不变。
 - **失败归属**：C4-08 level-map／dependency-order／partial-state；需要新算法则从本卡拆出。
+
+#### 为什么是这条链，以及为什么没有兼容路径
+
+| 段 | 表 | 依赖 | 谁在投 | 本卡搬什么 |
+| --- | --- | --- | --- | --- |
+| CX | `SweetDisplayCX` | MMCX 的祖先 | MDSS 托管链 | 映射、guard、顺序 |
+| MX | `SweetDisplayMX` | MMCX 的祖先 | MDSS 托管链 | 映射、guard、顺序 |
+| MMCX | `SweetDisplayMMCX` | 无（被继承者） | MDSS 托管链 | 映射、被继承 |
+
+VRM 卡能"同一句话两种走法"地对账，是因为另外三条 rail 还走兼容层。这一卡没有这个便利：全树只有 **一条** 显示 corner 链，托管显示路径每次启动都投它，没有第二条链可以并排比。所以"迁移前后一致"不能靠在设备上跑两份实现，只能换个方式证：把**迁移前的合同**冻在父 fixture（`test-mh2lm-rpmh-resources.py`）里——它仍旧飞同一串 guard 选择子、同一段升链、同一段降链、同一张 ACK mask——再让新客户端在**隔离**里被逐条钉死，最后让通道那一侧证明它没把不该委托的东西委托出去。
+
+#### 谁持有什么
+
+搬进 `IOQcomRPMhARC` 的：
+
+- 语义 corner → 每段一个原始 DB 下标的 **等级映射**；MMCX 取"比目标低一步"的舍入，MX 不得低于 MMCX 且带 16 的地板，CX 取固定 48 地板，`Off` 全零；选择子是"表里第一个 `>= 需求` 的下标"，越界即失败。
+- 每消费者一票的 **账本与最大值折叠**：`veto()` 只折别人的票，自己的提案单独放；准入与派发各问一次，因为请求排队时账本会动。
+- **未知继承父级 guard**：只保护 CX 与 MX，把自己抬到表的最后一个下标；**MMCX 从不被 guard**——它是另外两段的推导来源，给它加一个最小值就是在造第二条链。已经在账上的段也不再被重抬。
+- **依赖顺序**：抬 `CX → MX → MMCX`，降 `MMCX → MX → CX`。空计划（聚合与已应用相同）在此处就把票落账、不产生任何命令。
+- **已应用／已持有账本与部分 ACK mask**：只有成功退休的那一段才动账，`acked` 按段一位；整条链走完才把票写进槽位。
+
+留在通道的（本卡一个字都不碰）：
+
+- DB 行本身、TCS 的选择（计划里每个 rail 都要被这条 TCS 覆盖）、一条命令的形状（address／data／wait／enable／trigger）、fresh completion IRQ、token、以及每段 **100 ms** 的 `fStageDeadline`。超时只 poison 与快照，不回滚、不重试。
+- 那条 ACK 行也留在通道：`SWEET RPMH: token=N display ARC ACTIVE ACK corner=… cx=… mx=… mmcx=… mask=…; physical state unverified`。它印的是**等级**，而本卡搬的是**下标**，所以它必须逐字不变——这是本卡唯一能拿"环"直接对账的一行。
+
+#### 行形状
+
+下面每一行都取自合成环 2263–2281（就是把 0165 那次启动的自有 corner 请求原地换成新客户端的写法）：
+
+| 时刻 | 行 |
+| --- | --- |
+| 绑定 | `SWEET RPMH ARC: supplies=3 cx=0x30000/7 mx=0x30004/7 mmcx=0x30008/6 owner=arc-corner; one chain, no new corner` |
+| 派发 | `SWEET APPS QUEUE: phase=dispatch kind=display-corner client=0 resource=0 token=10 seq=0 depth=0 wait=direct` |
+| 计划 | `SWEET RPMH ARC: token=10 corner=4->4 stages=5 guards=2 targets=2/5/5 applied=0/0/0; order=guard,raise,lower` |
+| 段 | `SWEET RPMH ARC: token=10 stage=1/5 supply=cx selector=6 address=0x30000; one command, no aggregate` |
+| 退休 | `SWEET RPMH ARC: stage=1/5 supply=cx selector=6 acked=0x1; this stage only, parents unproven` |
+| 完成 | `SWEET RPMH IRQ: fresh ACTIVE completion tcs=0 commands=1 entries=0; cleanup pending` |
+| ACK | `SWEET RPMH: token=10 display ARC ACTIVE ACK corner=4 cx=64 mx=384 mmcx=384 mask=0x7; physical state unverified` |
+| 拒绝 | `SWEET RPMH ARC: token=N phase=refuse detail=unbound corner=M; no plan, ledger unchanged` |
+
+绑定行每次启动一条，`owner=arc-corner` 是这行唯一的所有者声明；计划行必须先于任何命令，也必须晚于它折的那张表被绑定；段行与退休行成对，中间恰有一次 fresh completion；`acked` 只增不减。最长的一条 ARC 行 117 字节，离 254 字节的控制台行上限很远。
+
+#### 判词边界（一次迁移证明什么，不证明什么）
+
+- **证明**：这条链的等级映射、折叠、guard、升／降序、已应用账本与部分 ACK mask 由一个独立对象给出，且与冻结的迁移前合同**同轨迹**（选择子、地址、写序、mask、拒绝码）。
+- **证明**：通道没有顺手把不该委托的东西交出去——TCS 仍由通道选、一段仍是一条命令、IRQ 仍是 fresh 的、token 与 100 ms 期限仍是通道的。
+- **不证明**：DB 表的内容与三个基址。任何一只环（迁移前也没有）都不印表，环里只有三段等级；合成环的表是我按"最短升序、且能同时复现 ACK 的 `cx=64/mx=384/mmcx=384` 与五次飞行"编出来的，脚本开头就点名了这一点。
+- **不证明**：物理状态。一段 ACK 只说明本方命令被触发、自己那一位被读回，这正是 `physical state unverified` 要说的。
+- **不证明**：新 corner、自动 DVFS、冷上电——这三件都不在本卡。
+- **不证明**：C4-09 的 CN0 配置带宽票；两张卡的接口刻意不重叠。
+
+#### 本地检验
+
+`test-mh2lm-rpmh-arc-corner.py dxb/xnu` 六节全绿（约 4 s），编译的是真文件，不是镜像：
+
+1. **未绑定**拒绝：`NotReady`、不发 token、账本一字不动。
+2. **等级映射**：48／16／−1 的算术与"越界即失败"，并断言没有任何一处把 corner 当毫伏；浅表（表比三格短）被拒而不是猜。
+3. **折叠与计划**：五段计划 `guards=2 targets=…`、空计划当场落票并印 `stages=0`、三段的降链。
+4. **顺序**：抬 `CX→MX→MMCX`、降 `MMCX→MX→CX`、MMCX **不**被 guard。
+5. **退休**：只有 ACK 动账、部分失败的账本形状、`describe()` 印的是等级而不是下标。
+6. **一次启动走完通道**：TCS 覆盖三段、一段一条命令、100 ms 期限到点只 poison 并出快照、不可映射的 corner 按名拒且不写一个字节。
+
+同一份代码在父 fixture 里仍旧飞迁移前的期望，所以"旧实现被改了"会同时打红两边。变异测试的账：守卫 MMCX、CX 地板 48→64、期限 200 ms、空计划不落票、链没走完先落票、退休不记 mask、通道把每段都当超时——七条全部被抓；唯一漏的一条是删掉 MX 的 `if (required<16) required=16;`，它经 `map()` 到不了（MMCX 的地板已经把 MX 抬在 16 以上），所以按源码文本钉在 fixture 里，而不是假装它能被行为测到。
+
+#### 审计器侧
+
+`--c4-08` 人格对 0165-1 那只真环**被拒**，判词是 "expected exactly one corner client bound to the chain, found 0"——0165 的环里有这条链、没有它的人。同一只环交 `--c4-07` 和 `--c3-08` 仍然接受：一卡的锚只有它自己那一轮。
+
+`selftest-arc-auditor.py` **30 个变体 + 28 只跨人格环全绿**（约 15 s）。除该拒的拒、该收的收，最要紧的仍是**非冗余**：`nobind`／`earlybind`／`stages`／`guards`／`guardedmmcx`／`order`／`applied`／`addr`／`outside`／`acked`／`jumped`／`lateplan`／`twoplan`／`stray` 这十四只坏在**本卡新增的行里**，`--c4-07` 与 `--c3-08` 全部接受、`--c4-08` 全部拒——一只"合法组／合法迁移"的环过不了本卡。
+
+审计器不钉设备等级值：ACK 行印的是等级，人格只拿绑定行印的表长度去判选择子越界，剩下的全部靠**自洽**（计划与账本对得上、段序与地址对得上、mask 只增、ACK 等于累积）。这条边界是刻意的——把 `64/384/384` 写进审计器，就等于把一次观察当成合同。
+
+#### 打包门禁与数字来源
+
+`out-bs/mk16k-0166.sh` 钉 9 个跨翻译单元的 `IOQcomRPMhARC` 符号（`init`／`veto`／`plan`／`entry`／`retire`／`describe`／`supports`／`forget`／`holds`；头内联的 `bound`／`more`／`stage`／`stages`／`acknowledged` 故意不钉，钉了会误拒正确内核），以及 5 条字面量（绑定、计划、段、退休、ACK）。这些行在 `ci-0165` 的内核里数出来是 0（它们还没被写进去），只有 ACK 那一条是 1——**它必须一直是 1，且逐字不变**。符号的 mangle 是从一个小 TU（`clang++ --target=arm64-apple-macos11`，只放这两个类的声明）编出来抄的：arm64 的 `uint64_t` 是 `unsigned long long`（`plan` 是 `…4planEjy…`），`veto` 是 const 成员（`__ZNK…`），第二处出现的同类型走 `S0_` 替换形（`…Ej18SweetDisplayCornerPS0_Pj`）。用上一轮内核（`ci-0165`，`29718983…`）干跑，门禁**停在第一个新符号**
+`__ZN13IOQcomRPMhARC4initEPK14SweetArcSupply` 上，在此之前每一道符号门禁与 firmware 钩子检查
+都过了——它读的是产物，不是树。第一次真机打包会自己回答这份表对不对：门禁若停在某个符号上，
+是表错了，不是内核错了。
+
+#### 交付时的预期（0166 打包前）
+
+- 每次启动 `SWEET RPMH ARC:` 绑定行 1 条，三段的表长度由设备 DB 决定（不预设 7/7/6）。
+- 那次自有 corner 请求（token 10、`corner=4`、`wait=direct`）：计划 1 条（`stages>0`、`order=guard,raise,lower`）、段行与退休行各 `stages` 条、fresh completion `stages` 条、通道 ACK 1 条，且 ACK 的 `corner`／三段等级／`mask` 与 0165 完全一致。
+- 干净启动里 `phase=refuse` 为 0；`arc-stage=`（期限快照）为 0。
+- 所有 `SWEET RPMH ARC:` 行 ≤254 字节。
+- 不出现证据声称"某段电压已到位"或"共享 rail 已关断"。
 
 ### C4-09 迁移 apps CN0 到配置带宽客户端
 
