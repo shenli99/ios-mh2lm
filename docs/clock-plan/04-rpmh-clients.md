@@ -817,7 +817,7 @@ C4-06 到此在实机上收口：一次显式失效之后，同一个值再问�
 - `SWEET RPMH VRM:` 行全部 ≤254 字节。
 - 不出现 `count=1`（这条 rail 到不了），也不出现真实关断 `ldoc3` 的证据行。
 
-`ci-0164` 的产物是**迁移之前**的内核，里面还没有 `IOQcomRPMhVRM.*`，所以 fixture 现在只能指向源码树（`test-mh2lm-rpmh-vrm-rail.py dxb/xnu`）；等 0165 的 CI 产物回来，同一个脚本指 `ci-0165` 就是"编进内核里的那两个文件"，那时才能核对源树与产物一致——本卡不把"源树里写了"当成"内核里有"。
+`ci-0164` 的产物是**迁移之前**的内核，里面还没有 `IOQcomRPMhVRM.*`；fixture 从此指向源码树（`test-mh2lm-rpmh-vrm-rail.py dxb/xnu`）——它编译的就是那两个真文件，比对一个镜像更强。"源树里写了"不等于"内核里有"，这一条由产物自己回答：`ci-0165/kernel.development.mh2lm`（`297189830f1f398d070d486bc3d53ff6158f3ee4e836a57224cb7ea84694c9b9`，18,088,224 B）的 `llvm-nm-19 -n --defined-only` 里有 9 个 `IOQcomRPMhVRM` 符号，连续落在 `0x7b151e4`～`0x7b15b24`：`C1`／`C2` 构造、`init`、`limits`、`veto`、`encode`、`retire`、`forget`、`holds`，一个不少；打包门禁把这 6 个跨翻译单元的成员（`init`／`veto`／`encode`／`retire`／`forget`／`holds`）逐条钉住。
 
 #### 主机侧判词（0165 打包前）
 
@@ -854,31 +854,58 @@ kernel is missing __ZN13IOQcomRPMhVRM4vetoEjRK13SweetRailVotePS0_
 
 这个岔子值得写下来，因为它是本卡最容易犯的错：**"vote" 这个名字属于 C2-06 的 GCC 票，不属于 VRM rail**。rail 票走的是 C3-08 那条组路，`-clockvote` 的 opt-in 管的是 NPU 的 `vote=` 位；把两件事按名字对上，就会去刷一张恰好缺了要读的那一段的树。
 
-**留在实机上的只有一条**：`ldoc3` 的一次自然 1200 mV 票走 `kind=vrm-rail`（派发 1、成员 3、组判词 1、ACK 1），其余三条 rail 仍 `kind=rail-vote`。这一条在 0165 那只环上已经看到（见下），但那只环的树缺 C4 段、过不了链式判据；所以本卡的锚环换成同一内核的 `-dispcc` 那张再拉一只，锚环回来之前状态仍是"主机侧收口、实机待定"——不写成已收口。
+**留在实机上的只有一条**：`ldoc3` 的一次自然 1200 mV 票走 `kind=vrm-rail`（派发 1、成员 3、组判词 1、ACK 1），其余三条 rail 仍 `kind=rail-vote`。这一条在两次启动上都看到了，锚环 `0165-1` 一次跑通整条链，本卡实机收口。
 
-#### 实机结果（0165）
+#### 实机结果（0165-0：走错树的那次启动）
 
-环文件 `logs/sweetlog-0165-0.bin`（`003eafca…`，4,198,400 B；头 `ring=4194304`／`total=322678`／`seq=11`，3,974 行，未回卷，第 1 行是 `Darwin Kernel Version …`、末行在 SpringBoard 之后，一次启动的头尾都在）。它是 `-clockvote` 那张树的启动，**不是本卡的锚环**：那棵树没有 `sweet,rpmhcc`／`sweet,dispcc`／`sweet,rsc-*`，所以 `planID=C4`／`planID=C6`／`SWEET RSC` 各 0 行，链式人格在 `C4 owner: expected one exact row, got 0` 停住。**它连最前面那道档都过不了**：`--c2-03` 报 `Counter({'snapshot': 11, 'decode': 6, 'map': 5, 'probe': 4, …})`，与钉住的 `map == 4` 不符——`--clock-vote-probe` 让那棵树的 `sweet,clock-provider` 多长出一个子节点，而审计器这四个计数是按 `-dispcc`／`-diag` 那族树钉的。所以 `-clockvote` 从来就不是拉环用的树，0165 这只环是走错门口拿到的产物：它下面引的 rail 行是真话（行是内核打的，同一份内核也在 `-dispcc` 那张里），但它不是可认的环，本卡只拿它当「代码在设备上确实这么走」的旁证。
-
-它证到的是本卡自己要的那件事，行号取自本环：
+环文件 `logs/sweetlog-0165-0.bin`（`003eafca…`，4,198,400 B；头 `ring=4194304`／`total=322678`／`seq=11`，3,974 行，未回卷，第 1 行是 `Darwin Kernel Version …`、末行在 SpringBoard 之后，一次启动的头尾都在）。它是 `-clockvote` 那张树的启动，**不是锚环**：那棵树没有 `sweet,rpmhcc`／`sweet,dispcc`／`sweet,rsc-*`，所以 `planID=C4`／`planID=C6`／`SWEET RSC` 各 0 行，链式人格在 `C4 owner: expected one exact row, got 0` 停住。**它连最前面那道档都过不了**：`--c2-03` 报 `Counter({'snapshot': 11, 'decode': 6, 'map': 5, 'probe': 4, …})`，与钉住的 `map == 4` 不符——`--clock-vote-probe` 让那棵树的 `sweet,clock-provider` 多长出一个子节点，而审计器这四个计数是按 `-dispcc`／`-diag` 那族树钉的。所以 `-clockvote` 从来就不是拉环用的树，这只环是走错门口拿到的产物：它下面引的 rail 行是真话（行是内核打的，同一份内核也在 `-dispcc` 那张里），但它不是可认的环。留着它是因为它先一步把本卡的要件照下来了，也让"选树"这个错误留在记录里。
 
 | 行 | 内容 |
 | --- | --- |
-| 142 | `SWEET RPMH VRM: rail=ldoc3 address=0x41e00 limits=1200..1200 threshold=1 handoff=1; aggregation and encoding owned by the client, other rails unchanged`——绑定行恰好一条，地址与限制与 `railLimits[]` 逐字相同 |
+| 142 | `SWEET RPMH VRM: rail=ldoc3 address=0x41e00 limits=1200..1200 threshold=1 handoff=1; aggregation and encoding owned by the client, other rails unchanged`——绑定行恰好一条 |
 | 2085 → 2094 | `ldoa14`：`kind=rail-vote` 派发 1、成员 `0x42100`\/`0x42108`\/`0x42104` 值 `0x708`\/`0x7`\/`0x1`、`phase=done count=3 acked=3/3 wait=0x7 enable=0x7` |
 | 2103 → 2108 | `ldoa17`：`0x41300`\/`0x41308`\/`0x41304` 值 `0xbb8`\/`0x7`\/`0x1`，仍 `kind=rail-vote` |
-| 2110 | `phase=dispatch kind=vrm-rail client=0 resource=2 token=3 seq=0 depth=0 wait=direct`——迁移之后派发行的 owner 是 `vrm-rail` 而不是 `rail-vote` |
-| 2111 | `SWEET RPMH VRM: rail=ldoc3 slot=0 vote enable=1 min=1200 max=1200 load=21800 aggregate enable=1 floor=1200 mode=7 count=3 addresses=0x41e00,0x41e08,0x41e04; one TCS, one trigger, write order`——聚合与编码都由客户端给：`load=21800 ≥ threshold=1` 故 `mode=7`，三个字按**写序**落在 `+0`\/`+8`\/`+4` |
-| 2112 → 2114 | 三条成员：`0x41e00 data=0x4b0`（1200 mV）／`0x41e08 data=0x7`（mode）／`0x41e04 data=0x1`（enable） |
+| 2110 | `phase=dispatch kind=vrm-rail client=0 resource=2 token=3 seq=0 depth=0 wait=direct` |
+| 2111 | `SWEET RPMH VRM: rail=ldoc3 slot=0 vote enable=1 min=1200 max=1200 load=21800 aggregate enable=1 floor=1200 mode=7 count=3 addresses=0x41e00,0x41e08,0x41e04` |
+| 2112 → 2114 | 三条成员：`0x41e00 data=0x4b0`／`0x41e08 data=0x7`／`0x41e04 data=0x1` |
 | 2117 | `phase=done token=3 kind=vrm-rail count=3 acked=3/3 wait=0x7 enable=0x7` |
 | 2118 | `token=3 ldoc3 ACTIVE ACK enable=1 mv=1200 mode=7 client=vrm; aggregate committed by the VRM client, physical state unverified` |
 | 2119 → 2124 | `ldoa5`：`0x40b00`\/`0x40b08`\/`0x40b04` 值 `0x370`\/`0x7`\/`0x1`，仍 `kind=rail-vote` |
 
-**"新旧聚合值和命令轨迹一致"这一条不必等锚环，跨两次启动就成立**：0164 那只环是迁移之前的同一内核族（`ldoc3` 那时走兼容路径），第 2267～2273 行是 `resource=2 token=8` 的 `kind=rail-vote` 组，三条成员 `0x41e00 data=0x4b0`／`0x41e08 data=0x7`／`0x41e04 data=0x1`、`count=3 acked=3/3 wait=0x7 enable=0x7`、ACK 行 `token=8 ldoc3 ACTIVE ACK enable=1 mv=1200 mode=7`——与本环 2110～2118 行**逐字相同**（差别只有 owner 字、token 编号、`client=vrm` 这个后缀，以及多出来的 2111 聚合行）。另外三条 rail 在两环里的地址、值、`acked=3/3 wait=0x7`、`mode=7` 也逐字相同：`0x708`／`0xbb8`／`0x370` 一分不差。所以 `launchRail` 这个 oracle 是**在设备上对上的**，不是只在 fixture 里。
+`kind=vrm-rail` 派发 1、成员 3、组判词 1、ACK 1（全环 `vrm-rail` 共 5 行，`client=vrm` 只在 ACK 行出现一次）；`SWEET APPS QUEUE` 的 `kind=rail-vote` 派发 3 条（token 1／2／4）。`phase=refuse` 零条、`WITHDRAW`／`withdraw` 零条、`lastDisable` 零条，组行的 `count=` 只出现 `3`（全环 6 处 `count=1` 都是 `SWEET BATT IRQ` 的 `ies-count=1`），`disable` 的 23 处全在 MDSS 诊断与系统行里——没有关掉任何 shared rail，也没有走 `base+4` 写 0 那条路。
 
-计数：`kind=vrm-rail` 派发 1、成员 3、组判词 1、ACK 1（本环 `vrm-rail` 共 5 行，`client=vrm` 只在 ACK 行出现一次）；`SWEET APPS QUEUE` 的 `kind=rail-vote` 派发 3 条（token 1／2／4）。`phase=refuse` 零条、`WITHDRAW`／`withdraw` 零条、`lastDisable` 零条，组行的 `count=` 只出现 `3`（全环 6 处 `count=1` 都是 `SWEET BATT IRQ` 的 `ies-count=1`，与组命令无关），`disable` 的 23 处全在 MDSS 诊断与系统行里、没有一处是 rail 的一字释放——本卡没有关掉任何 shared rail，也没有走 `base+4` 写 0 那条路。
+#### 实机结果（0165-1：锚环）
 
-**还差的那一条**：链式人格要读 C4 段（`planID=C4 resource=cc3:0x1 …`），而这只环的树没有 RPMhCC 节点，`cc3` 根本没注册。按"一卡的锚只有它自己那一轮"的规矩，不拿缺段的环凑数：锚环用同一内核的 `-dispcc` 树再拉一只（`boot-16k-0165-gpioirq-panel-pipeline-dispcc.img`，ADT `8d69b945…`），要看到的是上面这十行**加上** 0164 那只环已有的 C4 段，两条判据在同一次启动里同时成立。
+环文件 `logs/sweetlog-0165-1.bin`（`0c58c4d2ad3d45579dff0a1c4f8f7889d180d19308640ae8fb53f22adc75bc56`，4,198,400 B；头 `ring=4194304`／`total=332659`／`flush_sequence=8`，4,029 行，未回卷，第 1 行是内核横幅、末行是 `SWEET AKS: duetexpertd …`）。刷的是 `boot-16k-0165-gpioirq-panel-pipeline-dispcc.img`（`2db16aa1…`，ADT `8d69b945…`）。整条链一次跑通：
+
+```
+python3 scratch/artifact-0128/audit-clock-log.py logs/sweetlog-0165-1.bin \
+  --c2-03 --allow-baseline-drift --c4-01 --c4-06 --c3-08 --c4-07      # rc=0
+```
+
+**迁移没有动时钟票**：`planID=C4` 31 行与 0164 那只环**逐字相同**（31 条字符串全等），`phase` 计数也一样（`encode` 5／`submit` 4／`ack` 5／`attach` 1／`invalidate` 1），`planID=C6` 7 行、`SWEET RSC` 13 行照旧。组门 `limit=4` 也仍在原位：386 行 `phase=selftest ncpt=16 ledger=20 limit=4 one=0 three=0`、387 行 `phase=refuse token=0 kind=selftest-over count=5 limit=4 ncpt=16 ledger=20; refused whole, nothing written, no split`、388 行 `count=5 limit=4 result=0xe00002c7 stored=0 tcs=none; refused, not split`。
+
+四条 rail 在同一次启动里各走一条组（行号取自本环）：
+
+| 行 | 内容 |
+| --- | --- |
+| 140／142／144／146 | `ldoa14 address=0x42100`／`ldoa17 address=0x41300`／`ldoc3 address=0x41e00`／`ldoa5 address=0x40b00` 四条 `available; inherited rail state unknown` |
+| 149 | `SWEET RPMH VRM: rail=ldoc3 address=0x41e00 limits=1200..1200 threshold=1 handoff=1; aggregation and encoding owned by the client, other rails unchanged`——绑定行在四条 `available` 之后才出，恰好一条 |
+| 2239 → 2240 | `ldoa14`：`phase=done token=6 kind=rail-vote count=3 acked=3/3 wait=0x7 enable=0x7`，ACK `mv=1800 mode=7` |
+| 2246 → 2247 | `ldoa17`：`token=7`，`0x41300`\/`0x41308`\/`0x41304` 值 `0xbb8`\/`0x7`\/`0x1`，ACK `mv=3000 mode=7` |
+| 2248 | `phase=dispatch kind=vrm-rail client=0 resource=2 token=8 seq=0 depth=0 wait=direct`——同一条派发路径，owner 是 `vrm-rail` |
+| 2249 | `SWEET RPMH VRM: rail=ldoc3 slot=0 vote enable=1 min=1200 max=1200 load=21800 aggregate enable=1 floor=1200 mode=7 count=3 addresses=0x41e00,0x41e08,0x41e04; one TCS, one trigger, write order`——聚合与编码都由客户端给：`load=21800 ≥ threshold=1` 故 `mode=7`，三个字按**写序**落在 `+0`\/`+8`\/`+4` |
+| 2250 → 2252 | 三条成员 `token=8 kind=vrm-rail member=1/3 slot=0 address=0x41e00 data=0x4b0`／`member=2/3 slot=1 address=0x41e08 data=0x7`／`member=3/3 slot=2 address=0x41e04 data=0x1` |
+| 2253 | `SWEET RPMH IRQ: fresh ACTIVE completion tcs=0 commands=3 entries=0; cleanup pending` |
+| 2254 | `phase=done token=8 kind=vrm-rail count=3 acked=3/3 wait=0x7 enable=0x7; batch complete, members separate` |
+| 2255 | `token=8 ldoc3 ACTIVE ACK enable=1 mv=1200 mode=7 client=vrm; aggregate committed by the VRM client, physical state unverified` |
+| 2261 → 2262 | `ldoa5`：`token=9`，`0x40b00`\/`0x40b08`\/`0x40b04` 值 `0x370`\/`0x7`\/`0x1`，ACK `mv=880 mode=7` |
+
+**和迁移之前那一轮对照，连 token 编号都一样**：0164 第 2267～2273 行是 `resource=2 token=8` 的 `kind=rail-vote` 组（成员 `0x41e00 data=0x4b0`／`0x41e08 data=0x7`／`0x41e04 data=0x1`、`count=3 acked=3/3 wait=0x7 enable=0x7`、ACK `token=8 ldoc3 ACTIVE ACK enable=1 mv=1200 mode=7`），本环第 2248～2255 行是同一组：token 号、地址、值、判词、mV 全部相同，只差 owner 字（`vrm-rail`）、ACK 后缀（`client=vrm`）与多出来的 2249 聚合行。另三条 rail 两环同址同值（`0x708`／`0xbb8`／`0x370`，ACK `mv=1800`／`3000`／`880`）。所以"新旧聚合值和命令轨迹一致"不是靠 fixture 推的，是两次启动逐字对上的。
+
+审计器判词（`vrm_migration`）：`rail=ldoc3 address=0x41e00 limits={min:1200,max:1200} threshold=1 handoff=true bind_line=149 flights_total=1`，唯一一次飞行 `token=8 addresses=[0x41e00,0x41e08,0x41e04] words=[0x4b0,0x7,0x1] vote={min:1200,max:1200,load:21800,floor:1200,mode:7} acked=3/3`，行计数 `rows={bind:1,vote:1,release:0,noop:0,refuse:0,longest:197}`，`other_rails={groups:3,rails:[ldoa14,ldoa17,ldoa5]}`；组判词的归属 `owners={vrm:{rail:ldoc3,groups:1},compat:{groups:3}}`，四次完成事件、`phase=refuse` 唯一一处是 C3-08 的 `selftest-over`（`kind=selftest-over`，与 rail 无关）。
+
+非冗余在真环上也是双向的：0164 与 0165-1 交 `--c2-03 --allow-baseline-drift --c4-01 --c4-06 --c3-08` 都 rc=0，交 `--c4-07` 只有 0165-1 过，0164 是 `C4-07 expected exactly one rail bound to the client, found 0`——`--c4-07` 不是 `--c3-08` 的另一种说法。
 
 #### 失败归属
 
