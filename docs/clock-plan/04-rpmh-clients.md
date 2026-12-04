@@ -844,17 +844,41 @@ kernel is missing __ZN13IOQcomRPMhVRM4vetoEjRK13SweetRailVotePS0_
 | 项 | 值 |
 | --- | --- |
 | 内核 | `297189830f1f398d070d486bc3d53ff6158f3ee4e836a57224cb7ea84694c9b9`，18,088,224 B（CI `SHA256SUMS` 一致） |
-| 要启动的那张 | `boot-16k-0165-gpioirq-panel-pipeline-clockvote.img`，`92f7bcdce1078bf652b70c2ffedd3b16fc0d9c6b24dba4a73f2c6d698352691a` |
-| 树 | ADT `1405ff45…`，与 0164 那张 `-clockvote` 的 ADT **逐字节相同**；`unixnu.toml` 只差标题里的轮次 |
+| 要启动的那张 | `boot-16k-0165-gpioirq-panel-pipeline-dispcc.img`，`2db16aa1485675aba88eb70a2de6072b8ca06e82d7ebb7f59388f3bd2dac0055` |
+| 树 | ADT `8d69b945…`（`-dispcc`：执行器树 + `sweet,rpmhcc`／`sweet,rpmhcc-alias-name`／`sweet,dispcc`／`sweet,clock-diag`），与 0161／0162 落地那两张同族；`unixnu.toml` 只差标题里的轮次 |
 | 符号增量 | 9 个新符号（6 个门禁的 + `C1`／`C2`／`limits`），旧符号一个不少；少掉的三个是两个局部跳转表与一个 switch 表的重编号，属代码布局变化 |
 
 顺带修掉一处非本卡、但会咬到每一轮的毛病：打包脚本两次跑同一内核，镜像 sha 不一样。熵只在 FAT 目录项的时间戳上——`mcopy` 默认把落地文件的时间写成**当时钟点**，而镜像头里的 `id` 是 kernel／ramdisk／尺寸的 SHA1，跟着一起动。内容字节两次完全相同（ADT、toml、kernel 逐一比过），变的只有那两三个字节。修法是 `mcopy -m` 加一个固定时间戳（`stamp`），改完连跑两次，19 张镜像 sha 全部相同。这不改变任何判据，但让"你刷的那个文件"与"我产出的那个文件"可以互相对得上——此前每一轮记在文档里的镜像 sha 都只在"那份文件还在"的前提下有意义。
 
-**留在实机上的只有一条**：`ldoc3` 的一次自然 1200 mV 票走 `kind=vrm-rail`（派发 1、成员 3、组判词 1、ACK 1），其余三条 rail 仍 `kind=rail-vote`。0165 的环回来之前，这一卡的状态是"主机侧收口、实机待定"——不写成已收口。
+**要刷的那张为什么是 `-dispcc` 而不是 `-clockvote`**：本卡的四个 rail 票不靠任何时钟 opt-in 开关——它们靠 `--rpmh-irq` 带进来的 `sweet,rpmh` 与显示资源节点里的四条 rail 窗口，两种树都有；而 `-clockvote` 那张树的根是 `--clock-provider --gcc --clock-vote-probe --clock-vote`（C2-06 的 GCC 投票），它**不带** `sweet,rpmhcc`／`sweet,dispcc`／`sweet,rsc-*`，所以那张树上的环不可能有 `planID=C4`／`planID=C6`／`SWEET RSC` 的行。`--c4-07` 人格是链式的（`C2-03`→`C4-01`→`C4-06`→`C3-08`→`C4-07`），链首就停在 `C4 owner: expected one exact row, got 0`——那不是本卡被证伪，是这只环里没有 C4 那一段可读。第一次 0165 正是照 `-clockvote` 刷的，环回来了（`003eafca…`），rail 那一半正是预测的形状（见下），但链式判据读不到 C4 段；所以本卡认锚的环换到 `-dispcc` 那张：内核同一个（`29718983…`），只把树换成本轮之前每一次实机都在用的那一张。0161／0162 落地的是同一族（`1211353f…`；C4-04 加上 `sweet,rpmhcc-alias-name` 之后就是 `8d69b945…`），不是为本卡新造的树。
+
+这个岔子值得写下来，因为它是本卡最容易犯的错：**"vote" 这个名字属于 C2-06 的 GCC 票，不属于 VRM rail**。rail 票走的是 C3-08 那条组路，`-clockvote` 的 opt-in 管的是 NPU 的 `vote=` 位；把两件事按名字对上，就会去刷一张恰好缺了要读的那一段的树。
+
+**留在实机上的只有一条**：`ldoc3` 的一次自然 1200 mV 票走 `kind=vrm-rail`（派发 1、成员 3、组判词 1、ACK 1），其余三条 rail 仍 `kind=rail-vote`。这一条在 0165 那只环上已经看到（见下），但那只环的树缺 C4 段、过不了链式判据；所以本卡的锚环换成同一内核的 `-dispcc` 那张再拉一只，锚环回来之前状态仍是"主机侧收口、实机待定"——不写成已收口。
 
 #### 实机结果（0165）
 
-（待拉环。）
+环文件 `logs/sweetlog-0165-0.bin`（`003eafca…`，4,198,400 B；头 `ring=4194304`／`total=322678`／`seq=11`，3,974 行，未回卷，第 1 行是 `Darwin Kernel Version …`、末行在 SpringBoard 之后，一次启动的头尾都在）。它是 `-clockvote` 那张树的启动，**不是本卡的锚环**：那棵树没有 `sweet,rpmhcc`／`sweet,dispcc`／`sweet,rsc-*`，所以 `planID=C4`／`planID=C6`／`SWEET RSC` 各 0 行，链式人格在 `C4 owner: expected one exact row, got 0` 停住。**它连最前面那道档都过不了**：`--c2-03` 报 `Counter({'snapshot': 11, 'decode': 6, 'map': 5, 'probe': 4, …})`，与钉住的 `map == 4` 不符——`--clock-vote-probe` 让那棵树的 `sweet,clock-provider` 多长出一个子节点，而审计器这四个计数是按 `-dispcc`／`-diag` 那族树钉的。所以 `-clockvote` 从来就不是拉环用的树，0165 这只环是走错门口拿到的产物：它下面引的 rail 行是真话（行是内核打的，同一份内核也在 `-dispcc` 那张里），但它不是可认的环，本卡只拿它当「代码在设备上确实这么走」的旁证。
+
+它证到的是本卡自己要的那件事，行号取自本环：
+
+| 行 | 内容 |
+| --- | --- |
+| 142 | `SWEET RPMH VRM: rail=ldoc3 address=0x41e00 limits=1200..1200 threshold=1 handoff=1; aggregation and encoding owned by the client, other rails unchanged`——绑定行恰好一条，地址与限制与 `railLimits[]` 逐字相同 |
+| 2085 → 2094 | `ldoa14`：`kind=rail-vote` 派发 1、成员 `0x42100`\/`0x42108`\/`0x42104` 值 `0x708`\/`0x7`\/`0x1`、`phase=done count=3 acked=3/3 wait=0x7 enable=0x7` |
+| 2103 → 2108 | `ldoa17`：`0x41300`\/`0x41308`\/`0x41304` 值 `0xbb8`\/`0x7`\/`0x1`，仍 `kind=rail-vote` |
+| 2110 | `phase=dispatch kind=vrm-rail client=0 resource=2 token=3 seq=0 depth=0 wait=direct`——迁移之后派发行的 owner 是 `vrm-rail` 而不是 `rail-vote` |
+| 2111 | `SWEET RPMH VRM: rail=ldoc3 slot=0 vote enable=1 min=1200 max=1200 load=21800 aggregate enable=1 floor=1200 mode=7 count=3 addresses=0x41e00,0x41e08,0x41e04; one TCS, one trigger, write order`——聚合与编码都由客户端给：`load=21800 ≥ threshold=1` 故 `mode=7`，三个字按**写序**落在 `+0`\/`+8`\/`+4` |
+| 2112 → 2114 | 三条成员：`0x41e00 data=0x4b0`（1200 mV）／`0x41e08 data=0x7`（mode）／`0x41e04 data=0x1`（enable） |
+| 2117 | `phase=done token=3 kind=vrm-rail count=3 acked=3/3 wait=0x7 enable=0x7` |
+| 2118 | `token=3 ldoc3 ACTIVE ACK enable=1 mv=1200 mode=7 client=vrm; aggregate committed by the VRM client, physical state unverified` |
+| 2119 → 2124 | `ldoa5`：`0x40b00`\/`0x40b08`\/`0x40b04` 值 `0x370`\/`0x7`\/`0x1`，仍 `kind=rail-vote` |
+
+**"新旧聚合值和命令轨迹一致"这一条不必等锚环，跨两次启动就成立**：0164 那只环是迁移之前的同一内核族（`ldoc3` 那时走兼容路径），第 2267～2273 行是 `resource=2 token=8` 的 `kind=rail-vote` 组，三条成员 `0x41e00 data=0x4b0`／`0x41e08 data=0x7`／`0x41e04 data=0x1`、`count=3 acked=3/3 wait=0x7 enable=0x7`、ACK 行 `token=8 ldoc3 ACTIVE ACK enable=1 mv=1200 mode=7`——与本环 2110～2118 行**逐字相同**（差别只有 owner 字、token 编号、`client=vrm` 这个后缀，以及多出来的 2111 聚合行）。另外三条 rail 在两环里的地址、值、`acked=3/3 wait=0x7`、`mode=7` 也逐字相同：`0x708`／`0xbb8`／`0x370` 一分不差。所以 `launchRail` 这个 oracle 是**在设备上对上的**，不是只在 fixture 里。
+
+计数：`kind=vrm-rail` 派发 1、成员 3、组判词 1、ACK 1（本环 `vrm-rail` 共 5 行，`client=vrm` 只在 ACK 行出现一次）；`SWEET APPS QUEUE` 的 `kind=rail-vote` 派发 3 条（token 1／2／4）。`phase=refuse` 零条、`WITHDRAW`／`withdraw` 零条、`lastDisable` 零条，组行的 `count=` 只出现 `3`（全环 6 处 `count=1` 都是 `SWEET BATT IRQ` 的 `ies-count=1`，与组命令无关），`disable` 的 23 处全在 MDSS 诊断与系统行里、没有一处是 rail 的一字释放——本卡没有关掉任何 shared rail，也没有走 `base+4` 写 0 那条路。
+
+**还差的那一条**：链式人格要读 C4 段（`planID=C4 resource=cc3:0x1 …`），而这只环的树没有 RPMhCC 节点，`cc3` 根本没注册。按"一卡的锚只有它自己那一轮"的规矩，不拿缺段的环凑数：锚环用同一内核的 `-dispcc` 树再拉一只（`boot-16k-0165-gpioirq-panel-pipeline-dispcc.img`，ADT `8d69b945…`），要看到的是上面这十行**加上** 0164 那只环已有的 C4 段，两条判据在同一次启动里同时成立。
 
 #### 失败归属
 
