@@ -1049,7 +1049,7 @@ mangle 与抄来的表逐个相符（`plan` 的 `Ejy`、`veto` 的 `S0_`、五�
 - **预期结果**：配置带宽客户端独立，但未声称整个 interconnect 框架完成。
 - **失败归属**：C4-09 scale／encode／commit／channel-route。
 
-#### 迁移的边界（0167 落地）
+#### 迁移的边界（0168 落地）
 
 这一张卡搬的是**语义**，不是资源集：上一条（C4-08）一次搬三条 supply 的等级链，这一条只搬 apps 侧那一条配置带宽票——它本来就在服务里，是 `kind=register-bandwidth` 那一路，请求里带一个 `bytes/s` 速率，落在 CN0 这个 slave 上，全树只有它一条。
 
@@ -1063,7 +1063,7 @@ mangle 与抄来的表逐个相符（`plan` 的 `Ejy`、`veto` 的 `S0_`、五�
 
 一处刻意的形状：请求种类还是 `SweetAppsRequestRegisterBandwidth`，没有新增 kind。这样派发行与 ACK 行一个字节都不用动，迁移的证据就落在"同一行 ACK 前面多了一行落账"上，而不是落在"行变样了"。ACK 那句字面量仍留在通道里。
 
-#### 行形（0167 环上新增的四处）
+#### 行形（0168 环上新增的四处）
 
 | 时刻 | 行 |
 | --- | --- |
@@ -1095,7 +1095,15 @@ mangle 与抄来的表逐个相符（`plan` 的 `Ejy`、`veto` 的 `S0_`、五�
 - `selftest-bcm-auditor.py` 37 个变体＋75 次跨卡组合，全部落在该落的地方：接受的行必须过，每一个被点名的假话必须被拒，且**只**破坏 BCM 行的假话必须仍被 `--c4-07`／`--c4-08`／`--c3-08` 接受（一卡的锚只有它自己那一轮：0166 那只环有票没有客户端，交 `--c4-09` 必须被判"found 0"；0165 那只 corner 环同样被拒）。
 - 同链回归：`test-mh2lm-rpmh-resources.py`、`test-mh2lm-rpmh-clock-vote.py`、`test-mh2lm-rpmh-completion-irq.py`、`test-mh2lm-display-service.py`、`test-mh2lm-rpmh-arc-corner.py` 全绿。
 
-#### 0167 环上要看到的
+#### 轮号：标着 0167 的那只产物是 0166 的
+
+C4-09 的代码提交（`f096a89`）和文档提交（`8561346`）推上去之后，第一次派发落在 `8a33c25`（`clock-plan: C4-08 主机侧收口（实机待 0166）`）上——那正是 0166 那只内核的构建点：`git diff --stat 8a33c25 001f87d -- dxb tools` 是空的（`001f87d` 是 0166 的打包提交），被编译的源码一模一样，所以产物必然同字节。核对过：`logs/xnu-kernel-0167.gz` 的 `a7e8c7dd…` 与 `xnu-kernel-0166.gz` 逐字节相同，里面 `kernel.development.mh2lm`（18,088,904 B、`bb6fb2cc…`）的 `IOQcomRPMhBCM`／`owner=bcm-cn0`／`loadBCMClient` 全是 0 处；构建树归档里有 `IOQcomRPMhARC.{h,cpp}`、没有 `IOQcomRPMhBCM.{h,cpp}`。这只产物作废，**没有用它出过任何镜像**（`grep -q " $sym\$"` 门禁在符号处当场拒了它）。
+
+同一推送后的下一次派发才编出本轮代码：内核 `36a08e46…`（18,089,696 B，比 0166 多 792 字节），`IOQcomRPMhBCM` 12 处、`owner=bcm-cn0`／`loadBCMClient`／`no-write bytes/s=`／`encode bytes/s=`／`slot=%u commit` 各 1 处，而 `SWEET RPMH: token=%llu CN0 ACTIVE ACK bytes/s=%llu; apps RSC, not pixel bandwidth` 仍是**恰好 1 处**——迁移没有把那条句子变成两句。因此本轮记作 **0168**，镜像为 19 张 `boot-16k-0168-*`（同尺寸 35,545,088 B），拉环用 `boot-16k-0168-gpioirq-panel-pipeline-dispcc.img`（`2d73d251…`，ADT `8d69b945…` 与 0165／0161／0162 那族同源）。
+
+打包时门禁自己抓错一处并改掉：`mk16k-0167.sh` 里 `retire()` 的 mangle 末参写成了 `j`（`unsigned`），而这只是 `IOReturn`、在 arm64 上是 `int` 即 `i`（`__ZN13IOQcomRPMhBCM6retireEjyyyi`）；照旧写法会把一只**正确**的内核拒掉。`mk16k-0168.sh` 已改正，11 个符号逐个在 `llvm-nm-19 -n --defined-only` 上过了一遍。
+
+#### 0168 环上要看到的
 
 - `SWEET RPMH BCM:` 绑定行每 boot 恰好 1 条，`name=CN0`、地址与 `unit`／`width` 取自这一轮 DB 自己答的那条 `metadata ready` 行（0166 环上是 `0x500a8`／`20000`／`4`），不是写死的常量。
 - 那次自然请求：`kind=register-bandwidth` 派发 1 条、encode 行 1 条（`y=15000 per-unit=80000`，速率 300000000）、TCS 里 `Address` 与 `Data` 各写 1 次、fresh completion 1 条、落账行 1 条，且落账行**正好在** ACK 行上一行。
