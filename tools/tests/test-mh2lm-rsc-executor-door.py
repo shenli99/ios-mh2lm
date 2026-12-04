@@ -225,10 +225,12 @@ with tempfile.TemporaryDirectory(prefix='mh2lm-rsc-door-') as temp:
                         tu('SweetAppsDoor.h')+tu('SweetAppsLine.h')+
                         tu('SweetAppsQueue.h')+
                         tu('SweetRPMhExecutor.h')+tu('SweetRPMh.h')+
+                        tu('IOQcomRPMhVRM.h')+
                         tu('SweetPanelPins.h')+tu('SweetTouchPanel.h')+
                         tu('SweetAppsDoor.cpp')+tu('SweetAppsLine.cpp')+
                         tu('SweetAppsQueue.cpp')+
-                        tu('SweetRPMhExecutor.cpp')+tu('SweetRPMh.cpp'))
+                        tu('SweetRPMhExecutor.cpp')+tu('SweetRPMh.cpp')+
+                        tu('IOQcomRPMhVRM.cpp'))
     r=subprocess.run([os.environ.get('CXX','clang++-19'),'-std=c++17','-fsyntax-only',
                       str(pristine)],text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
     if r.returncode:

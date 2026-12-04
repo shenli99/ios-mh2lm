@@ -93,10 +93,24 @@ apps_line_source = (arm/'SweetAppsLine.cpp').read_text() if apps_line_header els
 # C3-05: the bounded submission queue, also a separate translation unit.
 apps_queue_header = (arm/'SweetAppsQueue.h').read_text() if (arm/'SweetAppsQueue.h').exists() else ''
 apps_queue_source = (arm/'SweetAppsQueue.cpp').read_text() if apps_queue_header else ''
+# C4-07: the migrated rail's client is a separate translation unit too. Its
+# header is read before the service's own source and its definitions after,
+# which is the order a build gives them.
+vrm_header = (arm/'IOQcomRPMhVRM.h').read_text() if (arm/'IOQcomRPMhVRM.h').exists() else ''
+vrm_source = (arm/'IOQcomRPMhVRM.cpp').read_text() if vrm_header else ''
+# The rail fixtures read the migrated rail's ledger to say what the rail is
+# aggregating, so this copy opens that one class's block the same way `class`
+# is opened to `struct` above. The product keeps those members private, which
+# test-mh2lm-rpmh-vrm.py checks against the header text rather than this copy.
+if vrm_header:
+    _start = vrm_header.index('class IOQcomRPMhVRM {')
+    _private = vrm_header.index('private:', _start)
+    vrm_header = (vrm_header[:_private] + 'public:' +
+                  vrm_header[_private+len('private:'):])
 apps_line_source = re.sub(r'__asm__ volatile\("(dmb|dsb)[^"]*" ::: "memory"\);', '(void)0;', apps_line_source)
 source = re.sub(r'^#include.*\n', '', apps_door_header+apps_line_header+apps_queue_header+
                 apps_line_source+apps_door_source+apps_queue_source+
-                rpmh_executor_header+rpmh_header+rpmh_source+
+                rpmh_executor_header+rpmh_header+vrm_header+rpmh_source+vrm_source+
                 rpmh_executor_source, flags=re.M)+source
 if (arm/'SweetPanelPins.h').exists():
     pins_header = (arm/'SweetPanelPins.h').read_text().replace('class SweetPanelPins :', 'struct SweetPanelPins :').replace('class SweetPanelPinsClient :', 'struct SweetPanelPinsClient :')

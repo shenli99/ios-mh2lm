@@ -86,6 +86,16 @@ static uint64_t attach(SweetRPMh*s){uint64_t id=0;assert(s->attachConsumer(&id)=
 static SweetRPMhStatus status(SweetRPMh*s,uint64_t id,uint64_t token){SweetRPMhStatus q={};assert(s->copyStatus(id,token,&q)==0);return q;}
 static uint64_t vote(SweetRPMh*s,uint64_t id,SweetRail rail,SweetRailVote v){uint64_t token=0;assert(s->requestVote(id,rail,v,&token)==0&&token);return token;}
 static void reboot(){assert(!liveMaps);rpmhOwner=0;}
+/* C4-07: one rail is decided by its client now. These ask "is this rail held /
+ * owned / aggregating what" without caring which object answers, so every
+ * statement below still means what it said before the migration. */
+static bool railHeld(SweetRPMh*s,SweetRail rail,unsigned slot){
+ return rail==(SweetRail)SweetRPMh::kRailClientRail ? s->fVRM->holds(slot)
+                                                    : s->fClients[slot].votes[rail].enabled;}
+static bool railOwned(SweetRPMh*s,SweetRail rail){
+ return rail==(SweetRail)SweetRPMh::kRailClientRail ? s->fVRM->fOwned : s->fOwned[rail];}
+static SweetRailVote railAggregate(SweetRPMh*s,SweetRail rail){
+ return rail==(SweetRail)SweetRPMh::kRailClientRail ? s->fVRM->fAggregate : s->fAggregate[rail];}
 // ARC command DB is independent of production lookup/selection. Every table
 // has distinct selectors; this catches accidentally sending raw level/mV data.
 static void arcFixtures(){
@@ -206,7 +216,7 @@ int main(){
   assert(s->resourceInfo((SweetRail)rail,&info)==0&&info.available);
   SweetRailVote enabled={true,info.minMV,info.maxMV,62000};
   token=vote(s,clients[7],(SweetRail)rail,{false,0,0,0});
-  assert(!writes()&&!s->fOwned[rail]);
+  assert(!writes()&&!railOwned(s,(SweetRail)rail));
   for(unsigned client=0;client<8;++client){
    token=vote(s,clients[client],(SweetRail)rail,enabled);
    if(s->fBusy){tick(s);ack(s);}
@@ -214,10 +224,10 @@ int main(){
   for(unsigned client=0;client<7;++client){
    token=vote(s,clients[client],(SweetRail)rail,{false,0,0,0});
    if(s->fBusy){tick(s);ack(s);}
-   assert(status(s,clients[client],token).enabled&&!s->fClients[client].votes[rail].enabled);
+   assert(status(s,clients[client],token).enabled&&!railHeld(s,(SweetRail)rail,client));
    assert(s->detachConsumer(clients[client])==0);
   }
-  auto oldStatus=s->fClients[7].status;auto oldAggregate=s->fAggregate[rail];
+  auto oldStatus=s->fClients[7].status;auto oldAggregate=railAggregate(s,(SweetRail)rail);
   auto serial=s->fNextToken;auto traceBefore=trace.size();
   if(info.lastDisableRequiresHandoff){
    for(unsigned retry=0;retry<3;++retry){denied=123;
@@ -225,7 +235,7 @@ int main(){
     assert(s->fNextToken==serial&&trace.size()==traceBefore&&!s->fBusy);
     auto current=status(s,clients[7],oldStatus.token);
     assert(current.token==oldStatus.token&&current.result==oldStatus.result&&current.state==oldStatus.state&&current.enabled&&!current.uncertain);
-    assert(s->fClients[7].votes[rail].enabled&&s->fAggregate[rail].enabled&&s->fAggregate[rail].loadUA==oldAggregate.loadUA);
+    assert(railHeld(s,(SweetRail)rail,7)&&railAggregate(s,(SweetRail)rail).enabled&&railAggregate(s,(SweetRail)rail).loadUA==oldAggregate.loadUA);
    }
    assert(s->detachConsumer(clients[7])==kIOReturnBusy);
   }else{
@@ -585,7 +595,7 @@ int main(){
  // handoff rail, so its entry is refused to a lone client and keeps the client.
  uint64_t off=vote(s,other,SweetRailVDDI,{false,0,0,0});tick(s);ack(s);
  assert(!s->fBusy&&!s->fClients[1].votes[SweetRailVDDI].enabled);
- assert(status(s,other,off).state==SweetRPMhComplete&&s->fClients[1].votes[SweetRailHost].enabled);
+ assert(status(s,other,off).state==SweetRPMhComplete&&railHeld(s,SweetRailHost,1));
  assert(s->detachConsumer(other)==kIOReturnBusy&&s->detachConsumer(id)==kIOReturnBusy);
  off=vote(s,id,SweetRailVPNL,{false,0,0,0});tick(s);ack(s);
  assert(!s->fBusy&&!s->fClients[0].votes[SweetRailVPNL].enabled);

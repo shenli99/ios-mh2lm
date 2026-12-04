@@ -4,6 +4,7 @@
  * readback, GIC drain and watchdog phases without polling completion. */
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 #include "SweetRPMh.h"
+#include "IOQcomRPMhVRM.h"
 #include "SweetAppsDoor.h"
 #include "SweetAppsLine.h"
 #include "SweetPanelPins.h"
@@ -509,6 +510,7 @@ static const char *sweetRequestName(unsigned kind)
  case SweetAppsRequestRegisterBandwidth: return "register-bandwidth";
  case SweetAppsRequestClockVote: return "clock-vote";
  case SweetAppsRequestClockWithdraw: return "clock-withdraw";
+ case SweetAppsRequestRailProgram: return "vrm-rail";
  default: return "unknown";
  }
 }
@@ -1228,6 +1230,14 @@ SweetRPMh::validate(const SweetAppsRequest &request)
  case SweetAppsRequestRailVote: {
   if (request.rail>=SweetRailCount) return kIOReturnBadArgument;
   return vetoRail(request.client,request.rail,sweetUnpackRail(request),NULL); }
+ case SweetAppsRequestRailProgram: {
+  /* C4-07: the migrated rail's admission screen belongs to the client, asked
+   * through the same rule the compatibility path applies. A rail this service
+   * did not migrate is refused instead of quietly falling back - a fallback
+   * would make the owner column on the ring a claim the code does not hold -
+   * and an unbound client is refused for the same reason. */
+  if (request.rail!=kRailClientRail || !fVRM || !fVRM->bound()) return kIOReturnNotReady;
+  return fVRM->veto(request.client,sweetUnpackRail(request),NULL); }
  case SweetAppsRequestDisplayCorner: {
   SweetDisplayCorner corner=(SweetDisplayCorner)request.param[0];
   if ((unsigned)corner>=SweetDisplayCornerCount) return kIOReturnBadArgument;
@@ -1311,7 +1321,8 @@ SweetRPMh::admit(SweetAppsRequest &request)
  if (request.kind!=SweetAppsRequestRailVote && request.kind!=SweetAppsRequestDisplayCorner &&
      request.kind!=SweetAppsRequestRegisterBandwidth &&
      request.kind!=SweetAppsRequestClockVote &&
-     request.kind!=SweetAppsRequestClockWithdraw) return kIOReturnBadArgument;
+     request.kind!=SweetAppsRequestClockWithdraw &&
+     request.kind!=SweetAppsRequestRailProgram) return kIOReturnBadArgument;
  /* A request that cannot run is refused before it costs a token, so the
   * caller's previous completion stays readable and its sequence number does
   * not advance - the contract the single-flight path already had. */
@@ -1378,6 +1389,7 @@ SweetRPMh::launch(const SweetAppsRequest &request)
  case SweetAppsRequestRegisterBandwidth: result=launchRegisterBandwidth(request); break;
  case SweetAppsRequestClockVote: result=launchClockVote(request); break;
  case SweetAppsRequestClockWithdraw: result=launchClockWithdraw(request); break;
+ case SweetAppsRequestRailProgram: result=launchRailProgram(request); break;
  default: result=kIOReturnUnsupported; break;
  }
  /* A request that completed without a flight owns nothing any more. A
@@ -1515,6 +1527,9 @@ SweetRPMh::detachClient(unsigned client,unsigned *cancelled)
  if (fBusy && fClientIndex==client) detail="in-flight";
  for (unsigned rail=0;!detail && rail<SweetRailCount;++rail)
   if (fClients[client].votes[rail].enabled) detail="rail-vote-retained";
+ /* C4-07: the migrated rail's vote is no longer in this service's client row,
+  * so the same retain rule has to be asked of the client that holds it. */
+ if (!detail && fVRM && fVRM->holds(client)) detail="rail-program-retained";
  if (!detail && (fClients[client].displayVote!=SweetDisplayOff ||
      fClients[client].displayStatus.uncertain)) detail="display-vote-retained";
  if (!detail && (fClients[client].registerVote || fClients[client].registerStatus.uncertain))
@@ -1525,6 +1540,7 @@ SweetRPMh::detachClient(unsigned client,unsigned *cancelled)
   return kIOReturnBusy;
  }
  const unsigned withdrawn=cancelClientQueue(client,"exit");
+ if (fVRM) fVRM->forget(client);
  fClients[client]={};
  if (cancelled) *cancelled=withdrawn;
  SWEET_LOG_INFO("SWEET APPS QUEUE: phase=detach client=%u cancelled=%u depth=%u result=ok\n",
@@ -1577,7 +1593,8 @@ SweetRPMh::markPending(const SweetAppsRequest &request)
 {
  if (request.client>=8 || !fClients[request.client].id) return;
  switch (request.kind) {
- case SweetAppsRequestRailVote: {
+ case SweetAppsRequestRailVote:
+ case SweetAppsRequestRailProgram: {
   SweetRPMhStatus &status=fClients[request.client].status;
   status={}; status.token=request.token; status.state=SweetRPMhPending;
   status.rail=request.rail; status.result=kIOReturnSuccess; break; }
@@ -1625,7 +1642,8 @@ SweetRPMh::markFailure(const SweetAppsRequest &request,IOReturn result)
  retainTransaction(request.token,0,owner,request.kind,SweetRPMhFailed,result,false,false);
  if (request.client>=8 || !fClients[request.client].id) return;
  switch (request.kind) {
- case SweetAppsRequestRailVote: {
+ case SweetAppsRequestRailVote:
+ case SweetAppsRequestRailProgram: {
   SweetRPMhStatus &status=fClients[request.client].status;
   status.token=request.token; status.rail=request.rail;
   status.state=SweetRPMhFailed; status.result=result; status.uncertain=false; break; }
@@ -2339,6 +2357,22 @@ bool SweetRPMh::start(IOService *provider)
  }
  fClaimed=true;
  if (!mapResources(provider)) { SWEET_LOG_ERROR("SWEET RPMH: resource ABI/geometry/DB rejected; no writes\n"); return false; }
+ /* C4-07: one rail's aggregation and encoding move to the VRM client. It is
+  * bound here - after the command DB has given every rail an address, before
+  * this service accepts a single request - with the facts this service already
+  * owns, so no request can reach a client that does not know which rail it
+  * speaks for. Allocation failure stops the service instead of falling back to
+  * the compatibility path: a silent fallback would leave the ring unable to say
+  * which owner decided. */
+ fVRM=new IOQcomRPMhVRM;
+ if (!fVRM) { SWEET_LOG_ERROR("SWEET RPMH VRM: client allocation failed; no vote path for the migrated rail\n"); return false; }
+ fVRM->init(kRailClientRail,&railLimits[kRailClientRail],fAddresses[kRailClientRail],
+     railNames[kRailClientRail]);
+ fRailClientRequest=false;
+ SWEET_LOG_INFO("SWEET RPMH VRM: rail=%s address=%#x limits=%u..%u threshold=%u handoff=%u; aggregation and encoding owned by the client, other rails unchanged\n",
+     railNames[kRailClientRail],fAddresses[kRailClientRail],railLimits[kRailClientRail].minMV,
+     railLimits[kRailClientRail].maxMV,railLimits[kRailClientRail].modeThresholdUA,
+     railLimits[kRailClientRail].lastDisableRequiresHandoff?1u:0u);
  fLoop=IOWorkLoop::workLoop(); fGate=IOCommandGate::commandGate(this);
  fTimer=IOTimerEventSource::timerEventSource(this,timerAction);
  if (!fLoop || !fGate || !fTimer) return false;
@@ -2615,7 +2649,16 @@ SweetRPMh::vetoRail(unsigned client,unsigned rail,const SweetRailVote &proposal,
 IOReturn SweetRPMh::begin(unsigned client,unsigned rail,const SweetRailVote &proposal)
 {
  SweetAppsRequest request={};
- request.kind=SweetAppsRequestRailVote; request.client=client; request.rail=rail;
+ /* C4-07: the migrated rail is submitted under the client's kind so the queue,
+  * the member rows and the transaction record name the owner that decided. The
+  * typed entry point, the token, the queue and the ordering are unchanged. An
+  * unbound client refuses instead of falling back: the fallback would decide
+  * with a ledger the ring says is somebody else's. */
+ if (rail==kRailClientRail) {
+  if (!fVRM || !fVRM->bound()) return kIOReturnNotReady;
+  request.kind=SweetAppsRequestRailProgram;
+ } else request.kind=SweetAppsRequestRailVote;
+ request.client=client; request.rail=rail;
  sweetPackRail(request,proposal);
  return admit(request);
 }
@@ -2631,7 +2674,10 @@ IOReturn SweetRPMh::launchRail(const SweetAppsRequest &request)
  IOReturn veto=vetoRail(client,rail,proposal,&target);
  if (veto!=kIOReturnSuccess) return veto;
  unsigned rounded=target.minMV;
- fArcRequest=false; fRegisterRequest=false; fClockRequest=false; fClientIndex=client; fRail=rail; fProposal=proposal; fTarget=target;
+ /* C4-07: every launch names the owner that produced its words, so a flight of
+  * one kind can never be finished under another kind's rules. */
+ fArcRequest=false; fRegisterRequest=false; fClockRequest=false; fRailClientRequest=false;
+ fClientIndex=client; fRail=rail; fProposal=proposal; fTarget=target;
  SweetRPMhStatus status={request.token,SweetRPMhComplete,rail,rounded,
      target.loadUA>=railLimits[rail].modeThresholdUA ? 7u : 4u,kIOReturnSuccess,target.enabled,false};
  /* Never disable an inherited rail simply because software has no votes. */
@@ -2678,6 +2724,91 @@ IOReturn SweetRPMh::launchRail(const SweetAppsRequest &request)
   if (count>1)
    SWEET_LOG_INFO("SWEET RPMH GROUP: token=%llu kind=rail-vote member=%u/%u slot=%u address=%#x data=%#x wait=1; one TCS, one trigger, slot order is write order\n",
        request.token,c+1,count,c,address,target.enabled ? values[c] : 0);
+ }
+ addOperation(b+Wait,fCommandMask); addOperation(b+Enable,fCommandMask);
+ addOperation(b+Control,0); addOperation(b+Control,AMC); addOperation(IRQEnable,0);
+ fDeadline=nowNS()+100000000ULL;
+ fTimer->setTimeoutUS(1); return kIOReturnSuccess;
+}
+
+/* C4-07: the same transaction the compatibility path runs, for the one rail
+ * whose aggregation and encoding belong to the VRM client. This function owns
+ * exactly what the channel owned before and nothing more: the TCS choice, the
+ * trigger, the completion and the ledger commit are unchanged in shape and
+ * order, and the words now come from the client. The one rule still enforced
+ * here is the one the channel cannot delegate - every word must land in this
+ * rail's own command block, on a distinct low nibble, in one of the two
+ * reviewed lengths - because a client that could write elsewhere would be a
+ * second writer of somebody else's resource. */
+IOReturn SweetRPMh::launchRailProgram(const SweetAppsRequest &request)
+{
+ unsigned client=request.client, rail=request.rail;
+ SweetRailVote proposal=sweetUnpackRail(request);
+ if (fMode!=2) return kIOReturnNotPermitted;
+ if (fPoisoned) return kIOReturnNotReady;
+ if (!ensureExecutor()) return kIOReturnNotReady;
+ if (!fVRM || !fVRM->bound() || rail!=kRailClientRail) return kIOReturnNotReady;
+ fArcRequest=false; fRegisterRequest=false; fClockRequest=false;
+ fRailClientRequest=false;
+ fClientIndex=client; fRail=rail; fProposal=proposal;
+ SweetRailVote target={};
+ SweetRPMhStatus status={};
+ uint32_t address[IOQcomRPMhVRM::kWords]={0,0,0}, value[IOQcomRPMhVRM::kWords]={0,0,0};
+ unsigned count=0;
+ IOReturn decided=fVRM->encode(client,request.token,proposal,&target,&status,
+     address,value,&count);
+ if (decided!=kIOReturnSuccess) return decided;
+ fTarget=target;
+ /* The client answered that the aggregate says nothing new: no TCS, no trigger,
+  * no completion, and no word to check. Its ledger is already committed, so this
+  * request is done the moment its status is published - the channel's own
+  * shortcut, kept. */
+ if (!count) { fClients[client].status=status; return kIOReturnSuccess; }
+ if (count!=1 && count!=3) {
+  SWEET_LOG_ERROR("SWEET RPMH VRM: token=%llu rail=%s refused count=%u; one or three words only\n",
+      request.token,railNames[rail],count);
+  return kIOReturnBadArgument;
+ }
+ for (unsigned c=0;c<count;++c) {
+  if ((address[c]&~15u)!=fAddresses[rail]) {
+   SWEET_LOG_ERROR("SWEET RPMH VRM: token=%llu rail=%s word=%u address=%#x outside this rail's block %#x; refused before any write\n",
+       request.token,railNames[rail],c,address[c],fAddresses[rail]);
+   return kIOReturnBadArgument;
+  }
+  for (unsigned q=0;q<c;++q) if ((address[q]&15u)==(address[c]&15u)) {
+   SWEET_LOG_ERROR("SWEET RPMH VRM: token=%llu rail=%s word=%u repeats offset %#x; refused before any write\n",
+       request.token,railNames[rail],c,address[c]&15u);
+   return kIOReturnBadArgument;
+  }
+ }
+ IOReturn fit=checkGroup(count,request.token,"vrm-rail");
+ if (fit!=kIOReturnSuccess) return fit;
+ int chosen=-1;
+ for (unsigned t=0;t<2;++t) {
+  uint32_t b=t*Stride, enabled=tcsRead(b+Enable);
+  if (enabled & ~((1u<<fNCPT)-1u)) return kIOReturnIOError;
+  for (unsigned c=0;c<fNCPT;++c) if ((enabled&(1u<<c)) && (tcsRead(b+Address+c*CommandStride)&~15u)==fAddresses[rail]) return kIOReturnBusy;
+  if (chosen<0 && emptyTCS(t)) chosen=(int)t;
+ }
+ if (chosen<0 || (fSavedIRQ=tcsRead(IRQEnable))==~0u) return kIOReturnBusy;
+ fTCSIndex=(unsigned)chosen;
+ if (!emptyTCS(fTCSIndex)) return kIOReturnBusy;
+ armFlight(request.token);
+ fClients[client].status=status; fClients[client].status.state=SweetRPMhPending;
+ fBusy=true; fExecuting=false; fIRQObserved=false; fOperation=0; fOperationCount=0; fWriteIssued=false;
+ fRailClientRequest=true;
+ uint32_t b=fTCSIndex*Stride, bit=1u<<fTCSIndex;
+ addOperation(IRQEnable,fSavedIRQ&~bit); addOperation(IRQClear,bit,true);
+ fCommandCount=count; fCommandMask=(1u<<fCommandCount)-1u;
+ for (unsigned c=0;c<fCommandCount;++c) {
+  addOperation(b+Message+c*CommandStride,WriteACK);
+  addOperation(b+Address+c*CommandStride,address[c]);
+  addOperation(b+Data+c*CommandStride,value[c]);
+  /* The member rows are the group's write order, unchanged in shape but named
+   * for the owner that produced the words. */
+  if (count>1)
+   SWEET_LOG_INFO("SWEET RPMH GROUP: token=%llu kind=vrm-rail member=%u/%u slot=%u address=%#x data=%#x wait=1; one TCS, one trigger, slot order is write order\n",
+       request.token,c+1,count,c,address[c],value[c]);
  }
  addOperation(b+Wait,fCommandMask); addOperation(b+Enable,fCommandMask);
  addOperation(b+Control,0); addOperation(b+Control,AMC); addOperation(IRQEnable,0);
@@ -2785,6 +2916,32 @@ void SweetRPMh::finish(IOReturn result,bool uncertain)
        s.token,(unsigned)result,s.acknowledged,uncertain);
   }
   settle(s.token,SweetAppsRequestDisplayCorner,fClientIndex,result,uncertain);
+  retireFlight(); return;
+ }
+ if (fRailClientRequest) {
+  /* C4-07: the migrated rail's ledger belongs to the client, so the commit is
+   * the client's as well - and it happens only for an acknowledged write. The
+   * row keeps the ACK shape a reader already knows, with the owner named, so a
+   * ring can tell this rail's completion from the other three without parsing
+   * two different messages. */
+  SweetRPMhStatus &s=fClients[fClientIndex].status;
+  s.result=result; s.uncertain=uncertain;
+  s.state=result==kIOReturnSuccess ? SweetRPMhComplete : SweetRPMhFailed;
+  if (result==kIOReturnSuccess) {
+   fVRM->retire(fClientIndex,fProposal,fTarget,kIOReturnSuccess);
+   SWEET_LOG_INFO("SWEET RPMH: token=%llu %s ACTIVE ACK enable=%u mv=%u mode=%u client=vrm; aggregate committed by the VRM client, physical state unverified\n",
+       s.token,railNames[kRailClientRail],s.enabled?1u:0u,s.millivolts,s.mode);
+  } else {
+   fPoisoned|=uncertain;
+   /* A failure - and certainly an uncertain one - leaves the client's ledger
+    * exactly as it was: this page cannot name what the array did, so it cannot
+    * tell the client that any vote moved. */
+   fVRM->retire(fClientIndex,fProposal,fTarget,result);
+   SWEET_LOG_ERROR("SWEET RPMH: token=%llu %s failed rc=%#x uncertain=%u client=vrm; ledger unchanged, no reset/retry\n",
+       s.token,railNames[kRailClientRail],(unsigned)result,uncertain);
+  }
+  fRailClientRequest=false;
+  settle(s.token,SweetAppsRequestRailProgram,fClientIndex,result,uncertain);
   retireFlight(); return;
  }
  SweetRPMhStatus &s=fClients[fClientIndex].status;
@@ -3018,8 +3175,13 @@ void SweetRPMh::advance(void)
   * multi-command flight is a group; the single-command shapes are already fully
   * described by their own ACK row. */
  if (fCommandCount>1 && !fArcRequest && !fRegisterRequest)
-  SWEET_LOG_INFO("SWEET RPMH GROUP: phase=done token=%llu kind=rail-vote count=%u acked=%u/%u wait=%#x enable=%#x; batch complete, members separate\n",
-      fFlightToken,fCommandCount,fCommandCount-unacknowledged,fCommandCount,fCommandMask,fCommandMask);
+  /* C4-07: the verdict names the owner that produced the words. After the
+   * migration a group can be a client's vote rather than this service's, and a
+   * row that called both "rail-vote" would leave the ring unable to say which
+   * object committed the aggregate. */
+  SWEET_LOG_INFO("SWEET RPMH GROUP: phase=done token=%llu kind=%s count=%u acked=%u/%u wait=%#x enable=%#x; batch complete, members separate\n",
+      fFlightToken,fRailClientRequest?"vrm-rail":"rail-vote",fCommandCount,
+      fCommandCount-unacknowledged,fCommandCount,fCommandMask,fCommandMask);
  if (!SweetRPMhExecutor::stageCleanup(ports,tcsLayout,b,fOperations,&fOperationCount,AMC,bit,
   fSavedIRQ)) {
   finish(kIOReturnIOError,true); return;
@@ -3258,6 +3420,7 @@ void SweetRPMh::free(void)
  OSSafeReleaseNULL(fIRQEvent); OSSafeReleaseNULL(fIRQMap);
  OSSafeReleaseNULL(fTimer); OSSafeReleaseNULL(fGate); OSSafeReleaseNULL(fLoop);
  for (unsigned i=0;i<4;++i) OSSafeReleaseNULL(fMaps[i]);
+ delete fVRM; fVRM=NULL;
  if (fClaimed) { __atomic_store_n(&rpmhOwner,fEverWritten ? 2u : 0u,__ATOMIC_RELEASE); fClaimed=false; }
  IOService::free();
 }

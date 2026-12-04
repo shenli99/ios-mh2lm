@@ -166,6 +166,9 @@ struct SweetTransactionStatus {
 
 class SweetPanelPins;
 class SweetTouchPanel;
+/* C4-07: the one migrated rail's owner. Declared here, defined in its own
+ * translation unit, created and destroyed with this service. */
+class IOQcomRPMhVRM;
 /* Exact exclusive leaf-provider leases for ONE panel vote. The caller owns
  * these references for admission; RPMh retains them only while pending.
  * IDs/tokens are issued by the actual providers, never raw MMIO or callbacks.
@@ -189,7 +192,12 @@ extern "C" bool sweet_rpmh_irq(unsigned int);
 enum SweetAppsRequestKind : unsigned { SweetAppsRequestNone,
  SweetAppsRequestRailVote, SweetAppsRequestDisplayCorner,
  SweetAppsRequestRegisterBandwidth, SweetAppsRequestClockVote,
- SweetAppsRequestClockWithdraw };
+ SweetAppsRequestClockWithdraw,
+ /* C4-07: a rail vote whose aggregation and encoding belong to the VRM client
+  * rather than to this service. It is a separate kind on purpose: the ring has
+  * to show which of the two owners decided, and the other three rails keep the
+  * compatibility kind unchanged. */
+ SweetAppsRequestRailProgram };
 
 class SweetRPMh : public IOService {
  friend bool sweet_rpmh_irq(unsigned int);
@@ -317,6 +325,7 @@ class SweetRPMh : public IOService {
  IOReturn validate(const SweetAppsRequest &);
  IOReturn vetoRail(unsigned,unsigned,const SweetRailVote &,SweetRailVote *) const;
  IOReturn launch(const SweetAppsRequest &);
+ IOReturn launchRailProgram(const SweetAppsRequest &);
  void retireFlight(void);
  void dispatchNext(void);
  void drainQueue(IOReturn,const char *);
@@ -409,6 +418,15 @@ class SweetRPMh : public IOService {
  bool fClockRequest;
  uint32_t fClockAddress;
  unsigned fClockValue;
+ /* C4-07: the one rail whose aggregation and encoding were migrated out of this
+  * service. kRailClientRail names it in one place; fVRM is the client itself,
+  * bound once this boot's command DB has given the rail an address, and
+  * fRailClientRequest marks a flight whose words came from it. The ledger for
+  * that rail lives in the client, so fAggregate[]/fOwned[]/fClients[].votes[]
+  * are not written for it and the detach screen asks the client instead. */
+ static const unsigned kRailClientRail=SweetRailHost;
+ IOQcomRPMhVRM *fVRM;
+ bool fRailClientRequest;
  /* C4-03: which clock vote this page is holding, and the identity of the
   * command that took it. Written only in the vote's own completion branch and
   * cleared only by a withdrawal that completed, so an exit, a refusal or an
