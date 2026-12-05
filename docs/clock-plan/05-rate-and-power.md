@@ -1,6 +1,6 @@
 # C5：频率控制、本地电源域与 corner 协调
 
-[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：**C5-01 已收口（本地电源域的只读资源接口，0169 实机，环上六行、零写入）**；**C5-02 落地完成、实机受阻（缺冷态样本：这个 boot 第一次看该域就已经是 on，只能观察到继承态，按本卡自己的判据不能算通过）**；**C5-03 已收口（0171 实机：塌缩被一行带名字的拒绝挡住，结论是"本板上没有合法窗口"）**；**C5-04 已收口（0172 实机：19.2 MHz↔9.6 MHz 往返一次、四笔 store、复原后 CFG 与到达值逐字节相同；这一卡证的是编码，不是频率）**；**C5-05 已收口（0173 实机：四行扫描按词表序把三个名字拒得有名字、一个源答成"已在位"，前向与复原都带 `parent=xo sel=0->0`，`writes=4 parents=4 parent-refusals=3`／`evidence=proven`；真环同时打红了审计器一处——它把成功探针行的 `div` 当成单个数字，而产物印的是一对，合成环当时照着审计器写，两边一起错。这一卡证的是父源解析与掩码所有权，不是一次 mux 移动，也不是频率）**；**C5-06 落地完成、待真环（本树上没有一个带分母的 RCG：每一个 RCG 的 `mnd_width` 都是 0，vendor 的频率表只有 19.2／9.6 MHz 两行，所以这一卡收在"分数请求被拒的理由是准的"上，M/N/D 一个字都没有写）**；C5-07～C5-12 未开始。
+[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：**C5-01 已收口（本地电源域的只读资源接口，0169 实机，环上六行、零写入）**；**C5-02 落地完成、实机受阻（缺冷态样本：这个 boot 第一次看该域就已经是 on，只能观察到继承态，按本卡自己的判据不能算通过）**；**C5-03 已收口（0171 实机：塌缩被一行带名字的拒绝挡住，结论是"本板上没有合法窗口"）**；**C5-04 已收口（0172 实机：19.2 MHz↔9.6 MHz 往返一次、四笔 store、复原后 CFG 与到达值逐字节相同；这一卡证的是编码，不是频率）**；**C5-05 已收口（0173 实机：四行扫描按词表序把三个名字拒得有名字、一个源答成"已在位"，前向与复原都带 `parent=xo sel=0->0`，`writes=4 parents=4 parent-refusals=3`／`evidence=proven`；真环同时打红了审计器一处——它把成功探针行的 `div` 当成单个数字，而产物印的是一对，合成环当时照着审计器写，两边一起错。这一卡证的是父源解析与掩码所有权，不是一次 mux 移动，也不是频率）**；**C5-06 已收口（0174 实机：分数请求落在正向 store 之前、一行 `mnd-width-zero` 237 B 与交环前写下的逐字相同，账行 251 B 成为全环最长、离 254 只剩 3 B，`fractional=1 fractional-refusals=1` 而其余计数与 0173 逐字相同；本树上没有一个带分母的 RCG：每一个 RCG 的 `mnd_width` 都是 0，vendor 的频率表只有 19.2／9.6 MHz 两行，所以这一卡收在"分数请求被拒的理由是准的"上，M/N/D 一个字都没有写）**；C5-07～C5-12 未开始。
 
 ## 阶段目标与退出条件
 
@@ -444,7 +444,7 @@ C5-04 的请求只有"要多快"，父源由 owner 从到达的字段里读出�
 
 ### C5-06 为同类 RCG 增加分数模式
 
-状态：**代码、夹具、审计器与合成环已落地（2026-12-05）；真环待 `ci-0174` 落地后收口。** 一句话结论写在最前面：**这一卡证的是"分数请求被拒的理由是准的"，不是"分数频率配起来了"。本树没有一个带分母的 RCG，所以 M/N/D 一个字都没有写。**
+状态：**0174 实机收口（2026-12-05）。** 一句话结论写在最前面：**这一卡证的是"分数请求被拒的理由是准的"，不是"分数频率配起来了"。本树没有一个带分母的 RCG，所以 M/N/D 一个字都没有写。**
 
 - **目标**：正确配置一个已证合法的 M/N/D 分数频率。
 - **前置**：C5-05；该分数模式和位宽已核实，安全样本供电满足要求。
@@ -527,7 +527,17 @@ C5-04 的请求只有"要多快"，父源由 owner 从到达的字段里读出�
 - **审计器**：`--c5-06`（隐含 `--c5-05`，同一个 `check_clock_rate`）核——`rate-fraction` 行恰好 `samples` 行、必为 `WARN`、`result != 0`、`detail` 在三个拒绝词里、`stores==0`／`holders==0`、`hz == from-hz*3//5`、`from-hz`／`div`／`cfg`／`parent`／`sel` 五个字段与紧邻的那对请求行同值、`detail` 与用**第三份实现**（Python 按 vendor 规则重算的 `fraction_word()`）算出的词相同；账上 `fractional`／`fractional-refusals` 与行数／拒绝数相等，两列缺失的旧环由 `require_terminal` 报**原因**（"这只环早于 C5-06"），而不是报一句看不懂的断言。`--c5-05` 拿着 0174 这样一只环去读必须拒（"它的账上带着分数两列，说明它问了前一张卡没问过的频率"），`--c5-06` 拿真 0173 必须拒（"早于这一卡"），而 `--c5-05` 仍收 0173。
 - **合成环**：`make-c5-06-ring.py`（一环正样本＋十三个应当打红的变体：没有分数行、分数行裸着没有两列、分数请求成功、分数请求写了、行级印成 `INFO`、挪到对之后、`hz` 不对、父源不对、`div` 不对、`sel` 不对、`detail` 说成 `rate-unsupported`、两列与行数不符、拒绝数不等于行数），`selftest-c5-06-auditor.py` 输出 `PASS - 14 variants, the verdict fields, the product row and 4 scope checks`；C5-05 的 16 变体自检仍绿。
 - **一条真产物比对**：自检里加了一道**不看自己**的检查——把夹具编译出来的那行 `rate-fraction` 与合成环上的那行逐字节比（只豁免 `result=`：夹具的 IOReturn 是自己的小整数；也豁免 `[WARN] `：级别字是串口后端加的，夹具没有那个后端）。它证明过自己有鉴别力：把"3/5"这一个假设同时改错在造环器与审计器里（两边一起改成 5/8 ＝ 12 MHz），**十四个变体全绿**，只有这条比对当场打红。这正是上一卡 `parentdiv` 那个坑的同型，所以这一次把它变成了一条常设检查。
-- **打包**：`out-bs/mk16k-0174.sh` 只在 `ci-0174` 落地后才做，而且只钉 `mnd-width-zero` 一条——四个词里只有它在真环上可达；`mnd-encoding-absent` / `ratio-overflow` 是"代码有、环上没有"，钉它们钉的是**编译期恒假的分支**（打包门的教训：这样的字面量可能连产物都不在），所以不钉。
+- **打包**：`out-bs/mk16k-0174.sh` 只钉 `mnd-width-zero` 一条（理由见下一节末尾的实测：另外三个词在产物里连字面量都不在）——四个词里只有它在真环上可达；`mnd-encoding-absent` / `ratio-overflow` 是"代码有、环上没有"，钉它们钉的是**编译期恒假的分支**。
+
+#### 0174 真环收口
+
+- **环**：`logs/sweetlog-0174-0.bin`（`60aea3e8…`，4,198,400 B，头 `total=337967`／`flush_sequence=8`／环 4 MiB 未回卷，4,040 行、`nul=0`／`replacement=0`）。**镜像**：`boot-16k-0174-gpioirq-panel-pipeline.img`（`8ee0547e…`，35,545,088 B；ADT `081f63dc…` 与 0173 同一个 ⇒ 设备树没动，环上的差异只可能来自内核；固件 `27e7a1d1…`）。**内核** 18,127,072 B／`1e3e9845…`，与 CI 构建树里 `SHA256SUMS` 相符，且构建树里本卡动过的四份源码与仓库 HEAD 逐字节相同 ⇒ 这只环说的是这一轮的代码。
+- **一次 `rc=0`**：十一面旗标链 `--c2-03 --allow-baseline-drift --c4-01 --c4-04 --c4-05 --c4-06 --c3-08 --c4-07 --c4-08 --c4-09 --c5-06`（0173 那条把最后一旗换成 `--c5-05`，其余十个字都一样）。`clock_error=0`、`error_inventory` 空、`clock_warn=10`＝5 条基线漂移＋4 条扫描拒绝＋本卡那一条；`clock_rate` 判决 `fractional=1 fractional-refusals=1 detail=rate-changed evidence=proven card_evidence=true unexpected=false`。
+- **分数行落在第 451 行，在正向两笔 store（452／453）之前**：`[WARN] SWEET CLOCK: planID=C5 resource=cc1:0x5 consumer=sweetclock-diag phase=rate-fraction result=-536870201 detail=mnd-width-zero hz=11520000 from-hz=19200000 div=0 cfg=0x100000 cmd=0x80000000 holders=0 stores=0 polls=0 parent=xo sel=0`，**237 B**——与交环之前写进本节的那一行**逐字相同**：`hz`＝19.2×3/5、`from-hz`／`div`／`cfg`／`cmd`／`parent`／`sel` 六个字段与紧邻的那对请求行同值、`stores=0 polls=0 holders=0`、级别字是 `WARN`（因为 `result != success`）。
+- **账行第 458 行 251 B，是全环最长的一行**（`console_rows.longest=251`，预算 254 ⇒ **只剩 3 B**）：`… samples=1 attempts=2 refusals=0 changed=1 restored=1 skipped=0 stores=4 polls=2 writes=4 parents=4 parent-refusals=3 fractional=1 fractional-refusals=1`。前七个计数与 0173 **逐字相同**（分数请求被拒得干净：不多一笔 store、不多一次轮询），`write=` 仍 1→4 连续，前向 `div=0->3`／复原 `3->0`、`cfg` 又回到到达时的 `0x100000`。
+- **人格双向不兜底在真环上成立**（三条都实测过）：0174 这只环交十一面链但去掉 `--c5-06`（即 0173 那条）⇒ `rc=1`，理由点名"its rate tally carries the fractional counters, so the pass asked for a rate the previous card never asked for"；真 0173 环交 `--c5-06` ⇒ `rc=1`，理由是"this ring predates C5-06 - its rate tally carries no fractional= column"；`--c5-05` 仍收 0173（`rc=0`）。
+- **打包**：`out-bs/mk16k-0174.sh` 19 张镜像同一尺寸 35,545,088 B，主图 `8ee0547e…` 与 `…-dispcc` 同 sha（同内核、同默认树，本该如此），**连跑两趟 19 张全部逐字节相同**；门里除了 `rate-fraction`／`mnd-width-zero` 两条字面量，还加了一条**负向门**（旧账行以 `parent-refusals=%u$` 收尾这件事必须已经消失——"不在"只能用 `grep` 的退出码证，`grep -qF` 只能证"在"）；从烧的那张镜像里把内核整段取回来与 `artifact-0174/kernel.development.mh2lm` 相等（在 `0x201a00`）——这一条是站在产物外面看的，脚本自己做的是 ramdisk 回读 `cmp`。
+- **打包门在这一轮量到一件比预期更强的事**：`mnd-encoding-absent` 在 `strings -a` 里 **0 次**。`gccClocks[]` 是 const 表、七行 `mndWidth` 全 0，编译器把 `entry->mndWidth != 0` 折成假，连那个词带那条分支一起删了。于是"第 5 格本树不可达"这句不再是文档里的推理，而是产物里的测量——**要是按原计划把它也钉进打包门，这一轮正确的内核会被自己的门拒掉**。同理 `gccRatio`／`gccGcd`／`gccDividerEncoding` 在 `llvm-nm-19` 里 0 命中（三个帮手全部内联），"这一卡没有新入口点、`setClockRate` 参数表一个字没动"也是量出来的，不是读代码读出来的。
 
 #### 这一卡证不到什么
 
