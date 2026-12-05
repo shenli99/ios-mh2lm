@@ -118,7 +118,7 @@ owner 之内还有三道自己的判据，同样在写之前：读不出那个�
 
 两处数字是从 0169 的环上**换掉**的，不是设备变了：发布行的 `caps` 由 `0x1` 变 `0x101`（这一卡声明自己能上电）、`owned` 由 `0` 变 `1`（这一卡接管该域）——`caps`／`owned` 都是 owner 自己那张表里的字段（`dispDomains[0]` 末尾的 `true`），设备那边一个字节没动。审计器把这件事也钉死了：同一个发布行在 `--c5-01` 人格下必须 `owned=0`、在 `--c5-02` 人格下必须 `owned=1`（`audit-clock-log.py:7014`），所以两种读法不能互相兼容，也不能靠在环上放宽来凑。
 
-上面的字是**预期**，不是证据：`raw`／`access-raw`／`reads` 是设备答的，只有拿到 0170 的环才能填；`caps`／`owned` 是驱动自己声明的（见上）。三处随这一卡换形：发布行的 `writes` 从常量 0 改成 owner 自己的写计数（`%llu`）；收尾行长出 `attempts`／`powered`／`transitions` 三个计数（`writes` 是这一趟写了几次，`powered` 是上电成功几次，`transitions` 是其中真的发生了切换几次——三个数分开才让"成功但没切换"读得出来）；收尾的 `detail` 只有 `transitions` 非零才是 `powered`，其余是 `inherited-on`。
+上面这一栏是 0170 的环**逐字**印出来的（见下一节），不是事先排的字：`raw`／`access-raw`／`reads` 是设备答的，`caps`／`owned` 是驱动自己声明的（见上）。三处随这一卡换形：发布行的 `writes` 从常量 0 改成 owner 自己的写计数（`%llu`）；收尾行长出 `attempts`／`powered`／`transitions` 三个计数（`writes` 是这一趟写了几次，`powered` 是上电成功几次，`transitions` 是其中真的发生了切换几次——三个数分开才让"成功但没切换"读得出来）；收尾的 `detail` 只有 `transitions` 非零才是 `powered`，其余是 `inherited-on`。
 
 #### 落地证据（0170 之前）
 
@@ -127,22 +127,53 @@ owner 之内还有三道自己的判据，同样在写之前：读不出那个�
 - **审计器** `scratch/artifact-0128/audit-clock-log.py` 的 `--c5-02`（蕴含 `--c5-01`，并把形状账目从一条 decode 改成两条）：`check_domain_power` 要求整轮**恰好一次**尝试、落在绑定与查询之间、夹在两处同值解码之间；成功分支要 `before` 的 bit31/bit1 都不立（`HW_CONTROL` 必须清）、`control == before & ~1`、`stores∈{0,1}`、`polls∈[1,32]`（`already-on` 除外：`stores=0 polls=0 before==after completed=1`）、`reads` 小于查询的 `reads`；`cold-transition` 要 `stores=1 completed=1`，`no-completion` 要 `stores=1 polls=32 completed=0`；`after` 与查询行同一个 `raw` 的 on-test 一致。收尾行按新形核 `attempts`／`powered`／`transitions`／`writes==stores`，并与诊断终行的 `writes` 交叉核对（C5-02 时代允 0～1，C5-01 时代仍然只许 0）。拒绝分支要 `stores=0 polls=0`、`evidence='refused'`。
 - **合成环** `scratch/artifact-0128/make-c5-02-ring.py`：以 0169 真环为底改出 30 只环——三个接受态（继承、冷切换、被边界位拒绝）＋ 27 个只坏一处的变体（能力位、供电、归属、拒绝理由、缺上电行、两次上电、上电跑到绑定之前／查询之后、缺门、冷切换却不写、写的值不对、写两次、轮询越界、已经 on 却写了、超时却报完成、`after` 仍在 off、`after` 抖动、硬件控制位、收尾四个计数各错一处、`reads` 不减、终行 `writes` 撒谎、拒绝行自称完成、上电行印成 ERROR）。三处接受态都是**由真环的原文派生**的：字段来自 0169 自己的行，只有这个 boot 不会产生的那个分支（冷切换）按 C5-02 的时序推出来。
 - **自检** `scratch/artifact-0128/selftest-c5-02-auditor.py`：`PASS - 30 variants and 4 scope checks`。非冗余：`--c5-01` 与 `--c4-09` 都拒这一轮的环（前者因为环里多了一次它不该有的尝试、后者因为域行不是它预言的），而真的 0169 环在 `--c5-01` 人格下照旧通过；证据只认冷切换那一只（`card_evidence=True`），继承与被拒两只都只报机制、不报切换。
-- **打包门** `out-bs/mk16k-0170.sh`：9 个符号（上一轮的 7 个＋`IOQcomDispCC::powerDomainOn`＋`IOQcomDispCC::registerWrites`，后者是 const，名字带 `K`，与门里已有的 `IOQcomRPMhBCM::holds` 同形）＋ 8 条字面量（发布行换成 `writes=%llu`、上电行、`already-on` 与 `cold-transition` 两个完成词、收尾行的新形，其余三条照旧）。两个新符号的名字用一个只含声明的 arm64 TU（`-target arm64-apple-ios14.0 -c` 后 `llvm-nm-19`）复核过，与本门里的两行逐字相同。`writeRegister` 不进符号门：它的两个调用者都在定义它的那个翻译单元里，别的单元绑不到它。字面量门里两条完成词按**字面量本身**钉（`already-on`／`cold-transition`），不是 `detail=already-on`：`detail=` 长在上电行的格式串里、由 `%s` 填，那一串字在产物里根本不存在。门只能在新产物上验：本轮的脚本已 `bash -n` 通过，符号与字面量的实际计数要等 0170 内核到手后逐条重数。
+- **打包门** `out-bs/mk16k-0170.sh`：9 个符号（上一轮的 7 个＋`IOQcomDispCC::powerDomainOn`＋`IOQcomDispCC::registerWrites`，后者是 const，名字带 `K`，与门里已有的 `IOQcomRPMhBCM::holds` 同形）＋ 8 条字面量（发布行换成 `writes=%llu`、上电行、`already-on` 与 `cold-transition` 两个完成词、收尾行的新形，其余三条照旧）。两个新符号的名字用一个只含声明的 arm64 TU（`-target arm64-apple-ios14.0 -c` 后 `llvm-nm-19`）复核过，与本门里的两行逐字相同。`writeRegister` 不进符号门：它的两个调用者都在定义它的那个翻译单元里，别的单元绑不到它。字面量门里两条完成词按**字面量本身**钉（`already-on`／`cold-transition`），不是 `detail=already-on`：`detail=` 长在上电行的格式串里、由 `%s` 填，那一串字在产物里根本不存在。门只能在新产物上验，所以它在 0170 内核（`6a86d368…`，18,109,608 B）到手之后才逐条数过：9 个符号各 1 次、8 条字面量各 1 次，一处不缺；`writeRegister` 在符号表里在（2 处）但不在门里，与设计一致。同一颗内核的 CI 构建树里，这一卡动过的四份源码与仓库 HEAD 逐字节相同（`IOQcomClock.cpp 6f9ac005…`／`.h 0590c226…`／`IOQcomDispCC.cpp f1b04050…`／`.h 7b8e9ccc…`），所以环上的差异只能来自这一卡的代码。
 
-#### 实机结论：受阻（缺冷态样本）
+#### 0170 实机证据
 
-本卡要的是"从明确关闭状态执行 on"，而 0169 的环已经把答案写在前面了：那个域在第一次被看时就是开的——`inh=1`、`raw=0xf822f000`（bit31 立着、bit0~2 全清）、`col=0`，所以 0170 这一趟的开机大概率走到 `detail=already-on`／`stores=0`／`transitioned=0`，收尾行读 `detail=inherited-on … attempts=1 powered=1 transitions=0`。这正是卡里那句"**若只能观察继承 On，不能判此卡通过**"指向的情形：机制可以从头到尾看一遍（能力位、归属、供电、访问时钟的现场确认、要写的那一个字、等待的判据与预算），但"驱动把一个原本关闭的域打开"这件事没有发生，也没有被观察到。
+`logs/sweetlog-0170-0.bin`（`68ae12c0…`，4,198,400 B，`total=358049`／`flush_sequence=16`／未回卷，4330 行）跑 C5-01 那九条旗标再加 `--c5-02`（十旗标链）一次 rc=0：`clock_error=0`、`error_inventory` 空、`clock_warn=5`（四条 C6-01 列表拒绝＋这一卡那一条主动拒绝）、`clock_lines=139`；全环唯一的 `[ERROR]` 仍是第 388 行 C4 自测超限那条，与 0169 同一行同一句。上面那张表的八处**逐字命中**（拒绝行在第 443 行），审计器自己写下的判决是：
+
+```
+verdict.clock_domain.power = {"detail":"already-on","before":"0xf822f000","after":"0xf822f000",
+ "control":"0x0","stores":0,"polls":0,"reads":6,"transitioned":false,"completed":true,
+ "evidence":"inherited-on","card_evidence":false}
+```
+
+`card_evidence: false` 是审计器给出的答案、不是写文档的人的措辞；`verdict.clock_domain.pass` 是 `{"domains":1,"queries":1,"refusals":1,"detail":"inherited-on","writes":0}`，`mmio_writes` 一栏的判词仍是"至多一次 store、且只在该字自己说关闭时"。
+
+与 0169 的环按时钟行**集合**差分（不是逐行位置，两个 boot 的行序本来就交错），时钟行 137→139：变化只有下面六行，外加一条由这一卡自己造成的解码行，没有第七处。
+
+| 差异 | 0169 | 0170 |
+| --- | --- | --- |
+| 发布行 | `caps=0x1 … owned=0 writes=0` | `caps=0x101 … owned=1 writes=0` |
+| 绑定行 | `caps=0x1 owned=0` | `caps=0x101 owned=1` |
+| 新增上电行 | 无 | `detail=already-on before=0xf822f000 after=0xf822f000 control=0 stores=0 polls=0 reads=6 transitioned=0 completed=1` |
+| 查询行 | `owned=0 … reads=6` | `owned=1 … reads=7` |
+| 收尾行 | `detail=read-only-reference … writes=0` | `detail=inherited-on … writes=0 attempts=1 powered=1 transitions=0` |
+| 门（进门前的现场确认） | 3 条同值解码 | 4 条同值解码（多出来的那条紧贴拒绝行前两行，第 441 行） |
+
+设备答的字段一个也没变：`verdict=on`、`raw=0xf822f000`、`access-raw=0x80000003`、`pwr=1 dev=1 hwctl=0 ovr=0 col=0 inh=1`、`enable=1`；拒绝行 `cc1:0x1 … result=-536870160 detail=domain-not-published reads=0` 与 0169 逐字相同。多出来的那条解码印的是 `planID=C2`，因为进门前那次现场确认走的是 GCC 自己的解码路径——**它由这一卡造成，标签却属于 GCC**，读环的人需要知道这一点，否则会以为多了个时钟使用者。全环 `writes=0`：这一趟开机向任何窗口一个字都没写。
+
+**这一只环证不到什么**，这比它证到什么更值得写下来：`stores=0` 意味着"写一次、只清塌缩位、按 on-test 有界等待、超时保留那一次写、不回滚"这一整段在真机上**一次都没有执行过**，它目前只有主机夹具与变异记录的支持。环能证的是机制的另一半——能力位与归属按这一卡自己的表发布、六道门按序通过、访问时钟被当场重读两次且同值、owner 认字之后判定"已经是 on"而一个字节不写、收尾计数自洽（`attempts=1 powered=1 transitions=0 writes=0`）。
+
+两个 boot 的整环行数 4031→4330 差 299 行，与时钟无关：多出来的是 `SWEET AKS`（+81／+29）、`exec xpcproxy`（+22）、`hfs_clonefile`（+16）、`exec bluetoothd`／`fairplayd.H2` 这些用户态进度行——这一次开机在用户态走得更远，时钟表面没有跟着变。
+
+#### 实机结论：受阻（缺冷态样本），已由 0170 的环记录
+
+本卡要的是"从明确关闭状态执行 on"，而这个 boot 第一次看那个域时它就是开的：`inh=1`、`raw=0xf822f000`（bit31 立着、bit0~2 全清）、`col=0`。0170 于是走到 `detail=already-on`／`stores=0`／`transitioned=0`、收尾 `detail=inherited-on … attempts=1 powered=1 transitions=0`——这正是卡里那句"**若只能观察继承 On，不能判此卡通过**"指向的情形：机制可以从头到尾看一遍，但"驱动把一个原本关闭的域打开"这件事没有发生，也没有被观察到。**结论是受阻，不是通过**；这份结论现在以环上六行的形式存在，而不是一句断言。
 
 要拿到冷态样本只有两条路，代价不同：
 
 1. **换一个该域仍处于塌缩状态的 boot**（例如由 iBoot 或某个更早的固件阶段决定关着它的那一种启动路径）。不动一行代码，也不动卡序；需要的是找到并记录那条路径，而不是在本树上猜。
 2. **先关掉再打开**：即把 C5-03 的那次塌缩写放到本卡之前。这会在同一张卡里叠两次动作（先 off 再 on），违反"一轮一件事"；而且"关一个继承来的、可能仍有使用者的域"本身正是 C5-03 的前置条件要挡的东西。若选这条，正确做法是把 C5-03 提上来单独做一轮（它自己的实机检验就是"记录使用者退出证据后执行 off"），成功之后再由一轮纯粹的 on 收口 C5-02——两轮，不是一轮。
 
-在选定之前，本卡状态是**受阻**：代码与本地证据留在树上（机制已经按设备流程写完并钉住），0170 仍然是可派发的一轮——它会把这个 boot 能给的答案（继承态、零写入、`transitions=0`）完整印出来，也就是把"缺冷态样本"这个结论本身变成环上的证据，而不是一句断言。
+两条路都还开着，第一条现在有了一次真实的否证：0169 与 0170 两只环都是在同一个显示流水线树里起机的，两次都看到该域已开，所以"换一条启动路径"这条不是没有希望，而是**还没找到**——它需要另一条 boot 路径的实证，不是在本树上再推一次。
+
+本卡状态**停在受阻**（不是通过、也不是失败）：代码、主机夹具、审计器人格、合成环、打包门全部就位，0170 也把这个 boot 能给的答案（继承态、零写入、`transitions=0`）完整印在了环上。要动的下一步在 C5-03 那一侧，或者在那条"仍塌缩"的启动路径上。
 
 ### C5-03 关闭自己取得的本地 GDSC
 
-状态：**未开始，且排序待定。** C5-02 因缺冷态样本受阻，它给出的两条出路里有一条就是把本卡的塌缩写提上来先做（本卡的实机检验本来就要在真机上记录一次 off）；若选那条，本卡的前置要从「承接 C5-02」读成「与 C5-02 互换顺序」，做完之后再由一轮纯粹的 on 收口 C5-02——两轮，不是一轮。
+状态：**未开始，排序待定（0170 的环已经把这个选项摆到台面上）。** C5-02 因缺冷态样本受阻，它给出的两条出路里有一条就是把本卡的塌缩写提上来先做（本卡的实机检验本来就要在真机上记录一次 off）；若选那条，本卡的前置要从「承接 C5-02」读成「与 C5-02 互换顺序」，做完之后再由一轮纯粹的 on 收口 C5-02——两轮，不是一轮。0170 的环（`inherited-on`、`stores=0`、`transitions=0`）是这条路的基线：它记录了在动手之前这个域长什么样。
 
 - **目标**：在全部使用者停止后关闭一个由驱动拥有的域。
 - **前置**：C5-02；该域的 DMA／IRQ／clock／reset／隔离退出合同均已明确并可执行。
