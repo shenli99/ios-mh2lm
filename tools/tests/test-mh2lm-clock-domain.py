@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""C5-01: a local power domain as a read-only resource.
+"""C5-02: the one local power domain gains its switch.
 Only OS allocation/locking primitives are fixtures: the provider's domain
 gate, the handle, the verdict policy and the DISPCC owner table are the
 shipped code. Every case also asserts that no store happened anywhere.
@@ -58,17 +58,29 @@ for hook in ('virtual unsigned copyDomainIDs(', 'virtual IOReturn copyDomainInfo
 handle = clock_header[clock_header.index('class IOQcomClockDomainHandle : public OSObject {'):]
 handle = handle[:handle.index('\n};')]
 assert handle.index('uint64_t fGeneration;') < handle.index('public:')
-assert 'IOReturn powerOn(void);' in handle and 'IOReturn powerOff(void);' in handle
+assert 'IOReturn powerOn(IOQcomDomainPower *power);' in handle
+# C5-02 adds the switch and nothing else: the off direction is still absent, so
+# a caller cannot collapse a domain through this contract even by accident.
+assert 'IOReturn powerOff(void);' in handle
+assert 'powerDomainOff' not in clock_header and 'powerDomainOff' not in clock_source
+assert 'powerDomainOff' not in disp_header and 'powerDomainOff' not in disp_original
 # The verdict policy lives in the provider only: the owner that reads the word
-# never assigns a verdict and never claims a power capability.
+# never assigns a verdict. The capability word does move in C5-02 - the owner
+# publishes the power bit it can now honour, and only that one.
 assert 'state->verdict' not in disp_original and '.verdict=' not in disp_original
-assert 'kIOQcomDomainCapPowerOn' not in disp_original
+assert disp_original.count('kIOQcomDomainCapPowerOn') == 1
 assert 'kIOQcomDomainCapPowerOff' not in disp_original
-assert 'kIOQcomDomainCapPowerOn' not in clock_source
-assert 'writeReg(' not in clock_source
+assert 'kIOQcomDomainCapPowerOff' not in disp_header
+assert 'kIOQcomDomainCapPowerOn' in clock_source
+# The provider never stores: it has no view to store through, which is why the
+# gate has to be there rather than in the caller.
+assert 'writeReg(' not in clock_source and 'writeRegister(' not in clock_source
 assert disp_original.count('state->deviceOn=') == 1
-assert disp_original.count('kIOQcomGdscOnMask') == 1
-assert '{ kIOQcomDispMdssCoreGdsc, kIOQcomDispGdscrOffset, kIOQcomDomainCapQueryState,' in disp_original
+# The owner's on-test is written once and used three times: the read, the
+# already-on short circuit, and the wait's completion test.
+assert disp_original.count('kIOQcomGdscOnMask') == 3
+assert '{ kIOQcomDispMdssCoreGdsc, kIOQcomDispGdscrOffset,' in disp_original
+assert 'kIOQcomDomainCapQueryState|kIOQcomDomainCapPowerOn,' in disp_original
 # One published domain, not a table that happens to hold one row.
 assert 'kIOQcomDispDomainCount=1,' in disp_header
 assert disp_original.count('fGdscSeen=true;') == 1
@@ -92,8 +104,19 @@ disp_source = disp_source.replace(
  'uint32_t observed=*(const volatile uint32_t *)(base+offset/sizeof(uint32_t));',
  'uint32_t observed=readReg((uintptr_t)base,offset);')
 disp_source = disp_source.replace('__asm__ volatile("dmb oshld" ::: "memory");', '(void)0;')
+# C5-02's store is preceded by the matching completion barrier; a host build has
+# no such instruction, and the trace records the store either way.
+disp_source = disp_source.replace('__asm__ volatile("dmb oshst" ::: "memory");', '(void)0;')
 assert 'uint32_t observed=readReg((uintptr_t)base,offset);' in disp_source
 assert 'const volatile uint32_t *)(base' not in disp_source
+# The store is the one device access this candidate adds, and the fixture has to
+# see it as a store, not execute it against host memory: the backing store is a
+# map here, so it is spliced the same way the load is and the splice is pinned.
+assert disp_source.count('*(volatile uint32_t *)((uintptr_t)base+offset)=value;') == 1
+disp_source = disp_source.replace('*(volatile uint32_t *)((uintptr_t)base+offset)=value;',
+                                  'writeReg((uintptr_t)base,offset,value);')
+assert 'writeReg((uintptr_t)base,offset,value);' in disp_source
+assert '*(volatile uint32_t *)' not in disp_source
 disp_source = '#undef super\n' + disp_source
 
 tests = r'''
@@ -115,6 +138,15 @@ static IOQcomClockProvider*startP(IOService*n){
  auto*p=fixtureAlloc<IOQcomClockProvider>();assert(p->start(n));return p;
 }
 static IOService*domConsumer(const char*name){auto*c=fixtureAlloc<IOService>();c->setName(name);return c;}
+/* The device is what completes a transition, so the fixture makes the block
+ * answer: installed as the sleep hook, it flips the GDSCR to the on word after
+ * the first interval and leaves it alone afterwards. */
+static unsigned coldPolls=0;
+static void completeAfterOneSleep(){
+ if (++coldPolls==1) setReg(0x0af00000,kIOQcomDispGdscrOffset,0x80000000u);
+}
+static uint32_t storesTo(uintptr_t address){
+ uint32_t n=0;for(auto&o:trace)if(o.write&&o.addr==address)++n;return n;}
 
 /* A controller that implements nothing beyond the clock contract, which is
  * what every backend written before C5-01 looks like. */
@@ -179,6 +211,18 @@ struct DomainController : IOQcomClockController {
   state->reads=domainReads;
   return readable?kIOReturnSuccess:kIOReturnNotReady;
  }
+ /* The provider gate decides whether this is reached at all, so the fake's job
+  * is only to say whether it was, and to echo the word it was shown. */
+ IOReturn powerDomainOn(uint32_t localID,IOQcomDomainPower*power)APPLE_KEXT_OVERRIDE{
+  ++powerCalls;poweredID=localID;
+  if (domains.find(localID)==domains.end()) return kIOReturnNotFound;
+  if (power) {memset(power,0,sizeof *power);
+   power->before=raw;power->after=raw;power->detail="fake";}
+  return powerResult;
+ }
+ unsigned powerCalls=0;
+ uint32_t poweredID=0;
+ IOReturn powerResult=kIOReturnSuccess;
 };
 static IOQcomDomainInfo descriptor(uint32_t controller,uint32_t localID,
  uint32_t caps=kIOQcomDomainCapQueryState,uint32_t supply=kIOQcomDomainCX,
@@ -403,10 +447,21 @@ int main(){
   other->release();
   assert(p->fHandles==1);
 
-  /* 9: the pair the card does not have yet answers honestly, and neither
-   * call reaches a register */
-  unsigned allWrites=writes();
-  assert(h->powerOn()==kIOReturnUnsupported);
+  /* 9: the card's own boundary. This handle's owner publishes QueryState only,
+   * so the switch is refused before the owner is asked and before any load; the
+   * off direction does not exist at all, for a reason the caller can read. */
+  unsigned allWrites=writes(),allReads=reads(),allPower=owner->powerCalls;
+  IOQcomDomainPower noCap;memset(&noCap,0xaa,sizeof noCap);
+  messages.clear();
+  assert(h->powerOn(&noCap)==kIOReturnUnsupported);
+  assert(owner->powerCalls==allPower);		/* the owner never heard of it */
+  assert(reads()==allReads&&writes()==allWrites);
+  /* a refusal clears the caller's structure rather than leaving a stale word:
+   * an unread zero here is the answer, not a missing field */
+  assert(noCap.before==0&&noCap.after==0&&noCap.control==0&&noCap.detail==NULL);
+  assert(noCap.stores==0&&noCap.polls==0&&noCap.reads==0);
+  assert(!noCap.transitioned&&!noCap.completed&&!noCap.timedOut);
+  assert(logged("detail=capability-absent caps=0x1"));
   assert(h->powerOff()==kIOReturnUnsupported);
   assert(writes()==allWrites);
 
@@ -436,8 +491,8 @@ int main(){
   h->release();
   assert(p->fHandles==0);
 
-  /* 11: a refused acquisition leaves the tally alone, and the entry reports
-   * zero stores because the domain path can only read */
+  /* 12: a refused acquisition leaves the tally alone, and the entry reports
+   * zero stores on this boot because the owner publishes no switch*/
   assert(p->withdrawController(second)==kIOReturnSuccess);
   IOQcomClockDomainHandle*refused=NULL;
   assert(p->acquireDomain(n,second->id,3,&refused)==kIOReturnNotReady);
@@ -475,7 +530,15 @@ int main(){
                 std::to_string(kIOReturnNotFound)));
   assert(counted("phase=domain-bind")==2);
   assert(counted("phase=domain-query")==1);
-  assert(logged("phase=domain-done result=0 detail=read-only-reference domains=1 queries=1 refusals=1 writes=0"));
+  /* The pass attempts the switch on the domain it found before it queries it,
+   * and this owner publishes QueryState only: the attempt is refused by name
+   * and the ring costs no store. An attempt is not a query, so the two
+   * counters move independently and the done row says which happened. */
+  assert(logged("resource=cc4:0x3 consumer=sweetclock-diag phase=domain-power result="+
+                std::to_string(kIOReturnUnsupported)+" detail=capability-absent caps=0x1 "
+                "stores=0 polls=0"));
+  assert(logged("phase=domain-done result=0 detail=inherited-on domains=1 queries=1 "
+                "refusals=1 writes=0 attempts=1 powered=0 transitions=0"));
   assert(counted("phase=domain-done")==1);
   /* the pass released every reference it took and stored nothing */
   assert(p->fHandles==0);
@@ -483,6 +546,115 @@ int main(){
   assert(logged("phase=diag-done result=0 detail=zero-writes"));
   p->withdrawController(access);access->release();
   p->withdrawController(owner);owner->release();
+  p->stop(pn);p->release();pn->release();
+  assert(!live);
+ }
+
+ /* ---- 11: the gate's order, seen from the owner's side ---- */
+ /* Every refusal below is a different fix, so each one has to be reachable and
+  * distinguishable from the outside. The owner counts the calls it receives: a
+  * gate that ran in the wrong order would show up as a call that should not
+  * have happened, which is the failure this block is for. */
+ {
+  messages.clear();
+  auto*pn=pNub();auto*p=startP(pn);
+  auto*access=fixtureAlloc<AccessController>();
+  assert(p->registerController(access)==kIOReturnSuccess);
+  auto*owner=fixtureAlloc<DomainController>();
+  owner->id=kIOQcomCCRPMh;owner->domainIDs.push_back(3);
+  owner->raw=0x00000000u;			/* off, and it would complete */
+  owner->domains[3]=descriptor(owner->id,3,kIOQcomDomainCapQueryState,0x99u);
+  assert(p->registerController(owner)==kIOReturnSuccess);
+  auto*n=domConsumer("powergate");
+  IOQcomClockDomainHandle*h=NULL;
+  assert(p->acquireDomain(n,owner->id,3,&h)==kIOReturnSuccess&&h);
+
+  /* an undeclared supply and an unnamed one are separate refusals, and neither
+   * asks the owner for a switch */
+  struct {uint32_t supply;int result;const char*detail;} supplies[]={
+   {0,            kIOReturnNotReady,   "detail=supply-absent"},
+   {0x99u,        kIOReturnUnsupported,"detail=supply-unknown supply=0x99"},
+  };
+  for (auto&c:supplies) {
+   /* the capability bit is satisfied here on purpose: the supply gate is the
+    * one under test, and it sits behind the capability, not beside it */
+   owner->domains[3]=descriptor(owner->id,3,
+    kIOQcomDomainCapQueryState|kIOQcomDomainCapPowerOn,c.supply,kIOQcomCCGCC,1,true);
+   messages.clear();
+   IOQcomDomainPower pw;memset(&pw,0xaa,sizeof pw);
+   assert(h->powerOn(&pw)==c.result);
+   assert(owner->powerCalls==0&&reads()==0&&writes()==0);
+   assert(pw.stores==0&&!pw.transitioned);
+   assert(logged(c.detail));
+  }
+  /* a supply this build names is still not permission: the capability bit is,
+   * and it is granted per domain */
+  owner->domains[3]=descriptor(owner->id,3,kIOQcomDomainCapQueryState,kIOQcomDomainCX);
+  messages.clear();
+  {IOQcomDomainPower pw;memset(&pw,0xaa,sizeof pw);
+   assert(h->powerOn(&pw)==kIOReturnUnsupported);
+   assert(owner->powerCalls==0);
+   assert(logged("detail=capability-absent caps=0x1"));}
+  /* ... and neither is the bit on its own: the owner has to be the one that
+   * took the domain from the firmware */
+  owner->powerResult=kIOReturnSuccess;
+  owner->domains[3]=descriptor(owner->id,3,
+   kIOQcomDomainCapQueryState|kIOQcomDomainCapPowerOn,kIOQcomDomainCX);
+  messages.clear();
+  {IOQcomDomainPower pw;memset(&pw,0xaa,sizeof pw);
+   assert(h->powerOn(&pw)==kIOReturnUnsupported);
+   assert(owner->powerCalls==0);
+   assert(logged("detail=not-owned"));}
+  /* the access prerequisite is read live, after the ownership gate, from the
+   * controller the descriptor names - and a stale earlier read does not count */
+  owner->domains[3]=descriptor(owner->id,3,
+   kIOQcomDomainCapQueryState|kIOQcomDomainCapPowerOn,kIOQcomDomainCX,kIOQcomCCGCC,1,true);
+  messages.clear();
+  access->enabled=false;
+  unsigned before=access->calls;
+  {IOQcomDomainPower pw;memset(&pw,0xaa,sizeof pw);
+   assert(h->powerOn(&pw)==kIOReturnNotReady);
+   assert(owner->powerCalls==0&&writes()==0);
+   assert(access->calls==before+1);		/* asked again, not remembered */
+   assert(logged("detail=access-absent access=cc1:0x1 enable=0"));}
+  /* all four gates satisfied: the owner is asked once, with the identity the
+   * handle was bound to, and its answer is what the caller gets back */
+  access->enabled=true;
+  messages.clear();
+  owner->raw=0x80000000u;
+  {IOQcomDomainPower pw;memset(&pw,0xaa,sizeof pw);
+   assert(h->powerOn(&pw)==kIOReturnSuccess);
+   assert(owner->powerCalls==1&&owner->poweredID==3);
+   assert(pw.before==0x80000000u&&pw.stores==0);
+   assert(logged("phase=domain-power result=0 detail=fake"));
+   /* the handle has no consumer name of its own - it says what it is, the same
+    * word the C5-01 query row uses */
+   assert(logged("consumer=handle"));}
+  /* and the owner's failure is passed through unchanged, not retried */
+  owner->powerResult=kIOReturnNotReady;
+  messages.clear();
+  {IOQcomDomainPower pw;memset(&pw,0xaa,sizeof pw);
+   assert(h->powerOn(&pw)==kIOReturnNotReady);
+   assert(owner->powerCalls==2);
+   assert(logged("phase=domain-power result="+std::to_string(kIOReturnNotReady)+
+                 " detail=fake"));}
+  owner->powerResult=kIOReturnSuccess;
+  /* the same gate refuses a voided handle before it asks anything */
+  uint64_t era=h->generation();
+  assert(p->withdrawController(owner)==kIOReturnSuccess);
+  unsigned callsAfter=owner->powerCalls;
+  messages.clear();
+  {IOQcomDomainPower pw;memset(&pw,0xaa,sizeof pw);
+   assert(h->powerOn(&pw)==kIOReturnNotReady);
+   assert(owner->powerCalls==callsAfter&&writes()==0);
+   assert(pw.stores==0&&pw.detail==NULL);
+   assert(logged("detail=controller-absent"));}
+  (void)era;
+  h->release();
+  assert(p->fHandles==0);
+  owner->release();			/* withdrawn above; the reference is ours */
+  p->withdrawController(access);access->release();
+  n->release();
   p->stop(pn);p->release();pn->release();
   assert(!live);
  }
@@ -500,8 +672,11 @@ int main(){
   auto*d=fixtureAlloc<IOQcomDispCC>();
   assert(d->start(dn));
   /* the row that says what the owner declared, before anything is asked */
+  /* C5-02 moves exactly two fields of this row: the owner now publishes the
+   * power bit it can honour, and it says it took the domain from the firmware.
+   * The window is still untouched at publish time, so the store tally is 0. */
   assert(logged("planID=C5 resource=cc2:0x3 owner=dispcc phase=domain-publish result=0 "
-                "gdscr=0x3000 caps=0x1 supply=0x1 access=cc1:0x1 owned=0 writes=0"));
+                "gdscr=0x3000 caps=0x101 supply=0x1 access=cc1:0x1 owned=1 writes=0"));
   assert(counted("phase=domain-publish")==1);
 
   auto*n=domConsumer("dispdomain");
@@ -512,8 +687,8 @@ int main(){
   assert(h->copyInfo(&info)==kIOReturnSuccess);
   assert(info.controller==kIOQcomCCDispCC&&info.localID==kIOQcomDispMdssCoreGdsc);
   assert(info.registerOffset==kIOQcomDispGdscrOffset&&info.registerOffset==0x3000);
-  assert(info.capabilities==kIOQcomDomainCapQueryState);
-  assert(info.domain==kIOQcomDomainCX&&!info.owned);
+  assert(info.capabilities==(kIOQcomDomainCapQueryState|kIOQcomDomainCapPowerOn));
+  assert(info.domain==kIOQcomDomainCX&&info.owned);
   assert(info.accessController==kIOQcomCCGCC&&info.accessLocalID==1);
 
   /* one load through the bounded helper, under a satisfied gate */
@@ -567,6 +742,80 @@ int main(){
   assert(h->copyState(&off)==kIOReturnSuccess);
   assert(off.verdict==kIOQcomDomainOff&&!off.powerOn&&!off.deviceOn&&off.inherited);
 
+
+  /* ---- C5-02: the transition this card is about ---- */
+  /* Every case below goes through the handle, which is the only door the card
+   * allows, so the gate that C5-01 proved is satisfied on every one of them. */
+  unsigned storesBefore=writes(),failedBefore=d->fWriteFailures;
+
+  /* 1: a domain that is already on is not written. The word it holds is the
+   * answer, and writing it back would make a boot that inherited a state claim
+   * to have produced one. */
+  setReg(0x0af00000,kIOQcomDispGdscrOffset,0x80000000u);
+  {IOQcomDomainPower pw;memset(&pw,0xaa,sizeof pw);
+   assert(h->powerOn(&pw)==kIOReturnSuccess);
+   assert(pw.before==0x80000000u&&pw.after==0x80000000u);
+   assert(pw.stores==0&&pw.polls==0&&!pw.transitioned&&pw.completed&&!pw.timedOut);
+   assert(std::string(pw.detail)=="already-on");
+   assert(writes()==storesBefore&&storesTo(0x0af03000)==0);}
+
+  /* 2: the two boundary bits the vendor reserves are refusals before the store,
+   * and each names the bit that stopped it - software may not fight hardware,
+   * and it may not re-take a switch it is not verified to hold */
+  struct {uint32_t raw;const char*detail;} locked[]={
+   {0x80000002u,"hardware-control"},
+   {0x80000004u,"software-override"},
+  };
+  for (auto&c:locked) {
+   setReg(0x0af00000,kIOQcomDispGdscrOffset,c.raw);
+   IOQcomDomainPower pw;memset(&pw,0xaa,sizeof pw);
+   assert(h->powerOn(&pw)==kIOReturnUnsupported);
+   assert(pw.before==c.raw&&pw.after==c.raw&&pw.stores==0&&pw.polls==0);
+   assert(!pw.transitioned&&!pw.completed&&std::string(pw.detail)==c.detail);
+   assert(writes()==storesBefore&&storesTo(0x0af03000)==0);
+  }
+
+  /* 3: the card's own case. A collapsed word - SW_COLLAPSE set, power off -
+   * becomes one store of `before & ~SW_COLLAPSE`, then the bounded wait, and the
+   * completion is decided by the device's on-test on a fresh load, not by the
+   * wait ending. The interval is the stated one and it is run exactly once. */
+  setReg(0x0af00000,kIOQcomDispGdscrOffset,0x00000001u);
+  coldPolls=0;waitHook=completeAfterOneSleep;
+  uint64_t ticksBefore=fakeTicks;
+  {IOQcomDomainPower pw;memset(&pw,0xaa,sizeof pw);
+   assert(h->powerOn(&pw)==kIOReturnSuccess);
+   assert(pw.before==0x00000001u&&std::string(pw.detail)=="cold-transition");
+   assert(pw.control==0x00000000u);		/* collapse cleared, nothing else */
+   assert(pw.stores==1&&pw.transitioned&&pw.completed&&!pw.timedOut);
+   assert(pw.polls==2&&pw.after==0x80000000u);
+   assert(fakeTicks-ticksBefore==(uint64_t)kIOQcomGdscPollSleepMs*1000u);
+   assert(writes()==storesBefore+1);}
+  waitHook=NULL;
+  assert(storesTo(0x0af03000)==1);
+  {uint32_t stored=0xffffffffu;
+   for (auto&o:trace) if(o.write&&o.addr==0x0af03000) stored=o.value;
+   assert(stored==0x00000000u);}		/* the value the ring is believed on */
+  assert(d->fWriteFailures==failedBefore);
+  assert(regs[0x0af03000]==0x80000000u);
+
+  /* 4: the wait is bounded and its exhaustion is not undoable. Nothing ever
+   * completes, so the budget is spent exactly, the store stays where it was put
+   * - a domain told to come up and left mid-transition is reported, not
+   * retracted - and the verdict is a partial power-on, not a clean failure. */
+  setReg(0x0af00000,kIOQcomDispGdscrOffset,0x00000001u);
+  waitHook=NULL;
+  unsigned w4=writes();
+  ticksBefore=fakeTicks;
+  {IOQcomDomainPower pw;memset(&pw,0xaa,sizeof pw);
+   assert(h->powerOn(&pw)==kIOReturnNotReady);
+   assert(pw.stores==1&&pw.polls==kIOQcomGdscPollLimit&&pw.timedOut&&!pw.completed);
+   assert(pw.transitioned&&pw.after==0x00000000u);
+   assert(std::string(pw.detail)=="no-completion");
+   assert(fakeTicks-ticksBefore==(uint64_t)(kIOQcomGdscPollLimit-1)*
+                                 kIOQcomGdscPollSleepMs*1000u);
+   assert(writes()==w4+1);}
+  assert(regs[0x0af03000]==0x00000000u);	/* the store was kept, not undone */
+
   /* an ID this owner does not publish is refused by the owner's own table */
   IOQcomClockDomainHandle*none=NULL;
   assert(p->acquireDomain(n,kIOQcomCCDispCC,kIOQcomDispDomainCount+3,&none)==kIOReturnNotFound);
@@ -579,13 +828,66 @@ int main(){
    * the pass's own, which has to be zero */
   h->release();
   assert(p->fHandles==0);
+  messages.clear();		/* only the pass's own rows from here on */
+  unsigned passStores=writes();
   setReg(0x0af00000,kIOQcomDispGdscrOffset,0x80000000u);
   fireDelayed();
   assert(logged("planID=C5 resource=cc2:0x3 consumer=sweetclock-diag phase=domain-bind result=0"));
   assert(logged("planID=C5 resource=cc2:0x3 consumer=sweetclock-diag phase=domain-query result=0 verdict=on"));
-  assert(logged("phase=domain-done result=0 detail=read-only-reference domains=1 queries=1 refusals=1"));
+  /* The device found the domain on and said so: the attempt is on the ring as a
+   * success with zero stores, and the pass reports the inheritance instead of
+   * claiming a transition it did not make. */
+  /* the reads column is the window's running tally, not the attempt's, so it is
+   * only asserted to be present: the money is before/after/control/stores/polls */
+  assert(logged("consumer=sweetclock-diag phase=domain-power result=0 detail=already-on "
+                "before=0x80000000 after=0x80000000 control=0 stores=0 polls=0 reads="));
+  assert(logged("transitioned=0 completed=1"));
+  assert(counted("phase=domain-power")==1);
+  /* `powered` counts attempts that ended with the domain usable - an inherited
+   * on is one of them - while `transitions` counts the stores. Those two words
+   * are what keeps "it works" and "I made it work" from being confused. */
+  assert(logged("phase=domain-done result=0 detail=inherited-on domains=1 queries=1 "
+                "refusals=1 writes=0 attempts=1 powered=1 transitions=0"));
   assert(p->fHandles==0);
-  assert(writes()==0);
+  /* the pass added no store of its own: the two the earlier cases made are
+   * still on the window and still counted by the owner */
+  assert(writes()==passStores);
+  assert(d->registerWrites()==2);
+
+  /* ---- the card's own sequence: transition, then the allowed access ---- */
+  /* Same pass, cold domain: the store is the one C5-02 permits, the wait is the
+   * one it budgets, and the read-only access the card asks for comes after the
+   * transition on the ring, not before it. */
+  messages.clear();
+  setReg(0x0af00000,kIOQcomDispGdscrOffset,0x00000001u);
+  coldPolls=0;waitHook=completeAfterOneSleep;
+  unsigned poweredStores=writes();
+  auto*dc=domConsumer("sweetclock-diag");
+  p->diagnoseDomains(dc);
+  dc->release();
+  waitHook=NULL;
+  assert(logged("consumer=sweetclock-diag phase=domain-power result=0 detail=cold-transition "
+                "before=0x1 after=0x80000000 control=0 stores=1 polls=2 reads="));
+  assert(writes()==poweredStores+1);
+  assert(d->registerWrites()==3);
+  {auto idx=[&](const char*n){for(size_t i=0;i<messages.size();i++)
+    if(messages[i].find(n)!=std::string::npos)return i;return messages.size();};
+   assert(idx("phase=domain-power")<idx("phase=domain-query"));
+   assert(idx("phase=domain-query")<idx("phase=domain-done"));}
+  assert(logged("phase=domain-query result=0 verdict=on pwr=1 dev=1"));
+  /* ... and only now does the pass call the boot a transition: the word changed
+   * because this boot wrote it, which is exactly the claim C5-01 could not make */
+  assert(logged("phase=domain-done result=0 detail=powered domains=1 queries=1 refusals=1 "
+                "writes=1 attempts=1 powered=1 transitions=1"));
+  assert(p->fHandles==0);
+
+  /* the store helper is bounded by the window and by the word: a refused store
+   * is counted as a failure and never reaches the device */
+  unsigned storeTries=writes();
+  assert(!d->writeRegister(0x20000u,0x0u));	/* one word past the window */
+  assert(!d->writeRegister(kIOQcomDispGdscrOffset+1u,0x0u));	/* not aligned */
+  assert(writes()==storeTries);
+  assert(d->fWriteFailures==failedBefore+2);
 
   d->stop(dn);
   p->withdrawController(access);access->release();
@@ -594,18 +896,32 @@ int main(){
   dispccNub=false;
   assert(!live&&!liveMaps);
  }
- assert(writes()==0);
+ /* The whole run's store ledger, asserted once at the end: C5-02 adds exactly one
+  * kind of write, so every store this harness ever made has to be that one - the
+  * MDSS GDSCR word, collapse cleared - and nothing else may appear anywhere. The
+  * three stores are the completed transition, the timed-out one and the one the
+  * diagnostic pass made; the already-on cases, both boundary bits and every
+  * refusal wrote nothing, and nothing was ever written outside the GDSCR. */
+ {unsigned gdscr=0,other=0,zero=0,kept=0;
+  for (auto&o:trace) if (o.write) {
+   if (o.addr!=0x0af03000) {++other;continue;}
+   ++gdscr;
+   if (o.value==0x00000000u) ++zero;	/* before was 0x1: collapse, nothing else */
+   else if (o.value==0x80000000u) ++kept;
+  }
+  assert(gdscr==3&&other==0&&zero==3&&kept==0);}
  assert(!live);
- printf("PASS: actual C5-01 local power domain; the contract's zero default for a backend that "
-        "publishes none, refused bindings that never reach an owner (absent controller, unpub"
-        "lished ID, owner answering for another slot), the gate order (capability, supply, "
-        "access clock, owner read) with an untouched caller structure and no load at all on "
-        "every refusal, the verdict matrix (on/off/unknown supply/hardware control/override/"
-        "collapse-pending) with the device's own on-test deciding, the inherited latch, the "
-        "pair identity across two owners of the same local ID, generation voiding after a "
-        "withdrawal, the unsupported power pair, exact live-handle accounting, the read-only "
-        "diagnostic pass, and the real DISPCC MDSS domain read one word at a time through its "
-        "own bounded helper - with zero stores by construction\n");
+ printf("PASS: actual C5-02 local power domain transition; the contract's zero default for a "
+        "backend that publishes none, refused bindings that never reach an owner (absent "
+        "controller, unpublished ID, owner answering for another slot), the gate order "
+        "(capability, supply, access clock, ownership) with an untouched caller structure and "
+        "no load at all on every refusal, the verdict matrix (on/off/unknown supply/hardware "
+        "control/override/collapse-pending) with the device's own on-test deciding, the "
+        "inherited latch, the pair identity across two owners of the same local ID, generation "
+        "voiding after a withdrawal, exact live-handle accounting, the read-only diagnostic "
+        "pass, and - on the real DISPCC MDSS domain - one store of before&~collapse, the "
+        "bounded wait on a fresh load (completing once, exhausting once without undo), the "
+        "refusals that never reach a store, and an already-on word that is never written\n");
  return 0;
 }
 '''

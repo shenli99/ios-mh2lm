@@ -134,6 +134,31 @@ struct IOQcomDomainState {
  uint64_t reads;                 /* the owner's cumulative decode count after this read */
 };
 
+/* C5-02: what one attempt to take a domain from off to on actually did, filled
+ * by the owner of the register and never by the gate. Every field is a fact
+ * about this one call, so a ring reader can tell a boot that switched the domain
+ * (transitioned=1, one store) from a boot that only found it already on
+ * (transitioned=0, no store) - the difference the card turns on, because an
+ * inherited on-state says nothing about the sequence that would have started it.
+ */
+struct IOQcomDomainPower {
+ uint32_t before;        /* the word as the sequence found it */
+ uint32_t after;         /* the word after the store, or the word that refused */
+ uint32_t control;       /* the value the one store put there; meaningful when stores */
+ unsigned stores;        /* words this call wrote: 0 or 1, never more */
+ unsigned polls;         /* reads spent waiting for the owner's on-test */
+ bool transitioned;      /* the domain was not on when the call began */
+ bool completed;         /* the owner's on-test holds at `after` */
+ bool timedOut;          /* the wait ran out with the on-test still false */
+ unsigned reads;         /* the owner's cumulative load tally after the call */
+ /* Why the attempt stopped where it did, as a static string the backend owns -
+  * never formatted here, so the row cannot become a small printf of its own.
+  * "cold-transition", "already-on", "hardware-control", "software-override",
+  * "no-completion" or "write-refused"; the gate's own refusals name themselves
+  * before the owner is ever called. */
+ const char *detail;
+};
+
 class IOQcomClockProvider;
 
 /* A controller owns its own identity, resource table and capabilities. The
@@ -170,6 +195,15 @@ public:
   * decides the verdict and never states a supply: the provider does both,
   * because the gate and the supply rule are the same for every backend. */
  virtual IOReturn copyDomainState(uint32_t localID,IOQcomDomainState *state);
+ /* C5-02: one controlled transition from off to on, performed by the only
+  * writer of the window. The owner decides the sequence - which bit to clear,
+  * what the block's own completion test is, how long to wait - and the provider
+  * decides whether the attempt may happen at all. A domain already on gets no
+  * store: writing the word it already holds would turn a boot that inherited a
+  * state into a boot that claims to have made one. Backends that publish no
+  * power capability leave this unimplemented, which is what the default says.
+  * There is deliberately no off-direction entry until C5-03. */
+ virtual IOReturn powerDomainOn(uint32_t localID,IOQcomDomainPower *power);
 };
 
 class IOQcomClockHandle : public OSObject {
@@ -223,7 +257,10 @@ public:
  /* One controlled read through the owner, refused before the register is
   * touched when the access gate or the supply declaration is missing. */
  IOReturn copyState(IOQcomDomainState *state);
- IOReturn powerOn(void);
+ /* C5-02: the transition, through the same gates as copyState and with the
+  * same refusal-before-the-register rule. `power` reports what the owner did,
+  * including the zero-store case where the domain was already on. */
+ IOReturn powerOn(IOQcomDomainPower *power);
  IOReturn powerOff(void);
 };
 
@@ -255,6 +292,13 @@ class IOQcomClockProvider : public IOService {
   * and the trace of a refused query is empty. */
  IOReturn copyDomainStateInternal(uint32_t controller,uint32_t localID,uint64_t generation,
   const char *consumer,IOQcomDomainState *state,bool log);
+ /* C5-02. Same four gates as the query, in the same order and for the same
+  * reasons, and then the transition. `owned` becomes load-bearing here: a
+  * domain a backend declares it holds no switch for is refused before the
+  * owner is called, so "we may switch it" is a declaration the provider
+  * enforces rather than a comment. */
+ IOReturn setDomainPowerInternal(uint32_t controller,uint32_t localID,uint64_t generation,
+  const char *consumer,IOQcomDomainPower *power,bool log);
  void diagnoseDomains(IOService *consumer);
 	/* C1-05 ledger. Fixed table, touched only under fLock; acquire is refused
 	 * when the resource's controller is not live, and a token belongs to the

@@ -48,16 +48,19 @@
  *  - copyClockState answers Unsupported. Rate/parent/gate decode is C6-02's
  *    card, so QueryRate is not advertised either: a capability this candidate
  *    cannot honour is not claimed.
- *  - No write path exists: no enable, no disable, no reset, no PLL start. The
- *    MDSS-owned branches keep their owner, and the backend never reads the
- *    window, so the old writer's first handoff stays exactly as it was.
  *  - C5-01 publishes one power domain, the MDSS core GDSC, from this same
- *    window: its identity, its ownership (this side holds no vote over it), the
- *    clock that must be on before its word may be read, and the state decoded
- *    from one read of GDSCR 0x3000. Still no store: a domain the display driver
- *    powers is described here, not driven. The capability word carries the query
- *    bit alone, so a caller that wants power-on is refused by the contract
- *    instead of by a write it should not have made. */
+ *    window: its identity, the clock that must be on before its word may be
+ *    read, and the state decoded from one read of GDSCR 0x3000.
+ *  - C5-02 gives that one domain a switch. It is still the only writer of the
+ *    window and still writes one word: the control word of this domain, with
+ *    the software-collapse request cleared and every other bit left as the
+ *    read found it, followed by a bounded wait for the block's own on-test.
+ *    Nothing else gains a write path - no clock enable, no reset, no PLL start -
+ *    and the domain is refused before any store when it is not one this side
+ *    may switch: hardware control set, software override set, unknown supply,
+ *    or a caller that arrives without the access clock on. A domain already on
+ *    is not written at all, because a store that changes nothing would still be
+ *    a claim that this boot made the state. */
 #ifndef IOQCOM_DISPCC_H
 #define IOQCOM_DISPCC_H
 
@@ -175,6 +178,17 @@ enum : uint32_t {
 	 kIOQcomGdscSwOverride|kIOQcomGdscSwCollapse
 };
 
+/* C5-02: how long the one wait lasts. The GDSC's own completion is the power
+ * bit with the switch bits clear, and the vendor leaves 1 ms per poll up to a
+ * timeout it does not state; this candidate states its budget in polls and in
+ * milliseconds so a ring reader can tell a fast transition from an exhausted
+ * one, and it never extends the budget on a retry: an exhausted wait keeps the
+ * store it already made and says so, rather than un-writing and retrying. */
+enum : unsigned {
+	kIOQcomGdscPollLimit=32,
+	kIOQcomGdscPollSleepMs=1,
+};
+
 /* The entry and this backend are independent IOServices and IOKit does not
  * order their start, so the provider is awaited for a bounded time and then
  * named once in a single refusal row. */
@@ -194,6 +208,11 @@ class IOQcomDispCC : public IOQcomClockController {
 	};
 	Window fWindow;
 	unsigned fReads, fReadFailures;
+	/* C5-02: stores this backend has made, and the last value it wrote. Both
+	 * start at zero and stay there unless a caller reached the transition path
+	 * with every gate satisfied. */
+	unsigned fWrites, fWriteFailures;
+	uint32_t fLastWrite;
 	/* C5-01: latched once, at this backend's first successful read of the
 	 * domain. It is a fact about this side's history - the domain was already on
 	 * when this side first looked, and this side has never voted on it - and not
@@ -208,6 +227,10 @@ class IOQcomDispCC : public IOQcomClockController {
 	/* One bounded load. Refuses (and counts the refusal) rather than returning
 	 * a zero for an offset outside the window or an unaligned one. */
 	bool readRegister(uint32_t offset, uint32_t *value);
+	/* C5-02. One bounded store, with the same offset/alignment/window guards as
+	 * the load and a barrier after it. The count is the evidence: the ring
+	 * prints it, so "this boot wrote the word" is a number and not a claim. */
+	bool writeRegister(uint32_t offset, uint32_t value);
 	/* C6-02. Both return Success with rateKnown=false when the registers are
 	 * readable but the rate cannot be stated, and NotReady when they are not
 	 * readable at all; each refused path names itself in phase=decode. */
@@ -228,10 +251,14 @@ public:
 	unsigned copyDomainIDs(uint32_t *ids,unsigned max) APPLE_KEXT_OVERRIDE;
 	IOReturn copyDomainInfo(uint32_t localID,IOQcomDomainInfo *info) APPLE_KEXT_OVERRIDE;
 	IOReturn copyDomainState(uint32_t localID,IOQcomDomainState *state) APPLE_KEXT_OVERRIDE;
+	IOReturn powerDomainOn(uint32_t localID,IOQcomDomainPower *power) APPLE_KEXT_OVERRIDE;
 	/* The decode's own tally, so a ring reader can tell "no clock was read"
 	 * from "a clock was read and reported Unknown". */
 	unsigned registerReads(void) const { return fReads; }
 	unsigned registerReadFailures(void) const { return fReadFailures; }
+	/* The write tally, printed on every power row so a reader does not have to
+	 * believe the backend about whether it stored. */
+	uint64_t registerWrites(void) const APPLE_KEXT_OVERRIDE { return fWrites; }
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
 	void free(void) APPLE_KEXT_OVERRIDE;

@@ -106,8 +106,15 @@ struct DispDomain {
 };
 
 static const DispDomain dispDomains[] = {
-	{ kIOQcomDispMdssCoreGdsc, kIOQcomDispGdscrOffset, kIOQcomDomainCapQueryState,
-	  kIOQcomDomainCX, kIOQcomCCGCC, 1, false },
+	/* C5-02 adds the power capability and, with it, the ownership claim: this
+	 * backend now holds the switch of this one domain, so `owned` is what the
+	 * provider checks before it lets anything be switched. The two facts are
+	 * published together on purpose - a candidate that claimed the switch while
+	 * offering no transition, or offered the transition while declaring itself
+	 * unowned, would be describing two different drivers. */
+	{ kIOQcomDispMdssCoreGdsc, kIOQcomDispGdscrOffset,
+	  kIOQcomDomainCapQueryState|kIOQcomDomainCapPowerOn,
+	  kIOQcomDomainCX, kIOQcomCCGCC, 1, true },
 };
 
 static const DispDomain *
@@ -199,9 +206,10 @@ IOQcomDispCC::mapWindow(IOService *provider)
 		 kIOReturnNotReady);
 		return false;
 	}
-	/* view= is a boolean, not an address: the ring records that a read-only
-	 * view exists, and the address itself would be neither evidence nor
-	 * stable enough to compare across boots. */
+	/* view= is a boolean, not an address: the ring records that the view of the
+	 * window exists, and the address itself would be neither evidence nor
+	 * stable enough to compare across boots. Since C5-02 the view carries both
+	 * directions of access: the decode's loads and the one domain store. */
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=dispcc phase=map result=0 physical=%#llx length=%#llx view=%d\n",
 	 (unsigned long long)kIOQcomDispWindowPhysical,(unsigned long long)length,1);
 	return true;
@@ -234,6 +242,28 @@ IOQcomDispCC::readRegister(uint32_t offset,uint32_t *value)
 	__asm__ volatile("dmb oshld" ::: "memory");
 	fReads++;
 	*value=observed;
+	return true;
+}
+
+/* C5-02, the only store in this file and the only one this controller will ever
+ * make. It is bounded exactly like the load: the offset must be word aligned and
+ * the whole word must be inside the window that was validated at map time, so a
+ * table entry with a bad offset turns into a counted refusal instead of a write
+ * to whatever follows the window. The barrier completes the store before the
+ * caller's next load, which is what makes the wait that follows read the effect
+ * of this write rather than the state before it. */
+bool
+IOQcomDispCC::writeRegister(uint32_t offset,uint32_t value)
+{
+	const volatile uint32_t *base=fWindow.base;
+	if (!base||(offset&3u)||(uint64_t)offset+sizeof(uint32_t)>fWindow.length) {
+		fWriteFailures++;
+		return false;
+	}
+	*(volatile uint32_t *)((uintptr_t)base+offset)=value;
+	__asm__ volatile("dmb oshst" ::: "memory");
+	fWrites++;
+	fLastWrite=value;
 	return true;
 }
 
@@ -272,10 +302,11 @@ IOQcomDispCC::publishDomains(void)
 	for (unsigned i=0;i<sizeof dispDomains/sizeof dispDomains[0];i++) {
 		char resource[kIOQcomLogBuf];
 		dispResource(resource,sizeof resource,dispDomains[i].localID);
-		SWEET_LOG_INFO("SWEET CLOCK: planID=C5 resource=%s owner=dispcc phase=domain-publish result=0 gdscr=%#x caps=%#x supply=%#x access=cc%u:0x%x owned=%u writes=0\n",
+		SWEET_LOG_INFO("SWEET CLOCK: planID=C5 resource=%s owner=dispcc phase=domain-publish result=0 gdscr=%#x caps=%#x supply=%#x access=cc%u:0x%x owned=%u writes=%llu\n",
 		 resource,dispDomains[i].offset,dispDomains[i].capabilities,
 		 dispDomains[i].domain,dispDomains[i].accessController,
-		 dispDomains[i].accessLocalID,dispDomains[i].owned?1:0);
+		 dispDomains[i].accessLocalID,dispDomains[i].owned?1:0,
+		 (unsigned long long)fWrites);
 	}
 }
 
@@ -343,6 +374,92 @@ IOQcomDispCC::copyDomainState(uint32_t localID,IOQcomDomainState *state)
 	return kIOReturnSuccess;
 }
 
+/* C5-02, one transition from off to on, in the order the block requires it:
+ * read the word, stop if this side may not switch it, stop without a store when
+ * it is already on, otherwise clear the software-collapse request with every
+ * other bit preserved, then wait for the block's own on-test.
+ *
+ * The two refusals before the store are the vendor's boundary bits. HW_CONTROL
+ * means the switch belongs to hardware, so a software collapse write is either
+ * ignored or a fight this candidate does not implement; SW_OVERRIDE means
+ * software already took the switch by a route this candidate has not been
+ * verified to have taken. Both end the attempt and name the bit.
+ *
+ * The wait is bounded and its exhaustion is not undoable: once the word has
+ * been told to power up, retracting it would leave a domain mid-transition with
+ * nothing on the ring admitting it. So an exhausted budget keeps the store and
+ * reports `timedOut`, which is a partial power-on and the caller says exactly
+ * that instead of calling the write a failure.
+ *
+ * `power->polls` counts the loads spent waiting, and `reads` is this window's
+ * cumulative tally, so a ring reader can separate "polled twice and it was up"
+ * from "polled to the limit and it never came up" without trusting a duration.
+ */
+IOReturn
+IOQcomDispCC::powerDomainOn(uint32_t localID,IOQcomDomainPower *power)
+{
+	if (!power) return kIOReturnBadArgument;
+	memset(power,0,sizeof *power);
+	const DispDomain *entry=dispDomainEntry(localID);
+	if (!entry) return kIOReturnNotFound;
+	uint32_t raw=0;
+	if (!readRegister(entry->offset,&raw)) {
+		power->reads=fReads;
+		power->detail="read-refused";
+		return kIOReturnNotReady;
+	}
+	power->before=raw;
+	power->after=raw;
+	power->reads=fReads;
+	if (raw&kIOQcomGdscHwControl) {
+		power->detail="hardware-control";
+		return kIOReturnUnsupported;
+	}
+	if (raw&kIOQcomGdscSwOverride) {
+		power->detail="software-override";
+		return kIOReturnUnsupported;
+	}
+	/* Already on. The honest answer is that the transition had nothing to do:
+	 * no store at all, because writing the word it already holds would turn a
+	 * boot that inherited a state into a boot that claims to have made one. */
+	if ((raw&kIOQcomGdscOnMask)==kIOQcomGdscPowerOn) {
+		power->completed=true;
+		power->transitioned=false;
+		power->detail="already-on";
+		return kIOReturnSuccess;
+	}
+	power->transitioned=true;
+	const uint32_t control=raw&~kIOQcomGdscSwCollapse;
+	if (!writeRegister(entry->offset,control)) {
+		power->reads=fReads;
+		power->detail="write-refused";
+		return kIOReturnNotReady;
+	}
+	power->control=control;
+	power->stores=1;
+	power->reads=fReads;
+	/* Poll the way the block completes: the on-test on a fresh load, never a
+	 * cached bit. The first load happens immediately - a GDSC that is already
+	 * up costs no sleep - and every later one is separated by the stated
+	 * interval, so the budget is a duration a reader can compute. */
+	for (unsigned i=1;i<=kIOQcomGdscPollLimit;i++) {
+		if (i>1) IOSleep(kIOQcomGdscPollSleepMs);
+		uint32_t word=0;
+		if (!readRegister(entry->offset,&word)) break;
+		power->polls++;
+		power->after=word;
+		power->reads=fReads;
+		if ((word&kIOQcomGdscOnMask)==kIOQcomGdscPowerOn) {
+			power->completed=true;
+			power->detail="cold-transition";
+			return kIOReturnSuccess;
+		}
+	}
+	power->timedOut=!power->completed;
+	power->detail=power->completed?"cold-transition":"no-completion";
+	return power->completed?kIOReturnSuccess:kIOReturnNotReady;
+}
+
 bool
 IOQcomDispCC::start(IOService *provider)
 {
@@ -357,6 +474,9 @@ IOQcomDispCC::start(IOService *provider)
 	 * than ran and found nothing. A refused restart returns above and leaves
 	 * the running instance's counts alone. */
 	fReads=0;
+	fWriteFailures=0;
+	fWrites=0;
+	fLastWrite=0;
 	fReadFailures=0;
 	fGdscSeen=false;
 	fGdscInherited=false;

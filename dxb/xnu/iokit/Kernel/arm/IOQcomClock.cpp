@@ -252,6 +252,15 @@ IOReturn IOQcomClockController::copyDomainState(uint32_t,IOQcomDomainState *)
 	return kIOReturnUnsupported;
 }
 
+/* C5-02: the switch defaults to absent, exactly as the domain itself does. A
+ * backend that publishes a power capability but leaves this default in place is
+ * refused by the gate before its own code runs, so the two declarations cannot
+ * drift apart silently. */
+IOReturn IOQcomClockController::powerDomainOn(uint32_t,IOQcomDomainPower *)
+{
+	return kIOReturnUnsupported;
+}
+
 /* ------------------------------------------------------------------ handle */
 
 void IOQcomClockHandle::free(void)
@@ -439,12 +448,16 @@ IOReturn IOQcomClockDomainHandle::copyState(IOQcomDomainState *state)
 	 "handle",state,true);
 }
 
-/* The pair the card says does not exist yet. They are here so a caller that
- * asks gets the honest answer from the handle it already holds, and so that
- * adding them later is a change to two functions rather than to the contract. */
-IOReturn IOQcomClockDomainHandle::powerOn(void)
+/* C5-02. The transition goes through the provider for the same reason the query
+ * does: the gates live there, and a handle that reached the owner directly would
+ * be a second admission path with its own idea of what "dependency satisfied"
+ * means. `power` carries the owner's account of what happened, including the
+ * zero-store case the card exists to keep visible. */
+IOReturn IOQcomClockDomainHandle::powerOn(IOQcomDomainPower *power)
 {
-	return kIOReturnUnsupported;
+	if (!power||!fProvider) return kIOReturnBadArgument;
+	return fProvider->setDomainPowerInternal(fController,fLocalID,fGeneration,
+	 "handle",power,true);
 }
 
 IOReturn IOQcomClockDomainHandle::powerOff(void)
@@ -1253,6 +1266,114 @@ IOReturn IOQcomClockProvider::copyDomainStateInternal(uint32_t controllerID,
 	return kIOReturnSuccess;
 }
 
+/* C5-02. The transition, gated by the same four questions the query asks and in
+ * the same order, because a write is only as harmless as the read that preceded
+ * it: if the state could not be read, it cannot be switched; if the rail behind
+ * it is not one this build names, there is nothing the switch state could be
+ * attributed to; if the access clock is not on, the write would race the very
+ * prerequisite the declaration names; and if the backend says it holds no switch
+ * (`owned` false), the caller is asking this layer to do something the owner
+ * never offered. Every refusal returns before the owner is called, so the
+ * refused path leaves the window untouched - which is what makes "依赖不全
+ * 不得写" a property of the code and not of the caller's discipline.
+ *
+ * The demand ledger is not involved: a domain transition is not a clock vote,
+ * and this candidate does not pretend a domain on means the rail is at voltage. */
+IOReturn IOQcomClockProvider::setDomainPowerInternal(uint32_t controllerID,
+ uint32_t localID,uint64_t generation,const char *consumer,IOQcomDomainPower *power,
+ bool log)
+{
+	if (!power) return kIOReturnBadArgument;
+	char resource[kIOQcomLogBuf];
+	clockResource(resource,sizeof resource,controllerID,localID);
+	memset(power,0,sizeof *power);
+	IOQcomClockController *controller=NULL;
+	IOReturn result=retainController(controllerID,generation,&controller,NULL);
+	if (result!=kIOReturnSuccess) {
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=domain-power result=%d detail=controller-absent stores=0 polls=0\n",
+		 resource,consumer,kIOReturnNotReady);
+		return kIOReturnNotReady;
+	}
+	IOQcomDomainInfo info;
+	memset(&info,0,sizeof info);
+	result=controller->copyDomainInfo(localID,&info);
+	if (result!=kIOReturnSuccess||info.controller!=controllerID||info.localID!=localID) {
+		controller->release();
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=domain-power result=%d detail=domain-not-published stores=0 polls=0\n",
+		 resource,consumer,kIOReturnNotFound);
+		return kIOReturnNotFound;
+	}
+	if (!(info.capabilities&kIOQcomDomainCapPowerOn)) {
+		controller->release();
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=domain-power result=%d detail=capability-absent caps=%#x stores=0 polls=0\n",
+		 resource,consumer,kIOReturnUnsupported,info.capabilities);
+		return kIOReturnUnsupported;
+	}
+	/* The supply is checked before the switch, not after the fact: a domain on
+	 * a rail this build cannot name has no verdict it could report, so there is
+	 * no transition it may perform. An undeclared supply and one this tree has
+	 * no word for are separate refusals because they need separate fixes. */
+	if (info.domain==0) {
+		controller->release();
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=domain-power result=%d detail=supply-absent stores=0 polls=0\n",
+		 resource,consumer,kIOReturnNotReady);
+		return kIOReturnNotReady;
+	}
+	if (info.domain!=kIOQcomDomainCX) {
+		controller->release();
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=domain-power result=%d detail=supply-unknown supply=%#x stores=0 polls=0\n",
+		 resource,consumer,kIOReturnUnsupported,info.domain);
+		return kIOReturnUnsupported;
+	}
+	if (!info.owned) {
+		controller->release();
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=domain-power result=%d detail=not-owned stores=0 polls=0\n",
+		 resource,consumer,kIOReturnUnsupported);
+		return kIOReturnUnsupported;
+	}
+	if (info.accessController) {
+		IOQcomClockController *access=NULL;
+		uint32_t enable=0;
+		if (retainController(info.accessController,0,&access,NULL)==kIOReturnSuccess) {
+			IOQcomClockState clock;
+			memset(&clock,0,sizeof clock);
+			if (access->copyClockState(info.accessLocalID,&clock)==kIOReturnSuccess)
+				enable=clock.enableBit?1:0;
+			access->release();
+		}
+		if (!enable) {
+			controller->release();
+			if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=domain-power result=%d detail=access-absent access=cc%u:0x%x enable=0 stores=0 polls=0\n",
+			 resource,consumer,kIOReturnNotReady,info.accessController,
+			 info.accessLocalID);
+			return kIOReturnNotReady;
+		}
+	}
+	IOQcomDomainPower attempt;
+	memset(&attempt,0,sizeof attempt);
+	result=controller->powerDomainOn(localID,&attempt);
+	controller->release();
+	*power=attempt;
+	const char *detail=attempt.detail?attempt.detail:"unnamed";
+	if (result!=kIOReturnSuccess) {
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=domain-power result=%d detail=%s before=%#x after=%#x control=%#x stores=%u polls=%u reads=%u transitioned=%u\n",
+		 resource,consumer,result,detail,attempt.before,attempt.after,
+		 attempt.control,attempt.stores,attempt.polls,attempt.reads,
+		 attempt.transitioned?1:0);
+		return result;
+	}
+	/* Success is printed as one row with everything the attempt knows, in the
+	 * order a reader checks it: what the gate let through (money: the store and
+	 * its value), what the block then said (after), and how long it took to say
+	 * it (polls). `transitioned=0` is not a failure and not a pass either - it
+	 * says this boot wrote nothing because there was nothing to write. */
+	if (log) SWEET_LOG_INFO("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=domain-power result=0 detail=%s before=%#x after=%#x control=%#x stores=%u polls=%u reads=%u transitioned=%u completed=%u\n",
+	 resource,consumer,detail,attempt.before,attempt.after,attempt.control,
+	 attempt.stores,attempt.polls,attempt.reads,attempt.transitioned?1:0,
+	 attempt.completed?1:0);
+	return kIOReturnSuccess;
+}
+
 /* C5-01 diagnostics. The listing asks every registered controller which domains
  * it owns and queries what it finds, so no ID is hardwired here: the pass reports
  * whatever the backends of this build publish. It then asks for one domain that
@@ -1267,6 +1388,11 @@ void IOQcomClockProvider::diagnoseDomains(IOService *consumer)
 {
 	if (!consumer) return;
 	unsigned published=0,queries=0,refusals=0;
+	/* C5-02 counters. `stores` is summed from what the owner says it wrote, not
+	 * from what this pass asked for: the two differ exactly when the domain was
+	 * already on, which is the case the card has to be able to report. */
+	unsigned powerAttempts=0,powerRefusals=0,transitions=0;
+	unsigned long long stores=0;
 	uint32_t withoutDomain=0,probeID=0;
 	for (uint32_t id=1;id<kIOQcomCCMax;id++) {
 		IOQcomClockController *controller=NULL;
@@ -1284,6 +1410,16 @@ void IOQcomClockProvider::diagnoseDomains(IOService *consumer)
 			IOQcomClockDomainHandle *handle=NULL;
 			IOReturn result=acquireDomain(consumer,id,ids[i],&handle);
 			if (result!=kIOReturnSuccess) { refusals++; continue; }
+			/* The transition comes first: the card's order is "take it from
+			 * off to on, then perform the allowed read-only access", so the
+			 * query below is the access the transition was for. */
+			IOQcomDomainPower power;
+			powerAttempts++;
+			IOReturn powered=setDomainPowerInternal(id,ids[i],handle->generation(),
+			 clockConsumerName(consumer),&power,true);
+			stores+=power.stores;
+			if (powered!=kIOReturnSuccess) powerRefusals++;
+			else if (power.transitioned) transitions++;
 			IOQcomDomainState state;
 			result=copyDomainStateInternal(id,ids[i],handle->generation(),
 			 clockConsumerName(consumer),&state,true);
@@ -1297,9 +1433,16 @@ void IOQcomClockProvider::diagnoseDomains(IOService *consumer)
 			handle->release();
 		else refusals++;
 	}
-	SWEET_LOG_INFO("SWEET CLOCK: planID=C5 consumer=%s phase=domain-done result=0 detail=%s domains=%u queries=%u refusals=%u writes=%llu\n",
-	 clockConsumerName(consumer),queries?"read-only-reference":"no-query",published,
-	 queries,refusals,(unsigned long long)registeredWrites());
+	/* `detail` is the card's own verdict and it is derived, not asserted: a boot
+	 * that stored nothing and found the domain on says `inherited-on` - it saw a
+	 * state, it did not make one - and only a boot that performed a transition
+	 * says `powered`. The card's pass condition is that word plus `writes=1`;
+	 * this candidate refuses to let the two be inferred from each other. */
+	const char *detail=queries?(transitions?"powered":"inherited-on"):"no-query";
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C5 consumer=%s phase=domain-done result=0 detail=%s domains=%u queries=%u refusals=%u writes=%llu attempts=%u powered=%u transitions=%u\n",
+	 clockConsumerName(consumer),detail,published,queries,refusals,
+	 (unsigned long long)stores,powerAttempts,powerAttempts-powerRefusals,
+	 transitions);
 }
 
 IOReturn IOQcomClockProvider::admitWalk(uint32_t controller,uint32_t localID,

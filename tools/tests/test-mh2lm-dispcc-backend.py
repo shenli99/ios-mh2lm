@@ -119,23 +119,27 @@ for name in entry_calls:
 # And the cross-controller access prerequisite is the one thing this backend
 # declares but cannot verify alone: it must stay a declaration, not a probe.
 assert 'registerWrites' not in [n for n in entry_calls]
-# C6-02 narrows the card's structural claim instead of dropping it. The view is
-# derived exactly once, inside mapWindow, and the only device load in the file
-# is the one statement of readRegister: a second dereference, or any writable
-# view at all, breaks one of the counts below. That is what "初始化写计数为零"
-# means once a decode exists - not "the window is never touched", but "nothing
-# in this file can store to it, and the one load is bounded and counted".
+# C6-02 narrowed the card's structural claim instead of dropping it, and C5-02
+# narrowed it once more in the other direction. The view is derived exactly
+# once, inside mapWindow; the file holds exactly one device load and exactly one
+# device store, each the single statement of one bounded, counted helper. A
+# second dereference of either direction breaks a count below, and so does a
+# second caller of the store: the one transition is the only writer.
 assert raw.count('getVirtualAddress')==1, raw.count('getVirtualAddress')
 assert 'fWindow.base=(const volatile uint32_t *)fWindow.map->getVirtualAddress();' in raw
-assert raw.count('*(const volatile uint32_t *)')==1, raw.count('*(const volatile uint32_t *)'
-                                                              )
+assert raw.count('*(const volatile uint32_t *)')==1, raw.count('*(const volatile uint32_t *)')
 assert raw.count('=*(const volatile uint32_t *)(base+offset/sizeof(uint32_t));')==1
-assert raw.count('*(volatile uint32_t *)')==0        # no writable view exists at all
+assert raw.count('*(volatile uint32_t *)')==1, raw.count('*(volatile uint32_t *)')
+assert raw.count('*(volatile uint32_t *)((uintptr_t)base+offset)=value;')==1
+assert raw.count('fWriteFailures++')==1 and raw.count('fWrites++')==1
+# Definition plus one call site: the transition, and nothing else, stores.
+assert raw.count('writeRegister(')==2, raw.count('writeRegister(')
 assert raw.count('readReg(')==0 and raw.count('writeReg(')==0   # the engine helper is the harness's
 assert 'fWindow.base=NULL;' in raw                   # the view dies with the mapping
-# The tally is per start, so "reads=0" in a ring can only mean the decoder did
-# not run - not that it ran against an object nobody zeroed.
+# The tallies are per start, so a zero in a ring can only mean the path did not
+# run - not that it ran against an object nobody zeroed.
 assert raw.count('fReads=0;')==1 and raw.count('fReadFailures=0;')==1
+assert raw.count('fWrites=0;')==1 and raw.count('fWriteFailures=0;')==1
 assert raw.count('mapDeviceMemoryWithIndex(0)')==1
 assert raw.count('IOLockAlloc')==0          # nothing mutable after start
 # One declared window, one address, one length: the C0-02 numbers, not defaults.
@@ -151,10 +155,13 @@ assert 'fWindow.map=provider?provider->mapDeviceMemoryWithIndex(0):NULL;' in raw
 # publish, so QueryRate stays unadvertised until a later card publishes it.
 assert raw.count('kIOQcomCapQueryRate')==0
 assert raw.count('kIOQcomCapQueryConfig')==2   # one per descriptor, both identical
-# The state query is no longer a blanket refusal, and the only Unsupported left
-# in the file is the variant mismatch - a refusal, not a decode outcome.
-assert 'return kIOReturnUnsupported;' not in raw
-assert raw.count('kIOReturnUnsupported')==1
+# The state query is no longer a blanket refusal. The Unsupported answers that
+# remain are the variant mismatch and, since C5-02, the two boundary bits of the
+# one domain: in all three cases the answer is a refusal with a named reason,
+# never a decode outcome.
+assert raw.count('kIOReturnUnsupported')==3, raw.count('kIOReturnUnsupported')
+assert raw.count('return kIOReturnUnsupported;')==2   # hw-control, sw-override
+assert raw.count('kIOQcomGdscHwControl) {')==1 and raw.count('kIOQcomGdscSwOverride) {')==1
 assert 'detail=parent-rate-unknown' in raw and 'detail=src-invalid' in raw
 assert 'detail=mode-unsupported' in raw and 'detail=update-pending' in raw
 # The no-parent row is the one decode outcome this product cannot print: the
@@ -179,9 +186,15 @@ disp_source = disp_source.replace('kIOQcomLogBuf','kIOQcomDispLogBuf')
 disp_source = disp_source.replace(
  'uint32_t observed=*(const volatile uint32_t *)(base+offset/sizeof(uint32_t));',
  'uint32_t observed=readReg((uintptr_t)base,offset);')
+disp_source = disp_source.replace(
+ '*(volatile uint32_t *)((uintptr_t)base+offset)=value;',
+ 'writeReg((uintptr_t)base,offset,value);')
 disp_source = disp_source.replace('__asm__ volatile("dmb oshld" ::: "memory");','(void)0;')
+disp_source = disp_source.replace('__asm__ volatile("dmb oshst" ::: "memory");','(void)0;')
 assert 'uint32_t observed=readReg((uintptr_t)base,offset);' in disp_source
+assert 'writeReg((uintptr_t)base,offset,value);' in disp_source
 assert 'const volatile uint32_t *)(base' not in disp_source
+assert 'volatile uint32_t *)((uintptr_t)base' not in disp_source
 disp_source = '#undef super\n' + disp_source
 
 tests = r'''
@@ -573,7 +586,8 @@ int main(){
         "for the GCC access prerequisite enforced by the provider's own admission walk, "
         "the domain requirement refused rather than reported ready, the C6-02 decode against "
         "the device's own register values, an unstated rate left unstated, the refusal of a "
-        "bad selector or mode, the read bound, and zero stores by construction\n");
+        "bad selector or mode, and the read bound - with the single store helper that C5-02 "
+        "adds pinned to one statement of one counted function, and no other write path\n");
  return 0;
 }
 '''
