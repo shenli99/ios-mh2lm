@@ -9,6 +9,7 @@ while the C2-08 candidate stores, measures, restores and settles its ledger.
 Usage: test-mh2lm-gcc-backend.py EXTRACTED_XNU
 """
 from pathlib import Path
+from math import gcd as _gcd
 import os
 import re
 import subprocess
@@ -1112,11 +1113,37 @@ int main(){
   gccRateStrayBit=false;
   /* the table is exact: a rate the encoding cannot produce is refused by name,
    * never rounded to the nearest entry. 9 MHz is a real request shape (half of
-   * the /2 step) and the answer must be no. */
+   * the /2 step) and the answer must be no. C5-06 makes the no carry the reason:
+   * 9/19.2 MHz is 15/32, which the five-bit divider field cannot spell (2*32/15
+   * is not a whole number) and which this type has no fractional counter for, so
+   * the word is the counter's absence and not the table's. */
   memset(&rate,0,sizeof rate);
   assert(g->setClockRate(5,9000000,&rate)==kIOReturnUnsupported);
   assert(rate.stores==0&&rate.loads>0);
-  assert(std::string(rate.detail)=="rate-unsupported");
+  assert(std::string(rate.detail)=="mnd-width-zero");
+  /* ---- C5-06: the fraction is refused by the instrument that lacks it ---- */
+  resetGccRegs();
+  /* The words are the ones the 0173 ring recorded for this sample, not the
+   * fixture's zeroes: the command word with the bit the block keeps set and the
+   * bypass configuration. The pass prints those two words on the refusal row, so
+   * seeded here the row this fixture produces is the row a device produces -
+   * `cfg=0x100000 cmd=0x80000000` and all - and the row in the ring the maker
+   * writes can be checked against it instead of against a hand copy. Zeroed
+   * registers would let both sides agree about a state no boot has been in. */
+  regs[0x00133010u]=0x80000000u;
+  regs[0x00133014u]=0x100000u;
+/* C5_06_CASES */
+  /* the ladder is a decision about encodings, not a changed table: after six
+   * refusals the field still holds the word the boot left and the one integer
+   * row still works, which is what keeps C5-06 from having widened C5-04 */
+  assert(regs[0x00133014u]==0x100000u);
+  assert(regs[0x00133010u]==0x80000000u);
+  memset(&rate,0,sizeof rate);
+  assert(g->setClockRate(5,9600000,&rate)==kIOReturnSuccess);
+  assert(rate.stores==2&&std::string(rate.detail)=="divider-set");
+  memset(&back,0,sizeof back);
+  assert(g->setClockRate(5,19200000,&back)==kIOReturnSuccess);
+  assert(std::string(back.detail)=="divider-set"&&regs[0x00133014u]==0x100000u);
   /* a branch is not a divider */
   memset(&rate,0,sizeof rate);
   assert(g->setClockRate(1,9600000,&rate)==kIOReturnUnsupported);
@@ -1182,6 +1209,12 @@ int main(){
   auto*pn=clockNub();auto*p=startProvider(pn);
   assert(delayedCalls.size()==1);	/* armed at start, not run in place */
   clearKnobs();resetGccRegs();
+  /* The words the 0173 ring recorded for this sample, seeded into the register
+   * file so the pass runs against the state a boot leaves instead of against
+   * zeroes: its request rows print the two words, and a row printed from a state
+   * no boot has been in is a row that agrees with a hand-written one about
+   * something neither machine produced. */
+  regs[0x00133010u]=0x80000000u;regs[0x00133014u]=0x100000u;
   auto*gn=gccNub();auto*g=startGcc(gn);
   assert(p->registeredControllers()==1);	/* only the real backend so far */
   messages.clear();
@@ -1200,7 +1233,7 @@ int main(){
    "withdrawals=0 controllers=2 probes=11"));
   assert(logged("phase=rate-done result=0 detail=rate-changed samples=1 attempts=2 "
    "refusals=0 changed=1 restored=1 skipped=0 stores=4 polls=4 writes=4 "
-   "parents=4 parent-refusals=3"));
+   "parents=4 parent-refusals=3 fractional=1 fractional-refusals=1"));
   /* every listed resource was bound and queried through the provider */
   assert(counted("phase=diag result=0 info=0 state=0")>=6);	/* every GCC clock */
   assert(writes()==4);	/* the rate pass: CFG+CMD out, CFG+CMD back */
@@ -2207,11 +2240,73 @@ int main(){
         "name-bearing refusals for a source the map does not list (priced, so the "
         "word is the map's and not the table's), for a listed source this tree "
         "cannot price, and for an identity no word exists for, and a neighbour bit "
-        "outside the three fields the store owns caught as stray-bits\n");
+        "outside the three fields the store owns caught as stray-bits, and the "
+        "C5-06 fraction: six requests the integer table cannot produce, each "
+        "answered with the instrument that could not carry it - the counter's "
+        "absent width for a ratio the five-bit divider field cannot spell, the "
+        "table's own gap for the one ratio the field can spell but the vendor's "
+        "frequency table does not list, and a separate word for a pair that does "
+        "not reduce into two 32-bit words - with every answer checked against a "
+        "reference computed from the vendor rules rather than from the ladder\n");
  return 0;
 }
 '''
 
+
+# C5-06: the six fractional refusals are decided twice. The kernel decides them in
+# C++; this reference decides the same questions in Python from the vendor's own
+# rules - the source-divider field is 2/(d+1) over whole parent ticks, and the
+# sample declares mnd_width = 0 (gcc-sm8150.c and the ADT) - so an agreement
+# between the two is evidence and not a tautology. The reference never reads the
+# ladder: it answers "which instrument could have carried this rate".
+_C506_XO = 19200000
+_C506_WIDTH = 0          # mnd_width of gcc_pdm2_clk_src, as the vendor declares it
+def _c506_reference(hz):
+    if not hz:
+        return 'rate-unsupported', 0, 1, False, 'no word encodes silence'
+    g = _gcd(_C506_XO, hz)
+    num, den = hz // g, _C506_XO // g
+    if num > 0xffffffff or den > 0xffffffff:
+        return 'ratio-overflow', num, den, False, 'the counter holds two 32-bit words'
+    if num == den:
+        divider = True
+    else:
+        step = 2 * den
+        divider = (step % num == 0 and step // num >= 2 and step // num - 1 <= 0x1f)
+    if divider:
+        return 'rate-unsupported', num, den, True, 'the field can spell it, the table does not carry it'
+    if not _C506_WIDTH:
+        return 'mnd-width-zero', num, den, False, 'the field cannot spell it and the type has no counter'
+    return 'mnd-spellable', num, den, False, 'a width-bearing type would take it'
+_C506_CASES = [
+    ('three fifths of the crystal', _C506_XO * 3 // 5),
+    ('five eighths of the crystal', _C506_XO * 5 // 8),
+    ('twice the crystal, which the divider cannot do', _C506_XO * 2),
+    ('two thirds, the one ratio the field itself can spell', _C506_XO * 2 // 3),
+    ('zero hertz', 0),
+    ('the crystal scaled past a 32-bit numerator', _C506_XO << 33),
+]
+_c506_rows = []
+for _label, _hz in _C506_CASES:
+    _word, _num, _den, _spellable, _why = _c506_reference(_hz)
+    assert _word != 'mnd-spellable', (_label, 'the reference must not expect a store')
+    _c506_rows.append(
+        '  { /* %s: %d/%d of the crystal - %s */\n'
+        '   const uint64_t wanted=%dull;\n'
+        '   memset(&rate,0,sizeof rate);\n'
+        '   assert(g->setClockRate(5,wanted,&rate)==kIOReturnUnsupported);\n'
+        '   assert(rate.stores==0&&rate.polls==0);\n'
+        '   assert(rate.loads==2);	/* the two reads the verdict is made after */\n'
+        '   assert(rate.requestedHz==wanted&&rate.fromHz==19200000);\n'
+        '   assert(std::string(rate.detail)=="%s");\n'
+        '  }' % (_label, _num, _den, _why, _hz, _word))
+assert '/* C5_06_CASES */' in tests
+tests = tests.replace('/* C5_06_CASES */', '\n'.join(_c506_rows))
+# The reference is only worth its name if it disagrees with something: a rate the
+# divider field can spell must not be answered by the width word, and one it
+# cannot must not be answered by the table.
+assert _c506_reference(_C506_XO * 2 // 3)[0] == 'rate-unsupported'
+assert _c506_reference(_C506_XO * 3 // 5)[0] == 'mnd-width-zero'
 
 # The C2-03 row dump exists only when a caller asks for it: the shipped fixture
 # is one program, and the auditor replay must read the rows this build printed.

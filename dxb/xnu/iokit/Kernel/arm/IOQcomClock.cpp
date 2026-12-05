@@ -1762,6 +1762,14 @@ IOQcomClockProvider::diagnoseRate(IOService *consumer,uint64_t *totalStores)
 	 * configuration change this pass claims, and folding four map probes into
 	 * them would make a boot that changed nothing look busier than it was. */
 	unsigned parents=0,parentRefusals=0;
+	/* C5-06 keeps its own pair for the same reason C5-05 does, one step further:
+	 * a fractional request is not an attempt to change this pass's sample, it is
+	 * a probe of what the type can encode, so folding it into `attempts` would
+	 * make a one-change boot read as two and folding it into `refusals` would
+	 * blame the integer table for a fraction. The pair is what lets a reader see
+	 * the two modes apart - `fractional=fractional-refusals` is the shape of a
+	 * type with no counter, which is the only shape this board can produce. */
+	unsigned fractional=0,fractionalRefusals=0;
 	uint64_t stores=0,polls=0;
 	const char *doneDetail=count?"no-change":"no-sample";
 	for (unsigned i=0;i<count;i++) {
@@ -1812,6 +1820,26 @@ IOQcomClockProvider::diagnoseRate(IOService *consumer,uint64_t *totalStores)
 			stores+=probe.stores;
 			polls+=probe.polls;
 		}
+		/* C5-06: one fractional request per sample, made before the change pair
+		 * and never instead of it. Three fifths of what the sample already
+		 * produces is deliberately neither a table rate nor a multiple of one: a
+		 * divider counts whole parent ticks, so 3/5 needs the counter the divider
+		 * cannot stand in for, and the answer names that. It runs first because a
+		 * type that did declare a counter would answer with a store, and a field
+		 * written here would move the arrival rate the forward request below reads
+		 * - which is exactly the corruption the ring should show rather than
+		 * hide. The request is worth making on this board even though the answer
+		 * cannot be yes: `mnd-width-zero` is a row only a request can produce, and
+		 * an untried fraction and a refused one would otherwise read the same. */
+		IOQcomClockRate fraction;
+		memset(&fraction,0,sizeof fraction);
+		fraction.parentSource=state.selected.source;
+		IOReturn frac=setClockRateInternal(sample.controller,sample.localID,0,
+		 consumerName,"rate-fraction",(state.configuredHz*3)/5,&fraction,true);
+		fractional++;
+		if (frac!=kIOReturnSuccess) fractionalRefusals++;
+		stores+=fraction.stores;
+		polls+=fraction.polls;
 		IOQcomClockRate forward;
 		memset(&forward,0,sizeof forward);
 		/* The forward and the restore name the parent they mean. The rate is a
@@ -1843,10 +1871,11 @@ IOQcomClockProvider::diagnoseRate(IOService *consumer,uint64_t *totalStores)
 		stores+=back.stores;
 		polls+=back.polls;
 	}
-	SWEET_LOG_INFO("SWEET CLOCK: planID=C5 consumer=%s phase=rate-done result=0 detail=%s samples=%u attempts=%u refusals=%u changed=%u restored=%u skipped=%u stores=%llu polls=%llu writes=%llu parents=%u parent-refusals=%u\n",
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C5 consumer=%s phase=rate-done result=0 detail=%s samples=%u attempts=%u refusals=%u changed=%u restored=%u skipped=%u stores=%llu polls=%llu writes=%llu parents=%u parent-refusals=%u fractional=%u fractional-refusals=%u\n",
 	 consumerName,doneDetail,count,attempts,refusals,changed,restored,
 	 skipped,(unsigned long long)stores,(unsigned long long)polls,
-	 (unsigned long long)registeredWrites(),parents,parentRefusals);
+	 (unsigned long long)registeredWrites(),parents,parentRefusals,
+	 fractional,fractionalRefusals);
 	if (totalStores) *totalStores=stores;
 	return changed;
 }

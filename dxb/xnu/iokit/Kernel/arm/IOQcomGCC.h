@@ -381,7 +381,15 @@ public:
 	 * not switch. Only the source-divider field of the RCG's CFG word moves, the
 	 * parent selector and the M/N/D words are untouched, and the vendor's update
 	 * handshake has to close before the call reports success. Every frequency it
-	 * reports is recomputed from the words read back after the write. */
+	 * reports is recomputed from the words read back after the write.
+	 *
+	 * C5-06: a request the table cannot produce is refused with the instrument
+	 * that could not carry it: `rate-unsupported` (no verified encoding),
+	 * `ratio-overflow` (the pair does not reduce into two 32-bit words), or
+	 * `mnd-width-zero` (the ratio is not the divider's business and the type
+	 * declares no fractional counter - the vendor's word for this sample). What
+	 * stays untouched is the M/N/D region: storing it would need a layout this
+	 * tree does not have. */
 	IOReturn setClockRate(uint32_t localID, uint64_t hz,
 	 IOQcomClockRate *rate) APPLE_KEXT_OVERRIDE;
 	bool copyClockName(uint32_t localID, char *buffer, unsigned size) APPLE_KEXT_OVERRIDE;

@@ -135,19 +135,27 @@ struct GccClock {
 	unsigned window, snapshot;
 	uint32_t offset;
 	bool pinned;
+	/* C5-06: how many bits of M/N/D counter the type has, taken from the vendor
+	 * declaration rather than inferred. Zero is not "not filled in": it is the
+	 * vendor's own word for every rate generator this tree carries - the DT and
+	 * gcc-sm8150.c both declare `mnd_width = 0` for gcc_pdm2_clk_src - and it is
+	 * what lets a fractional request be refused by name instead of by silence.
+	 * A row that declares a width here is also declaring that a verified M/N/D
+	 * layout exists for it; none does in this tree. */
+	unsigned mndWidth;
 };
 
 static const GccClock gccClocks[] = {
 	{ "gcc_disp_ahb_clk", 1, kIOQcomClockBranch, kIOQcomHaltDelay,
 	  kIOQcomCapQueryConfig|kIOQcomCapQueryRate, 0, 0, 0, {{0,0,0}},
-	  0, kSnapshotDispAhb, 0x00c, true },
+	  0, kSnapshotDispAhb, 0x00c, true, 0 },
 	{ "gcc_disp_hf_axi_clk", 2, kIOQcomClockBranch, kIOQcomHaltCheck,
 	  kIOQcomCapQueryConfig|kIOQcomCapQueryRate, 0, 0, 0, {{0,0,0}},
-	  0, kSnapshotDispHfAxi, 0x038, false },
+	  0, kSnapshotDispHfAxi, 0x038, false, 0 },
 	{ "gcc_disp_xo_clk", 3, kIOQcomClockBranch, kIOQcomHaltDelay,
 	  kIOQcomCapQueryConfig|kIOQcomCapQueryRate, 0, 0, 1,
 	  {{kIOQcomSourceXO,0,0}},
-	  0, kSnapshotDispXo, 0x048, true },
+	  0, kSnapshotDispXo, 0x048, true, 0 },
 	/* The C2-03 sample: vendor offset 0x33008, one enable bit, halt check,
 	 * XO parent, no GDSC, and unused by the iOS device tree.
 	 *
@@ -159,7 +167,7 @@ static const GccClock gccClocks[] = {
 	{ "gcc_pdm_xo4_clk", kIOQcomGccGateLocalID, kIOQcomClockBranch, kIOQcomHaltCheck,
 	  kIOQcomCapQueryConfig|kIOQcomCapQueryRate, 0, 0, 1,
 	  {{kIOQcomSourceXO,0,0}},
-	  1, kSnapshotPdmXo4, 0x008, false },
+	  1, kSnapshotPdmXo4, 0x008, false, 0 },
 	/* The one C2-02 sample: mnd_width 0, hid_width 5, gcc_parent_map_0. C5-04 adds
 	 * the rate capability, and only here: this is the one row whose divider this
 	 * tree has a verified encoding for, and the one row whose parent table is
@@ -168,11 +176,11 @@ static const GccClock gccClocks[] = {
 	{ "gcc_pdm2_clk_src", kIOQcomGccSampleLocalID, kIOQcomClockRCG, kIOQcomHaltDelay,
 	  kIOQcomCapQueryConfig|kIOQcomCapQueryRate|kIOQcomCapSetRate, kIOQcomDomainCX, 0, 3,
 	  {{kIOQcomSourceXO,0,0},{kIOQcomSourceGPLL0Main,0,1},{kIOQcomSourceGPLL0Even,0,6}},
-	  1, kSnapshotPdm2SrcCmd, 0x010, false },
+	  1, kSnapshotPdm2SrcCmd, 0x010, false, 0 },
 	{ "gcc_pdm2_clk", 6, kIOQcomClockBranch, kIOQcomHaltCheck,
 	  kIOQcomCapQueryConfig|kIOQcomCapQueryRate, 0, 0, 1,
 	  {{kIOQcomSourceLocal,kIOQcomCCGCC,kIOQcomGccSampleLocalID}},
-	  1, kSnapshotPdm2, 0x00c, false },
+	  1, kSnapshotPdm2, 0x00c, false, 0 },
 	/* The C2-08 counter reference, declared as the branch it really is. This
 	 * is the only XO/4 parent in the tree: gcc_pdm_xo4_clk is a plain XO gate,
 	 * so the measurement demand and the C2-03 sample demand are two identities
@@ -180,7 +188,7 @@ static const GccClock gccClocks[] = {
 	{ "gcc_xo_div4_clk", kIOQcomGccMeasureReferenceLocalID, kIOQcomClockBranch,
 	  kIOQcomHaltCheck, kIOQcomCapQueryConfig|kIOQcomCapQueryRate, 0, 0, 1,
 	  {{kIOQcomSourceXODiv4,0,0}},
-	  kGccWindowXoDiv4, kSnapshotXoDiv4, kGccXoDiv4Offset, false },
+	  kGccWindowXoDiv4, kSnapshotXoDiv4, kGccXoDiv4Offset, false, 0 },
 };
 enum : unsigned { kGccClockCount=sizeof gccClocks/sizeof gccClocks[0] };
 
@@ -214,7 +222,15 @@ static const GccClock *gccFind(uint32_t localID)
  * nothing to do with the encoding.
  *
  * The table is small because the card is small: one divider encoding type, no
- * M/N/D. A rate outside it is refused by name, not rounded silently. */
+ * M/N/D. A rate outside it is refused by name, not rounded silently.
+ *
+ * C5-06 looked for the one fraction this table could carry and did not add it.
+ * The field itself can spell 12.8 MHz from the crystal - 2/3 is d=2 under the
+ * same 2/(d+1) rule - but the vendor's own frequency table for this sample lists
+ * two rates, 19.2 MHz and 9.6 MHz (ftbl_gcc_pdm2_clk_src), and a third row would
+ * be this tree inventing a PDM rate from an arithmetic possibility. The field's
+ * reach is not the table's licence, so that request is `rate-unsupported` and no
+ * row was added for it. */
 static const struct { uint32_t num, den, div; const char *name; } gccRateTable[] = {
 	{ 1, 1, 0, "bypass" },
 	{ 1, 2, 3, "div2" },
@@ -239,6 +255,68 @@ static bool gccFixedRate(const IOQcomClockParent &parent,uint64_t *hz)
 	case kIOQcomSourceXODiv4: *hz=kGccXoDiv4Hz; return true;
 	default: *hz=0; return false;
 	}
+}
+
+/* C5-06: what a fractional request would need, decided by arithmetic this tree
+ * can check without inventing a register layout.
+ *
+ * The sample's type has a divider field and no fractional counter, so the honest
+ * answer to "why not this rate" is to name which instrument failed rather than
+ * to say the rate is unsupported and leave the reader guessing. Three questions,
+ * each one a sentence in the vendor's own algebra:
+ *
+ *  - does the request reduce into the two 32-bit words a counter would hold? A
+ *    pair that does not is `ratio-overflow`, and it is settled before any
+ *    fraction verdict is spelled: a wrapped numerator makes every answer below
+ *    meaningless.
+ *  - could the source-divider field hold it? That field is the vendor's 2/(d+1)
+ *    for every non-zero value, so the ratio is its business exactly when
+ *    2*den/num is a whole number inside the five-bit mask. When it is, the answer
+ *    is not "this type cannot go fractional" but "the verified table does not
+ *    carry that rate" - a different table and a different fix.
+ *  - does the type declare a counter at all? `mndWidth` is the vendor's
+ *    mnd_width, and it is 0 for every rate generator this tree declares, so the
+ *    answer on this board is `mnd-width-zero`.
+ *
+ * What is deliberately absent is an M/N/D word writer. There is no vendor
+ * encoder in this tree to copy and no declared layout to copy one from, so
+ * storing invented m/n words would be precisely the guessed table the project
+ * forbids. C5-06 therefore lands as an admission with named answers, the shape
+ * C5-03 landed in: the claim is that a fractional request is refused for the
+ * reason that is true, and that no integer success can stand in for it. */
+static uint64_t gccGcd(uint64_t a,uint64_t b)
+{
+	while (b) { uint64_t t=a%b; a=b; b=t; }
+	return a;
+}
+
+/* The request as a ratio of the parent it names, reduced, or false when the pair
+ * does not fit the two words a counter would hold. */
+static bool gccRatio(uint64_t parentHz,uint64_t hz,uint32_t *num,uint32_t *den)
+{
+	if (!parentHz||!hz) return false;
+	uint64_t g=gccGcd(parentHz,hz);
+	uint64_t n=hz/g, d=parentHz/g;
+	if (!n||!d||n>0xffffffffULL||d>0xffffffffULL) return false;
+	*num=(uint32_t)n;
+	*den=(uint32_t)d;
+	return true;
+}
+
+/* Whether the divider field could hold this ratio, by the field's own rule. A
+ * rate this answers yes for is not a fractional problem and must not be told it
+ * is: that refusal belongs to the table, not to the counter. */
+static bool gccDividerEncoding(uint32_t num,uint32_t den,unsigned *div)
+{
+	if (!num||!den) return false;
+	if (num==den) { *div=0; return true; }
+	uint64_t step=(uint64_t)den*2;
+	if (step%num) return false;
+	uint64_t plusOne=step/num;              /* d+1 */
+	if (plusOne<2) return false;            /* the field divides; it cannot multiply */
+	if (plusOne-1>kGccCfgSrcDivMask) return false;
+	*div=(unsigned)(plusOne-1);
+	return true;
 }
 
 /* The physical address of a window, including the optional C2-06 page. */
@@ -2368,7 +2446,38 @@ IOQcomGCC::setClockRate(uint32_t localID,uint64_t hz,IOQcomClockRate *rate)
 		uint64_t produced=(parentHz*(uint64_t)gccRateTable[i].num)/gccRateTable[i].den;
 		if (produced==hz) { newDiv=gccRateTable[i].div; legal=true; break; }
 	}
-	if (!legal) { rate->detail="rate-unsupported"; return kIOReturnUnsupported; }
+	if (!legal) {
+		/* C5-06: the table has no integer row for this request, so say which
+		 * instrument could have carried it. Zero is not a rate any encoding here
+		 * produces; a pair that does not reduce into two 32-bit words is refused
+		 * before a verdict about fractions could mean anything; a ratio the
+		 * divider field can spell is the table's gap, not the type's; and only a
+		 * ratio the field cannot spell on a type that declares no counter is
+		 * `mnd-width-zero`. The order is the claim: the last word is a statement
+		 * about this type, so it is spoken only after the two cheaper
+		 * explanations have been ruled out. */
+		if (!hz) { rate->detail="rate-unsupported"; return kIOReturnUnsupported; }
+		uint32_t num=0,den=0;
+		unsigned unlistedDiv=0;
+		if (!gccRatio(parentHz,hz,&num,&den)) {
+			rate->detail="ratio-overflow";
+			return kIOReturnUnsupported;
+		}
+		if (gccDividerEncoding(num,den,&unlistedDiv)) {
+			rate->detail="rate-unsupported";
+			return kIOReturnUnsupported;
+		}
+		if (!entry->mndWidth) {
+			rate->detail="mnd-width-zero";
+			return kIOReturnUnsupported;
+		}
+		/* A width-bearing row would arrive here with a verified m/n layout and
+		 * the admission above already agreed with it; no row in this tree
+		 * declares a width, so the honest word is that the plan is possible and
+		 * unwritten rather than that the rate is impossible. */
+		rate->detail="mnd-encoding-absent";
+		return kIOReturnUnsupported;
+	}
 	if (newDiv==div&&newSel==sel) {
 		/* The encoding the request asks for is the one already in place. Storing
 		 * it would produce a write row claiming a change that did not happen, so
