@@ -1,6 +1,6 @@
 # C5：频率控制、本地电源域与 corner 协调
 
-[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：**C5-01 已收口（本地电源域的只读资源接口，0169 实机，环上六行、零写入）**；**C5-02 落地完成、实机受阻（缺冷态样本：这个 boot 第一次看该域就已经是 on，只能观察到继承态，按本卡自己的判据不能算通过）**；**C5-03 已收口（0171 实机：塌缩被一行带名字的拒绝挡住，结论是"本板上没有合法窗口"）**；**C5-04 已收口（0172 实机：19.2 MHz↔9.6 MHz 往返一次、四笔 store、复原后 CFG 与到达值逐字节相同；这一卡证的是编码，不是频率）**；C5-05～C5-12 未开始。
+[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：**C5-01 已收口（本地电源域的只读资源接口，0169 实机，环上六行、零写入）**；**C5-02 落地完成、实机受阻（缺冷态样本：这个 boot 第一次看该域就已经是 on，只能观察到继承态，按本卡自己的判据不能算通过）**；**C5-03 已收口（0171 实机：塌缩被一行带名字的拒绝挡住，结论是"本板上没有合法窗口"）**；**C5-04 已收口（0172 实机：19.2 MHz↔9.6 MHz 往返一次、四笔 store、复原后 CFG 与到达值逐字节相同；这一卡证的是编码，不是频率）**；**C5-05 落地完成、待 0173 真环（父源从"背景"变成"请求"：身份经该时钟自己的 parent map 解析成选择子，三种答案分开命名；本板上唯一既在表里又可定价的父源就是到达的那个，所以环上只会读到 `sel=0->0`——这一卡证的是解析与掩码所有权，不是一次 mux 移动）**；C5-06～C5-12 未开始。
 
 ## 阶段目标与退出条件
 
@@ -358,6 +358,8 @@ verdict.clock_domain.power = {"detail":"already-on","before":"0xf822f000","after
 
 ### C5-05 配置一个整数模式 RCG
 
+状态：**代码、夹具、审计器与合成环已落地（2026-12-05）；真环待 `ci-0173` 落地后收口。** 一句话结论写在最前面：**这一卡能证的是"名字→选择子"的解析与掩码所有权，不是一次 mux 移动。** 本板上唯一既在该样本的 `gcc_parent_map_0` 里又能被 `gccFixedRate` 定价的父源是晶振，也就是说请求能点名的选择子与到达时字段里那个是同一个数字，所以环上只会读到 `sel=0->0`；GPLL0 的两个选择子（1 与 6）在表里、在本树没有价，等 C5-07／C5-09 给它们定价，第一次真正的 mux 移动才可能出现。
+
 - **目标**：通过一个已知 RCG 在合法固定父源／整数分频配置间切换。
 - **前置**：RCG 样本卡、父源已验且被持有；门控与供电／停止凭据具备。
 - **需求与边界**：只一个 RCG 变体的整数模式，保留更新握手和必要 safe 配置；不改父 PLL，不加入 M/N/D 分数模式。
@@ -365,6 +367,75 @@ verdict.clock_domain.power = {"detail":"already-on","before":"0xf822f000","after
 - **实机检验**：单资源执行一次配置转换，记录 CMD／CFG 与 update 完成，重新解码父源和频率；使用者可恢复运行。
 - **预期结果**：一个 RCG 整数模式可用，更新握手有独立证据。
 - **失败归属**：C5-05 parent-map／program／update-wait。
+
+#### 父源是一个身份，不是寄存器里的一个背景
+
+C5-04 的请求只有"要多快"，父源由 owner 从到达的字段里读出来、只用来定价——那是"父源是背景"。这一卡把它变成**请求的一部分**：`IOQcomClockRate` 多两个字段，`parentSource` 进时是"要哪个源"（`0`＝`kIOQcomSourceNone`＝不点名、继承到达的那个，即 C5-04 的请求），出时是"实际用的那个"；`fromSel`／`toSel` 是 `SRC_SEL` 的原始字段值，**永远不是身份**。身份与字段值分开存，是因为一行里要能同时读到"我点了谁"和"字段里现在是几"——只有前者就没法验解析，只有后者就没法验请求。
+
+词表只有四个名字：`xo`／`xo-div4`／`gpll0-main`／`gpll0-even`（`clockSources[]`）。`kIOQcomSourceNone` 印 `none`（没有点名），词表之外的源印 `unnamed`（点了本构建没有词的东西）——这两件事不一样，前者是"按到达的走"，后者是调用方的 bug，所以不合并成一个 `unknown`。词表**不决定**某个时钟有没有这个父源：那张表是时钟自己的 `gcc_parent_map_0`，所以一个"词表里有、这个时钟的表里没有"的源必须由 owner 报 `no-such-parent`，否则环上读到的就成了这个驱动的词表而不是硬件的表。
+
+解析两步，两个表各管一件事：`wantSource=wanted?wanted:match->source` 先在**这个时钟自己的** parent 表里按 `source` 找到 `localID`（＝选择子），找不到就是 `no-such-parent`；再做 `gccFixedRate` 定价，定不出来就是 `parent-rate-unknown`。**两个拒绝词不合并**：前者是"请求落在硬件自己的表外"，后者是"表里有这个选择子、本树不知道它的频率"，一个指向硬件、一个指向本树的知识缺口，读环的人必须能分清自己撞的是哪一个（C5-04 里那个同义的 `parent-not-fixed` 已并成后者）。
+
+#### 三个字段的所有权，以及"同字里有位动了"为什么是错误
+
+`owned = SRC_DIV | SRC_SEL<<8 | MODE<<12`，写的是 `newCfg=(cfg&~owned)|div|sel<<8`（`MODE` 写 0：这一卡对本后端不拥有的任何模式没有编码）。读回之后有三道互不覆盖的判断：
+
+| 判断 | 返回 | 什么时候 |
+| --- | --- | --- |
+| `readback-diverged` | `IOError` | 读回的三个字段不是刚写进去的值——store 没生效，或者同字里 `sel`／`mode` 跟着动了 |
+| `stray-bits` | `IOError` | 三个字段读回都对，但 `owned` 之外的位相对写入前变了：这一笔不是它声称的那一笔 |
+| `state-changed` | `Busy` | 决定所用的那个字被重读了一遍，两次读之间硬件动过 |
+
+`stray-bits` 是这一卡新增的词，也是"掩码所有权"唯一能被证伪的地方：读-改-写如果漏掉一位，读回就对不上；如果那位由硬件自己动，读回也会对不上。两种都不许进而被抹平成成功。`already-encoded` 的条件也从 C5-04 的 `newDiv==div` 扩成 `newDiv==div && newSel==sel`——同一个频率在新旧两个源上都成立时，"编码已在位"必须指两个字段都在位。
+
+成功行的 `detail` 走 **divider 优先**的阶梯：`(backDiv!=div)?"divider-set":"parent-set"`。先问分频，是因为这一卡唯一能改的就是这两个字段，而"改了两个"也必须读成 `divider-set`（审计器的不变式是 `(detail=='divider-set')==(fromdiv!=todiv)`，反过来的话一行既是 mux 移动又是分频移动就会读成前者）。**`parent-set` 在本树不可达**，代码里照样写它：到达的父源必须可定价这一趟才跑得起来，而只有 XO 既在表里又有价，于是到达选择子与目标选择子同号；夹具也造不出这一例（到达 `sel=1` 就没法定价，`parent-rate-unknown` 会先拒绝）。等 C5-07／C5-09 给 GPLL0 定价，第一个真 mux 移动会落在这条线上，那时它报的是自己移动的选择子而不是一个没动的分频。**这一句必须留在文档里**：`parent-set` 目前是"代码有、环上没有"，不因为代码里写了就当成已验证。
+
+#### 扫描：四个名字，三种答案，零次写
+
+诊断在前向请求之前先做一遍**写-free 的扫描**：按词表顺序，对每个名字以 `state.configuredHz`（这个时钟现在真正编码出的频率）提问。这个请求在结构上不可能写——一个频率的合法编码只有那么几个，而"产生它当前频率的那个编码"就是字段里已有的那个，所以每个探针都停在 `already-encoded`、`stores=0`、`sel=0->0`、`to-hz==from-hz`。答案因此是"这个时钟对每个身份的回答"，不是猜测：
+
+| 名字 | 答案 | 为什么 | 行级 |
+| --- | --- | --- | --- |
+| `xo` | `already-encoded` | 表里有选择子 0，且有价（19.2 MHz） | `INFO`、`stores=0`、`sel=0->0` |
+| `xo-div4` | `no-such-parent` | 有价（4.8 MHz）但 `gcc_parent_map_0` 里没有它的选择子 | `WARN` `-536870201` |
+| `gpll0-main` | `parent-rate-unknown` | 表里有选择子 1，本树定不出价 | `WARN` `-536870201` |
+| `gpll0-even` | `parent-rate-unknown` | 表里有选择子 6，本树定不出价 | `WARN` `-536870201` |
+
+到达的父源也在扫描里被问一次，这是**正控**：如果它回来的不是 `already-encoded`，那么"请求能不能点名"这件事在这只环上就还没成立，于是请求之前就已经说了，而不是等到一个说不清的失败。计数 `parents=4`／`parent-refusals=3` 单列在收尾行上，**不并进** `attempts`／`refusals`：那两个数是"这一趟声称的那一次配置变更"的账，扫描不是变更。
+
+两个判定点都点名：前向与复原都带 `parentSource=state.selected.source`（这个时钟的 map 真正解析出的那个源）。频率是"源×分频"的属性，不点名就是让 owner 去猜——而 C5-04 正是"猜"，这一卡把猜的部分换成了解析。
+
+#### 行形与行预算
+
+一环一采样：扫描四行、前向两笔 store + 一行、复原两笔 store + 一行、账一行。store 行仍在它自己的请求行**之前**（owner 在 `controller->setClockRate` 内部印），而**扫描四行必须在第一笔 store 之前**——扫描是在请求之前问的，落在两笔 store 之间就意味着有一笔请求写到一半时又问了四次。
+
+| 时刻 | 行 |
+| --- | --- |
+| 扫描 1 | `… phase=rate-parent result=0 detail=already-encoded from-hz=19200000 to-hz=19200000 div=0 cfg=0x100000->0x100000 cmd=0x80000000 holders=0 stores=0 polls=0 parent=xo sel=0->0` |
+| 扫描 2 | `[WARN] … phase=rate-parent result=-536870201 detail=no-such-parent hz=19200000 from-hz=19200000 … parent=xo-div4 sel=0` |
+| 扫描 3／4 | `[WARN] … detail=parent-rate-unknown … parent=gpll0-main sel=0`／`parent=gpll0-even sel=0` |
+| 前向 | `… phase=rate-set result=0 detail=divider-set from-hz=19200000 to-hz=9600000 div=0->3 cfg=0x100000->0x100003 … stores=2 polls=2 parent=xo sel=0->0` |
+| 复原 | `… phase=rate-restore result=0 detail=divider-set from-hz=9600000 to-hz=19200000 div=3->0 cfg=0x100003->0x100000 … parent=xo sel=0->0` |
+| 账 | `… phase=rate-done result=0 detail=rate-changed samples=1 attempts=2 refusals=0 changed=1 restored=1 skipped=0 stores=4 polls=4 writes=4 parents=4 parent-refusals=3` |
+
+**成功行不再印 `hz=`**：成功时 `to-hz` 就是它，而失败时（`hz=` 与 `from-hz=` 并列）那个数才是"你要什么"与"你现在是什么"的区别所在——拒绝行保留它。这一条同时是预算决定的：环上每一行是 `[INFO] `／`[WARN] ` 加消息（两个标签同长，7 B），而 `SWEET CLOCK:` 与 `SWEET LOG:` 同长，所以预算 254 B 就是"标签＋消息"。合成环实测（含标签）：四行 `rate-parent` 最长 **248 B**（`parent=gpll0-even` 的 `WARN`）、`rate-restore` **242 B**、`rate-set` **238 B**、账行 **216 B**、`rate-store` **145 B**；真 0172 环的时钟行最长 **238 B**（是 C4 那条 `phase=pair`）。248 到 254 只剩 6 B，而这 6 B 不是"随机余量"——那一行上可增长的三样东西都已取到最坏值：父源名最长两个都是 10 字符、`hz=`／`from-hz=` 各 8 位、`cfg=`／`cmd=` 各 10 字符。**再往这个名字上挂任何一列都会顶穿预算**，这是这一卡把 `hz=` 从成功行拿掉的直接原因。
+
+#### 本地证据
+
+- **代码**：`IOQcomClock.h`（`parentSource`／`fromSel`／`toSel`）、`IOQcomClock.cpp`（词表与 `clockSourceName`、`setClockRateInternal` 保住 `wantedParent` 并在行上追加 `parent=`／`sel=`、`diagnoseRate` 的写-free 扫描与两列账）、`IOQcomGCC.cpp`（`gccRateTable` 从绝对 Hz 改成 num/den 比例：`{1,1,0,"bypass"}`／`{1,2,3,"div2"}`——表若还写着 Hz，就只对一个源成立；分辨率与两道拒绝、掩码三字段、`stray-bits`、divider 优先的 detail 阶梯）。没有新文件、没有新 ABI、写仍只经 GCC 那一个 `writeRegister`。
+- **夹具**：C5-04 的十三个用例全部保留，新增六个：点名 `xo` ⇒ `already-encoded`、`stores==0`、`polls==0`、`fromSel==toSel==0`、回来的是**实际用的**那个源；点名 `xo-div4` ⇒ `no-such-parent`（有价、表里没有，证明"哪个表说了算"）；点名 `gpll0-main` ⇒ `parent-rate-unknown`（表里有、定不出价）；点名 `99` ⇒ `no-such-parent`（调用方的 bug 落在同一道拒绝上）；`gccRateStrayBit`（设备模型在 `0x14` 的写里偷偷置 `1<<16`）⇒ `stray-bits`、`stores==2`、`IOError`；端到端那一趟的账要 `… stores=4 polls=4 writes=4 parents=4 parent-refusals=3`。跑 `rc=0`。
+- **审计器**：`--c5-05` 人格（隐含 `--c5-04`，同一个 `check_clock_rate`）核的是——四行 `rate-parent` 的名字、顺序等于词表序、每行 `sel==(cfg>>8)&7` 且与旁边的 `cfg` 自洽、成功的探针 `stores==0 polls==0 holders==0`、`to-hz==from-hz` 且 `cfg` 前后同一个字、`detail` 与名字的对照表（xo⇒`already-encoded`、xo-div4⇒`no-such-parent`、两个 GPLL0⇒`parent-rate-unknown`）、账上 `parents`／`parent-refusals` 等于行数、请求行 `parent=` 必须是被扫描答过的那个、缺 `parents=` 列的旧环由 `require_terminal` 报**原因**（"这只环早于 C5-05"）而不是报一句看不懂的断言。另外把"只读 boot 不许有别的声音"那条门改成放行**这一趟自己判过的拒绝行**（`refusal_rows`），不是给 `rate-` 前缀开口子：扫描故意拒三个，这三行必须被点名放进 `allowed`，第四行出现别的 `rate-` WARN 仍然打红。
+- **合成环**：`make-c5-05-ring.py` 十五个变体（一环正样本 + 十四个应当打红的：无扫描、旧环形状、账少一个名字、账上的拒绝数不对、顺序颠倒、一个名字问两次、探针写了、XO 被拒、两个拒绝词互换、GPLL0 上声称 mux 移动、报了没找到的频率、选择子与 `cfg` 不符、请求点名扫描拒过的源、请求行没有 `parent=`），`selftest-c5-05-auditor.py` 输出 `PASS - 15 variants, the verdict fields and 3 scope checks`；范围检查：`--c5-04`／`--c5-03`／`--c5-02` 都拒这只环（它带着它们没放行的行）、`--c5-05` 拒真 0172 并说出**原因**、`--c5-04` 仍把 0172 读成它写的那只环。旧自检 23／43／30／22 仍全绿。
+- **打包**：`out-bs/mk16k-0173.sh` **等真产物**，符号与字面量必须在**本轮**产物上重数（0172 的基线是 19 段／106 符号／445 字面量）。预期新增字面量：`rate-parent`、`parent=`、`sel=%u`（及 `sel=%u->%u`）、`none`、`unnamed`、四个父源名、`no-such-parent`、`parent-set`、`stray-bits`、`parents=`、`parent-refusals=`；`setClockRate` 两条 mangle **不变**（签名没改，`parentSource` 在结构体里），新符号只有词表与 `clockSourceName` 这类内部静态项，不设门。
+- **0173 预期答案**：`samples=1 attempts=2 refusals=0 changed=1 restored=1 skipped=0 stores=4 polls=2 writes=4 parents=4 parent-refusals=3`、`evidence=proven`、`arrived_parent=xo`；真机 UPDATE 位仍在第一读就清，所以每次请求 `polls=1`、账上 `polls=2`（合成环写的是 2／4）。若真环上 `parents` 不是 4 或者 `parent-refusals` 不是 3，那么这只环问的不是这四个名字，或者有一个名字的答案变了——那是发现，不是噪声。
+
+#### 这一卡证不到什么
+
+- **没有一次真正的 mux 移动**：唯一的可定价父源就是到达的那个，所以环上是 `sel=0->0`、`stores` 全部来自分频。`parent-set` 是代码有、环上没有。
+- **没有频率**：root 仍 `ROOT_OFF`、本树没有这一行的 debug mux 编号，两条路和 C5-04 一样都关着；`to-hz` 仍是读回字段自己算出来的。
+- **句柄侧的门一条都走不到**：诊断不带 consumer 句柄，同 C5-04；`provider` 那七条仍是代码有、环上没有。
+- **GPLL0 的价格**：等 C5-07／C5-09。在那之前 `parent-rate-unknown` 是本树对 GPLL0 的诚实答案，不是缺陷。
+- **"使用者可恢复运行"**：本卡做不到，因为从来没有任何使用者指着这个样本跑过（没有 `enableClock` 实现、也没有这条 debug mux）。这一条要等 C6 之后真正有消费者时才有落地处。
 
 ### C5-06 为同类 RCG 增加分数模式
 
