@@ -173,7 +173,7 @@ verdict.clock_domain.power = {"detail":"already-on","before":"0xf822f000","after
 
 ### C5-03 关闭自己取得的本地 GDSC
 
-状态：**代码、主机夹具、审计器、合成环与打包门全部就位；0171 这一轮待编译取证。** 排序按 0170 受阻后选的那条路：把本卡的塌缩写提上来先做，因为它要的正是 C5-02 缺的那个冷态。做完之后的结论与期望相反——**本板上这个塌缩没有合法窗口**，所以这一卡的正确收口形态不是"关掉了一个域"，而是"把拒绝的原因印成一行"。这条结论同时把 C5-02 两条出路里的第二条关掉了（理由在下面 §为什么本板上没有合法窗口 里，并且不依赖 0171 的环就能判）。
+状态：**0171 实机收口——代码、主机夹具、审计器、合成环、打包门全部就位，环上印出的是一行带名字的拒绝，不是一次塌缩。** 排序按 0170 受阻后选的那条路：把本卡的塌缩写提上来先做，因为它要的正是 C5-02 缺的那个冷态。做完之后的结论与期望相反——**本板上这个塌缩没有合法窗口**，所以这一卡的正确收口形态不是"关掉了一个域"，而是"把拒绝的原因印成一行"。这条结论同时把 C5-02 两条出路里的第二条关掉了（理由在下面 §为什么本板上没有合法窗口 里，并且不依赖 0171 的环就能判）。
 
 - **目标**：在全部使用者停止后关闭一个由驱动拥有的域。
 - **前置**：C5-02（本卡与它互换顺序：先有下的方向，再谈"从关闭态上电"）；该域的 DMA／IRQ／clock／reset／隔离退出合同均已明确并可执行。
@@ -214,24 +214,37 @@ verdict.clock_domain.power = {"detail":"already-on","before":"0xf822f000","after
 | 上电（整轮一次） | `SWEET CLOCK: planID=C5 resource=cc2:0x3 consumer=sweetclock-diag phase=domain-power result=0 detail=already-on before=0xf822f000 after=0xf822f000 control=0 stores=0 polls=0 reads=6 transitioned=0 completed=1` |
 | 门（查询前，走 C2 行） | 同上第二条解码，同值 |
 | 查询 | `SWEET CLOCK: planID=C5 resource=cc2:0x3 consumer=sweetclock-diag phase=domain-query result=0 verdict=on pwr=1 dev=1 hwctl=0 ovr=0 col=0 inh=1 owned=1 supply=cx access=cc1:0x1 enable=1 access-raw=0x80000003 raw=0xf822f000 reads=7` |
-| 塌缩（本卡，整轮一次，紧跟查询） | `[WARN] SWEET CLOCK: planID=C5 resource=cc2:0x3 consumer=sweetclock-diag phase=domain-off result=-536870184 detail=users-present class=SweetMDSS stores=0 polls=0` |
+| 塌缩（本卡，整轮一次，紧跟查询） | `[WARN] SWEET CLOCK: planID=C5 resource=cc2:0x3 consumer=sweetclock-diag phase=domain-off result=-536870187 detail=users-present class=SweetMDSS stores=0 polls=0` |
 | 刻意拒绝（探一个不发布的域） | `[WARN] SWEET CLOCK: planID=C5 resource=cc1:0x1 consumer=sweetclock-diag phase=domain-bind result=-536870160 detail=domain-not-published reads=0` |
 | 收尾 | `SWEET CLOCK: planID=C5 consumer=sweetclock-diag phase=domain-done result=0 detail=inherited-on domains=1 queries=1 refusals=1 writes=0 attempts=1 powered=1 transitions=0 off-attempts=1 off-refusals=1` |
 
-前六行是 0170 的环逐字印过的（除发布／绑定行的 `caps` 由 `0x101` 变 `0x301`）；后三行是本卡新加的，目前只有主机夹具与合成环的支持。三处换形要说清：**发布行与绑定行**只多了 bit 9；**收尾行**长出 `off-attempts`／`off-refusals` 两个计数而**没有** `collapses` 列——这一趟挣不到那次塌缩，一个"关了几次"的列会诱导下一个读环的人把它当成果；**整轮仍然只有两条 `planID=C2` 解码行，不是三条**——下的方向的拒绝发生在能力字之前，所以访问时钟的现场重读根本没被走到。这条差别本身就是"下的方向被挡在哪一层"的证据。
+前六行是 0170 的环逐字印过的（除发布／绑定行的 `caps` 由 `0x101` 变 `0x301`）；后三行是本卡新加的，0171 的环已逐字印出。三处换形要说清：**发布行与绑定行**只多了 bit 9；**收尾行**长出 `off-attempts`／`off-refusals` 两个计数而**没有** `collapses` 列——这一趟挣不到那次塌缩，一个"关了几次"的列会诱导下一个读环的人把它当成果；**整轮仍然只有两条 `planID=C2` 解码行，不是三条**——下的方向的拒绝发生在能力字之前，所以访问时钟的现场重读根本没被走到。这条差别本身就是"下的方向被挡在哪一层"的证据。
 
-#### 落地证据（0171 之前）
+#### 落地证据（代码、夹具、变异、审计器、打包门）
 
 - **代码**：八个文件、＋667／−98 行，全部落在既有的两个 owner 与两个头里，没有新文件、没有新 MMIO 窗口。`IOQcomClock.h` 长出 `IOQcomDomainQuiesce`（`stopped`／`users`）与五个门名常量、`IOQcomDomainInfo` 长出 `userClass`、控制器长出默认返回 `Unsupported` 的 `powerDomainOff`、句柄长出 `powerOff`、provider 长出 `setDomainPowerOffInternal`；`IOQcomDispCC.{h,cpp}` 长出那条 override 与 `caps=0x301` 的表项。表的字段与设备无关，环上换的只是驱动自己声明的字。
 - **主机夹具** `tools/tests/test-mh2lm-clock-domain.py`（九段）：①活的服务实例挡在前面（`IOService::publishedServices()` 里真放一个 `SweetMDSS`，断言它 `refs==1` 后才摘）；②`quiesce=NULL` → `BadArgument`／`detail=quiesce-absent`；③只停了三个位 → `NotReady`／`detail=quiesce-incomplete stopped=0x3 want=0xf`；④`users=0xffffffff` → `NotReady`／`detail=users-unknown`；⑤`users=2` → `Busy`／`detail=users-remaining users=2`；⑥两个边界位各自的拒绝恰在 bit0／bit2 上（`0x80000002`／`0x80000004`）；⑦`already-off` 的三种字（`0x0`／`0x80000001`）都不写；⑧`cold-collapse` 一次 store、`polls=1`；⑨`no-collapse` 耗尽 32 次、保留那一次 store、`31*1000` 微秒真的睡过、返回 `NotReady`。收尾账目要求 `on==3 off==2`、无多余行。
 - **变异**：十五次运行、十二处独立变异，全部当场打红，分布在两层。门层五处（拆掉 `users-present`／`quiesce-absent`／`users-unknown`／`users-remaining`／`quiesce-incomplete`，各自换成 `if (false)`，红的分别是活实例断言、`BadArgument` 断言、`NotReady`／`Busy` 的判决表、以及那条 `phase=domain-off result=…` 的行文本）；owner 层七处（去掉 `already-off` 的短路、store 不保留其余位、等待预算改成一次、把耗尽当成功、只跳 `hardware-control`、两个边界位全跳、超时回滚那次 store、把 `already-off` 记成 `transitioned=1`）。**其中两处跑了两遍**：「等待预算改成一次」与「耗尽当成功」第一次的文本替换落在了**上电**那条同构的循环上（同一个写法在两个方向各有一份），打红的是上电断言 `powerOn(&pw)==kIOReturnSuccess`╱`NotReady`；改成只改塌缩函数本体之后，红的才轮到 `stores==1 && polls==32 && timedOut && !completed` 与下方向的 `NotReady`。替换落错地方这件事本身就是证据：两个方向的循环是同一个形状，否则不会错。影子树（整树符号链接、只替换被改的那一份）里做，每处改完把四份源文件重新拷回再动下一处，仓库工作树一个字没动。
-- **审计器** `scratch/artifact-0128/audit-clock-log.py` 的 `--c5-03` 人格（蕴含 `--c5-02`／`--c5-01`）：`check_domain_off` 要求整轮**恰好一条**塌缩行、落在查询之后、`consumer` 是这一趟，拒绝行必须带 `stores=0 polls=0` 与**与服务相称的 IOReturn**（`users-present`／`users-remaining` 是 `-536870184`，`quiesce-incomplete`／`users-unknown` 是 `-536870189`，`quiesce-absent` 是 `-536870206`——词与码是同一个答案，说成两件事就是自相矛盾）；成功分支要 `control == before|1`、`(control & 0xfffffffe) == before`、`stopped==0xf`、`detail=='cold-collapse'`、`completed==1`；`already-off` 要 `stores==0`／`polls==0`／`before==after`；`no-collapse` 要 `stores==1` 且 `polls==32`、`transitioned=1`。收尾行另算 `writes == power.stores + off.stores`。
+- **审计器** `scratch/artifact-0128/audit-clock-log.py` 的 `--c5-03` 人格（蕴含 `--c5-02`／`--c5-01`）：`check_domain_off` 要求整轮**恰好一条**塌缩行、落在查询之后、`consumer` 是这一趟，拒绝行必须带 `stores=0 polls=0` 与**与服务相称的 IOReturn**（`users-present`／`users-remaining` 是 `-536870187`＝`kIOReturnBusy`＝`0xe00002d5`，`quiesce-incomplete`／`users-unknown` 是 `-536870184`＝`kIOReturnNotReady`＝`0xe00002d8`，`quiesce-absent` 是 `-536870206`＝`kIOReturnBadArgument`＝`0xe00002c2`——词与码是同一个答案，说成两件事就是自相矛盾。这张表的第一版把 Busy 与 NotReady 的码对调了，是 0171 的环把它改回来的，见下一节）；成功分支要 `control == before|1`、`(control & 0xfffffffe) == before`、`stopped==0xf`、`detail=='cold-collapse'`、`completed==1`；`already-off` 要 `stores==0`／`polls==0`／`before==after`；`no-collapse` 要 `stores==1` 且 `polls==32`、`transitioned=1`。收尾行另算 `writes == power.stores + off.stores`。
 - **合成环** `scratch/artifact-0128/make-c5-03-ring.py`：从 0169 的真环长出两只 0171 环（`board`＝显示服务活着、`partial`＝声明只停了一半），另有 20 个必须被拒的变体（`caps` 没长 bit9、两条塌缩行、塌缩落在查询之前／收尾之后、`consumer` 不对、成功态带拒绝码、拒绝行带 store、`cold-collapse` 的 `control` 不许保留原字、`already-off` 却 `transitioned`、收尾计数与行不符、出现 `collapses` 列……）。自检 `selftest-c5-03-auditor.py` 印 `PASS - 22 variants and 4 scope checks`，并证非冗余：`--c5-02` 与 `--c5-01` 都拒这一轮的环、`--c5-03` 拒 0170 的真环、`--c5-02` 仍收 0170。
 - **打包门** `out-bs/mk16k-0171.sh`：10 个跨翻译单元符号（新增的是 override 的 mangled 名 `__ZN12IOQcomDispCC14powerDomainOffEjP17IOQcomDomainPower`，用 clang++ 只含声明的小 TU 复核过长度前缀与参数个数，不是手写猜的）＋12 条字面量（新增两条塌缩行格式串、`users-present`、`SweetMDSS`，并把收尾行按新形钉死）。拿 0170 的内核干跑这个脚本，符号门当场报 `kernel is missing __ZN12IOQcomDispCC14powerDomainOffEjP17IOQcomDomainPower`——门是活的，不是抄一遍就算过。
 
-#### 0171 待取证
+#### 0171 实机证据
 
-派发后要核对四件事：①发布／绑定行 `caps=0x301 owned=1`；②塌缩行恰好一条、`detail=users-present class=SweetMDSS`、`stores=0 polls=0`、`result=-536870184`；③收尾行 `off-attempts=1 off-refusals=1` 且没有 `collapses` 列；④全环 `writes=0`、`planID=C2` 解码行仍为两条。四项全中，本卡就以"拒绝正确、理由有名字"收口；若塌缩行不是这一条（例如 `quiesce-incomplete stopped=0 want=0xf`），说明显示服务在这次 boot 里没有登记成这个域的使用者，那就先查注册表事实，再谈卡。
+产物侧：`logs/xnu-kernel-0171.gz` 里是四个成员（`./`、`./kdk-libs/`、`./kernel.development.mh2lm.link/`、`./kernel.development.mh2lm`、`./SHA256SUMS`），内核 18 110 152 字节（0170 是 18 109 608，＋544）、`fc0e677ec568b7ca9a7ee4333a300899b6a9f7ec6b372cf5b1187203384a7377`，与包内 `SHA256SUMS` 逐字相同。`logs/xnu-buildtree-0171.gz` 里四份源文件与本仓库 HEAD 逐字节相同（`IOQcomClock.cpp` `b6a4a799…`、`IOQcomClock.h` `d620210f…`、`IOQcomDispCC.cpp` `8dc212ac…`、`IOQcomDispCC.h` `06d2a4ad…`），所以这一轮的环只说这一轮的代码，不是"大概那棵树"。
+
+打包门在本轮产物上逐条重数过，不是拿上一轮内核干跑：10 个符号各出现**一次**（含新钉的 `__ZN12IOQcomDispCC14powerDomainOffEjP17IOQcomDomainPower`），12 条字面量全部命中——两条塌缩行格式串（拒绝形带 `stopped=%#x`、成功形带 `completed=%u`）、裸词 `users-present` 与 `SweetMDSS`、以及按新形钉死的收尾行；产物里的 `collapses` 只出现在无关符号 `_object_collapses` 里，收尾行确实没有这一列。能力字**不**靠字面量门：两行都印 `caps=%#x`，`0x301` 是驱动表里的值，字面量门在这里什么都证不了，只能由环证——这正是 0171 要做的事。镜像 `boot-16k-0171-gpioirq-panel-pipeline.img`（35 545 088 字节，`a50ec6f4…`，与 `…-dispcc.img` 同字节）；固件仍是 `out-bs/panel-uefi-0121a14-bootargs608/kernel-panel.blob`（`27e7a1d1…`，1 987 136 字节，`MHPANEL1` 在嵌套驱动卷里），boot args 605 字节，DT 与 0170 同一份（`8d69b945…`，24 652 字节）——这一卡不动固件也不动 DT。
+
+环 `logs/sweetlog-0171-0.bin`（4 198 400 字节，`9a890b66…`，头 `total=342337`／`flush_sequence=8`／4 MiB 未回卷，4 152 行）跑 `--c2-03 --c4-01 --c4-02 --c4-04 --c4-05 --c4-06 --c4-08 --c4-09 --c6-01 --c5-03` 十面旗标一次 rc=0（`--c5-03` 蕴含 `--c5-02`／`--c5-01`）：`clock_error=0`、`error_inventory` 空、`clock_warn=6`（四条 `planID=C1` 的列表走查拒绝——`parent-clock-absent` 一条、`domain-absent` 三条；这一卡的 `domain-not-published` 一条；以及本卡新打印的 `users-present` 一条）、`clock_lines=140`。四项逐条落地：
+
+1. **能力字**：发布行 `caps=0x301 supply=0x1 access=cc1:0x1 owned=1 writes=0`，绑定行同 `caps=0x301 owned=1` —— bit 9 被声明、被引用，且没有把 bit 0／8 挤掉。
+2. **塌缩行恰好一条、紧跟查询**：`[WARN] SWEET CLOCK: planID=C5 resource=cc2:0x3 consumer=sweetclock-diag phase=domain-off result=-536870187 detail=users-present class=SweetMDSS stores=0 polls=0`。审计器把它读成 `evidence=refused`、`card_evidence=true`、`unexpected=false`，`note` 是"门点了一个活着的共享者 SweetMDSS"。**这一行就是本卡要的东西**：拒绝正确、理由有名字、一个字没写。
+3. **收尾行** `… detail=inherited-on domains=1 queries=1 refusals=1 writes=0 attempts=1 powered=1 transitions=0 off-attempts=1 off-refusals=1`，没有 `collapses` 列：这一趟试了一次、被拒一次，挣不到那次塌缩，所以不给它一列。
+4. **全环零写入、两条解码行**：`mmio_writes` 判决是 `none`，每条 C2 行 `writes=0`；`planID=C2` 解码行与 0170 同样两条，没有因为加了下的方向而变成三条。
+
+与 0170 的环逐行差分把"只动了这一卡"钉住：C5 行 6→7（多的正是那条拒绝），整环 139→140 行、`clock_warn` 5→6，而 `clock_phase_counts_card` 一个字没变；**上电行与查询行与 0170 逐字相同**（`already-on`、`stores=0 polls=0 reads=6`／`reads=7`）。查询行没有多出一次访问时钟重读，是下的方向被挡在能力字**之前**的直接证据——`polls` 根本没被走到，`stores` 自然还是 0。
+
+**这一轮也抓到了我自己的一个错，而且只有真环能抓到。** `--c5-03` 第一次跑这只环时在 `check_domain_off` 里当场断言失败：`('-536870187', 'users-present')`。错的不是代码，是我写的码表——`0xe00002d5` 与 `0xe00002d8` 被我对调了：`kIOReturnBusy` 写成 `-536870184`（那其实是 `kIOReturnNotReady`），`kIOReturnNotReady` 还写成了根本不存在的 `-536870189`（那是 `0xe00002d3`）。来路也值得记：这两个数是拿 0170 环上"`-536870184` 出现四次"反推的，而那四行是 C6-01 的列表拒绝，不是本卡的门。权威在 `iokit/IOKit/IOReturn.h`（`iokit_common_err` 只置 `0xe0000000`）：`0x2c2→-536870206`（BadArgument）、`0x2c7→-536870201`（Unsupported）、`0x2d5→-536870187`（Busy）、`0x2d8→-536870184`（NotReady）、`0x2f0→-536870160`（NotFound）。合成环生成器与审计器**共用同一张表**，所以 22 个变体的自检一路全绿也发现不了——两边一起错就是自洽；改了两处之后三份自检（43／30／22）仍然全绿、真环 rc=0。合成证据不自证，这就是账。顺带说一句：仓库里 `06-display.md` 第 51 行早就把 `-536870184` 标成 `NotReady`，反证一直在文档里，是我建这张表时没有先核它，而是拿另一张卡的拒绝行去反推。
 
 **这一卡不解除 C5-02 的受阻**：它证的是下的方向的门与阶梯挡住了不该发生的事，不是"域真的塌缩过"。冷态样本还得从那条"该域仍塌缩"的启动路径上取。真正的下一步在显示侧：一个 stop／quiesce 合同（C6／PD4 的地界）——只要它存在，本卡的门就会放行一个完整的声明，那时 `off-attempts` 与 `off-refusals` 才会分开，`polls` 也才第一次有意义。
 
