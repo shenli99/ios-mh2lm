@@ -1,6 +1,6 @@
 # C5：频率控制、本地电源域与 corner 协调
 
-[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：**C5-01 已收口（本地电源域的只读资源接口，0169 实机，环上六行、零写入）**；**C5-02 落地完成、实机受阻（缺冷态样本：这个 boot 第一次看该域就已经是 on，只能观察到继承态，按本卡自己的判据不能算通过）**；**C5-03 已收口（0171 实机：塌缩被一行带名字的拒绝挡住，结论是"本板上没有合法窗口"）**；**C5-04 落地完成、实机待验（0172 未开机；这一卡能证的是编码，不是频率）**；C5-05～C5-12 未开始。
+[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：**C5-01 已收口（本地电源域的只读资源接口，0169 实机，环上六行、零写入）**；**C5-02 落地完成、实机受阻（缺冷态样本：这个 boot 第一次看该域就已经是 on，只能观察到继承态，按本卡自己的判据不能算通过）**；**C5-03 已收口（0171 实机：塌缩被一行带名字的拒绝挡住，结论是"本板上没有合法窗口"）**；**C5-04 已收口（0172 实机：19.2 MHz↔9.6 MHz 往返一次、四笔 store、复原后 CFG 与到达值逐字节相同；这一卡证的是编码，不是频率）**；C5-05～C5-12 未开始。
 
 ## 阶段目标与退出条件
 
@@ -250,7 +250,7 @@ verdict.clock_domain.power = {"detail":"already-on","before":"0xf822f000","after
 
 ### C5-04 修改一个固定父源的 divider
 
-状态：**0172 落地完成、实机待验。** 一句话结论写在最前面：**这一卡能动的是编码，不是频率。** 样本的 root 在本树上没有任何已验的开启路径，走线也仍指着晶振，所以行上那个 `to-hz` 是它自己读回的字段算出来的，没有任何下游见过这个分频值；这一卡证的是"请求→字段→派生值"这条链在同一个字段上闭合，不是"这个时钟真的跑在 9.6 MHz"。
+状态：**0172 落地并已收口（两个合法编码之间往返一次，四笔 store，复原读回与到达字逐字节相同）。** 一句话结论写在最前面：**这一卡能动的是编码，不是频率。** 样本的 root 在本树上没有任何已验的开启路径，走线也仍指着晶振，所以行上那个 `to-hz` 是它自己读回的字段算出来的，没有任何下游见过这个分频值；这一卡证的是"请求→字段→派生值"这条链在同一个字段上闭合，不是"这个时钟真的跑在 9.6 MHz"。
 
 - **目标**：让一个独占样本在两个合法整数分频值间切换。
 - **前置**：所属 CC 门控已验；divider 样本卡、停止条件、父源及足够且被保留的供电已确认。
@@ -303,7 +303,7 @@ verdict.clock_domain.power = {"detail":"already-on","before":"0xf822f000","after
 
 于是卡里那句"有独立频率测量时附测量，否则只证明配置和运行条件"，在这一卡上只能落到后者，而且比它更窄：**连"运行条件"都不成立**，因为样本根本没在跑。环能证的是"同一个字段的编码、写入、握手、读回与派生自洽"，不能证"谁因此变快或变慢"。这一句必须留在文档里，否则一只 `stores=4` 的环很容易被读成"频率改了"。
 
-#### 行形（合成环与夹具，0172 未开机）
+#### 行形（合成环与夹具；真环的对应行见下一节）
 
 一环一采样两请求：前向（19.2 MHz → 9.6 MHz）与复原（9.6 MHz → 19.2 MHz），每次请求两个 store，所以环上四行 `rate-store`。注意 store 行是 owner 在 `controller->setClockRate` 内部印的，因此它们**排在自己的请求行之前**。
 
@@ -316,21 +316,45 @@ verdict.clock_domain.power = {"detail":"already-on","before":"0xf822f000","after
 | 复原第二写 | `… stage=rate-update write=4 value=0x80000001` |
 | 复原 | `… phase=rate-restore result=0 detail=divider-set hz=19200000 from-hz=9600000 to-hz=19200000 div=3->0 cfg=0x100003->0x100000 … stores=2 polls=2` |
 | 账 | `SWEET CLOCK: planID=C5 consumer=sweetclock-diag phase=rate-done result=0 detail=rate-changed samples=1 attempts=2 refusals=0 changed=1 restored=1 skipped=0 stores=4 polls=4 writes=4` |
-| 收尾（本卡让它长了一列） | `… phase=diag-done result=0 detail=rate-applied … reattempts=1 rates=1` |
+| 收尾（本卡让它长了一列） | `… phase=diag-done result=0 detail=votes-applied votes=2 … reattempts=1 rates=1` |
 
-`write=` 是 owner 的**终身**计数（`fWrites++` 后取号），不是本次调用的序号：合成环上从 1 连到 4，正是"这四行 store 之间没有别人插进来"的意思。`stores=4` 是这一步自己的计数，`writes=4` 是收尾行对**所有已登记后端**写计数的求和（`registeredWrites()` 遍历每个控制器），两个数在环上必须相等——不等就说明有人写了一笔没落账，或者落了账没写。C5 域那行收尾印在 rate pass 之前，所以它仍是 `writes=0`；**"这一轮 `writes=0`"这句话从 0172 起只对域那一行成立，读环的人不能拿它当整轮零写的证据。**
+`write=` 是 owner 的**终身**计数（`fWrites++` 后取号），不是本次调用的序号：合成环上从 1 连到 4，正是"这四行 store 之间没有别人插进来"的意思。`stores=4` 是这一步自己的计数，`writes=4` 是收尾行对**所有已登记后端**写计数的求和（`registeredWrites()` 遍历每个控制器），两个数在环上必须相等——不等就说明有人写了一笔没落账，或者落了账没写。C5 域那行收尾印在 rate pass 之前，所以它仍是 `writes=0`；**"这一轮 `writes=0`"这句话从 0172 起只对域那一行成立，读环的人不能拿它当整轮零写的证据。** 合成环里每次请求 `polls=2`、账上 `polls=4`；真机的 UPDATE 位在第一读就已清，所以每次请求 `polls=1`、账上 `polls=2`——`polls` 是轮询打破时的序号，不是"等了几次"的估计。收尾那个词也不是本卡挑的：一整个 boot 只有一句台词，ladder 先认票（`votes=`）再认 rate，所以底下还压着票的 boot 印 `votes-applied`，`rate-applied` 只属于"这一趟只有 rate pass 动过笔"的 boot——本树没有这样的环。
 
 #### 本地证据与打包门
 
 - **代码**：四份源文件 `IOQcomClock.h`／`.cpp`、`IOQcomGCC.h`／`.cpp`，`+503/−12` 行，没有新增文件、没有新 ABI、没有第二个 MMIO writer——写仍全部经过 GCC 那个唯一的 `writeRegister`。
 - **夹具**：`tools/tests/test-mh2lm-gcc-backend.py` 十三个用例（十二个 owner 答案 + 一趟端到端诊断），跑 `rc=0`。设备模型加了三个机关（`gccRateUpdatePolls`／`gccRateUpdateStuck`／`gccRateCfgIgnored`），分别对应"等多久"、"永远等不到"、"写进去但没生效"：`update-timeout` 那一例要 `polls==512`（把整个预算花光，不是提前放弃），`readback-diverged` 那一例要 `stores==2` 且返回 `IOError`（两个 store 已经发生了，账照样要记全）。
-- **审计器**：`--c5-04` 人格里 `check_clock_rate` 核的是——每一次请求恰好两行 store 且先 `rate-divider` 后 `rate-update`、`write=` 连续、CFG 行里的字段等于该行自己声称的 `to-div`、`to-hz` 由 `from-hz`＋`div` 重算（不用行上那个数）、复原回到到达编码、收尾行 `attempts=2*(samples-skipped)`／`changed≤samples-skipped`／`restored≤changed`／`refusals≤attempts`、`rate-skip` 的行数等于 `skipped` 且每条 `result=-536870201`；缺 `rates=` 列的旧环由 `require_terminal` 报**原因**（"这只环早于 C5-04"），不是报一句看不懂的断言。
+- **审计器**：`--c5-04` 人格里 `check_clock_rate` 核的是——每一次请求恰好两行 store 且先 `rate-divider` 后 `rate-update`、`write=` 连续、CFG 行里的字段等于该行自己声称的 `to-div`、`to-hz` 由 `from-hz`＋`div` 重算（不用行上那个数）、复原回到到达编码、收尾行 `attempts=2*(samples-skipped)`／`changed≤samples-skipped`／`restored≤changed`／`refusals≤attempts`、`rate-skip` 的行数等于 `skipped` 且每条 `result=-536870201`；缺 `rates=` 列的旧环由 `require_terminal` 报**原因**（"这只环早于 C5-04"），不是报一句看不懂的断言。**三处由 0172 真环改正过来**：收尾词按 `votes` 优先的 ladder 判（同一行 `votes=2` 却说 `rate-applied` 的合成环，真环一跑就断言失败）；样本本趟多出的那一次 `phase=decode` 记在本卡账上并从 C2 的计数里减掉，否则按六行表写的形状检查会把它读成一条多余的解码；样本句柄行的 `caps` 在 `--c5-04` 人格下例外到 `0x403`（其余行仍是 `0x3`）。
 - **合成环**：`make-c5-04-ring.py` 二十三个变体（一环正样本 + 二十二个应当打红的），`selftest-c5-04-auditor.py` 输出 `PASS - 23 variants, the verdict fields and 3 scope checks`；另三份旧自检（43／30／22）仍全绿，`--c5-04` 隐含 `--c5-03`，而 `--c5-03` 仍收 0171、拒 0172 的环（理由就是没有 `rates=` 列的反向那一条）。
-- **打包门**：`out-bs/mk16k-0172.sh` 与 0171 同构，符号门十二条（新增 `IOQcomClockController::setClockRate` 与 `IOQcomGCC::setClockRate` 的 mangle，两个都在本轮源码的编译产物上用 `nm` 核过），C5-04 段十九条字面量（两条请求行形、`rate-skip`、`rate-done`、带 `rates=` 的收尾行，加 `bypass`／`div2`／`rate-divider`／`rate-update`／`sweetclock-rate`／`rate-set`／`rate-restore`／`divider-set`／`already-encoded`／`no-sample`／`no-change`／`rate-changed`／`rate-applied`／`rate-incomplete`）。每一条都在本轮源码拼出的 TU 上逐条数过（四条格式行与 `rates=` 收尾行各一次，`divider-set` 两次，其余至少一次）；0171 脚本里那些更老的收尾行前缀仍然匹配，因为字面量门是子串匹配——**行变长不该让旧门失效**。这些条目要在 `ci-0172` 的真产物上重数一遍才算数，理由与上几轮相同：合成证据不自证。
+- **打包门**：`out-bs/mk16k-0172.sh` 与 0171 同构，符号门十二条（新增 `IOQcomClockController::setClockRate` 与 `IOQcomGCC::setClockRate` 的 mangle，两个都在本轮源码的编译产物上用 `nm` 核过），C5-04 段十九条字面量（两条请求行形、`rate-skip`、`rate-done`、带 `rates=` 的收尾行，加 `bypass`／`div2`／`rate-divider`／`rate-update`／`sweetclock-rate`／`rate-set`／`rate-restore`／`divider-set`／`already-encoded`／`no-sample`／`no-change`／`rate-changed`／`rate-applied`／`rate-incomplete`）。每一条都在本轮源码拼出的 TU 上逐条数过（四条格式行与 `rates=` 收尾行各一次，`divider-set` 两次，其余至少一次）；0171 脚本里那些更老的收尾行前缀仍然匹配，因为字面量门是子串匹配——**行变长不该让旧门失效**。**已在 `ci-0172` 的真产物上重数**：`kernel.development.mh2lm` 18,126,952 B、`3796e869…`（与构建树 `SHA256SUMS` 相符），脚本 19 段共 106 个符号与 445 条字面量在 `llvm-nm-19` 的符号表和产物字节里逐条命中（新增的两条 mangle 与 C5-04 段十九条字面量都在其中），打包 `RC=0`。第一版是真跑红的：`writeRegister` 多了 `plan`／`phase` 两个参数，mangle 从 `…EjjjPKcS1_` 变成 `…EjjjPKcS1_S1_S1_`，两条写行字面量也随行形变了——所以在拿到真产物之前先做一次穷举预检，别靠上一轮干跑。
 
-#### 实机：两种诚实答案，等 0172 的环
+#### 实机（0172）：答案落在第一种，而它仍然只证编码
 
-样本到达时 `sel=0`（XO）且 `div=0`（`bypass`），所以预期是**第一种**：前向落两个 store、握手关闭、读回 `0x100003`、复原把 CFG 写回 `0x100000` 且与到达的字逐字节相同，收尾 `rates=1`／`detail=rate-applied`。第二种同样诚实：若这一趟发现父源频率未知，就印 `[WARN] … phase=rate-skip result=-536870201 detail=origin-rate-unknown known=0` 并跳过，收尾 `rates=0 skipped=1`、`detail=zero-writes`——**跳过是答案，不是故障**，审计器两种都收。环上不该出现的是 `rate-store` 超过四行、`write=` 不连续、收尾 `rates` 与 `changed` 不相等，以及任何一条 provider 侧拒绝。
+0172 的真环（`logs/sweetlog-0172-0.bin`，`b9837bd1…`，4,198,400 B，148 条 `SWEET CLOCK` 行）跑十旗标链一次 `rc=0`，`verdict.clock_rate` 收在 `samples=1 attempts=2 refusals=0 changed=1 restored=1 skipped=0 stores=4 polls=2 writes=4 rates=1 evidence=proven card_evidence=true unexpected=false`，`decoded=["cc1:0x5"]`。环上九行（行号即文件行号）：
+
+| 行 | 内容 |
+| --- | --- |
+| 446 | `planID=C2 resource=cc1:0x5 phase=decode result=0 detail=configured sel=0 div=0 div2=0 hz=19200000 raw=0x80000000,0x100000 known=1`——动笔之前先解码一次 |
+| 447 | `planID=C5 resource=gcc:0x133014 consumer=sweetclock-rate phase=rate-store result=0 stage=rate-divider write=1 value=0x100003` |
+| 448 | `… resource=gcc:0x133010 … stage=rate-update write=2 value=0x80000001` |
+| 449 | `planID=C5 resource=cc1:0x5 … phase=rate-set result=0 detail=divider-set hz=9600000 from-hz=19200000 to-hz=9600000 div=0->3 cfg=0x100000->0x100003 cmd=0x80000000 holders=0 stores=2 polls=1` |
+| 450 | `… stage=rate-divider write=3 value=0x100000` |
+| 451 | `… stage=rate-update write=4 value=0x80000001` |
+| 452 | `… phase=rate-restore result=0 detail=divider-set hz=19200000 from-hz=9600000 to-hz=19200000 div=3->0 cfg=0x100003->0x100000 cmd=0x80000000 holders=0 stores=2 polls=1` |
+| 453 | `planID=C5 consumer=sweetclock-diag phase=rate-done result=0 detail=rate-changed samples=1 attempts=2 refusals=0 changed=1 restored=1 skipped=0 stores=4 polls=2 writes=4` |
+| 454 | `planID=C1 consumer=sweetclock-diag phase=diag-done result=0 detail=votes-applied votes=2 writes=4 withdrawals=2 controllers=4 probes=15 repeats=2 invalidations=1 reattempts=1 rates=1` |
+
+前八行是这一卡自己的行，最后一行是把它记进总账的收尾行。读这九行要注意五件事：
+
+1. **四笔 store 没有夹带**：`write=` 从 1 连到 4，`stores=4` 与收尾行 `writes=4`（所有已登记后端之和）相等——两个数不等就说明有一笔写了没落账、或者落了账没写。
+2. **只动了该动的位**：两次 `cmd` 都是 `0x80000000`，`ROOT_OFF` 一直立着；`cfg` 的低五位从 `0x100000` 到 `0x100003` 再回 `0x100000`，`sel`（XO）与 `mode` 一个位没动，两次请求的 `holders=0` 说明没有共享者被判进这一趟。
+3. **复原是同一个字，不是"大致回去"**：行 452 的 `cfg=0x100003->0x100000` 与到达值逐字节相同——"停止后修改、复原后等于没动过"这两句需求因此在环上可读。
+4. **收尾的词不是 `rate-applied`**：这只 boot 底下还压着 RPMh 的票（同一行 `votes=2`），一整个 boot 只有一句台词，ladder 先认票再认 rate，所以印 `votes-applied`。**"这一趟确实动了编码"的证据是 `rates=1` 这一列，不是那个词**——这也是真环纠正合成环的第一处：合成环先前印 `rate-applied` 而同一行 `votes=2`，两边自洽地错，真环一跑就断言失败。
+5. **能力字在环上自证**：行 357 `planID=C1 resource=cc1:0x5 consumer=gcc_pdm2_clk_src … deps=-536870184 depReason=domain-absent enable=-536870184 caps=0x403 parents=3 domain=0x1`——`0x3`→`0x403` 这件事有自己的一行，不读代码也能核。
+
+本趟还多解码了一次：行 446 是同一描述符的第三次走查（起始、列表、本趟），所以 0172 的 `phase=decode` 是 21 行而 0171 是 20 行。审计器按"这只样本被走三趟"逐条对上，再把这一行从 C2 那份按六行表写的计数里减掉，形状检查才继续成立（真环纠正合成环的第二处）。
+
+**它证不到的东西和落地时写的一样窄，没有被这只环改写**：`sel=0` 仍指晶振、root 仍 `ROOT_OFF`、本树没有这一行的 debug mux 编号，所以没有任何下游见过 9.6 MHz；`refusals=0`、`rate-skip` 零行，说明第二种诚实答案（父源频率未知时 `rate-skip detail=origin-rate-unknown` 加 `rates=0 skipped=1`／`detail=zero-writes`）这一趟**没被走到**——样本父源是 XO、表里写着 19.2 MHz，答案是第一种；跳过那条分支只有夹具与审计器覆盖。provider 侧那七条拒绝仍是"代码有、环上没有"，这一环一条都没出现。审计器两种答案都收，但**"跳过"永远只是答案之一，不是这张卡的通过条件**。
 
 ### C5-05 配置一个整数模式 RCG
 
