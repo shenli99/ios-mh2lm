@@ -53,34 +53,62 @@ ctl = ctl[:ctl.index('\n};')]
 for hook in ('virtual unsigned copyDomainIDs(', 'virtual IOReturn copyDomainInfo(',
              'virtual IOReturn copyDomainState('):
     assert ctl.index('public:') < ctl.index(hook)
-# The handle exposes identity and the two calls that are allowed to fail; the
+# The handle exposes identity and the three calls that are allowed to fail; the
 # fields it stores are private exactly like the clock handle's.
 handle = clock_header[clock_header.index('class IOQcomClockDomainHandle : public OSObject {'):]
 handle = handle[:handle.index('\n};')]
 assert handle.index('uint64_t fGeneration;') < handle.index('public:')
 assert 'IOReturn powerOn(IOQcomDomainPower *power);' in handle
-# C5-02 adds the switch and nothing else: the off direction is still absent, so
-# a caller cannot collapse a domain through this contract even by accident.
-assert 'IOReturn powerOff(void);' in handle
-assert 'powerDomainOff' not in clock_header and 'powerDomainOff' not in clock_source
-assert 'powerDomainOff' not in disp_header and 'powerDomainOff' not in disp_original
+# C5-03 replaces the placeholder with the real off direction, and the direction is
+# only reachable with a declaration: the argument is a pointer the gate refuses
+# when it is absent, so "collapse this domain" cannot be said in one word.
+assert 'IOReturn powerOff(const IOQcomDomainQuiesce *quiesce,IOQcomDomainPower *power);' in handle
+assert 'IOReturn powerOff(void);' not in handle
+# Both directions are owner hooks, so the backend pair stays symmetric and a
+# backend that published the capability without the code is refused by the gate.
+for hook in ('virtual IOReturn powerDomainOn(uint32_t localID,IOQcomDomainPower *power);',
+             'virtual IOReturn powerDomainOff(uint32_t localID,IOQcomDomainPower *power);'):
+    assert hook in ctl, hook
+assert 'powerDomainOff' in clock_header and 'powerDomainOff' in clock_source
+assert 'powerDomainOff' in disp_header and 'powerDomainOff' in disp_original
+# The quiesce declaration is an interface, not a convenience: four named contracts
+# and a user count, with "cannot count" spelled as a value of its own so no caller
+# can reach a store by leaving a field zero by accident.
+q = clock_header[clock_header.index('enum IOQcomDomainQuiesceBit'):]
+q = q[:q.index('\n};')]
+for bit in ('kIOQcomDomainQuiesceDma=1u<<0', 'kIOQcomDomainQuiesceInterrupt=1u<<1',
+            'kIOQcomDomainQuiesceClock=1u<<2', 'kIOQcomDomainQuiesceReset=1u<<3'):
+    assert bit in q, bit
+assert '#define kIOQcomDomainQuiesceAll' in q
+assert '#define kIOQcomDomainUsersUnknown 0xffffffffu' in q
+assert 'uint32_t stopped;' in q and 'uint32_t users;' in q
 # The verdict policy lives in the provider only: the owner that reads the word
-# never assigns a verdict. The capability word does move in C5-02 - the owner
-# publishes the power bit it can now honour, and only that one.
+# never assigns a verdict. The capability word does move - the owner publishes the
+# two bits it can now honour, and only those two.
 assert 'state->verdict' not in disp_original and '.verdict=' not in disp_original
 assert disp_original.count('kIOQcomDomainCapPowerOn') == 1
-assert 'kIOQcomDomainCapPowerOff' not in disp_original
+assert disp_original.count('kIOQcomDomainCapPowerOff') == 1
+assert 'kIOQcomDomainCapPowerOn|kIOQcomDomainCapPowerOff' in disp_original
 assert 'kIOQcomDomainCapPowerOff' not in disp_header
 assert 'kIOQcomDomainCapPowerOn' in clock_source
+# The domain's declared sharer travels with the row and is copied on the way out:
+# an owner that named a class and a provider that never read it would be the same
+# as no declaration at all.
+assert 'const char *userClass;' in clock_header
+assert 'kIOQcomDomainCX, kIOQcomCCGCC, 1, true, "SweetMDSS"' in disp_original
+assert 'info->userClass=entry->userClass;' in disp_original
+assert 'info->userClass=entry->userClass;' in disp_original
 # The provider never stores: it has no view to store through, which is why the
 # gate has to be there rather than in the caller.
 assert 'writeReg(' not in clock_source and 'writeRegister(' not in clock_source
 assert disp_original.count('state->deviceOn=') == 1
-# The owner's on-test is written once and used three times: the read, the
-# already-on short circuit, and the wait's completion test.
-assert disp_original.count('kIOQcomGdscOnMask') == 3
+# The owner's tests are written once each and used by every step that needs them:
+# the on-test by the read, the already-on short circuit and the wait, the off-test
+# by the already-off short circuit and its own wait. A second spelling of either
+# would be a second idea of what "on" means.
+assert disp_original.count('kIOQcomGdscOnMask') == 5
 assert '{ kIOQcomDispMdssCoreGdsc, kIOQcomDispGdscrOffset,' in disp_original
-assert 'kIOQcomDomainCapQueryState|kIOQcomDomainCapPowerOn,' in disp_original
+assert 'kIOQcomDomainCapQueryState|kIOQcomDomainCapPowerOn|' in disp_original
 # One published domain, not a table that happens to hold one row.
 assert 'kIOQcomDispDomainCount=1,' in disp_header
 assert disp_original.count('fGdscSeen=true;') == 1
@@ -138,6 +166,13 @@ static IOQcomClockProvider*startP(IOService*n){
  auto*p=fixtureAlloc<IOQcomClockProvider>();assert(p->start(n));return p;
 }
 static IOService*domConsumer(const char*name){auto*c=fixtureAlloc<IOService>();c->setName(name);return c;}
+/* Every caller that may ask for a collapse has to say what it stopped and how
+ * many users it knows of; the fixture spells the three readings once each. */
+static IOQcomDomainQuiesce allStopped(){IOQcomDomainQuiesce q;q.stopped=kIOQcomDomainQuiesceAll;q.users=0;return q;}
+static IOQcomDomainQuiesce nothingStopped(){IOQcomDomainQuiesce q;q.stopped=0;q.users=0;return q;}
+/* A block that will not hold the collapse request: every load answers with the on
+ * word, so the bounded wait can only end by spending its budget. */
+static void holdsPowerOn(uintptr_t address,uint32_t*w){if(address==0x0af03000)*w=0x80000000u;}
 /* The device is what completes a transition, so the fixture makes the block
  * answer: installed as the sleep hook, it flips the GDSCR to the on word after
  * the first interval and leaves it alone afterwards. */
@@ -462,7 +497,15 @@ int main(){
   assert(noCap.stores==0&&noCap.polls==0&&noCap.reads==0);
   assert(!noCap.transitioned&&!noCap.completed&&!noCap.timedOut);
   assert(logged("detail=capability-absent caps=0x1"));
-  assert(h->powerOff()==kIOReturnUnsupported);
+  /* the off direction is refused for the same reason: with the declaration
+   * complete it is still the missing capability bit that answers, and it answers
+   * with the same word, so a reader cannot tell the two directions apart by the
+   * reason a backend is not able - only by the phase */
+  {IOQcomDomainQuiesce q=allStopped();IOQcomDomainPower offPower;
+   memset(&offPower,0xaa,sizeof offPower);
+   assert(h->powerOff(&q,&offPower)==kIOReturnUnsupported);
+   assert(offPower.before==0&&offPower.after==0&&offPower.stores==0&&offPower.detail==NULL);
+   assert(counted("detail=capability-absent caps=0x1")==2);}
   assert(writes()==allWrites);
 
   /* 10: a withdrawn registration voids the handle it handed out, and the
@@ -675,8 +718,11 @@ int main(){
   /* C5-02 moves exactly two fields of this row: the owner now publishes the
    * power bit it can honour, and it says it took the domain from the firmware.
    * The window is still untouched at publish time, so the store tally is 0. */
+  /* C5-03 moves one field of this row: the owner now publishes the off bit it can
+   * honour as well, so the capability word is the three bits the card needs and
+   * nothing else. */
   assert(logged("planID=C5 resource=cc2:0x3 owner=dispcc phase=domain-publish result=0 "
-                "gdscr=0x3000 caps=0x101 supply=0x1 access=cc1:0x1 owned=1 writes=0"));
+                "gdscr=0x3000 caps=0x301 supply=0x1 access=cc1:0x1 owned=1 writes=0"));
   assert(counted("phase=domain-publish")==1);
 
   auto*n=domConsumer("dispdomain");
@@ -687,7 +733,8 @@ int main(){
   assert(h->copyInfo(&info)==kIOReturnSuccess);
   assert(info.controller==kIOQcomCCDispCC&&info.localID==kIOQcomDispMdssCoreGdsc);
   assert(info.registerOffset==kIOQcomDispGdscrOffset&&info.registerOffset==0x3000);
-  assert(info.capabilities==(kIOQcomDomainCapQueryState|kIOQcomDomainCapPowerOn));
+  assert(info.capabilities==(kIOQcomDomainCapQueryState|kIOQcomDomainCapPowerOn|
+                             kIOQcomDomainCapPowerOff));
   assert(info.domain==kIOQcomDomainCX&&info.owned);
   assert(info.accessController==kIOQcomCCGCC&&info.accessLocalID==1);
 
@@ -843,11 +890,20 @@ int main(){
                 "before=0x80000000 after=0x80000000 control=0 stores=0 polls=0 reads="));
   assert(logged("transitioned=0 completed=1"));
   assert(counted("phase=domain-power")==1);
+  /* C5-03 asks for the collapse in the same pass and is refused by its own
+   * empty declaration: this pass stopped nothing, and the gate says which. No
+   * row of the pass claims a collapse and the pass wrote nothing. */
+  assert(counted("phase=domain-off")==1);
+                /* %#x prints a bare 0 for zero: this row says `stopped=0` */
+  assert(logged("consumer=sweetclock-diag phase=domain-off result="+
+                std::to_string(kIOReturnNotReady)+
+                " detail=quiesce-incomplete stopped=0 want=0xf stores=0 polls=0"));
   /* `powered` counts attempts that ended with the domain usable - an inherited
    * on is one of them - while `transitions` counts the stores. Those two words
    * are what keeps "it works" and "I made it work" from being confused. */
   assert(logged("phase=domain-done result=0 detail=inherited-on domains=1 queries=1 "
-                "refusals=1 writes=0 attempts=1 powered=1 transitions=0"));
+                "refusals=1 writes=0 attempts=1 powered=1 transitions=0 "
+                "off-attempts=1 off-refusals=1"));
   assert(p->fHandles==0);
   /* the pass added no store of its own: the two the earlier cases made are
    * still on the window and still counted by the owner */
@@ -878,7 +934,8 @@ int main(){
   /* ... and only now does the pass call the boot a transition: the word changed
    * because this boot wrote it, which is exactly the claim C5-01 could not make */
   assert(logged("phase=domain-done result=0 detail=powered domains=1 queries=1 refusals=1 "
-                "writes=1 attempts=1 powered=1 transitions=1"));
+                "writes=1 attempts=1 powered=1 transitions=1 "
+                "off-attempts=1 off-refusals=1"));
   assert(p->fHandles==0);
 
   /* the store helper is bounded by the window and by the word: a refused store
@@ -889,6 +946,143 @@ int main(){
   assert(writes()==storeTries);
   assert(d->fWriteFailures==failedBefore+2);
 
+  /* ---- C5-03: the collapse, and what may not be faked to get it ---- */
+  /* The off direction has its own door and its own argument, and every case below
+   * is a reason not to store. The accounting is the on path's: one row, no
+   * lifetime left behind, and on refusal not even a load of the word. */
+  IOQcomClockDomainHandle*h3=NULL;
+  assert(p->acquireDomain(n,kIOQcomCCDispCC,kIOQcomDispMdssCoreGdsc,&h3)==kIOReturnSuccess&&h3);
+  unsigned offBase=writes(),offReads=readsAt(0x0af03000);
+
+  /* 1: the display service is live. This is the state the 0170 ring showed - MDSS
+   * is scanning out and treats this core domain as a hard admission prerequisite -
+   * so this is the case the real board takes, and the row names the class rather
+   * than saying "cannot". Nothing is loaded: the gate answers from the declared
+   * user, before the capability word and long before the window. */
+  auto*liveUser=fixtureAlloc<IOService>();
+  IOService::publishedServices()["SweetMDSS"]=liveUser;
+  setReg(0x0af00000,kIOQcomDispGdscrOffset,0x80000000u);
+  messages.clear();
+  {IOQcomDomainQuiesce q=allStopped();IOQcomDomainPower pw;memset(&pw,0xaa,sizeof pw);
+   assert(h3->powerOff(&q,&pw)==kIOReturnBusy);
+   assert(pw.before==0&&pw.after==0&&pw.control==0&&pw.stores==0&&pw.polls==0);
+   assert(pw.reads==0&&!pw.transitioned&&!pw.completed&&pw.detail==NULL);}
+  assert(logged("phase=domain-off result="+std::to_string(kIOReturnBusy)+
+                " detail=users-present class=SweetMDSS stores=0 polls=0"));
+  assert(writes()==offBase&&readsAt(0x0af03000)==offReads);
+  /* The probe retained the service it matched and released it again: the count
+   * back at one is the proof, and the fake's allocator at the end of the case is
+   * the proof nothing else kept a reference. */
+  assert(liveUser->refs.load()==1);
+  IOService::publishedServices().erase("SweetMDSS");
+  liveUser->release();
+
+  /* 2..5: the declaration itself, weighed before the capability word. An absent
+   * one, a partial one, and the two different ways of counting users each answer
+   * with their own name, and none of them touches the device. */
+  IOQcomDomainQuiesce partial=nothingStopped();
+  partial.stopped=kIOQcomDomainQuiesceDma|kIOQcomDomainQuiesceInterrupt;
+  IOQcomDomainQuiesce unknownUsers=allStopped();
+  unknownUsers.users=kIOQcomDomainUsersUnknown;
+  IOQcomDomainQuiesce twoUsers=allStopped();
+  twoUsers.users=2;
+  struct {const IOQcomDomainQuiesce *quiesce;int result;std::string detail;} declarations[]={
+   {NULL,         kIOReturnBadArgument,"detail=quiesce-absent"},
+   {&partial,     kIOReturnNotReady,   "detail=quiesce-incomplete stopped=0x3 want=0xf"},
+   {&unknownUsers,kIOReturnNotReady,   "detail=users-unknown"},
+   {&twoUsers,    kIOReturnBusy,       "detail=users-remaining users=2"},
+  };
+  for (auto&c:declarations) {
+   messages.clear();
+   IOQcomDomainPower pw;memset(&pw,0xaa,sizeof pw);
+   assert(h3->powerOff(c.quiesce,&pw)==c.result);
+   assert(pw.stores==0&&pw.polls==0&&pw.reads==0&&!pw.transitioned&&!pw.completed);
+   assert(pw.before==0&&pw.after==0&&pw.detail==NULL);	/* the caller's struct is left zeroed */
+   assert(logged(c.detail));
+   assert(writes()==offBase&&readsAt(0x0af03000)==offReads);
+  }
+
+  /* 6: the two boundary bits are the same refusals in this direction, and they
+   * come before the store for the same two reasons */
+  struct {uint32_t raw;const char*detail;} lockedOff[]={
+   {0x80000002u,"hardware-control"},
+   {0x80000004u,"software-override"},
+  };
+  for (auto&c:lockedOff) {
+   setReg(0x0af00000,kIOQcomDispGdscrOffset,c.raw);
+   messages.clear();
+   IOQcomDomainQuiesce q=allStopped();
+   IOQcomDomainPower pw;memset(&pw,0xaa,sizeof pw);
+   assert(h3->powerOff(&q,&pw)==kIOReturnUnsupported);
+   assert(pw.before==c.raw&&pw.after==c.raw&&pw.stores==0&&pw.polls==0);
+   assert(!pw.transitioned&&!pw.completed&&!pw.timedOut);
+   assert(std::string(pw.detail)==c.detail);
+   assert(writes()==offBase);
+  }
+
+  /* 7: an already-off domain is not written, in both shapes that mean off - the
+   * one that never asked and the one still waiting to collapse. Writing the
+   * request it already satisfies would turn a boot that found the domain off into
+   * a boot that claims to have switched it off. */
+  uint32_t offWords[]={0x00000000u,0x80000001u};
+  for (uint32_t raw:offWords) {
+   setReg(0x0af00000,kIOQcomDispGdscrOffset,raw);
+   messages.clear();
+   IOQcomDomainQuiesce q=allStopped();
+   IOQcomDomainPower pw;memset(&pw,0xaa,sizeof pw);
+   assert(h3->powerOff(&q,&pw)==kIOReturnSuccess);
+   assert(pw.before==raw&&pw.after==raw&&pw.control==0);
+   assert(pw.stores==0&&pw.polls==0&&pw.transitioned==false&&pw.completed&&!pw.timedOut);
+   assert(std::string(pw.detail)=="already-off");
+   assert(writes()==offBase);
+   assert(logged("phase=domain-off result=0 detail=already-off"));
+  }
+
+  /* 8: the card's own off case. One store of `before | collapse`, the request set
+   * and every other bit preserved, then one poll - because the store is itself the
+   * request and the device answers on the next load. That is a property of this
+   * word, not a claim that a shutdown was fast: nothing in the window is an
+   * independent off handshake, so `polls=1` is the floor, not a measurement. */
+  setReg(0x0af00000,kIOQcomDispGdscrOffset,0x80000000u);
+  coldPolls=0;waitHook=NULL;
+  unsigned offStoreBase=writes(),offTicks=fakeTicks;
+  messages.clear();
+  {IOQcomDomainQuiesce q=allStopped();IOQcomDomainPower pw;memset(&pw,0xaa,sizeof pw);
+   assert(h3->powerOff(&q,&pw)==kIOReturnSuccess);
+   assert(pw.before==0x80000000u&&pw.after==0x80000001u);
+   assert(pw.control==0x80000001u);	/* the request, with the power bit kept */
+   assert(pw.stores==1&&pw.polls==1&&pw.transitioned&&pw.completed&&!pw.timedOut);
+   assert(std::string(pw.detail)=="cold-collapse");}
+  assert(fakeTicks==offTicks);		/* the first load decides; no interval is slept */
+  assert(writes()==offStoreBase+1);
+  assert(logged("phase=domain-off result=0 detail=cold-collapse before=0x80000000 "
+                "after=0x80000001 control=0x80000001 stores=1 polls=1"));
+  assert(regs[0x0af03000]==0x80000001u);
+
+  /* 9: a block that will not hold the request. The wait is bounded, the store is
+   * kept - a domain told to go down and left mid-collapse is reported, not
+   * retracted - and the word coming back up is the device's answer, not ours. */
+  setReg(0x0af00000,kIOQcomDispGdscrOffset,0x80000000u);
+  readbackModel=holdsPowerOn;
+  coldPolls=0;
+  offStoreBase=writes();offTicks=fakeTicks;
+  messages.clear();
+  {IOQcomDomainQuiesce q=allStopped();IOQcomDomainPower pw;memset(&pw,0xaa,sizeof pw);
+   assert(h3->powerOff(&q,&pw)==kIOReturnNotReady);
+   assert(pw.stores==1&&pw.polls==kIOQcomGdscPollLimit&&pw.timedOut&&!pw.completed);
+   assert(pw.after==0x80000000u);	/* what the device kept saying */
+   assert(pw.transitioned&&std::string(pw.detail)=="no-collapse");
+   assert(fakeTicks-offTicks==(uint64_t)(kIOQcomGdscPollLimit-1)*
+                              kIOQcomGdscPollSleepMs*1000u);}
+  readbackModel=NULL;
+  assert(writes()==offStoreBase+1);
+  assert(regs[0x0af03000]==0x80000001u);	/* the store was kept, not undone */
+  assert(logged("phase=domain-off result="+std::to_string(kIOReturnNotReady)));
+
+  h3->release();
+  assert(p->fHandles==0);
+  setReg(0x0af00000,kIOQcomDispGdscrOffset,0x80000000u);
+
   d->stop(dn);
   p->withdrawController(access);access->release();
   d->release();dn->release();
@@ -896,22 +1090,30 @@ int main(){
   dispccNub=false;
   assert(!live&&!liveMaps);
  }
- /* The whole run's store ledger, asserted once at the end: C5-02 adds exactly one
-  * kind of write, so every store this harness ever made has to be that one - the
-  * MDSS GDSCR word, collapse cleared - and nothing else may appear anywhere. The
-  * three stores are the completed transition, the timed-out one and the one the
-  * diagnostic pass made; the already-on cases, both boundary bits and every
-  * refusal wrote nothing, and nothing was ever written outside the GDSCR. */
- {unsigned gdscr=0,other=0,zero=0,kept=0;
+ /* The whole run's store ledger, asserted once at the end: the two directions
+  * between them add exactly two kinds of write - the MDSS GDSCR word with the
+  * collapse request cleared, and the same word with it set - so every store this
+  * harness ever made is one of those, and nothing else may appear anywhere. The
+  * three on stores are the completed transition, the timed-out one and the one
+  * the diagnostic pass made; the two off stores are the collapse and the one the
+  * block would not hold. Every already-* case, both boundary bits, the whole
+  * declaration ladder and every refusal wrote nothing. */
+ {unsigned other=0,on=0,off=0,odd=0;
   for (auto&o:trace) if (o.write) {
    if (o.addr!=0x0af03000) {++other;continue;}
-   ++gdscr;
-   if (o.value==0x00000000u) ++zero;	/* before was 0x1: collapse, nothing else */
-   else if (o.value==0x80000000u) ++kept;
+   /* Two shapes now, and only two: an on store is the word with the request
+    * cleared, an off store is the word with it set. Both keep every other bit,
+    * so the collapsed word is the only one that has bit 0 - and a value that is
+    * neither the on word nor that one is a rewrite this driver must never make. */
+   if (o.value&1u) ++off; else ++on;
+   if (o.value!=0x00000000u&&o.value!=0x80000001u) ++odd;
   }
-  assert(gdscr==3&&other==0&&zero==3&&kept==0);}
+  assert(other==0&&odd==0);
+  assert(on==3);	/* the completed, the exhausted, and the pass's */
+  assert(off==2);	/* the collapse, and the one the block would not hold */}
  assert(!live);
- printf("PASS: actual C5-02 local power domain transition; the contract's zero default for a "
+ printf("PASS: actual C5-02 local power domain transition and the C5-03 collapse it mirrors; "
+        "the contract's zero default for a "
         "backend that publishes none, refused bindings that never reach an owner (absent "
         "controller, unpublished ID, owner answering for another slot), the gate order "
         "(capability, supply, access clock, ownership) with an untouched caller structure and "
@@ -921,7 +1123,13 @@ int main(){
         "voiding after a withdrawal, exact live-handle accounting, the read-only diagnostic "
         "pass, and - on the real DISPCC MDSS domain - one store of before&~collapse, the "
         "bounded wait on a fresh load (completing once, exhausting once without undo), the "
-        "refusals that never reach a store, and an already-on word that is never written\n");
+        "refusals that never reach a store, and an already-on word that is never written; and, "
+        "going down, the same bounded wait with the store kept when the block will not hold the "
+        "request, one store of before|collapse with every other bit preserved, no store at all "
+        "for an already-off word, the same two boundary refusals, the registry probe that names "
+        "a live sharer instead of guessing, and the declaration ladder (absent, partial, "
+        "users-unknown, users-remaining) that is weighed before the capability word and never "
+        "loads the word it cannot yet be trusted with\n");
  return 0;
 }
 '''

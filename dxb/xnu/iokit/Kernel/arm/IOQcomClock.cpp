@@ -261,6 +261,13 @@ IOReturn IOQcomClockController::powerDomainOn(uint32_t,IOQcomDomainPower *)
 	return kIOReturnUnsupported;
 }
 
+/* C5-03: the off direction defaults to absent for the same reason, and the gate
+ * refuses a backend that published the capability without the code. */
+IOReturn IOQcomClockController::powerDomainOff(uint32_t,IOQcomDomainPower *)
+{
+	return kIOReturnUnsupported;
+}
+
 /* ------------------------------------------------------------------ handle */
 
 void IOQcomClockHandle::free(void)
@@ -460,9 +467,15 @@ IOReturn IOQcomClockDomainHandle::powerOn(IOQcomDomainPower *power)
 	 "handle",power,true);
 }
 
-IOReturn IOQcomClockDomainHandle::powerOff(void)
+/* C5-03: the collapse, through the same gate. The declaration is passed through
+ * untouched - this layer has nothing to add to "what has the caller stopped" and
+ * no business filling in a bit on its behalf. */
+IOReturn IOQcomClockDomainHandle::powerOff(const IOQcomDomainQuiesce *quiesce,
+ IOQcomDomainPower *power)
 {
-	return kIOReturnUnsupported;
+	if (!power||!fProvider) return kIOReturnBadArgument;
+	return fProvider->setDomainPowerOffInternal(fController,fLocalID,fGeneration,
+	 "handle",quiesce,power,true);
 }
 
 /* ---------------------------------------------------------------- provider */
@@ -1279,76 +1292,167 @@ IOReturn IOQcomClockProvider::copyDomainStateInternal(uint32_t controllerID,
  *
  * The demand ledger is not involved: a domain transition is not a clock vote,
  * and this candidate does not pretend a domain on means the rail is at voltage. */
-IOReturn IOQcomClockProvider::setDomainPowerInternal(uint32_t controllerID,
- uint32_t localID,uint64_t generation,const char *consumer,IOQcomDomainPower *power,
- bool log)
+/* C5-03. One question the owner cannot answer and the gate must: does the domain
+ * have a live user this API cannot see? The DISPCC backend knows the display
+ * driver treats its own GDSCR as an admission prerequisite, so it declares that
+ * class on the domain; asking the registry is then the difference between "no
+ * consumer holds a handle" and "no one is using the hardware". A class the owner
+ * does not declare is not looked up at all, so a backend that names no sharer
+ * pays no registry walk and cannot be refused for one.
+ *
+ * `copyMatchingService` returns a retained object (OSPtr is a raw pointer on this
+ * build, so the release is the caller's), and the dictionary it matched with is
+ * ours to release either way. */
+static bool
+domainUserPresent(const char *className)
 {
-	if (!power) return kIOReturnBadArgument;
+	if (!className||!className[0]) return false;
+	OSDictionary *matching=IOService::serviceMatching(className);
+	if (!matching) return false;
+	IOService *service=IOService::copyMatchingService(matching);
+	matching->release();
+	if (!service) return false;
+	service->release();
+	return true;
+}
+
+/* The admission both directions share, in one place so a later card cannot drift
+ * the two apart: `phase` names the direction on every row (so the on path's ring
+ * text is exactly what C5-02 printed), `capability` is the bit this direction
+ * needs, and `quiesce`/`userGate` are the off direction's own questions, inert on
+ * the on path. Success hands back a retained controller and the declared facts;
+ * every refusal releases before returning and leaves the caller's struct zeroed.
+ *
+ * The off gates are evaluated before the capability word on purpose: a boot whose
+ * display service is live must be refused for that reason, not for "this backend
+ * published no off capability", because only the first one is true of the state. */
+IOReturn
+IOQcomClockProvider::admitDomainWrite(uint32_t controllerID,uint32_t localID,
+ uint64_t generation,const char *consumer,const char *phase,uint32_t capability,
+ const IOQcomDomainQuiesce *quiesce,bool userGate,IOQcomClockController **out,
+ IOQcomDomainInfo *info,bool log)
+{
 	char resource[kIOQcomLogBuf];
 	clockResource(resource,sizeof resource,controllerID,localID);
-	memset(power,0,sizeof *power);
+	*out=NULL;
+	memset(info,0,sizeof *info);
 	IOQcomClockController *controller=NULL;
 	IOReturn result=retainController(controllerID,generation,&controller,NULL);
 	if (result!=kIOReturnSuccess) {
-		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=domain-power result=%d detail=controller-absent stores=0 polls=0\n",
-		 resource,consumer,kIOReturnNotReady);
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=%s result=%d detail=controller-absent stores=0 polls=0\n",
+		 resource,consumer,phase,kIOReturnNotReady);
 		return kIOReturnNotReady;
 	}
-	IOQcomDomainInfo info;
-	memset(&info,0,sizeof info);
-	result=controller->copyDomainInfo(localID,&info);
-	if (result!=kIOReturnSuccess||info.controller!=controllerID||info.localID!=localID) {
+	result=controller->copyDomainInfo(localID,info);
+	if (result!=kIOReturnSuccess||info->controller!=controllerID||info->localID!=localID) {
 		controller->release();
-		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=domain-power result=%d detail=domain-not-published stores=0 polls=0\n",
-		 resource,consumer,kIOReturnNotFound);
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=%s result=%d detail=domain-not-published stores=0 polls=0\n",
+		 resource,consumer,phase,kIOReturnNotFound);
 		return kIOReturnNotFound;
 	}
-	if (!(info.capabilities&kIOQcomDomainCapPowerOn)) {
+	if (userGate) {
+		/* The owner's declared sharer, checked before anything else the direction
+		 * needs: while a user this API cannot stop is live, no declaration the
+		 * caller could make would be true, so there is nothing to weigh. */
+		if (domainUserPresent(info->userClass)) {
+			controller->release();
+			if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=%s result=%d detail=users-present class=%s stores=0 polls=0\n",
+			 resource,consumer,phase,kIOReturnBusy,info->userClass);
+			return kIOReturnBusy;
+		}
+		/* A missing declaration is not "nothing needed stopping": the safe reading
+		 * of an absent argument is the strict one, and it says so by name. */
+		if (!quiesce) {
+			controller->release();
+			if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=%s result=%d detail=quiesce-absent stores=0 polls=0\n",
+			 resource,consumer,phase,kIOReturnBadArgument);
+			return kIOReturnBadArgument;
+		}
+		if ((quiesce->stopped&kIOQcomDomainQuiesceAll)!=kIOQcomDomainQuiesceAll) {
+			controller->release();
+			if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=%s result=%d detail=quiesce-incomplete stopped=%#x want=%#x stores=0 polls=0\n",
+			 resource,consumer,phase,kIOReturnNotReady,quiesce->stopped,
+			 (uint32_t)kIOQcomDomainQuiesceAll);
+			return kIOReturnNotReady;
+		}
+		/* Two counts that are not the same fact: one caller could not count, the
+		 * other counted and found somebody. Both refuse, under separate names. */
+		if (quiesce->users==kIOQcomDomainUsersUnknown) {
+			controller->release();
+			if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=%s result=%d detail=users-unknown stores=0 polls=0\n",
+			 resource,consumer,phase,kIOReturnNotReady);
+			return kIOReturnNotReady;
+		}
+		if (quiesce->users) {
+			controller->release();
+			if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=%s result=%d detail=users-remaining users=%u stores=0 polls=0\n",
+			 resource,consumer,phase,kIOReturnBusy,quiesce->users);
+			return kIOReturnBusy;
+		}
+	}
+	if (!(info->capabilities&capability)) {
 		controller->release();
-		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=domain-power result=%d detail=capability-absent caps=%#x stores=0 polls=0\n",
-		 resource,consumer,kIOReturnUnsupported,info.capabilities);
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=%s result=%d detail=capability-absent caps=%#x stores=0 polls=0\n",
+		 resource,consumer,phase,kIOReturnUnsupported,info->capabilities);
 		return kIOReturnUnsupported;
 	}
 	/* The supply is checked before the switch, not after the fact: a domain on
 	 * a rail this build cannot name has no verdict it could report, so there is
 	 * no transition it may perform. An undeclared supply and one this tree has
 	 * no word for are separate refusals because they need separate fixes. */
-	if (info.domain==0) {
+	if (info->domain==0) {
 		controller->release();
-		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=domain-power result=%d detail=supply-absent stores=0 polls=0\n",
-		 resource,consumer,kIOReturnNotReady);
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=%s result=%d detail=supply-absent stores=0 polls=0\n",
+		 resource,consumer,phase,kIOReturnNotReady);
 		return kIOReturnNotReady;
 	}
-	if (info.domain!=kIOQcomDomainCX) {
+	if (info->domain!=kIOQcomDomainCX) {
 		controller->release();
-		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=domain-power result=%d detail=supply-unknown supply=%#x stores=0 polls=0\n",
-		 resource,consumer,kIOReturnUnsupported,info.domain);
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=%s result=%d detail=supply-unknown supply=%#x stores=0 polls=0\n",
+		 resource,consumer,phase,kIOReturnUnsupported,info->domain);
 		return kIOReturnUnsupported;
 	}
-	if (!info.owned) {
+	if (!info->owned) {
 		controller->release();
-		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=domain-power result=%d detail=not-owned stores=0 polls=0\n",
-		 resource,consumer,kIOReturnUnsupported);
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=%s result=%d detail=not-owned stores=0 polls=0\n",
+		 resource,consumer,phase,kIOReturnUnsupported);
 		return kIOReturnUnsupported;
 	}
-	if (info.accessController) {
+	if (info->accessController) {
 		IOQcomClockController *access=NULL;
 		uint32_t enable=0;
-		if (retainController(info.accessController,0,&access,NULL)==kIOReturnSuccess) {
+		if (retainController(info->accessController,0,&access,NULL)==kIOReturnSuccess) {
 			IOQcomClockState clock;
 			memset(&clock,0,sizeof clock);
-			if (access->copyClockState(info.accessLocalID,&clock)==kIOReturnSuccess)
+			if (access->copyClockState(info->accessLocalID,&clock)==kIOReturnSuccess)
 				enable=clock.enableBit?1:0;
 			access->release();
 		}
 		if (!enable) {
 			controller->release();
-			if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=domain-power result=%d detail=access-absent access=cc%u:0x%x enable=0 stores=0 polls=0\n",
-			 resource,consumer,kIOReturnNotReady,info.accessController,
-			 info.accessLocalID);
+			if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=%s result=%d detail=access-absent access=cc%u:0x%x enable=0 stores=0 polls=0\n",
+			 resource,consumer,phase,kIOReturnNotReady,info->accessController,
+			 info->accessLocalID);
 			return kIOReturnNotReady;
 		}
 	}
+	*out=controller;
+	return kIOReturnSuccess;
+}
+
+IOReturn IOQcomClockProvider::setDomainPowerInternal(uint32_t controllerID,
+ uint32_t localID,uint64_t generation,const char *consumer,IOQcomDomainPower *power,
+ bool log)
+{
+	if (!power) return kIOReturnBadArgument;
+	memset(power,0,sizeof *power);
+	IOQcomDomainInfo info;
+	IOQcomClockController *controller=NULL;
+	IOReturn result=admitDomainWrite(controllerID,localID,generation,consumer,
+	 "domain-power",kIOQcomDomainCapPowerOn,NULL,false,&controller,&info,log);
+	if (result!=kIOReturnSuccess) return result;
+	char resource[kIOQcomLogBuf];
+	clockResource(resource,sizeof resource,controllerID,localID);
 	IOQcomDomainPower attempt;
 	memset(&attempt,0,sizeof attempt);
 	result=controller->powerDomainOn(localID,&attempt);
@@ -1374,6 +1478,59 @@ IOReturn IOQcomClockProvider::setDomainPowerInternal(uint32_t controllerID,
 	return kIOReturnSuccess;
 }
 
+/* C5-03. The same admission plus the two questions the direction creates, then
+ * one store that sets the software-collapse request with every other bit
+ * preserved. This is the mirror of the on path and is written to stay one: the
+ * refusals are the same refusals (the gate produces them), the two boundary bits
+ * are checked in the same order, an already-off domain gets no store, and an
+ * exhausted wait keeps the store and says the collapse is pending rather than
+ * pretending the word went back.
+ *
+ * What this entry deliberately does not do: it does not lower a supply vote, drop
+ * a clock vote, stop a DMA or mask an interrupt. Those are the caller's
+ * declarations (`quiesce`) and its own contracts; this layer has no handle on any
+ * of them, and a driver that faked one would be reporting a shutdown it did not
+ * perform. It also does not verify that the domain is really at zero: no word in
+ * this window proves the rail collapsed, so the row says `completed` about the
+ * block's own test and nothing about voltage. */
+IOReturn IOQcomClockProvider::setDomainPowerOffInternal(uint32_t controllerID,
+ uint32_t localID,uint64_t generation,const char *consumer,
+ const IOQcomDomainQuiesce *quiesce,IOQcomDomainPower *power,bool log)
+{
+	if (!power) return kIOReturnBadArgument;
+	memset(power,0,sizeof *power);
+	IOQcomDomainInfo info;
+	IOQcomClockController *controller=NULL;
+	IOReturn result=admitDomainWrite(controllerID,localID,generation,consumer,
+	 "domain-off",kIOQcomDomainCapPowerOff,quiesce,true,&controller,&info,log);
+	if (result!=kIOReturnSuccess) return result;
+	char resource[kIOQcomLogBuf];
+	clockResource(resource,sizeof resource,controllerID,localID);
+	IOQcomDomainPower attempt;
+	memset(&attempt,0,sizeof attempt);
+	result=controller->powerDomainOff(localID,&attempt);
+	controller->release();
+	*power=attempt;
+	const char *detail=attempt.detail?attempt.detail:"unnamed";
+	const uint32_t stopped=quiesce?quiesce->stopped:0;
+	if (result!=kIOReturnSuccess) {
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=domain-off result=%d detail=%s before=%#x after=%#x control=%#x stores=%u polls=%u reads=%u transitioned=%u stopped=%#x\n",
+		 resource,consumer,result,detail,attempt.before,attempt.after,
+		 attempt.control,attempt.stores,attempt.polls,attempt.reads,
+		 attempt.transitioned?1:0,stopped);
+		return result;
+	}
+	/* `transitioned=1` with `stores=1` is the card's money; `transitioned=0` with
+	 * `stores=0` says the domain was already collapsed when this call looked, which
+	 * is a different boot and reported as one. `completed` is the block's own
+	 * off-test at `after`, never this layer's opinion of the rail. */
+	if (log) SWEET_LOG_INFO("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=domain-off result=0 detail=%s before=%#x after=%#x control=%#x stores=%u polls=%u reads=%u transitioned=%u completed=%u stopped=%#x\n",
+	 resource,consumer,detail,attempt.before,attempt.after,attempt.control,
+	 attempt.stores,attempt.polls,attempt.reads,attempt.transitioned?1:0,
+	 attempt.completed?1:0,stopped);
+	return kIOReturnSuccess;
+}
+
 /* C5-01 diagnostics. The listing asks every registered controller which domains
  * it owns and queries what it finds, so no ID is hardwired here: the pass reports
  * whatever the backends of this build publish. It then asks for one domain that
@@ -1383,7 +1540,14 @@ IOReturn IOQcomClockProvider::setDomainPowerInternal(uint32_t controllerID,
  * The pair used for that probe is (cc1:0x1): it is a clock in that controller's
  * clock table - the very clock this domain names as its access prerequisite - and
  * no domain in any table. The ring therefore shows identity is per type: the same
- * numbers are a gate as a clock and nothing as a domain. */
+ * numbers are a gate as a clock and nothing as a domain.
+ *
+ * C5-03 appends the collapse to the same pass, after the query, and the ordering
+ * is the point: the ring shows the domain's state first and only then the attempt
+ * to take it down. Nothing in this tree can stop the users of a domain, so the
+ * declaration is the honest empty one; on a board where the display service is
+ * live the gate refuses before the declaration is ever weighed, and the row names
+ * the class it found. */
 void IOQcomClockProvider::diagnoseDomains(IOService *consumer)
 {
 	if (!consumer) return;
@@ -1392,6 +1556,10 @@ void IOQcomClockProvider::diagnoseDomains(IOService *consumer)
 	 * from what this pass asked for: the two differ exactly when the domain was
 	 * already on, which is the case the card has to be able to report. */
 	unsigned powerAttempts=0,powerRefusals=0,transitions=0;
+	/* C5-03 counters, kept apart from the on direction's on purpose: a boot that
+	 * refused the collapse must not be summed into the boot that powered the
+	 * domain. This pass can only ever add to the refusal column - see below. */
+	unsigned offAttempts=0,offRefusals=0;
 	unsigned long long stores=0;
 	uint32_t withoutDomain=0,probeID=0;
 	for (uint32_t id=1;id<kIOQcomCCMax;id++) {
@@ -1424,6 +1592,21 @@ void IOQcomClockProvider::diagnoseDomains(IOService *consumer)
 			result=copyDomainStateInternal(id,ids[i],handle->generation(),
 			 clockConsumerName(consumer),&state,true);
 			if (result==kIOReturnSuccess) queries++; else refusals++;
+			/* C5-03 asks once, and asks as what this pass is: a reader that
+			 * stopped no DMA, took no clock vote, masked no interrupt and reset
+			 * nothing. The declaration is therefore the empty one, and the pass is
+			 * refused - by name, on the ring. Nothing here writes, and no row of
+			 * this pass ever claims a collapse: the moment a display-side stop
+			 * contract exists, its owner can make the declaration this one may not,
+			 * and `off-attempts` and `off-refusals` will part. */
+			IOQcomDomainQuiesce quiesce;
+			memset(&quiesce,0,sizeof quiesce);
+			IOQcomDomainPower off;
+			offAttempts++;
+			IOReturn refused=setDomainPowerOffInternal(id,ids[i],handle->generation(),
+			 clockConsumerName(consumer),&quiesce,&off,true);
+			stores+=off.stores;
+			if (refused!=kIOReturnSuccess) offRefusals++;
 			handle->release();
 		}
 	}
@@ -1436,13 +1619,18 @@ void IOQcomClockProvider::diagnoseDomains(IOService *consumer)
 	/* `detail` is the card's own verdict and it is derived, not asserted: a boot
 	 * that stored nothing and found the domain on says `inherited-on` - it saw a
 	 * state, it did not make one - and only a boot that performed a transition
-	 * says `powered`. The card's pass condition is that word plus `writes=1`;
-	 * this candidate refuses to let the two be inferred from each other. */
-	const char *detail=queries?(transitions?"powered":"inherited-on"):"no-query";
-	SWEET_LOG_INFO("SWEET CLOCK: planID=C5 consumer=%s phase=domain-done result=0 detail=%s domains=%u queries=%u refusals=%u writes=%llu attempts=%u powered=%u transitions=%u\n",
+	 * says `powered`. C5-03 adds no word of its own here on purpose: the collapse
+	 * is a column and, when it is refused, a row that names the reason. A word for
+	 * "went down" that this pass cannot earn would be a claim waiting to be read
+	 * as one. None of these words imply the rail moved. */
+	const char *detail;
+	if (!queries) detail="no-query";
+	else if (transitions) detail="powered";
+	else detail="inherited-on";
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C5 consumer=%s phase=domain-done result=0 detail=%s domains=%u queries=%u refusals=%u writes=%llu attempts=%u powered=%u transitions=%u off-attempts=%u off-refusals=%u\n",
 	 clockConsumerName(consumer),detail,published,queries,refusals,
 	 (unsigned long long)stores,powerAttempts,powerAttempts-powerRefusals,
-	 transitions);
+	 transitions,offAttempts,offRefusals);
 }
 
 IOReturn IOQcomClockProvider::admitWalk(uint32_t controller,uint32_t localID,

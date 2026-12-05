@@ -103,6 +103,11 @@ dispEntry(uint32_t localID)
 struct DispDomain {
 	uint32_t localID, offset, capabilities, domain, accessController, accessLocalID;
 	bool owned;
+	/* C5-03: the service class that uses this domain without asking this API.
+	 * The display driver reads GDSCR on this board before it admits any MDSS
+	 * clock, so while that service is live the domain has a user no quiesce
+	 * declaration from a clock consumer could account for. NULL = none known. */
+	const char *userClass;
 };
 
 static const DispDomain dispDomains[] = {
@@ -113,8 +118,8 @@ static const DispDomain dispDomains[] = {
 	 * offering no transition, or offered the transition while declaring itself
 	 * unowned, would be describing two different drivers. */
 	{ kIOQcomDispMdssCoreGdsc, kIOQcomDispGdscrOffset,
-	  kIOQcomDomainCapQueryState|kIOQcomDomainCapPowerOn,
-	  kIOQcomDomainCX, kIOQcomCCGCC, 1, true },
+	  kIOQcomDomainCapQueryState|kIOQcomDomainCapPowerOn|kIOQcomDomainCapPowerOff,
+	  kIOQcomDomainCX, kIOQcomCCGCC, 1, true, "SweetMDSS" },
 };
 
 static const DispDomain *
@@ -335,6 +340,7 @@ IOQcomDispCC::copyDomainInfo(uint32_t localID,IOQcomDomainInfo *info)
 	info->accessLocalID=entry->accessLocalID;
 	info->domain=entry->domain;
 	info->owned=entry->owned;
+	info->userClass=entry->userClass;
 	return kIOReturnSuccess;
 }
 
@@ -457,6 +463,85 @@ IOQcomDispCC::powerDomainOn(uint32_t localID,IOQcomDomainPower *power)
 	}
 	power->timedOut=!power->completed;
 	power->detail=power->completed?"cold-transition":"no-completion";
+	return power->completed?kIOReturnSuccess:kIOReturnNotReady;
+}
+
+/* C5-03, the mirror: one transition from on to off, in the order the block
+ * requires it. The two boundary bits are checked exactly as the on path checks
+ * them and for the same reasons; an already-collapsed domain gets no store; the
+ * store is the on-path store with the software-collapse request set instead of
+ * cleared, every other bit preserved, so a word this side never wrote cannot be
+ * rewritten by accident; and the wait is for the block's own off-test.
+ *
+ * The wait is honest about what it can prove. Because the store above guarantees
+ * the off-test holds on the very next load unless something puts the word back,
+ * `polls=1` is the expected value and is not evidence of a shutdown that took
+ * time. The word carries no independent completion handshake - PWR_ON clears when
+ * the switch opens, and that is all this window can observe - so a poll loop that
+ * outlives one load can only catch a competing writer. That is what it is for:
+ * `no-collapse` means somebody put the domain back or the block refused the
+ * request, and `completed` is a statement about this bit, never about the rail.
+ *
+ * On exhaustion the store is kept. Retracting it would leave the domain in a
+ * third state that nothing on the ring admits, exactly as on the on path. */
+IOReturn
+IOQcomDispCC::powerDomainOff(uint32_t localID,IOQcomDomainPower *power)
+{
+	if (!power) return kIOReturnBadArgument;
+	memset(power,0,sizeof *power);
+	const DispDomain *entry=dispDomainEntry(localID);
+	if (!entry) return kIOReturnNotFound;
+	uint32_t raw=0;
+	if (!readRegister(entry->offset,&raw)) {
+		power->reads=fReads;
+		power->detail="read-refused";
+		return kIOReturnNotReady;
+	}
+	power->before=raw;
+	power->after=raw;
+	power->reads=fReads;
+	if (raw&kIOQcomGdscHwControl) {
+		power->detail="hardware-control";
+		return kIOReturnUnsupported;
+	}
+	if (raw&kIOQcomGdscSwOverride) {
+		power->detail="software-override";
+		return kIOReturnUnsupported;
+	}
+	/* Already collapsed by the block's own test. No store: writing the collapse
+	 * request it already satisfies would turn a boot that found the domain off
+	 * into a boot that claims to have switched it off. */
+	if ((raw&kIOQcomGdscOnMask)!=kIOQcomGdscPowerOn) {
+		power->completed=true;
+		power->transitioned=false;
+		power->detail="already-off";
+		return kIOReturnSuccess;
+	}
+	power->transitioned=true;
+	const uint32_t control=raw|kIOQcomGdscSwCollapse;
+	if (!writeRegister(entry->offset,control)) {
+		power->reads=fReads;
+		power->detail="write-refused";
+		return kIOReturnNotReady;
+	}
+	power->control=control;
+	power->stores=1;
+	power->reads=fReads;
+	for (unsigned i=1;i<=kIOQcomGdscPollLimit;i++) {
+		if (i>1) IOSleep(kIOQcomGdscPollSleepMs);
+		uint32_t word=0;
+		if (!readRegister(entry->offset,&word)) break;
+		power->polls++;
+		power->after=word;
+		power->reads=fReads;
+		if ((word&kIOQcomGdscOnMask)!=kIOQcomGdscPowerOn) {
+			power->completed=true;
+			power->detail="cold-collapse";
+			return kIOReturnSuccess;
+		}
+	}
+	power->timedOut=!power->completed;
+	power->detail=power->completed?"cold-collapse":"no-collapse";
 	return power->completed?kIOReturnSuccess:kIOReturnNotReady;
 }
 

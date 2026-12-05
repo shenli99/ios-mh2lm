@@ -86,8 +86,9 @@ struct IOQcomClockState {
  * queried through the clock provider because the CC that owns the register is
  * already the only writer of that page. What this card publishes is the
  * identity, the ownership, the access prerequisite and the state the owner can
- * legally decode; power-on and power-off are not implemented, and the
- * capability word says so rather than the caller finding out by trying. */
+ * legally decode. C5-02 added the on direction, C5-03 the off direction; each
+ * is a separate capability bit, so a backend that can close a switch but not
+ * open it (or the reverse) says so instead of the caller finding out by trying. */
 enum IOQcomDomainCap : uint32_t { kIOQcomDomainCapQueryState=1u<<0,
  kIOQcomDomainCapPowerOn=1u<<8, kIOQcomDomainCapPowerOff=1u<<9 };
 /* The provider's verdict, not the owner's. `unknown` is the honest answer
@@ -111,6 +112,15 @@ struct IOQcomDomainInfo {
  /* True when this side holds no vote over the domain and therefore does not own
   * its power state: the state it reports was put there by something else. */
  bool owned;
+ /* C5-03: the service class the domain's owner knows to use this domain without
+  * going through this API, or NULL for none declared. Declared by the owner
+  * because the owner is the only side that can know: the display controller
+  * learns that the display driver reads its own GDSCR before every MDSS clock,
+  * and a clock provider cannot discover that from a register table. The provider
+  * asks the registry before it lets anything be collapsed, and names the class it
+  * found, so "refused while a user is live" is printed as a fact about a named
+  * service instead of a general caution. */
+ const char *userClass;
 };
 /* One read, decoded by the owner, verdict by the provider. `inherited` is
  * latched by the owner at its first successful read of this domain: it says the
@@ -155,8 +165,35 @@ struct IOQcomDomainPower {
   * never formatted here, so the row cannot become a small printf of its own.
   * "cold-transition", "already-on", "hardware-control", "software-override",
   * "no-completion" or "write-refused"; the gate's own refusals name themselves
-  * before the owner is ever called. */
+  * before the owner is ever called. The off direction adds "cold-collapse",
+  * "already-off" and "no-collapse"; every other name is shared, because the two
+  * directions differ in which capability they need and in which test they wait
+  * for, not in what a refusal is called. */
  const char *detail;
+};
+
+/* C5-03: what a caller has already stopped, declared before a collapse. This is
+ * an input and not an inference, on purpose: the provider cannot see display DMA,
+ * a peripheral's masked interrupts or a consumer's clock votes, and a driver that
+ * guessed "probably nobody is using it" would be collapsing a domain on the
+ * strength of a hope. Every bit here is a contract the caller claims to have
+ * closed, and the provider prints the claim it was given on the refusal row, so a
+ * ring reader can tell "the caller stopped the four things and was still refused"
+ * from "the caller stopped nothing and was refused for that".
+ *
+ * `users` is the part a caller cannot fake usefully: 0 is the only value that
+ * authorizes a store, and unknown is refused under its own name rather than being
+ * read as 0, because "I cannot count them" and "there are none" are different
+ * facts and only one of them is a reason to cut power. */
+enum IOQcomDomainQuiesceBit : uint32_t { kIOQcomDomainQuiesceDma=1u<<0,
+ kIOQcomDomainQuiesceInterrupt=1u<<1, kIOQcomDomainQuiesceClock=1u<<2,
+ kIOQcomDomainQuiesceReset=1u<<3 };
+#define kIOQcomDomainQuiesceAll (kIOQcomDomainQuiesceDma|kIOQcomDomainQuiesceInterrupt|\
+ kIOQcomDomainQuiesceClock|kIOQcomDomainQuiesceReset)
+#define kIOQcomDomainUsersUnknown 0xffffffffu
+struct IOQcomDomainQuiesce {
+ uint32_t stopped;       /* the contracts this caller has closed */
+ uint32_t users;         /* live users the caller knows of: 0, a count, or Unknown */
 };
 
 class IOQcomClockProvider;
@@ -202,8 +239,11 @@ public:
   * store: writing the word it already holds would turn a boot that inherited a
   * state into a boot that claims to have made one. Backends that publish no
   * power capability leave this unimplemented, which is what the default says.
-  * There is deliberately no off-direction entry until C5-03. */
+  * C5-03 adds the opposite sequence as its own entry: closing the switch needs a
+  * different bit, a different completion test and a caller that has already
+  * stopped the users of the domain, so it is a second card and not a flag. */
  virtual IOReturn powerDomainOn(uint32_t localID,IOQcomDomainPower *power);
+ virtual IOReturn powerDomainOff(uint32_t localID,IOQcomDomainPower *power);
 };
 
 class IOQcomClockHandle : public OSObject {
@@ -261,7 +301,7 @@ public:
   * same refusal-before-the-register rule. `power` reports what the owner did,
   * including the zero-store case where the domain was already on. */
  IOReturn powerOn(IOQcomDomainPower *power);
- IOReturn powerOff(void);
+ IOReturn powerOff(const IOQcomDomainQuiesce *quiesce,IOQcomDomainPower *power);
 };
 
 class IOQcomClockProvider : public IOService {
@@ -292,6 +332,14 @@ class IOQcomClockProvider : public IOService {
   * and the trace of a refused query is empty. */
  IOReturn copyDomainStateInternal(uint32_t controller,uint32_t localID,uint64_t generation,
   const char *consumer,IOQcomDomainState *state,bool log);
+ /* C5-03: the admission both directions share. `phase` names the direction on
+  * every row so the on path keeps printing exactly what C5-02 printed; `quiesce`
+  * and `userGate` are the off direction's own questions and are inert on the on
+  * path. Success hands back a retained controller, every refusal releases first. */
+ IOReturn admitDomainWrite(uint32_t controller,uint32_t localID,uint64_t generation,
+  const char *consumer,const char *phase,uint32_t capability,
+  const IOQcomDomainQuiesce *quiesce,bool userGate,IOQcomClockController **out,
+  IOQcomDomainInfo *info,bool log);
  /* C5-02. Same four gates as the query, in the same order and for the same
   * reasons, and then the transition. `owned` becomes load-bearing here: a
   * domain a backend declares it holds no switch for is refused before the
@@ -299,6 +347,14 @@ class IOQcomClockProvider : public IOService {
   * enforces rather than a comment. */
  IOReturn setDomainPowerInternal(uint32_t controller,uint32_t localID,uint64_t generation,
   const char *consumer,IOQcomDomainPower *power,bool log);
+ /* C5-03. The off direction keeps every gate of the on direction and adds the two
+  * the direction itself creates: the owner's declared user class must not be live
+  * in the registry, and the caller's quiesce declaration must cover the four
+  * contracts with no users left. Both are evaluated before the capability word,
+  * so a boot with a live display service is refused for that reason and not for
+  * "this backend has no off". */
+ IOReturn setDomainPowerOffInternal(uint32_t controller,uint32_t localID,uint64_t generation,
+  const char *consumer,const IOQcomDomainQuiesce *quiesce,IOQcomDomainPower *power,bool log);
  void diagnoseDomains(IOService *consumer);
 	/* C1-05 ledger. Fixed table, touched only under fLock; acquire is refused
 	 * when the resource's controller is not live, and a token belongs to the

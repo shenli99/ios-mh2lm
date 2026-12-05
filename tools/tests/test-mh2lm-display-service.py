@@ -304,6 +304,10 @@ struct OSNumber : OSObject {
 };
 struct OSDictionary : OSObject {
  std::map<std::string,OSObject*> values;
+ /* C5-03: which class this table was built for. The fake registry below answers
+  * from this instead of a property table, so a caller sees the same retained
+  * object a real copyMatchingService would hand it. */
+ std::string matchedClass;
  static OSDictionary*withCapacity(unsigned){return new OSDictionary;}
  void setObject(const char*k,OSObject*o){if(values.count(k))values[k]->release();o->retain();values[k]=o;}
  OSObject*getObject(const char*k){return values.count(k)?values[k]:nullptr;}
@@ -339,7 +343,21 @@ struct IOService : OSObject {
  void setProperty(const char*,unsigned long long,unsigned){}void setProperty(const char*,bool){}
  void setProperty(const char*,const char*){} void setProperty(const char*,OSObject*){}
  void registerService(){}
- static OSDictionary*serviceMatching(const char*){return new OSDictionary;}
+ /* IOService matching, the part of IOKit the clock provider calls (C5-03 asks
+  * whether a domain's declared user class is live). The class name is stored on
+  * the table and copyMatchingService returns the first published, non-inactive
+  * instance retained - the caller releases, exactly as the kernel idiom does. A
+  * case publishes by writing the table directly; the fixture's registerService is
+  * a no-op, so there is nothing else to observe. */
+ static std::map<std::string,IOService*>&publishedServices(){
+  static std::map<std::string,IOService*> table;return table;}
+ static IOService*copyMatchingService(OSDictionary*d){
+  if(!d)return nullptr;
+  auto it=publishedServices().find(d->matchedClass);
+  if(it==publishedServices().end()||it->second->isInactive())return nullptr;
+  it->second->retain();return it->second;}
+ static OSDictionary*serviceMatching(const char*name){
+  auto*d=new OSDictionary;if(name)d->matchedClass=name;return d;}
  static IONotifier*addMatchingNotification(const char*,OSDictionary*,Notify,void*);
 };
 struct IONotifier : OSObject {
@@ -399,9 +417,15 @@ static unsigned failNextDMAs=0;
 static bool activeDMAFails=false;
 static std::mutex pauseLock;
 static std::condition_variable pauseCV;
+/* A case can model a device that answers differently than it was told to: the
+ * hook sees the address of every load and may replace the word before it is
+ * recorded. It is how the fixtures show that a poll is a question, not a mirror
+ * of the store - a block that will not hold a request keeps saying so. */
+static void (*readbackModel)(uintptr_t,uint32_t*)=nullptr;
 static uint32_t readReg(uintptr_t b,uint32_t o){
  if(pauseRead&&((b==bases[6]&&o==4)||(pauseAddress&&b+o==pauseAddress))){std::unique_lock<std::mutex> l(pauseLock);enteredRead=true;pauseCV.notify_all();pauseCV.wait(l,[]{return releaseRead;});}
- uint32_t v=regs[b+o];if(b==bases[6]&&o==0x110&&dmaFired)v=(dmaDone&&!activeDMAFails?1:0)|(lateError?(1u<<24):0);
+ uint32_t v=regs[b+o];
+ if(readbackModel)readbackModel(b+o,&v);if(b==bases[6]&&o==0x110&&dmaFired)v=(dmaDone&&!activeDMAFails?1:0)|(lateError?(1u<<24):0);
  trace.push_back({false,b+o,v});return v;
 }
 static bool irqMMIO=false,injectLateFrame=false,dropSourceWrite=false,keepPPDone=false;

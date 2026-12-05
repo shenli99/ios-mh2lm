@@ -132,8 +132,8 @@ assert raw.count('=*(const volatile uint32_t *)(base+offset/sizeof(uint32_t));')
 assert raw.count('*(volatile uint32_t *)')==1, raw.count('*(volatile uint32_t *)')
 assert raw.count('*(volatile uint32_t *)((uintptr_t)base+offset)=value;')==1
 assert raw.count('fWriteFailures++')==1 and raw.count('fWrites++')==1
-# Definition plus one call site: the transition, and nothing else, stores.
-assert raw.count('writeRegister(')==2, raw.count('writeRegister(')
+# Definition plus two call sites: the two transitions, and nothing else, stores.
+assert raw.count('writeRegister(')==3, raw.count('writeRegister(')
 assert raw.count('readReg(')==0 and raw.count('writeReg(')==0   # the engine helper is the harness's
 assert 'fWindow.base=NULL;' in raw                   # the view dies with the mapping
 # The tallies are per start, so a zero in a ring can only mean the path did not
@@ -156,12 +156,12 @@ assert 'fWindow.map=provider?provider->mapDeviceMemoryWithIndex(0):NULL;' in raw
 assert raw.count('kIOQcomCapQueryRate')==0
 assert raw.count('kIOQcomCapQueryConfig')==2   # one per descriptor, both identical
 # The state query is no longer a blanket refusal. The Unsupported answers that
-# remain are the variant mismatch and, since C5-02, the two boundary bits of the
-# one domain: in all three cases the answer is a refusal with a named reason,
-# never a decode outcome.
-assert raw.count('kIOReturnUnsupported')==3, raw.count('kIOReturnUnsupported')
-assert raw.count('return kIOReturnUnsupported;')==2   # hw-control, sw-override
-assert raw.count('kIOQcomGdscHwControl) {')==1 and raw.count('kIOQcomGdscSwOverride) {')==1
+# remain are the variant mismatch, the two boundary bits C5-02 refuses, and - in
+# the same order, since C5-03 - the same two bits on the way down: in all of them
+# the answer is a refusal with a named reason, never a decode outcome.
+assert raw.count('kIOReturnUnsupported')==5, raw.count('kIOReturnUnsupported')
+assert raw.count('return kIOReturnUnsupported;')==4   # hw-control + sw-override, twice
+assert raw.count('kIOQcomGdscHwControl) {')==2 and raw.count('kIOQcomGdscSwOverride) {')==2
 assert 'detail=parent-rate-unknown' in raw and 'detail=src-invalid' in raw
 assert 'detail=mode-unsupported' in raw and 'detail=update-pending' in raw
 # The no-parent row is the one decode outcome this product cannot print: the

@@ -82,17 +82,12 @@ prelude += ('\nusing IOPhysicalAddress=uint64_t;using IOVirtualAddress=uintptr_t
 # non-inactive instance of it, retained. The fixture's registerService is a
 # no-op, so a case publishes its owner by class name - the device has exactly
 # one sweet,rpmh node holding the one firmware page.
-prelude = prelude.replace(
- ' static OSDictionary*serviceMatching(const char*){return new OSDictionary;}',
- ''' static std::map<std::string,IOService*>&publishedServices(){
-  static std::map<std::string,IOService*> table;return table;}
- static std::string&matchingClass(){static std::string name;return name;}
- static OSDictionary*serviceMatching(const char*name){matchingClass()=name?name:"";return new OSDictionary;}
- static IOService*copyMatchingService(OSDictionary*){
-  auto it=publishedServices().find(matchingClass());
-  if(it==publishedServices().end()||it->second->isInactive())return nullptr;
-  it->second->retain();return it->second;}''')
+# C5-03 moved this registry into the shared prelude, because the clock provider
+# reads it too; this fixture keeps its own view but no longer builds a second
+# copy - a replace() that stopped matching would leave two implementations and
+# only one of them exercised.
 assert 'copyMatchingService' in prelude and 'publishedServices()' in prelude
+assert 'static OSDictionary*serviceMatching(const char*name){' in prelude
 
 # The display-service fixture holds the real SweetRPMh and the page fixtures,
 # so its namespace is read separately instead of through the C1 one.

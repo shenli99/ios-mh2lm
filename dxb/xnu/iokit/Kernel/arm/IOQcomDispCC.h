@@ -60,7 +60,14 @@
  *    may switch: hardware control set, software override set, unknown supply,
  *    or a caller that arrives without the access clock on. A domain already on
  *    is not written at all, because a store that changes nothing would still be
- *    a claim that this boot made the state. */
+ *    a claim that this boot made the state.
+ *  - C5-03 adds the opposite direction to that same one word: the collapse
+ *    request set, every other bit preserved, then the same bounded wait against
+ *    the block's off-test. It also declares the one sharer this backend can see -
+ *    the display service, which reads GDSCR itself and treats a collapsed domain
+ *    as a refusal to admit any MDSS clock - so the provider can refuse a collapse
+ *    while that user is live instead of trusting a caller's word. The backend
+ *    still has no second write path and still stores at most one word per call. */
 #ifndef IOQCOM_DISPCC_H
 #define IOQCOM_DISPCC_H
 
@@ -252,6 +259,12 @@ public:
 	IOReturn copyDomainInfo(uint32_t localID,IOQcomDomainInfo *info) APPLE_KEXT_OVERRIDE;
 	IOReturn copyDomainState(uint32_t localID,IOQcomDomainState *state) APPLE_KEXT_OVERRIDE;
 	IOReturn powerDomainOn(uint32_t localID,IOQcomDomainPower *power) APPLE_KEXT_OVERRIDE;
+	/* C5-03: the collapse, through the same bounded read/store helper and with
+	 * the same one-word rule. `userClass` on the domain row is what makes this
+	 * safe to publish: the provider refuses before this is reached while that
+	 * service is live, so the function itself only has to be correct for a domain
+	 * whose users are gone. */
+	IOReturn powerDomainOff(uint32_t localID,IOQcomDomainPower *power) APPLE_KEXT_OVERRIDE;
 	/* The decode's own tally, so a ring reader can tell "no clock was read"
 	 * from "a clock was read and reported Unknown". */
 	unsigned registerReads(void) const { return fReads; }
