@@ -1,6 +1,6 @@
 # C5：频率控制、本地电源域与 corner 协调
 
-[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：**C5-01 已实现（本地电源域的只读资源接口，内核 616 行），等 0169 实机收口**；C5-02～C5-12 未开始。
+[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：**C5-01 已收口（本地电源域的只读资源接口，0169 实机，环上六行、零写入）**；C5-02～C5-12 未开始。
 
 ## 阶段目标与退出条件
 
@@ -24,36 +24,49 @@ provider 交出的第二个句柄是 `IOQcomClockDomainHandle`（`IOQcomClock.h`
 
 - **能力位**：没有 `kIOQcomDomainCapQueryState` 就 `detail=capability-absent`。
 - **供电声明**：只有 `kIOQcomDomainCX` 的域才谈状态，其余（含 `unknown`）`detail=supply-absent`——未知供电不标 On，连"读一下试试"都不做。
-- **访问时钟**：provider 在自己的时钟表里找那一对（`access=cc1:0x1`），要求它这次开机已经报告过 `enable=1`，并把那个字（`access-raw`）随行交出。凭据是"这个 boot 已经答过的字"，不是重新去读一遍。
+- **访问时钟**：provider 在自己的时钟表里找那一对（`access=cc1:0x1`），**当场**向它的 owner 要一次状态，要求这一次回答是 `enable=1`，并把那个字（`access-raw`）随行交出。这一道是**实时**的，不是从绑定那一刻的答案里取的：绑定只记下身份与那一代（`reads=0`），因为"上一次问它时它还开着的"是一个关于已经过去的时刻的判断。代价是每次查询多一行 GCC 自己的解码行（第 439 行），它落在绑定与查询之间、是这一卡让环多出来的唯一一行。这句话是照 0169 的环改的：代码从一开始就是实时重读（夹具按 `AccessController::copyClockState` 的调用次数钉住），但本卡首版文档写成"用这个 boot 已经答过的字当凭据"，而环上摆着第三次解码——文档与代码不符时，改的是文档。
 - **owner 读**：最后一次，交给唯一 owner 的 `copyDomainState`，它只发一次有界 load（`0x3000`，落在这个后端已经映射的窗口里）——读的边界就在这一处。
 
 域关着不等于允许去碰域内寄存器：读的是 GDSCR 自己，那个字 SweetMDSS 在域塌缩时也照读；被这一卡排除在外的是 MDSS／DSI／RSC／PHY 那些域内窗口，一个都没有再开。全卡没有第二个 MMIO writer——`writes=0` 既在收尾行上，也在夹具的全局写计数上。
 
 `verdict` 只由 provider 定，owner 只给事实（原始字、`device-on`、`owned`）：读失败 `unreadable`；供电不是 CX `unknown`；`hw-control` 或 `override` 立着 `unknown`；剩下的才交给 owner 自己的 on-test（`kIOQcomGdscOnMask=0x80000007`）。于是 `pwr=1 col=1`（bit31 立着、`SW_COLLAPSE` 还压着）是 `off`——不是 `on`，也不是 `unknown`；三栏分开印正是为了让这一档读得出来。`inherited=1` 是"第一次看它就已经是 on"，和"这次开机把它打开的"是两件事，C5-02 的通过条件（"若只能观察继承 On，不能判此卡通过"）就建在这条区分上。`owned=0` 是 owner 自己说的"我不认这个域"，provider 据此不给任何切换授权。
 
-#### 行形（0169 环上新增的五处）
+#### 行形（0169 环上的六处）
 
-数值以这一轮自己的环为准：`raw`／`verdict`／`enable` 是设备答的字，不是常量——审计器从 `raw` 重算每一栏，`0x3000` 那个字是 0168 和任何合成环都推不出来的唯一一格。
+数值以这一轮自己的环为准：`raw`／`verdict`／`enable` 是设备答的字，不是常量——审计器从 `raw` 重算每一栏，`0x3000` 那个字是 0168 和任何合成环都推不出来的唯一一格。六处里五处是这一卡自己的行形，第六处是那道门的实时重读：它走 GCC 原有的 `planID=C2` 解码行，没有新行形，却是这一卡让环多出来的一行。
 
 | 时刻 | 行 |
 | --- | --- |
 | 发布（`publishDomains`，每 boot 一条） | `SWEET CLOCK: planID=C5 resource=cc2:0x3 owner=dispcc phase=domain-publish result=0 gdscr=0x3000 caps=0x1 supply=0x1 access=cc1:0x1 owned=0 writes=0` |
-| 绑定 | `SWEET CLOCK: planID=C5 resource=cc2:0x3 consumer=sweetclock-diag phase=domain-bind result=0 generation=2 gdscr=0x3000 access=cc1:0x1 supply=cx caps=0x1 owned=0 reads=0` |
-| 查询（整轮一次） | `SWEET CLOCK: planID=C5 resource=cc2:0x3 consumer=sweetclock-diag phase=domain-query result=0 verdict=on pwr=1 dev=1 hwctl=0 ovr=0 col=0 inh=1 owned=0 supply=cx access=cc1:0x1 enable=1 access-raw=0x80000003 raw=0x80000000 reads=4` |
+| 绑定 | `SWEET CLOCK: planID=C5 resource=cc2:0x3 consumer=sweetclock-diag phase=domain-bind result=0 generation=1 gdscr=0x3000 access=cc1:0x1 supply=cx caps=0x1 owned=0 reads=0` |
+| 门（每次查询一次，走 C2 行） | `SWEET CLOCK: planID=C2 resource=cc1:0x1 phase=decode result=0 detail=parent-rate-unknown enable=1 off=1 raw=0x80000003 known=0` |
+| 查询（整轮一次） | `SWEET CLOCK: planID=C5 resource=cc2:0x3 consumer=sweetclock-diag phase=domain-query result=0 verdict=on pwr=1 dev=1 hwctl=0 ovr=0 col=0 inh=1 owned=0 supply=cx access=cc1:0x1 enable=1 access-raw=0x80000003 raw=0xf822f000 reads=6` |
 | 刻意拒绝 | `[WARN] SWEET CLOCK: planID=C5 resource=cc1:0x1 consumer=sweetclock-diag phase=domain-bind result=-536870160 detail=domain-not-published reads=0` |
 | 收尾 | `SWEET CLOCK: planID=C5 consumer=sweetclock-diag phase=domain-done result=0 detail=read-only-reference domains=1 queries=1 refusals=1 writes=0` |
 
+`generation=1` 是那一格自己的注册纪元，不是常量：同一棵树上 0168 报 2、0169 报 1，读的人拿它去对那一格的注册行，所以审计器比的是那两行，不是这个数。`raw=0xf822f000` 与合成环的 `0x80000000` 不同而判决相同：bit31 立着、bit0~2 全清，`(raw & 0x80000007) == 0x80000000` 成立，高位是显示时钟树的状态、不是这个域的状态。`reads=6` 也不是"这一趟读了六个字"：那是 owner 窗口的累计计数（面板那条流水线在本趟之前已经读过），本趟只多读一个字，行上文只印出三个字——所以审计器**不再**断言 `reads == 印出的字数 + 1`，它断言的是"本趟之后计数不少于此前印出的字数"，外加一条独立的"全环没有别的通路读过 `0x3000`"。
+
 拒绝那一行的 `-536870160` 就是 `kIOReturnNotFound`（`0xe00002f0`）：`cc1:0x1` 是同一对身份在两套表里的两次回答，时钟表里有、域表里没有——它不是"没找到控制器"，是"这张表没有这个格"。这一行紧跟在查询之后，因为诊断先把有域的控制器问完，才去探那个一个域都不发布的控制器。
 
-#### 证据（0169 之前）
+#### 落地时证据（0169 之前）
 
 - **代码**：`IOQcomClock.{h,cpp}` ＋109／+341 行、`IOQcomDispCC.{h,cpp}` ＋49／+117 行，全部落在既有的两个 owner 里，没有新文件、没有新 MMIO 窗口。
 - **主机夹具** `tools/tests/test-mh2lm-clock-domain.py`（623 行，四段）：契约自己的零默认（一个域都不发布的后端照 `kIOQcomDomainMax` 上限答 0 条）／四道门的顺序与判决矩阵（on、off、未知供电、硬件控制、override、塌缩待决、未知 localID、越界 ID、owner 答到别的格、撤注册后 generation 作废、继承锁存、不支持的上电对）／诊断列表那条 opt-in 通路（含"一条都没有"的形状）／真实 DISPCC 的那个域（一次一个字、经它自己的有界 helper）。`writes()==0` 在每一段末尾。三个变异都当场打红并已复原：把**访问时钟那道门**打开（`access-absent` 那条就变得可读）→ `test.cpp:3923` 的 `copyState` 断言；把**供电那道门**打开（未知供电照读）→ `test.cpp:3911` 同一条断言；把 **on-test 换成单看 bit31** → 夹具正文那条"这个判据只许出现一次"的文本断言（`test-mh2lm-clock-domain.py:70`），它连"判据被换掉"都不许，更不用说换成一个更松的判据。
-- **审计器** `scratch/artifact-0128/audit-clock-log.py` 的 `--c5-01`：六条正则（发布、绑定成、绑定拒、查询成、查询拒、收尾）＋ `check_clock_domain`，判决写进 `verdict['clock_domain']`，判词另存 `-c5-01.json`；绑定行的 `generation` 必须等于那一格自己的注册行，查询行与发布行必须是同一对身份、同一个 `gdscr`；`writes` 必须为 0，`domains`／`queries`／`refusals` 必须与行数相等。它**蕴含** `--c6-01`（没有 DISPCC 就没有这个域），并要求环里允许出现恰好一条 C5 WARN（拒绝那一行），其余 WARN 照旧算漂移。
-- **合成环** `scratch/artifact-0128/make-c5-01-ring.py`（441 行）：39 个只坏一处的变体＋两个接受态（域开／域关）＝41 只环，全部由 0168 那只真环的原文改出来，`raw` 的两档是 `0x80000000`／`0x0`。
-- **自检** `scratch/artifact-0128/selftest-c5-auditor.py`（253 行，约 12 s）：41 变体 × 3 人格全绿，且**非冗余**——本卡人格拒 0168（"0 power domain(s)"），而 `--c4-09`／`--c6-02` 仍收 0168、并且**拒**这一轮的环（域行不是它们该预言的），一条 ERROR 行同时打红三者。
-- **打包门** `out-bs/mk16k-0169.sh`：7 个符号（三个基类默认答法＋显示后端的发布与三个覆写）＋5 条字面量。这一卡没有任何函数按名字跨翻译单元调用——provider 只经 vtable 进入后端——所以门钉的是签名（改名就红）与行（不印就红），而 vtable 符号 `__ZTV12IOQcomDispCC` 早于这一卡，钉它等于没钉。五条字面量在源码与本机产物上各数到 1，等 0169 内核到手再逐条重数。
+- **审计器** `scratch/artifact-0128/audit-clock-log.py` 的 `--c5-01`：六条正则（发布、绑定成、绑定拒、查询成、查询拒、收尾）＋ `check_clock_domain`，判决写进 `verdict['clock_domain']`，判词另存 `-c5-01.json`；绑定行的 `generation` 必须等于那一格自己的注册行，查询行与发布行必须是同一对身份、同一个 `gdscr`；`writes` 必须为 0，`domains`／`queries`／`refusals` 必须与行数相等；绑定与查询之间**必须恰好有一行** `planID=C2 resource=cc1:0x1 phase=decode`（门是实时重读），并且这一 boot 里对该时钟的每一次解码都得出同一个 `(enable, raw)`——同一棵时钟树在同一个 boot 里没有两个值。它**蕴含** `--c6-01`（没有 DISPCC 就没有这个域），并要求环里允许出现恰好一条 C5 WARN（拒绝那一行），其余 WARN 照旧算漂移。
+- **合成环** `scratch/artifact-0128/make-c5-01-ring.py`：41 个只坏一处的变体＋两个接受态（域开／域关）＝43 只环，全部由 0168 那只真环的原文改出来，`raw` 的两档是 `0x80000000`／`0x0`。门那一行不是编的：它把 0168 环上 `cc1:0x1` 自己那条解码行**逐字**取出来当门行（门问的是同一个寄存器，字必须一样），所以 `gateword` 那只变体只要把 `raw` 改成 `0x80000005` 就同时破了"同一个字"和"enable 一致"两条。
+- **自检** `scratch/artifact-0128/selftest-c5-auditor.py`（约 12 s）：43 变体 × 3 人格全绿，且**非冗余**——本卡人格拒 0168（"0 power domain(s)"），而 `--c4-09`／`--c6-02` 仍收 0168、并且**拒**这一轮的环（域行不是它们该预言的），一条 ERROR 行同时打红三者。门的两条拒绝是后加的：`nogate` 删掉绑定与查询之间那一行（"凭据是绑定那一刻记下的"），`gateword` 让它读出一个不同的字。
+- **打包门** `out-bs/mk16k-0169.sh`：7 个符号（三个基类默认答法＋显示后端的发布与三个覆写）＋5 条字面量。这一卡没有任何函数按名字跨翻译单元调用——provider 只经 vtable 进入后端——所以门钉的是签名（改名就红）与行（不印就红），而 vtable 符号 `__ZTV12IOQcomDispCC` 早于这一卡，钉它等于没钉。0169 内核到手后逐条重数：五条字面量在 `kernel.development.mh2lm` 上各 1 次，七个符号在 `nm.txt` 上各 1 条；同一次重数把整张脚本的 142 个门禁符号全查了一遍，零缺失。门里没有门那一行的字面量——门走的是 GCC 已有的解码行，没有新字符串，这也是它当初没被记账的原因（见下）。
 - **一处返工**：查询行首版 267 字节，超过控制台每行 254 字节的上限，会被行缓冲截断（这是 C3-06 `step=2` 那一行教过的同一个坑）。六个派生标志改用字段名的前三个字母（`pwr`／`dev`／`hwctl`／`ovr`／`col`／`inh`），最长形态 245 字节；审计器正则、合成环、夹具断言与源码注释同步改，缺陷没有单独成为一次提交，而是被折进本卡那一次提交里。
+
+#### 0169 实机证据
+
+- **产物**：内核 `/tmp/k0169/kernel.development.mh2lm`（18,092,816 B，`d3f8b0eb…`）打进 `out-bs/boot-16k-0169-gpioirq-panel-pipeline-dispcc.img`（35,545,088 B，`b76cf1f6…`，与 0165／0166／0168 同族同尺寸）；该镜像经 `fastboot boot` 起飞一次，交回 `logs/sweetlog-0169-0.bin`（4,198,400 B，`a485452c…`，`total=334919`、`flush_sequence=8`、未回卷、`nul=0`、4031 行）。
+- **一次 rc=0**：八个旗标的规范链 `--c2-03 --allow-baseline-drift --c4-01 --c4-06 --c3-08 --c4-07 --c4-08 --c4-09 --c5-01` 全绿，判决写进 `device-log-review-c5-01-c4-09.json`。
+- **六行**：发布第 161 行、绑定第 438 行、门第 439 行、查询第 440 行、拒绝第 441 行（`[WARN]`）、收尾第 442 行；最长一行 235 字节（上限 254）。发布行在这一 boot 的时钟登记之后、六行里的第一行，说明域是随 DISPCC 的登记一起交出去的；绑定、门、查询、拒绝、收尾五行紧挨着，是诊断那一段。
+- **判决**：`cc2:0x3 on at 0x3000`，`raw=0xf822f000`、`reads=6`、`generation=1`；拒绝 `cc1:0x1` → `-536870160`／`domain-not-published`／`reads=0`；`domains=1 queries=1 refusals=1 writes=0`，而全树 `clock_error=0`、`error_inventory` 空。`clock_warn=5` 全是允许的：四条是 C6-01 列表那四台"注册了但没打开"的时钟，第五条就是这一卡的主动拒绝。
+- **按真环改的判据**：`raw` 的常量钉（原写 `0x80000000`）删掉，改成从 `raw` 重算六栏＋"判决 on ⇒ 设备自己的 on-test 成立"；`reads == 印出的字数 + 1` 改成 `reads >= 印出的字数 + 1` 并另钉"全环没有别的通路读过 `0x3000`"（`grep offset=0x3000` 零行）；`generation` 一直是比对那两行、不是钉数。
+- **形状账目的一处返工（本卡真正打红审计器的地方）**：整链第一次跑，默认形状检查报 `decode=7` 而它按已记账的卡只认 6 —— 多出来的正是第 439 行，门在查询前对访问时钟的实时重读。处理方式不是把 6 改成 7：`check_clock_domain` 现在必须**证明**绑定与查询之间恰好有一行该时钟的解码行（`nogate`／`gateword` 两只变体钉住这条证明），再把这 1 行记在 `C5-01` 名下从共有相位里减掉；`check_gcc_shape` 那边则要求它是整个 boot 的**最后**一条解码行，且与该时钟此前每一次解码同值。合成环同步长出这一行，环数从 41 变 43。
+- **这一卡的写入面**：`writes=0` 在收尾行与诊断终行上同时为 0，全环没有一条 `phase=...write...` 的 C5 行；域内窗口（MDSS／DSI／RSC／PHY）在这一轮仍是一个都没开。
 
 ### C5-02 打开一个获准的本地 GDSC
 
