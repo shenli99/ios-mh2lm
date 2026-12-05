@@ -39,7 +39,7 @@ OSDefineMetaClassAndStructors(IOQcomClockDomainHandle,OSObject);
 OSDefineMetaClassAndStructors(IOQcomClockProvider,IOService);
 
 enum : unsigned { kIOQcomLogBuf=40, kIOQcomNameMax=32, kIOQcomNameBlobMax=8*(kIOQcomNameMax+1),
- kIOQcomPairBytes=8, kIOQcomProbeLocalMax=8 };
+ kIOQcomPairBytes=8, kIOQcomProbeLocalMax=8, kIOQcomRateSamples=2 };
 
 /* The published entry. A backend that is not a child of the entry cannot rely
  * on IOKit start order, so the entry makes itself findable and the backend
@@ -217,6 +217,15 @@ IOReturn IOQcomClockController::enableClock(uint32_t,uint64_t)
 
 IOReturn IOQcomClockController::disableClock(uint32_t,uint64_t)
 {
+	return kIOReturnUnsupported;
+}
+
+/* C5-04. A controller with no divider encoding refuses the rate *and* says why
+ * in the one place the caller owns: the outcome structure it was handed. The
+ * request itself is never echoed back as an achieved rate. */
+IOReturn IOQcomClockController::setClockRate(uint32_t,uint64_t,IOQcomClockRate *rate)
+{
+	if (rate) rate->detail="owner-unsupported";
 	return kIOReturnUnsupported;
 }
 
@@ -1531,6 +1540,229 @@ IOReturn IOQcomClockProvider::setDomainPowerOffInternal(uint32_t controllerID,
 	return kIOReturnSuccess;
 }
 
+/* C5-04. A rate request is a configuration write, so its gate set is narrower
+ * than the on/off path and deliberately so: no supply, no dependency walk, no
+ * access clock. What it has to prove is that this caller may speak for the clock
+ * at all and that nobody else is using the thing it is about to reconfigure.
+ *
+ * The refusals, in the order they are asked: the descriptor (an unregistered or
+ * malformed identity), the capability word (a backend that cannot encode a rate
+ * at all), `pinned` (a clock whose state is not a consumer's to change - the
+ * same rule disable enforces), a declared partner (a second consumer of the same
+ * gate whose own expectation this write would silently move), and an outstanding
+ * demand (somebody is holding the clock on right now, while this card may only
+ * write a divider on a clock that is stopped).
+ *
+ * The demand test is a read of the ledger, never an acquisition. Acquiring would
+ * register a demand this pass does not have - `desired=1` is a claim that the
+ * clock should be on - and a rate probe that fabricated one would be reporting
+ * use it never made. `ledgerInspect` answers the question the card asks ("is
+ * anyone holding this?") and says NotFound when no entry exists, which is the
+ * ordinary case and means nobody is.
+ *
+ * Encoding legality is not asked here. The provider does not know what divider
+ * values a backend's table holds, so the owner refuses by name and this layer
+ * reports that refusal instead of inventing a range of its own. */
+IOReturn IOQcomClockProvider::setClockRateInternal(uint32_t controllerID,
+ uint32_t localID,uint64_t generation,const char *consumer,const char *phase,
+ uint64_t hz,IOQcomClockRate *rate,bool log)
+{
+	if (!rate) return kIOReturnBadArgument;
+	memset(rate,0,sizeof *rate);
+	rate->requestedHz=hz;
+	if (!consumer) consumer="unknown";
+	if (!phase) phase="rate-set";
+	char resource[kIOQcomLogBuf];
+	clockResource(resource,sizeof resource,controllerID,localID);
+	IOQcomClockInfo info;
+	memset(&info,0,sizeof info);
+	IOQcomClockLedgerState ledger;
+	IOQcomClockController *controller=NULL;
+	const char *detail="none";
+	uint32_t holders=0;
+	IOReturn result=retainController(controllerID,generation,&controller,NULL);
+	if (result!=kIOReturnSuccess) {
+		result=kIOReturnNotReady;
+		detail="controller-absent";
+	} else {
+		/* The ledger is read for every request, before the descriptor, so the row
+		 * carries a live holder count instead of a zero that only means "not
+		 * asked". It is a fLock read and touches no register. */
+		if (ledgerInspect(controllerID,localID,0,&ledger)==kIOReturnSuccess) holders=ledger.holders;
+		result=controller->copyClockInfo(localID,&info);
+		if (result!=kIOReturnSuccess) {
+			result=kIOReturnNotReady;
+			detail="descriptor-absent";
+		} else if (!clockDescriptorValid(&info)||
+		 info.controller!=controller->clockControllerID()||info.localID!=localID) {
+			result=kIOReturnBadArgument;
+			detail="descriptor-malformed";
+		} else if (!(info.capabilities&kIOQcomCapSetRate)) {
+			result=kIOReturnUnsupported;
+			detail="capability-absent";
+		} else if (info.pinned) {
+			result=kIOReturnNotPermitted;
+			detail="pinned-clock";
+		} else if (info.sharedWith) {
+			result=kIOReturnNotPermitted;
+			detail="shared-clock";
+		} else if (holders) {
+			result=kIOReturnBusy;
+			detail="busy-holder";
+		} else {
+			result=controller->setClockRate(localID,hz,rate);
+			detail=rate->detail?rate->detail:"unnamed";
+		}
+		controller->release();
+	}
+	rate->detail=detail;
+	/* Both rows are spelled for the console's line buffer, not for the struct.
+	 * A Sweet row is formatted into the serial buffer and everything past it is
+	 * dropped with the newline, so the row arrives cut off and the next row is
+	 * glued onto it - an unreadable ring. The full record therefore prints the
+	 * two words a reader has to be able to check by hand and nothing the counters
+	 * beside it already say: the divider pair and the configuration pair carry
+	 * `changed`, the store rows carry every value written including the command
+	 * word with its update bit, and the detail word carries whether the update
+	 * retired or timed out. `loads` is dropped for the same reason: the polls it
+	 * was printed beside are the wait, and the reads are the owner's business.
+	 * Worst case (a three-digit divider, two 9-digit rates and a 32-bit word
+	 * pair) stays inside the budget with room to spare. */
+	if (result!=kIOReturnSuccess) {
+		/* A refusal is a row: the caller that was told no is the one thing the
+		 * next boot's reader cannot reconstruct from the outcome structure, and a
+		 * silent refusal would look exactly like a request nobody made. It prints
+		 * the word it read, because that word is what most of the refusals are
+		 * about (`update-pending` is bit 0, `root-enabled` is bit 1). */
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=%s result=%d detail=%s hz=%llu from-hz=%llu div=%u cfg=%#x cmd=%#x holders=%u stores=%u polls=%u\n",
+		 resource,consumer,phase,result,detail,(unsigned long long)rate->requestedHz,
+		 (unsigned long long)rate->fromHz,rate->fromDiv,rate->beforeCfg,
+		 rate->beforeCmd,holders,rate->stores,rate->polls);
+		return result;
+	}
+	/* The success row prints the frequencies the owner derived from the words it
+	 * read back, not the number that was asked for: those two differ whenever the
+	 * encoding rounds, and this row exists so the difference is visible. */
+	if (log) SWEET_LOG_INFO("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=%s result=0 detail=%s hz=%llu from-hz=%llu to-hz=%llu div=%u->%u cfg=%#x->%#x cmd=%#x holders=%u stores=%u polls=%u\n",
+	 resource,consumer,phase,detail,(unsigned long long)rate->requestedHz,
+	 (unsigned long long)rate->fromHz,(unsigned long long)rate->toHz,rate->fromDiv,
+	 rate->toDiv,rate->beforeCfg,rate->afterCfg,rate->beforeCmd,holders,
+	 rate->stores,rate->polls);
+	return kIOReturnSuccess;
+}
+
+/* C5-04 diagnostics. One pass over every clock this build claims a divider
+ * encoding for, so no local ID is hardwired here either. The arrival rate comes
+ * from the state query, which derives it from the fields; the forward request is
+ * half of it; the restore asks for the arrival rate again.
+ *
+ * Why half of the arrival rate and not a constant: the provider owns no rate
+ * table. What is legal is the owner's answer, and it refuses the rest by name,
+ * so a sample whose arrival rate cannot be halved ends the pass with
+ * `rate-unsupported` on the ring and nothing written. A number compiled in here
+ * would move that decision out of the backend that can actually make it.
+ *
+ * Why the restore is a fresh request rather than a replay of the arrival words:
+ * after the forward write those words no longer hold the arrival encoding, so
+ * the restore's own `from` fields are the evidence that the first write landed.
+ * It is also asked when the forward write was refused - a refusal stores nothing,
+ * so the restore then finds the arrival encoding already in place and reports
+ * `already-encoded` with zero stores, which is a cheaper and more honest proof
+ * than trusting that the refusal was clean.
+ *
+ * The pass runs last of the domain writes and before the terminal row, because
+ * that terminal row claims how many stores the whole diagnostic made. */
+unsigned
+IOQcomClockProvider::diagnoseRate(IOService *consumer,uint64_t *totalStores)
+{
+	if (totalStores) *totalStores=0;
+	if (!consumer) return 0;
+	struct RateSample { uint32_t controller, localID; char name[kIOQcomNameMax]; };
+	RateSample samples[kIOQcomRateSamples];
+	unsigned count=0;
+	for (uint32_t id=1;id<kIOQcomCCMax&&count<kIOQcomRateSamples;id++) {
+		if (id==kIOQcomCCDiagnostic) continue;
+		for (uint32_t localID=1;localID<=kIOQcomProbeLocalMax;localID++) {
+			IOQcomClockController *owner=NULL;
+			if (retainController(id,0,&owner,NULL)!=kIOReturnSuccess) break;
+			IOQcomClockInfo info;
+			memset(&info,0,sizeof info);
+			bool found=owner->copyClockInfo(localID,&info)==kIOReturnSuccess;
+			bool candidate=found&&(info.capabilities&kIOQcomCapSetRate);
+			bool named=false;
+			if (candidate) {
+				samples[count].controller=id;
+				samples[count].localID=localID;
+				named=owner->copyClockName(localID,samples[count].name,
+				 sizeof samples[count].name);
+			}
+			owner->release();
+			if (!candidate) continue;
+			if (!named) snprintf(samples[count].name,sizeof samples[count].name,
+			 "cc%u:0x%x",id,localID);
+			if (++count>=kIOQcomRateSamples) break;
+		}
+	}
+	const char *consumerName=clockConsumerName(consumer);
+	unsigned attempts=0,refusals=0,changed=0,restored=0,skipped=0;
+	uint64_t stores=0,polls=0;
+	const char *doneDetail=count?"no-change":"no-sample";
+	for (unsigned i=0;i<count;i++) {
+		const RateSample &sample=samples[i];
+		IOQcomClockState state;
+		memset(&state,0,sizeof state);
+		IOQcomClockController *owner=NULL;
+		IOReturn queried=kIOReturnNotReady;
+		if (retainController(sample.controller,0,&owner,NULL)==kIOReturnSuccess) {
+			queried=owner->copyClockState(sample.localID,&state);
+			owner->release();
+		}
+		if (queried!=kIOReturnSuccess||!state.rateKnown||!state.configuredHz) {
+			/* No derived arrival rate means no forward target and no restore value.
+			 * The pass says so and moves on: writing a rate this query could not
+			 * read would be the one thing the card forbids. */
+			skipped++;
+			char resource[kIOQcomLogBuf];
+			clockResource(resource,sizeof resource,sample.controller,sample.localID);
+			SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=rate-skip result=%d detail=origin-rate-unknown query=%d known=%u hz=%llu\n",
+			 resource,consumerName,kIOReturnUnsupported,queried,
+			 state.rateKnown?1:0,(unsigned long long)state.configuredHz);
+			continue;
+		}
+		IOQcomClockRate forward;
+		memset(&forward,0,sizeof forward);
+		IOReturn set=setClockRateInternal(sample.controller,sample.localID,0,consumerName,
+		 "rate-set",state.configuredHz/2,&forward,true);
+		attempts++;
+		if (set!=kIOReturnSuccess) refusals++;
+		stores+=forward.stores;
+		polls+=forward.polls;
+		if (forward.changed) { changed++; doneDetail="rate-changed"; }
+		IOQcomClockRate back;
+		memset(&back,0,sizeof back);
+		IOReturn restore=setClockRateInternal(sample.controller,sample.localID,0,consumerName,
+		 "rate-restore",state.configuredHz,&back,true);
+		attempts++;
+		if (restore!=kIOReturnSuccess) {
+			refusals++;
+			/* A restore that failed leaves the sample at whatever the forward
+			 * write put there, so the pass names that state instead of the one it
+			 * set out to reach. */
+			if (forward.changed) doneDetail="restore-incomplete";
+		} else if (back.changed) {
+			restored++;
+		}
+		stores+=back.stores;
+		polls+=back.polls;
+	}
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C5 consumer=%s phase=rate-done result=0 detail=%s samples=%u attempts=%u refusals=%u changed=%u restored=%u skipped=%u stores=%llu polls=%llu writes=%llu\n",
+	 consumerName,doneDetail,count,attempts,refusals,changed,restored,
+	 skipped,(unsigned long long)stores,(unsigned long long)polls,
+	 (unsigned long long)registeredWrites());
+	if (totalStores) *totalStores=stores;
+	return changed;
+}
+
 /* C5-01 diagnostics. The listing asks every registered controller which domains
  * it owns and queries what it finds, so no ID is hardwired here: the pass reports
  * whatever the backends of this build publish. It then asks for one domain that
@@ -2099,9 +2331,20 @@ void IOQcomClockProvider::runDiagnostics(void)
 	 * it. It reuses the same consumer, so a domain reference can never be a
 	 * different kind of peer from the clocks in the same pass. */
 	diagnoseDomains(consumer);
+	/* C5-04 runs after every pass that could make it wait - the listing and the
+	 * domain queries have all released by now - and before the terminal row,
+	 * because that row states how many stores the whole diagnostic made. Its
+	 * return is the number of samples whose divider it actually moved, which is
+	 * what decides whether the terminal row may still call this pass write-free. */
+	uint64_t rateStores=0;
+	unsigned rates=diagnoseRate(consumer,&rateStores);
 	consumer->release();
-	SWEET_LOG_INFO("SWEET CLOCK: planID=C1 consumer=sweetclock-diag phase=diag-done result=0 detail=%s votes=%u writes=%llu withdrawals=%u controllers=%u probes=%u repeats=%u invalidations=%u reattempts=%u\n",
-	 votes?"votes-applied":"zero-writes",votes,(unsigned long long)registeredWrites(),
-	 withdrawals,registeredControllers(),count,repeats,invalidations,reattempts);
+	/* Three outcomes, not two: a rate pass that stored and moved nothing is a
+	 * different statement from a pass that never wrote, and the row must not call
+	 * either of them write-free. */
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C1 consumer=sweetclock-diag phase=diag-done result=0 detail=%s votes=%u writes=%llu withdrawals=%u controllers=%u probes=%u repeats=%u invalidations=%u reattempts=%u rates=%u\n",
+	 votes?"votes-applied":(rates?"rate-applied":(rateStores?"rate-incomplete":"zero-writes")),votes,
+	 (unsigned long long)registeredWrites(),withdrawals,registeredControllers(),
+	 count,repeats,invalidations,reattempts,rates);
 }
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

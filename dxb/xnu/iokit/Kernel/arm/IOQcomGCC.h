@@ -297,7 +297,8 @@ class IOQcomGCC : public IOQcomClockController {
 	 * consumer is passed in so a C2-03 gate store is not attributed to the
 	 * measurement consumer that does not hold it. */
 	bool writeRegister(unsigned window, uint32_t offset, uint32_t value,
-	 const char *stage, const char *consumer);
+	 const char *stage, const char *consumer, const char *plan = "C2",
+	 const char *phase = "write-issued");
 	/* Every measurement store goes through one of these two, so the stored set
 	 * is exactly the registers they mark for restore. */
 	bool storeMeasure(MeasureReg *regs, unsigned index, uint32_t value, const char *stage);
@@ -376,6 +377,13 @@ public:
 	uint32_t clockControllerID(void) const APPLE_KEXT_OVERRIDE { return kIOQcomCCGCC; }
 	IOReturn copyClockInfo(uint32_t localID, IOQcomClockInfo *info) APPLE_KEXT_OVERRIDE;
 	IOReturn copyClockState(uint32_t localID, IOQcomClockState *state) APPLE_KEXT_OVERRIDE;
+	/* C5-04: the one configuration write this backend performs on a clock it may
+	 * not switch. Only the source-divider field of the RCG's CFG word moves, the
+	 * parent selector and the M/N/D words are untouched, and the vendor's update
+	 * handshake has to close before the call reports success. Every frequency it
+	 * reports is recomputed from the words read back after the write. */
+	IOReturn setClockRate(uint32_t localID, uint64_t hz,
+	 IOQcomClockRate *rate) APPLE_KEXT_OVERRIDE;
 	bool copyClockName(uint32_t localID, char *buffer, unsigned size) APPLE_KEXT_OVERRIDE;
 	/* C2-08: the measured stores are counted, so the ring's write rows and this
 	 * number are the same set. Zero without the ADT gate. */

@@ -69,7 +69,22 @@ prelude = prelude.replace('static uint32_t readReg(uintptr_t b,uint32_t o){',
  'static uintptr_t gccDriftPA=0;\n'
  'static uint32_t gccDriftBits=0;\n'
  'static uint32_t readReg(uintptr_t b,uint32_t o){')
-prelude = prelude.replace('static void writeReg(uintptr_t b,uint32_t o,uint32_t v){',
+# C5-04 needs the one device behaviour the divider write depends on: the block
+# clears CMD_UPDATE a read or two after the store that raised it. Without this
+# model the update bit would stay set forever and the pass would report a
+# timeout, which is a true statement about a device that does not exist.
+_anchor = 'static uint32_t readReg(uintptr_t b,uint32_t o){'
+assert prelude.count(_anchor) == 1
+prelude = prelude.replace(_anchor, '''/* C5-04 device model: reads left before the divider block drops CMD_UPDATE, a
+ * block that never drops it, and a block that ignores the field it was given. */
+static unsigned gccRateUpdatePolls=0;
+static bool gccRateUpdateStuck=false,gccRateCfgIgnored=false;
+''' + _anchor)
+_write_anchor = '''static void writeReg(uintptr_t b,uint32_t o,uint32_t v){'''
+prelude = prelude.replace(_write_anchor, _write_anchor + '''
+ if(b==0x00133000u&&o==0x014u&&gccRateCfgIgnored)v=regs[b+o];	/* field not taken */
+ if(b==0x00133000u&&o==0x010u&&(v&1u)&&!gccRateUpdateStuck)gccRateUpdatePolls=2;''')
+prelude = prelude.replace('''static void writeReg(uintptr_t b,uint32_t o,uint32_t v){''',
  '''static void writeReg(uintptr_t b,uint32_t o,uint32_t v){
   /* Disabling a branch arms one lagging halt status: the 0127 ring read back
      0x0 from GCC_DEBUG_CBCR although 0x80000000 had been stored. */
@@ -84,13 +99,21 @@ prelude = prelude.replace('static void writeReg(uintptr_t b,uint32_t o,uint32_t 
    if(pa==0x0014d000u)++gccResetStores;
    /* remember that an enable was withdrawn, for the never-halts model */
    if(pa==0x00133008u&&!(v&1u))gccDisableStored=true;}''')
-prelude = prelude.replace('''uint32_t v=regs[b+o];if(b==bases[6]&&o==0x110&&dmaFired)''',
- '''uint32_t v=regs[b+o];
+# The injection point moved once already: the shared prelude grew a generic
+# read-back model between the register file and the counter decode, and anchoring
+# on the old sentence turned this patch into a silent no-op - every case still
+# ran, just against a device model that was never asked. Anchor on the read-back
+# line itself and assert the wired call, not merely that the name exists.
+_anchor = 'if(readbackModel)readbackModel(b+o,&v);'
+assert prelude.count(_anchor) == 1
+prelude = prelude.replace(_anchor, _anchor+'''
  if(gccDriftPA&&b+o==gccDriftPA)v^=gccDriftBits;	/* a configuration bit stuck */
  if(gccHaltPending[b+o]){gccHaltPending[b+o]=false;v&=~0x80000000u;}	/* halt status still clearing */
- if(gccMeasureHook)v=gccMeasureHook(b+o,v);
- if(b==bases[6]&&o==0x110&&dmaFired)''')
-assert 'gccMeasureHook' in prelude and 'gccHaltPending' in prelude
+ if(gccRateUpdatePolls&&b+o==0x00133010u){	/* the divider block finishes late */
+  if(--gccRateUpdatePolls==0){regs[b+o]&=~1u;v&=~1u;}}
+ if(gccMeasureHook)v=gccMeasureHook(b+o,v);''')
+assert 'if(gccMeasureHook)v=gccMeasureHook(b+o,v);' in prelude
+assert 'gccHaltPending[b+o]' in prelude and 'gccRateUpdatePolls' in prelude
 
 # The GCC backend maps four consecutive ADT windows; the fixture provides a
 # host-backed page per window and knobs for the four start-time refusals.
@@ -1002,6 +1025,113 @@ int main(){
   p->stop(pn);p->release();pn->release();
   assert(!live&&!liveMaps);
  }
+ /* ---- C5-04: one fixed-parent divider, two legal encodings ---- */
+ {
+  /* The card is one sample wide: gcc_pdm2_clk_src, fixed parent (XO at mux 0),
+   * CFG[4:0] with 0 = bypass and 3 = /2. Every call below goes to the real
+   * backend. The provider-level refusals of the same path (capability, pinned,
+   * shared, busy holder) are reachable only through a consumer handle, which
+   * this card does not add, so they are exercised by the diagnostic pass's
+   * single successful sample and are not claimed here as refusals. */
+  messages.clear();
+  auto*pn=clockNub();auto*p=startProvider(pn);
+  auto*gn=gccNub();clearKnobs();resetGccRegs();
+  auto*g=startGcc(gn);
+  IOQcomClockRate rate;
+  /* forward: arrival is bypass, the target is half of the derived rate */
+  memset(&rate,0,sizeof rate);
+  assert(g->setClockRate(5,9600000,&rate)==kIOReturnSuccess);
+  assert(rate.changed&&rate.completed);
+  assert(rate.stores==2&&rate.polls>=1);	/* CFG then CMD, then the wait */
+  assert(rate.fromDiv==0&&rate.toDiv==3);
+  assert(rate.fromHz==19200000&&rate.toHz==9600000);
+  assert(std::string(rate.detail)=="divider-set");
+  /* the field as the device holds it, not what the request said */
+  assert(regs[0x00133014u]==0x3u);
+  assert((regs[0x00133010u]&1u)==0u);	/* the block finished the update */
+  assert(logged("resource=gcc:0x133014 consumer=sweetclock-rate phase=rate-store "
+                "result=0 stage=rate-divider write=1 value=0x3"));
+  assert(logged("stage=rate-update write=2 value=0x1"));
+  /* restore asks for the arrival rate again and puts the byte-identical boot
+   * encoding back, which is the whole reason this card is safe with no user */
+  IOQcomClockRate back;
+  memset(&back,0,sizeof back);
+  assert(g->setClockRate(5,19200000,&back)==kIOReturnSuccess);
+  assert(back.changed&&back.completed&&back.stores==2);
+  assert(back.fromDiv==3&&back.toDiv==0&&back.toHz==19200000);
+  assert(regs[0x00133014u]==0x0u);
+  /* the encoding asked for is the one already in place: no store, no poll, and
+   * the row says so instead of writing a change that did not happen */
+  memset(&rate,0,sizeof rate);
+  assert(g->setClockRate(5,19200000,&rate)==kIOReturnSuccess);
+  assert(!rate.changed&&rate.completed&&rate.stores==0&&rate.polls==0);
+  assert(std::string(rate.detail)=="already-encoded");
+  /* the table is exact: a rate the encoding cannot produce is refused by name,
+   * never rounded to the nearest entry. 9 MHz is a real request shape (half of
+   * the /2 step) and the answer must be no. */
+  memset(&rate,0,sizeof rate);
+  assert(g->setClockRate(5,9000000,&rate)==kIOReturnUnsupported);
+  assert(rate.stores==0&&rate.loads>0);
+  assert(std::string(rate.detail)=="rate-unsupported");
+  /* a branch is not a divider */
+  memset(&rate,0,sizeof rate);
+  assert(g->setClockRate(1,9600000,&rate)==kIOReturnUnsupported);
+  assert(std::string(rate.detail)=="not-rcg"&&rate.stores==0&&rate.loads==0);
+  /* a local ID no table row owns */
+  memset(&rate,0,sizeof rate);
+  assert(g->setClockRate(0x3f,9600000,&rate)==kIOReturnNotFound);
+  assert(std::string(rate.detail)=="no-such-clock"&&rate.loads==0);
+  /* a NULL answer pointer is a caller bug, not a device condition */
+  assert(g->setClockRate(5,9600000,NULL)==kIOReturnBadArgument);
+  /* the two boundary bits: a pending update and an enabled root are both
+   * "ask again later", and neither may be overwritten */
+  resetGccRegs();setReg(0x00133010u,0x0,0x1u);
+  memset(&rate,0,sizeof rate);
+  assert(g->setClockRate(5,9600000,&rate)==kIOReturnBusy);
+  assert(std::string(rate.detail)=="update-pending"&&rate.stores==0&&rate.polls==0);
+  resetGccRegs();setReg(0x00133010u,0x0,0x2u);
+  memset(&rate,0,sizeof rate);
+  assert(g->setClockRate(5,9600000,&rate)==kIOReturnBusy);
+  assert(std::string(rate.detail)=="root-enabled"&&rate.stores==0&&rate.polls==0);
+  /* the mux is not this card's: a mode field that is not 0, and a source the
+   * parent table does not carry, are both refused before any store */
+  resetGccRegs();setReg(0x00133014u,0x0,0x1000u);
+  memset(&rate,0,sizeof rate);
+  assert(g->setClockRate(5,9600000,&rate)==kIOReturnUnsupported);
+  assert(std::string(rate.detail)=="mode-unsupported"&&rate.stores==0);
+  resetGccRegs();setReg(0x00133014u,0x0,0x500u);
+  memset(&rate,0,sizeof rate);
+  assert(g->setClockRate(5,9600000,&rate)==kIOReturnUnsupported);
+  assert(std::string(rate.detail)=="src-invalid"&&rate.stores==0);
+  /* GPLL0 main is a declared parent whose rate this tree does not know, so the
+   * arrival rate cannot be derived and the card must not halve a guess */
+  resetGccRegs();setReg(0x00133014u,0x0,0x100u);
+  memset(&rate,0,sizeof rate);
+  assert(g->setClockRate(5,9600000,&rate)==kIOReturnUnsupported);
+  assert(std::string(rate.detail)=="parent-not-fixed"&&rate.stores==0);
+  /* a block that takes the field and then does not report it back */
+  resetGccRegs();gccRateCfgIgnored=true;
+  memset(&rate,0,sizeof rate);
+  assert(g->setClockRate(5,9600000,&rate)==kIOReturnIOError);
+  assert(std::string(rate.detail)=="readback-diverged"&&rate.stores==2);
+  gccRateCfgIgnored=false;
+  /* a block that never finishes the update: the store stands, the pass says so
+   * by name and does not retry or undo */
+  resetGccRegs();gccRateUpdateStuck=true;
+  memset(&rate,0,sizeof rate);
+  assert(g->setClockRate(5,9600000,&rate)==kIOReturnNotReady);
+  assert(std::string(rate.detail)=="update-timeout");
+  assert(rate.stores==2&&rate.polls==512);	/* the whole poll budget, spent */
+  assert(regs[0x00133014u]==0x3u);	/* the field it did write is still there */
+  gccRateUpdateStuck=false;
+  /* the pass that ran all of this says how many stores it made, so no later row
+   * can call the whole diagnostic write-free */
+  assert(g->registerWrites()>0);
+  resetGccRegs();clearKnobs();
+  g->stop(gn);g->release();gn->release();
+  p->stop(pn);p->release();pn->release();
+  assert(!live&&!liveMaps);
+ }
  /* ---- opt-in diagnostics list the real backend, names and all ---- */
  {
   clockMode=1;
@@ -1013,25 +1143,34 @@ int main(){
   messages.clear();
   fireDelayed();
   assert(p->registeredControllers()==2);	/* the listing registers cc7 itself */
-  if(getenv("MH2LM_GCC_DUMP")){for(auto&m:messages)if(m.find("phase=diag")!=std::string::npos)fprintf(stderr,"%s",m.c_str());}
+  if(getenv("MH2LM_GCC_DUMP")){for(auto&m:messages)if(m.find("phase=diag")!=std::string::npos||m.find("phase=rate")!=std::string::npos)fprintf(stderr,"%s",m.c_str());}
   assert(logged("detail=backend-registered"));
   assert(logged("consumer=gcc_disp_ahb_clk"));
   assert(logged("consumer=gcc_pdm2_clk_src"));
   assert(logged("resource=cc1:0x5"));
-  assert(logged("diag-done result=0 detail=zero-writes votes=0 writes=0 withdrawals=0 "
-   "controllers=2 probes=11"));
+  /* C5-04 made the diagnostic a writing pass: the divider it moved is the one
+   * sample the card covers, so the terminal row names the rate pass rather than
+   * calling the whole diagnostic write-free. Four stores: CFG+CMD forward and
+   * CFG+CMD back. */
+  assert(logged("diag-done result=0 detail=rate-applied votes=0 writes=4 "
+   "withdrawals=0 controllers=2 probes=11"));
+  assert(logged("phase=rate-done result=0 detail=rate-changed samples=1 attempts=2 "
+   "refusals=0 changed=1 restored=1 skipped=0 stores=4 polls=4"));
   /* every listed resource was bound and queried through the provider */
   assert(counted("phase=diag result=0 info=0 state=0")>=6);	/* every GCC clock */
-  assert(writes()==0);
+  assert(writes()==4);	/* the rate pass: CFG+CMD out, CFG+CMD back */
   /* the same log line the device will carry: caps and domain come from the
    * descriptor, deps from the provider, enable is the refusal this card has */
-  assert(logged("caps=0x3 parents=3 domain=0x1"));
+  /* caps picks up C5-04's rate capability on this row and nowhere else */
+  assert(logged("caps=0x403 parents=3 domain=0x1"));
   assert(logged("caps=0x3 parents=0 domain=0"));
   clockMode=0;
   g->stop(gn);g->release();gn->release();
   p->stop(pn);p->release();pn->release();
   assert(!live&&!liveMaps);
-  assert(writes()==0);
+  /* the four divider stores stand after the backend is gone: stopping it does
+   * not undo a write the diagnostic made, and nothing here claims it does */
+  assert(writes()==4);
  }
  /* ---- a fresh backend starts clean: no stale window or counter survives ---- */
  {
@@ -2011,7 +2150,13 @@ int main(){
         "proven stopped, the arrival word put back when the block arrived held, "
         "refusals for a claimed or running block, for a vote or a probe armed "
         "beside it, and a pass that calls a neighbour moving inside the page a "
-        "failed reset\n");
+        "failed reset, and the C5-04 divider: the one fixed-parent sample moved "
+        "between its two legal encodings and put back byte-identically, with "
+        "exact-table-only rates, an already-encoded request that stores nothing, "
+        "and named refusals for a branch, an unknown ID, a pending update, an "
+        "enabled root, a mux mode this card does not own, an unknown source, a "
+        "parent without a known rate, a field the block did not take, and a block "
+        "that never finishes the update\n");
  return 0;
 }
 '''

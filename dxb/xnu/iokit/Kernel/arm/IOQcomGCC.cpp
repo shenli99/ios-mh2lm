@@ -160,9 +160,13 @@ static const GccClock gccClocks[] = {
 	  kIOQcomCapQueryConfig|kIOQcomCapQueryRate, 0, 0, 1,
 	  {{kIOQcomSourceXO,0,0}},
 	  1, kSnapshotPdmXo4, 0x008, false },
-	/* The one C2-02 sample: mnd_width 0, hid_width 5, gcc_parent_map_0. */
+	/* The one C2-02 sample: mnd_width 0, hid_width 5, gcc_parent_map_0. C5-04 adds
+	 * the rate capability, and only here: this is the one row whose divider this
+	 * tree has a verified encoding for, and the one row whose parent table is
+	 * fixed. A row that declared it without a table in gccRateTable would be
+	 * advertising a capability its own setClockRate() cannot honour. */
 	{ "gcc_pdm2_clk_src", kIOQcomGccSampleLocalID, kIOQcomClockRCG, kIOQcomHaltDelay,
-	  kIOQcomCapQueryConfig|kIOQcomCapQueryRate, kIOQcomDomainCX, 0, 3,
+	  kIOQcomCapQueryConfig|kIOQcomCapQueryRate|kIOQcomCapSetRate, kIOQcomDomainCX, 0, 3,
 	  {{kIOQcomSourceXO,0,0},{kIOQcomSourceGPLL0Main,0,1},{kIOQcomSourceGPLL0Even,0,6}},
 	  1, kSnapshotPdm2SrcCmd, 0x010, false },
 	{ "gcc_pdm2_clk", 6, kIOQcomClockBranch, kIOQcomHaltCheck,
@@ -187,6 +191,36 @@ static const GccClock *gccFind(uint32_t localID)
 	}
 	return NULL;
 }
+
+/* C5-04: the encoding, stated in raw CFG source-divider field values and never
+ * in the vendor table's `pre_div` column, for the same reason C2-02 derives its
+ * rates from the field: clk_rcg2_calc_rate divides only when the field is
+ * non-zero, and the vendor rows disagree with it for this very sample. Two
+ * values are legal for the one fixed parent it has: 0 (nothing encoded, the
+ * 19.2 MHz XO) and 3 (the field's encoding of half of it, using the vendor's own
+ * 2/(d+1) rule).
+ *
+ * Field 1 is a third spelling of 19.2 MHz in the vendor table and is deliberately
+ * not accepted here. A restore that could reach the same rate through two
+ * encodings would make the read-back ambiguous about which one the boot arrived
+ * with, and this card's whole claim is that the words it prints are the words
+ * the hardware holds.
+ *
+ * The table is small because the card is small: one divider encoding type, one
+ * parent, no M/N/D. A rate outside it is refused by name, not rounded silently. */
+static const struct { uint64_t hz; uint32_t div; const char *name; } gccRateTable[] = {
+	{ kGccXoHz, 0, "bypass" },
+	{ kGccXoHz / 2, 3, "div2" },
+};
+enum : unsigned { kGccRateCount = sizeof gccRateTable / sizeof gccRateTable[0] };
+/* The vendor's own bound for `update_config`: up to 500 x 1 us, then it gives up
+ * and reports the old configuration. This tree uses the same order of magnitude
+ * and reports the timeout as its own outcome instead of a retry. */
+enum : unsigned { kGccRatePolls = 512, kGccRateDelayUs = 1 };
+/* The rate store's consumer. It is not the diagnostic's name: these stores are
+ * issued by this backend on one sample, and the ring should be able to count
+ * them without counting the measurement's own rows. */
+static const char *const kGccRateConsumer = "sweetclock-rate";
 
 /* Fixed sources are the only rates this tree trusts. The vendor frequency
  * tables are not evidence: their divisor rows disagree with clk_rcg2_calc_rate
@@ -678,10 +712,17 @@ gccMeasureRate(uint32_t shortCount,uint32_t fullCount)
  * and fWrites are the same set. */
 bool
 IOQcomGCC::writeRegister(unsigned window,uint32_t offset,uint32_t value,
- const char *stage,const char *consumer)
+ const char *stage,const char *consumer,const char *plan,const char *phase)
 {
 	if (!fLock) return false;
 	if (!consumer) consumer="sweetclock-measure";
+	/* C5-04: the plan and phase a store belongs to are the caller's, not this
+	 * path's. A C2 row keeps its word because the packer's literal and the C2
+	 * personas both count `phase=write-issued` rows; a C5 divider store says so
+	 * instead of borrowing the measurement's name, so the two write sets stay
+	 * countable apart on the same ring. */
+	if (!plan) plan="C2";
+	if (!phase) phase="write-issued";
 	bool ok=false;
 	unsigned ordinal=0;
 	IOLockLock(fLock);
@@ -708,12 +749,12 @@ IOQcomGCC::writeRegister(unsigned window,uint32_t offset,uint32_t value,
 	char resource[kIOQcomLogBuf];
 	gccName(window,offset,resource,sizeof resource);
 	if (!ok) {
-		SWEET_LOG_ERROR("SWEET CLOCK: planID=C2 resource=%s consumer=%s phase=write-issued result=%d stage=%s detail=bounds\n",
-		 resource,consumer,kIOReturnBadArgument,stage);
+		SWEET_LOG_ERROR("SWEET CLOCK: planID=%s resource=%s consumer=%s phase=%s result=%d stage=%s detail=bounds\n",
+		 plan,resource,consumer,phase,kIOReturnBadArgument,stage);
 		return false;
 	}
-	SWEET_LOG_INFO("SWEET CLOCK: planID=C2 resource=%s consumer=%s phase=write-issued result=0 stage=%s write=%u value=%#x\n",
-	 resource,consumer,stage,ordinal,value);
+	SWEET_LOG_INFO("SWEET CLOCK: planID=%s resource=%s consumer=%s phase=%s result=0 stage=%s write=%u value=%#x\n",
+	 plan,resource,consumer,phase,stage,ordinal,value);
 	return true;
 }
 
@@ -2207,6 +2248,161 @@ IOQcomGCC::copyClockState(uint32_t localID,IOQcomClockState *state)
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C2 resource=%s phase=decode result=0 detail=%s enable=%u off=%u raw=%#x known=%u\n",
 	 resource,state->rateKnown?"configured":"parent-rate-unknown",state->enableBit?1u:0u,
 	 state->clockOffBit?1u:0u,cmd,state->rateKnown?1u:0u);
+	return kIOReturnSuccess;
+}
+
+/* C5-04: move the source divider of the one sample whose encoding this tree
+ * verified, and prove it by reading the fields back.
+ *
+ * The order of the refusals is the order of trust: identity, kind, mapping, then
+ * the live word, then the request itself. `update-pending` and `root-enabled` are
+ * Busy rather than BadArgument because neither is the caller's error - the block
+ * is mid-handshake or the boot left the root running, and a caller that retried
+ * later could legitimately succeed. `mode-unsupported` and `parent-not-fixed` are
+ * Unsupported because they say this encoding is not the one the card covers,
+ * which no amount of waiting changes.
+ *
+ * The write is two stores and one bounded wait, in the vendor's order: the CFG
+ * field first, then CMD_UPDATE, then poll until the hardware clears UPDATE. The
+ * poll's timeout is reported as `update-timeout` with the register left as the
+ * store put it - no retry and no rollback (plan §3.5): a driver that silently
+ * undid its own store would make the next read of this page unexplainable.
+ *
+ * What the row proves: the divider field moved, the parent selector and mode did
+ * not, the update handshake closed, and the rate printed as `to-hz` is derived
+ * from the field that was read back - never copied from the request. What it does
+ * not prove: that any consumer of this clock sees that rate. The root stays off
+ * for this card, so the divider is configuration and the row says only that. */
+IOReturn
+IOQcomGCC::setClockRate(uint32_t localID,uint64_t hz,IOQcomClockRate *rate)
+{
+	if (!rate) return kIOReturnBadArgument;
+	memset(rate,0,sizeof *rate);
+	rate->requestedHz=hz;
+	rate->detail="no-attempt";
+	const GccClock *entry=gccFind(localID);
+	if (!entry) { rate->detail="no-such-clock"; return kIOReturnNotFound; }
+	if (entry->kind!=kIOQcomClockRCG) { rate->detail="not-rcg"; return kIOReturnUnsupported; }
+	if (!fLock||!fMapped) { rate->detail="not-mapped"; return kIOReturnNotReady; }
+	uint32_t cmd=0,cfg=0;
+	if (!readRegister(entry->window,entry->offset,&cmd)) {
+		rate->detail="cmd-read-failed";
+		return kIOReturnNotReady;
+	}
+	rate->loads++;
+	rate->beforeCmd=cmd;
+	if (!readRegister(entry->window,entry->offset+kGccCfgRegOffset,&cfg)) {
+		rate->detail="cfg-read-failed";
+		return kIOReturnNotReady;
+	}
+	rate->loads++;
+	rate->beforeCfg=cfg;
+	const unsigned div=cfg&kGccCfgSrcDivMask;
+	const unsigned sel=(cfg>>kGccCfgSrcSelShift)&kGccCfgSrcSelMask;
+	const unsigned mode=(cfg>>kGccCfgModeShift)&kGccCfgModeMask;
+	rate->fromDiv=div;
+	if (mode!=0) { rate->detail="mode-unsupported"; return kIOReturnUnsupported; }
+	const IOQcomClockParent *match=NULL;
+	for (unsigned i=0;i<entry->parents;i++) {
+		if (entry->parent[i].localID==sel) { match=&entry->parent[i]; break; }
+	}
+	if (!match) { rate->detail="src-invalid"; return kIOReturnUnsupported; }
+	uint64_t parentHz=0;
+	if (!gccFixedRate(*match,&parentHz)) {
+		rate->detail="parent-not-fixed";
+		return kIOReturnUnsupported;
+	}
+	/* Derived exactly as copyClockState() derives it, so the two directions of
+	 * this one field can never disagree about what a field value means. */
+	rate->fromHz=div?((parentHz*2)/(div+1)):parentHz;
+	if (cmd&kGccCmdUpdate) { rate->detail="update-pending"; return kIOReturnBusy; }
+	if (cmd&kGccCmdRootEn) { rate->detail="root-enabled"; return kIOReturnBusy; }
+	uint32_t newDiv=0;
+	bool legal=false;
+	for (unsigned i=0;i<kGccRateCount;i++) {
+		if (gccRateTable[i].hz==hz) { newDiv=gccRateTable[i].div; legal=true; break; }
+	}
+	if (!legal) { rate->detail="rate-unsupported"; return kIOReturnUnsupported; }
+	if (newDiv==div) {
+		/* The encoding the request asks for is the one already in place. Storing
+		 * it would produce a write row claiming a change that did not happen, so
+		 * the answer is the honest one: nothing to do, and the derived rate is
+		 * the arrival rate. */
+		rate->toDiv=div;
+		rate->toHz=rate->fromHz;
+		rate->afterCmd=cmd;
+		rate->afterCfg=cfg;
+		rate->changed=false;
+		rate->completed=true;
+		rate->detail="already-encoded";
+		return kIOReturnSuccess;
+	}
+	/* Re-read the word the decision was made from: between the two reads the
+	 * hardware may have started or finished something, and a store issued against
+	 * a stale decision is exactly the class of bug this card must not add. */
+	uint32_t nowCmd=0;
+	if (!readRegister(entry->window,entry->offset,&nowCmd)) {
+		rate->detail="cmd-read-failed";
+		return kIOReturnNotReady;
+	}
+	rate->loads++;
+	if (nowCmd&(kGccCmdUpdate|kGccCmdRootEn)) {
+		rate->detail="state-changed";
+		return kIOReturnBusy;
+	}
+	const uint32_t newCfg=(cfg&~((uint32_t)kGccCfgSrcDivMask))|newDiv;
+	if (!writeRegister(entry->window,entry->offset+kGccCfgRegOffset,newCfg,
+	 "rate-divider",kGccRateConsumer,"C5","rate-store")) {
+		rate->detail="cfg-store-failed";
+		return kIOReturnNotReady;
+	}
+	rate->stores++;
+	if (!writeRegister(entry->window,entry->offset,nowCmd|kGccCmdUpdate,
+	 "rate-update",kGccRateConsumer,"C5","rate-store")) {
+		rate->detail="update-store-failed";
+		return kIOReturnNotReady;
+	}
+	rate->stores++;
+	uint32_t after=0;
+	bool cleared=false;
+	unsigned polls=0;
+	for (unsigned i=0;i<kGccRatePolls;i++) {
+		if (!readRegister(entry->window,entry->offset,&after)) break;
+		rate->loads++;
+		polls++;
+		if (!(after&kGccCmdUpdate)) { cleared=true; break; }
+		IODelay(kGccRateDelayUs);
+	}
+	rate->polls=polls;
+	rate->afterCmd=after;
+	if (!cleared) {
+		rate->detail="update-timeout";
+		return kIOReturnNotReady;
+	}
+	uint32_t backCfg=0;
+	if (!readRegister(entry->window,entry->offset+kGccCfgRegOffset,&backCfg)) {
+		rate->detail="cfg-read-failed";
+		return kIOReturnNotReady;
+	}
+	rate->loads++;
+	rate->afterCfg=backCfg;
+	const unsigned backDiv=backCfg&kGccCfgSrcDivMask;
+	const unsigned backSel=(backCfg>>kGccCfgSrcSelShift)&kGccCfgSrcSelMask;
+	const unsigned backMode=(backCfg>>kGccCfgModeShift)&kGccCfgModeMask;
+	rate->toDiv=backDiv;
+	/* Recomputed from the read-back, not from the request: the divider's own
+	 * arithmetic decides the rate, and this row reports what the field now
+	 * encodes rather than what was asked for. */
+	rate->toHz=backDiv?((parentHz*2)/(backDiv+1)):parentHz;
+	rate->changed=(backDiv!=div);
+	if (backDiv!=newDiv||backSel!=sel||backMode!=mode) {
+		/* The field did not take the value the store wrote, or something else in
+		 * the word moved with it. Either way this write is not the one claimed. */
+		rate->detail="readback-diverged";
+		return kIOReturnIOError;
+	}
+	rate->completed=true;
+	rate->detail="divider-set";
 	return kIOReturnSuccess;
 }
 

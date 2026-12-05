@@ -82,6 +82,24 @@ struct IOQcomClockState {
  unsigned divX2;             /* RCG half-integer divider times two */
 };
 
+/* C5-04: one rate change and the register words it moved. The two frequencies
+ * here are recomputed from the words that were read back, never copied out of
+ * the request, so a caller that asks for a rate and gets the same number twice
+ * still has to look at `fromHz`/`toHz` to know what the divider actually does.
+ * `changed` is that comparison; `completed` says the owner reached its own
+ * completion test and the read-back belonged to the value it wrote. A refusal
+ * leaves `stores` at zero and `detail` names the gate that said no. `detail` is
+ * a static string owned by the code that set it. */
+struct IOQcomClockRate {
+	uint64_t requestedHz;       /* what the caller asked for */
+	uint64_t fromHz, toHz;      /* derived from the fields, 0 when the parent rate is untrusted */
+	uint32_t beforeCmd, beforeCfg, afterCmd, afterCfg;
+	uint32_t fromDiv, toDiv;    /* raw divider field values, not the derivation */
+	uint32_t stores, polls, loads;
+	bool changed, completed;
+	const char *detail;
+};
+
 /* C5-01 power domain: a resource a later power layer can name, described and
  * queried through the clock provider because the CC that owns the register is
  * already the only writer of that page. What this card publishes is the
@@ -210,6 +228,14 @@ public:
  /* Default for every operation not explicitly implemented and verified. */
  virtual IOReturn enableClock(uint32_t,uint64_t);
  virtual IOReturn disableClock(uint32_t,uint64_t);
+ /* C5-04: the one configuration write a controller may perform on a clock it is
+  * not allowed to switch. The owner decides what a rate means for its own
+  * encoding - which field, which update handshake, which values are legal - and
+  * reports the words it read back. The provider decides whether the request may
+  * be made at all, and the default here refuses, so a backend that has not
+  * implemented this answers Unsupported instead of silently accepting a rate it
+  * cannot encode. */
+ virtual IOReturn setClockRate(uint32_t localID,uint64_t hz,IOQcomClockRate *rate);
  /* C4-06: make this controller's transport-confirmation cache unknown. Not a
   * state change and not a power event: the demand this controller's consumers
   * placed stays exactly as it is, nothing is re-issued or withdrawn, and only
@@ -356,6 +382,24 @@ class IOQcomClockProvider : public IOService {
  IOReturn setDomainPowerOffInternal(uint32_t controller,uint32_t localID,uint64_t generation,
   const char *consumer,const IOQcomDomainQuiesce *quiesce,IOQcomDomainPower *power,bool log);
  void diagnoseDomains(IOService *consumer);
+ /* C5-04. The gates a rate request has to pass are ownership questions and
+  * nothing else: the descriptor must exist, the backend must publish the
+  * capability, the clock must not be pinned, it must have no declared partner,
+  * and no live demand may be outstanding on it - a demand is a claim that the
+  * clock is on for somebody, and this card only writes a divider while the
+  * clock is stopped, so a live demand and a legal request cannot both be true.
+  * Encoding legality stays with the owner: the provider does not know what a
+  * backend's divider table contains. `phase` names the direction the caller is
+  * making, so the ring can tell a set from a restore without the caller
+  * printing a second row. */
+ IOReturn setClockRateInternal(uint32_t controller,uint32_t localID,uint64_t generation,
+  const char *consumer,const char *phase,uint64_t hz,IOQcomClockRate *rate,bool log);
+ /* How many samples the rate pass changed, plus the stores it made. The
+  * terminal row of the whole diagnostic says whether anything was written, and
+  * this is the only pass that can write after the listing has already claimed
+  * nothing was - so the row needs both numbers: a pass that stored and changed
+  * nothing is not the same statement as one that never wrote. */
+ unsigned diagnoseRate(IOService *consumer,uint64_t *totalStores);
 	/* C1-05 ledger. Fixed table, touched only under fLock; acquire is refused
 	 * when the resource's controller is not live, and a token belongs to the
 	 * registration generation it was granted under. */
