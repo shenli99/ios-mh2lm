@@ -35,6 +35,7 @@
 
 OSDefineMetaClassAndAbstractStructors(IOQcomClockController,IOService);
 OSDefineMetaClassAndStructors(IOQcomClockHandle,OSObject);
+OSDefineMetaClassAndStructors(IOQcomClockDomainHandle,OSObject);
 OSDefineMetaClassAndStructors(IOQcomClockProvider,IOService);
 
 enum : unsigned { kIOQcomLogBuf=40, kIOQcomNameMax=32, kIOQcomNameBlobMax=8*(kIOQcomNameMax+1),
@@ -85,6 +86,30 @@ static const char *clockConsumerName(IOService *service)
 static uint32_t clockLE32(const unsigned char *bytes)
 {
 	return (uint32_t)bytes[0]|((uint32_t)bytes[1]<<8)|((uint32_t)bytes[2]<<16)|((uint32_t)bytes[3]<<24);
+}
+
+/* C5-01: the verdict is a word the provider chose, so it prints as a word. A
+ * numeric code here would make every reader look up a table to learn whether the
+ * domain was on - and `unknown` is the answer the reader needs to notice. */
+static const char *domainVerdictName(uint32_t verdict)
+{
+	switch (verdict) {
+	case kIOQcomDomainOn: return "on";
+	case kIOQcomDomainOff: return "off";
+	case kIOQcomDomainUnreadable: return "unreadable";
+	default: return "unknown";
+	}
+}
+
+/* A supply name is printed, not a bit: `cx` is the only rail this build
+ * declares, and a value outside the enum must not read as a rail at all. */
+static const char *domainSupplyName(uint32_t domain)
+{
+	switch (domain) {
+	case kIOQcomDomainCX: return "cx";
+	case 0: return "none";
+	default: return "unknown";
+	}
 }
 
 /* Structural validation of one descriptor. Identity, kind, halt semantics,
@@ -207,6 +232,24 @@ IOReturn IOQcomClockController::invalidateCache(unsigned *)
 bool IOQcomClockController::copyClockName(uint32_t,char *,unsigned)
 {
 	return false;
+}
+
+/* C5-01: a controller publishes no domain until a card gives it one to publish.
+ * The three defaults answer for the whole family, so a backend that never
+ * implemented a domain cannot answer as if it owned one. */
+unsigned IOQcomClockController::copyDomainIDs(uint32_t *,unsigned)
+{
+	return 0;
+}
+
+IOReturn IOQcomClockController::copyDomainInfo(uint32_t,IOQcomDomainInfo *)
+{
+	return kIOReturnUnsupported;
+}
+
+IOReturn IOQcomClockController::copyDomainState(uint32_t,IOQcomDomainState *)
+{
+	return kIOReturnUnsupported;
 }
 
 /* ------------------------------------------------------------------ handle */
@@ -349,6 +392,64 @@ IOReturn IOQcomClockHandle::invalidateCache(unsigned *epoch)
 	result=controller->invalidateCache(epoch);
 	controller->release();
 	return result;
+}
+
+/* ----------------------------------------------------------- domain handle */
+
+/* C5-01. The reference is as thin as the clock handle and for the same reason:
+ * it holds an identity and a generation, never a controller pointer, so a
+ * withdrawn owner turns every later call into NotReady instead of a stale view.
+ * copyInfo is a table read in the owner; copyState is the only path that can
+ * touch a register, and it runs the provider's gate first. */
+void IOQcomClockDomainHandle::free(void)
+{
+	IOQcomClockProvider *provider=fProvider;
+	IOService *consumer=fConsumer;
+	fProvider=NULL;
+	fConsumer=NULL;
+	if (provider) {
+		if (fCounted&&provider->fLock) {
+			IOLockLock(provider->fLock);
+			if (provider->fHandles) provider->fHandles--;
+			IOLockUnlock(provider->fLock);
+			fCounted=false;
+		}
+		provider->release();
+	}
+	OSSafeReleaseNULL(consumer);
+	OSObject::free();
+}
+
+IOReturn IOQcomClockDomainHandle::copyInfo(IOQcomDomainInfo *info)
+{
+	if (!info||!fProvider) return kIOReturnBadArgument;
+	IOQcomClockController *controller=NULL;
+	IOReturn result=fProvider->retainController(fController,fGeneration,&controller,NULL);
+	if (result!=kIOReturnSuccess) return result;
+	memset(info,0,sizeof *info);
+	result=controller->copyDomainInfo(fLocalID,info);
+	controller->release();
+	return result;
+}
+
+IOReturn IOQcomClockDomainHandle::copyState(IOQcomDomainState *state)
+{
+	if (!state||!fProvider) return kIOReturnBadArgument;
+	return fProvider->copyDomainStateInternal(fController,fLocalID,fGeneration,
+	 "handle",state,true);
+}
+
+/* The pair the card says does not exist yet. They are here so a caller that
+ * asks gets the honest answer from the handle it already holds, and so that
+ * adding them later is a change to two functions rather than to the contract. */
+IOReturn IOQcomClockDomainHandle::powerOn(void)
+{
+	return kIOReturnUnsupported;
+}
+
+IOReturn IOQcomClockDomainHandle::powerOff(void)
+{
+	return kIOReturnUnsupported;
 }
 
 /* ---------------------------------------------------------------- provider */
@@ -967,6 +1068,240 @@ IOReturn IOQcomClockProvider::acquireClock(IOService *consumer,const char *name,
 	return kIOReturnSuccess;
 }
 
+/* C5-01. A domain is named by the pair the published listing prints - the same
+ * pair, in the same spelling, that a reader of the ring already knows. No
+ * property table is consulted: nothing on this build consumes a domain yet, and
+ * an ABI invented for one reader would outlive its reason. The owner is asked
+ * whether it publishes the ID, so an ID that another controller owns is refused
+ * here instead of being decoded from the wrong table. */
+IOReturn IOQcomClockProvider::acquireDomain(IOService *consumer,uint32_t controllerID,
+ uint32_t localID,IOQcomClockDomainHandle **out)
+{
+	if (out) *out=NULL;
+	if (!consumer||!out||controllerID==0||controllerID>=kIOQcomCCMax||localID==0)
+		return kIOReturnBadArgument;
+	char resource[kIOQcomLogBuf];
+	clockResource(resource,sizeof resource,controllerID,localID);
+	IOQcomClockController *controller=NULL;
+	uint64_t generation=0;
+	IOReturn result=retainController(controllerID,0,&controller,&generation);
+	if (result!=kIOReturnSuccess) {
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=domain-bind result=%d detail=controller-absent reads=0\n",
+		 resource,clockConsumerName(consumer),kIOReturnNotReady);
+		return kIOReturnNotReady;
+	}
+	IOQcomDomainInfo info;
+	memset(&info,0,sizeof info);
+	result=controller->copyDomainInfo(localID,&info);
+	if (result!=kIOReturnSuccess||info.controller!=controllerID||info.localID!=localID) {
+		controller->release();
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=domain-bind result=%d detail=domain-not-published reads=0\n",
+		 resource,clockConsumerName(consumer),kIOReturnNotFound);
+		return kIOReturnNotFound;
+	}
+	IOQcomClockDomainHandle *handle=OSTypeAlloc(IOQcomClockDomainHandle);
+	if (!handle||!handle->init()) {
+		OSSafeReleaseNULL(handle);
+		controller->release();
+		return kIOReturnNoMemory;
+	}
+	handle->fProvider=this;
+	retain();
+	handle->fConsumer=consumer;
+	consumer->retain();
+	handle->fController=controllerID;
+	handle->fLocalID=localID;
+	handle->fGeneration=generation;
+	handle->fCounted=false;
+	/* The same registration that answered copyDomainInfo must still be the one
+	 * registered, or the handle would name a generation that is gone. The
+	 * reference taken above is what makes the comparison exact. */
+	IOLockLock(fLock);
+	Slot &slot=fSlots[controllerID];
+	bool live=fReady&&!fStopping&&slot.active&&slot.generation==generation&&
+	 slot.controller==controller;
+	if (live) {
+		handle->fCounted=true;
+		fHandles++;
+	}
+	IOLockUnlock(fLock);
+	controller->release();
+	if (!live) {
+		handle->release();
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=domain-bind result=%d detail=registration-withdrawn reads=0\n",
+		 resource,clockConsumerName(consumer),kIOReturnNotReady);
+		return kIOReturnNotReady;
+	}
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=domain-bind result=0 generation=%llu gdscr=%#x access=cc%u:0x%x supply=%s caps=%#x owned=%u reads=0\n",
+	 resource,clockConsumerName(consumer),(unsigned long long)generation,
+	 info.registerOffset,info.accessController,info.accessLocalID,
+	 domainSupplyName(info.domain),info.capabilities,info.owned?1:0);
+	*out=handle;
+	return kIOReturnSuccess;
+}
+
+/* C5-01. The order of the four refusals is the card's order: identity, then the
+ * capability that says a state even exists to ask for, then the supply the state
+ * would be attributed to, then the clock that must be on before the word may be
+ * read. All four return before `copyDomainState`, so a refused query leaves the
+ * owner's read counter and the trace untouched - that is what makes `reads=0`
+ * on the refusal row a fact about the code path and not about a lucky schedule.
+ *
+ * The verdict is set here and not by the owner: one place decides what `on` is
+ * allowed to mean, and it is the place that knows which supply was declared. */
+IOReturn IOQcomClockProvider::copyDomainStateInternal(uint32_t controllerID,
+ uint32_t localID,uint64_t generation,const char *consumer,IOQcomDomainState *state,
+ bool log)
+{
+	if (!state) return kIOReturnBadArgument;
+	char resource[kIOQcomLogBuf];
+	clockResource(resource,sizeof resource,controllerID,localID);
+	memset(state,0,sizeof *state);
+	state->verdict=kIOQcomDomainUnreadable;
+	IOQcomClockController *controller=NULL;
+	IOReturn result=retainController(controllerID,generation,&controller,NULL);
+	if (result!=kIOReturnSuccess) {
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=domain-query result=%d detail=controller-absent reads=0\n",
+		 resource,consumer,kIOReturnNotReady);
+		return kIOReturnNotReady;
+	}
+	IOQcomDomainInfo info;
+	memset(&info,0,sizeof info);
+	result=controller->copyDomainInfo(localID,&info);
+	if (result!=kIOReturnSuccess||info.controller!=controllerID||info.localID!=localID) {
+		controller->release();
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=domain-query result=%d detail=domain-not-published reads=0\n",
+		 resource,consumer,kIOReturnNotFound);
+		return kIOReturnNotFound;
+	}
+	state->identity=info;
+	if (!(info.capabilities&kIOQcomDomainCapQueryState)) {
+		controller->release();
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=domain-query result=%d detail=capability-absent caps=%#x reads=0\n",
+		 resource,consumer,kIOReturnUnsupported,info.capabilities);
+		return kIOReturnUnsupported;
+	}
+	/* No declared supply means there is nothing the switch state could be
+	 * attributed to, so the query is refused before the register is touched
+	 * rather than answered with a bit that proves only the local switch. */
+	if (info.domain==0) {
+		controller->release();
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=domain-query result=%d detail=supply-absent reads=0\n",
+		 resource,consumer,kIOReturnNotReady);
+		return kIOReturnNotReady;
+	}
+	if (info.accessController) {
+		IOQcomClockController *access=NULL;
+		if (retainController(info.accessController,0,&access,NULL)==kIOReturnSuccess) {
+			IOQcomClockState clock;
+			memset(&clock,0,sizeof clock);
+			if (access->copyClockState(info.accessLocalID,&clock)==kIOReturnSuccess) {
+				state->accessEnable=clock.enableBit?1:0;
+				state->accessRaw=clock.raw[0];
+			}
+			access->release();
+		}
+		if (!state->accessEnable) {
+			controller->release();
+			if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=domain-query result=%d detail=access-absent access=cc%u:0x%x enable=0 reads=0\n",
+			 resource,consumer,kIOReturnNotReady,info.accessController,
+			 info.accessLocalID);
+			return kIOReturnNotReady;
+		}
+	}
+	/* One read, by the only writer of that window. `probe` is a separate
+	 * structure so a backend that clears what it is handed cannot erase the
+	 * identity and gate facts the caller already resolved. */
+	IOQcomDomainState probe;
+	memset(&probe,0,sizeof probe);
+	probe.identity=info;
+	result=controller->copyDomainState(localID,&probe);
+	controller->release();
+	if (result!=kIOReturnSuccess||!probe.readable) {
+		state->reads=probe.reads;
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=domain-query result=%d detail=domain-unreadable reads=%llu\n",
+		 resource,consumer,kIOReturnNotReady,(unsigned long long)probe.reads);
+		return kIOReturnNotReady;
+	}
+	state->raw=probe.raw;
+	state->powerOn=probe.powerOn;
+	state->deviceOn=probe.deviceOn;
+	state->hwControl=probe.hwControl;
+	state->swOverride=probe.swOverride;
+	state->swCollapse=probe.swCollapse;
+	state->inherited=probe.inherited;
+	state->reads=probe.reads;
+	state->readable=true;
+	/* What `on` is allowed to mean. A switch bit is evidence only while the
+	 * domain is ours to switch and the rail behind it is one this build names;
+	 * otherwise the honest answer is unknown, never on. */
+	if (info.domain!=kIOQcomDomainCX) state->verdict=kIOQcomDomainUnknown;
+	else if (probe.hwControl||probe.swOverride) state->verdict=kIOQcomDomainUnknown;
+	else state->verdict=probe.deviceOn?kIOQcomDomainOn:kIOQcomDomainOff;
+	/* The console keeps 254 bytes per row and the full struct spelling is 267 of
+	 * them, so the six derived flags are printed under the first three letters of
+	 * the field each one comes from (powerOn, deviceOn, hwControl, swOverride,
+	 * swCollapse, inherited). The word they were derived from is on the same row,
+	 * so a reader checking the decode still compares it to `raw`. */
+	if (log) SWEET_LOG_INFO("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=domain-query result=0 verdict=%s pwr=%u dev=%u hwctl=%u ovr=%u col=%u inh=%u owned=%u supply=%s access=cc%u:0x%x enable=%u access-raw=%#x raw=%#x reads=%llu\n",
+	 resource,consumer,domainVerdictName(state->verdict),state->powerOn?1:0,
+	 state->deviceOn?1:0,
+	 state->hwControl?1:0,state->swOverride?1:0,state->swCollapse?1:0,
+	 state->inherited?1:0,info.owned?1:0,domainSupplyName(info.domain),
+	 info.accessController,info.accessLocalID,state->accessEnable,state->accessRaw,
+	 state->raw,(unsigned long long)state->reads);
+	return kIOReturnSuccess;
+}
+
+/* C5-01 diagnostics. The listing asks every registered controller which domains
+ * it owns and queries what it finds, so no ID is hardwired here: the pass reports
+ * whatever the backends of this build publish. It then asks for one domain that
+ * is not published, on a controller that is registered but publishes none, so
+ * the refusal path is on the same ring as the success and leaves no reads.
+ *
+ * The pair used for that probe is (cc1:0x1): it is a clock in that controller's
+ * clock table - the very clock this domain names as its access prerequisite - and
+ * no domain in any table. The ring therefore shows identity is per type: the same
+ * numbers are a gate as a clock and nothing as a domain. */
+void IOQcomClockProvider::diagnoseDomains(IOService *consumer)
+{
+	if (!consumer) return;
+	unsigned published=0,queries=0,refusals=0;
+	uint32_t withoutDomain=0,probeID=0;
+	for (uint32_t id=1;id<kIOQcomCCMax;id++) {
+		IOQcomClockController *controller=NULL;
+		if (retainController(id,0,&controller,NULL)!=kIOReturnSuccess) continue;
+		uint32_t ids[kIOQcomDomainMax];
+		unsigned count=controller->copyDomainIDs(ids,kIOQcomDomainMax);
+		controller->release();
+		if (count>kIOQcomDomainMax) count=kIOQcomDomainMax;
+		if (!count) {
+			if (!withoutDomain) { withoutDomain=id; probeID=1; }
+			continue;
+		}
+		for (unsigned i=0;i<count;i++) {
+			published++;
+			IOQcomClockDomainHandle *handle=NULL;
+			IOReturn result=acquireDomain(consumer,id,ids[i],&handle);
+			if (result!=kIOReturnSuccess) { refusals++; continue; }
+			IOQcomDomainState state;
+			result=copyDomainStateInternal(id,ids[i],handle->generation(),
+			 clockConsumerName(consumer),&state,true);
+			if (result==kIOReturnSuccess) queries++; else refusals++;
+			handle->release();
+		}
+	}
+	if (withoutDomain) {
+		IOQcomClockDomainHandle *handle=NULL;
+		if (acquireDomain(consumer,withoutDomain,probeID,&handle)==kIOReturnSuccess)
+			handle->release();
+		else refusals++;
+	}
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C5 consumer=%s phase=domain-done result=0 detail=%s domains=%u queries=%u refusals=%u writes=%llu\n",
+	 clockConsumerName(consumer),queries?"read-only-reference":"no-query",published,
+	 queries,refusals,(unsigned long long)registeredWrites());
+}
+
 IOReturn IOQcomClockProvider::admitWalk(uint32_t controller,uint32_t localID,
  unsigned depth,Walk *walk,const char *consumer,uint32_t *reason,bool log)
 {
@@ -1427,6 +1762,12 @@ void IOQcomClockProvider::runDiagnostics(void)
 		}
 		handle->release();
 	}
+	/* C5-01 runs after the clock listing for the same reason the listing runs
+	 * after the probe loop: the domain's access prerequisite is one of the clocks
+	 * above, so the row that checks it is printed after the rows that describe
+	 * it. It reuses the same consumer, so a domain reference can never be a
+	 * different kind of peer from the clocks in the same pass. */
+	diagnoseDomains(consumer);
 	consumer->release();
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C1 consumer=sweetclock-diag phase=diag-done result=0 detail=%s votes=%u writes=%llu withdrawals=%u controllers=%u probes=%u repeats=%u invalidations=%u reattempts=%u\n",
 	 votes?"votes-applied":"zero-writes",votes,(unsigned long long)registeredWrites(),

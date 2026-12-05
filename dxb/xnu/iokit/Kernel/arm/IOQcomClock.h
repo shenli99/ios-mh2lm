@@ -34,7 +34,7 @@ enum IOQcomClockDep : uint32_t { kIOQcomDepReady=0, kIOQcomDepControllerAbsent=1
  * table for every registered clock and would otherwise hand the parser a
  * table it rejects. */
 enum : unsigned { kIOQcomMaxParents=4, kIOQcomCornerCount=3, kIOQcomBindingMax=16,
- kIOQcomMaxDependencyDepth=8, kIOQcomWalkMax=16 };
+ kIOQcomMaxDependencyDepth=8, kIOQcomWalkMax=16, kIOQcomDomainMax=4 };
 
 struct IOQcomClockParent { uint32_t source, controller, localID; };
 /* C1-04 descriptor: declared facts only. Nothing here powers or votes. */
@@ -82,6 +82,58 @@ struct IOQcomClockState {
  unsigned divX2;             /* RCG half-integer divider times two */
 };
 
+/* C5-01 power domain: a resource a later power layer can name, described and
+ * queried through the clock provider because the CC that owns the register is
+ * already the only writer of that page. What this card publishes is the
+ * identity, the ownership, the access prerequisite and the state the owner can
+ * legally decode; power-on and power-off are not implemented, and the
+ * capability word says so rather than the caller finding out by trying. */
+enum IOQcomDomainCap : uint32_t { kIOQcomDomainCapQueryState=1u<<0,
+ kIOQcomDomainCapPowerOn=1u<<8, kIOQcomDomainCapPowerOff=1u<<9 };
+/* The provider's verdict, not the owner's. `unknown` is the honest answer
+ * whenever the read is not enough to say on: a set PWR_ON bit proves the local
+ * switch is closed, not that the rail behind it is at voltage, so an undeclared
+ * supply, or a domain the hardware is holding itself, never becomes `on`.
+ * `unreadable` means no controlled read happened at all - the caller was
+ * refused before the register was touched, not told the domain is off. */
+enum IOQcomDomainVerdict : uint32_t { kIOQcomDomainUnknown=0, kIOQcomDomainOn=1,
+ kIOQcomDomainOff=2, kIOQcomDomainUnreadable=3 };
+/* Declared facts about one domain. Nothing here is observed at query time. */
+struct IOQcomDomainInfo {
+ uint32_t controller, localID;   /* owning CC and its own table slot */
+ uint32_t registerOffset;        /* the domain's control word inside that CC's window */
+ uint32_t capabilities;          /* what this candidate publishes, not what the field can do */
+ /* The clock whose enable bit must be set before the word above may be read.
+  * Declared, because the backend that owns the domain cannot resolve a clock
+  * that belongs to another controller; the provider owns the check. 0 = none. */
+ uint32_t accessController, accessLocalID;
+ uint32_t domain;                /* supply the output needs; 0 = none declared */
+ /* True when this side holds no vote over the domain and therefore does not own
+  * its power state: the state it reports was put there by something else. */
+ bool owned;
+};
+/* One read, decoded by the owner, verdict by the provider. `inherited` is
+ * latched by the owner at its first successful read of this domain: it says the
+ * domain was already on then and this side had never voted, which is a fact
+ * about this side's history and not a claim about who powered the domain. */
+struct IOQcomDomainState {
+ IOQcomDomainInfo identity;      /* which domain this view answers for */
+ uint32_t raw;                   /* the word the owner read; 0 when nothing was read */
+ uint32_t verdict;
+ bool readable;                  /* a controlled read happened under a satisfied gate */
+ bool powerOn, hwControl, swOverride, swCollapse;
+ /* The block's own on-test, as the owner of the register defines it. `powerOn`
+  * is one bit of the word; this is the answer to "does the device call this
+  * on", which for a GDSC also requires the collapse/override bits to be clear
+  * and therefore differs from `powerOn` exactly when a transition is pending.
+  * The provider decides what it may call on; the owner supplies the test. */
+ bool deviceOn;
+ bool inherited;                 /* on at this side's first read, and never voted */
+ unsigned accessEnable;          /* the access clock's enable bit when it was checked */
+ uint32_t accessRaw;             /* that clock's own word, so the gate is not a claim */
+ uint64_t reads;                 /* the owner's cumulative decode count after this read */
+};
+
 class IOQcomClockProvider;
 
 /* A controller owns its own identity, resource table and capabilities. The
@@ -108,6 +160,16 @@ public:
   * device log identifies a resource without a second name table; false means
   * the backend has no name and the caller prints the numeric identity. */
  virtual bool copyClockName(uint32_t localID,char *buffer,unsigned size);
+ /* C5-01: the domains this controller owns, as local IDs. A controller that
+  * publishes none returns 0, which is also what every backend that has not
+  * implemented this answers: an ID the owner does not list is refused rather
+  * than decoded from a second table. */
+ virtual unsigned copyDomainIDs(uint32_t *ids,unsigned max);
+ virtual IOReturn copyDomainInfo(uint32_t localID,IOQcomDomainInfo *info);
+ /* The owner performs the one read and reports the bits it read. It never
+  * decides the verdict and never states a supply: the provider does both,
+  * because the gate and the supply rule are the same for every backend. */
+ virtual IOReturn copyDomainState(uint32_t localID,IOQcomDomainState *state);
 };
 
 class IOQcomClockHandle : public OSObject {
@@ -135,9 +197,40 @@ public:
  IOReturn invalidateCache(unsigned *epoch);
 };
 
+/* C5-01: a reference a power layer can hold to one published domain. It is
+ * bound to the owning controller, the local ID and the registration generation,
+ * so a withdrawn owner answers NotReady instead of a stale view. It has no
+ * enable/disable pair and no power pair: those are separate cards, and a handle
+ * that cannot power a domain must not look like one that can. */
+class IOQcomClockDomainHandle : public OSObject {
+ OSDeclareDefaultStructors(IOQcomClockDomainHandle);
+ friend class IOQcomClockProvider;
+ IOQcomClockProvider *fProvider;
+ IOService *fConsumer;
+ uint32_t fController, fLocalID;
+ uint64_t fGeneration;
+ /* The entry's live-handle tally, asserted only when this handle actually
+  * joined it: a bind refused after the handle was allocated must not
+  * decrement somebody else's count on its way out. */
+ bool fCounted;
+public:
+ void free(void) APPLE_KEXT_OVERRIDE;
+ uint32_t controller(void) const { return fController; }
+ uint32_t localID(void) const { return fLocalID; }
+ uint64_t generation(void) const { return fGeneration; }
+ /* Declared facts, no hardware access. */
+ IOReturn copyInfo(IOQcomDomainInfo *info);
+ /* One controlled read through the owner, refused before the register is
+  * touched when the access gate or the supply declaration is missing. */
+ IOReturn copyState(IOQcomDomainState *state);
+ IOReturn powerOn(void);
+ IOReturn powerOff(void);
+};
+
 class IOQcomClockProvider : public IOService {
  OSDeclareDefaultStructors(IOQcomClockProvider);
  friend class IOQcomClockHandle;
+ friend class IOQcomClockDomainHandle;
  struct Slot { IOQcomClockController *controller; uint64_t generation; bool active; };
  struct Walk { uint32_t controller[kIOQcomWalkMax]; uint32_t localID[kIOQcomWalkMax]; unsigned count; };
  IOLock *fLock;
@@ -156,6 +249,13 @@ class IOQcomClockProvider : public IOService {
  IOReturn admitInternal(IOQcomClockController *owner,uint32_t localID,const char *consumer,
   IOQcomClockInfo *info,uint32_t *reason,bool requirements,bool log);
  IOReturn checkDependenciesInternal(IOQcomClockHandle *handle,uint32_t *reason,bool log);
+ /* C5-01. The gate is evaluated here and nowhere else: only the provider can
+  * resolve a clock that belongs to another controller. Every refusal returns
+  * before the owner's read, so `state->raw` and `state->reads` stay untouched
+  * and the trace of a refused query is empty. */
+ IOReturn copyDomainStateInternal(uint32_t controller,uint32_t localID,uint64_t generation,
+  const char *consumer,IOQcomDomainState *state,bool log);
+ void diagnoseDomains(IOService *consumer);
 	/* C1-05 ledger. Fixed table, touched only under fLock; acquire is refused
 	 * when the resource's controller is not live, and a token belongs to the
 	 * registration generation it was granted under. */
@@ -194,6 +294,13 @@ public:
  * sweet,clocks properties. NotFound: no such name/ID; NotReady: the named
  * controller is not registered (yet). No hardware access. */
  IOReturn acquireClock(IOService *consumer,const char *name,IOQcomClockHandle **out);
+ /* C5-01: a reference to a domain the owning controller publishes, named by
+  * (controller, local ID) the way the published listing prints it. The
+  * descriptor is read from the owner's table, so this call touches no register.
+  * NotFound: the owner does not publish that ID; NotReady: no such controller.
+  * Neither outcome is a state: a caller that needs one must ask the handle. */
+ IOReturn acquireDomain(IOService *consumer,uint32_t controller,uint32_t localID,
+  IOQcomClockDomainHandle **out);
  /* Read-only admission of a bound handle: walks declared clock parents,
  * register-access prerequisites and required supply domains. Success means
  * the execution interfaces may be attempted by this candidate; it does not

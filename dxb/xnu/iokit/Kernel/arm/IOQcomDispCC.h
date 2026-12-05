@@ -50,7 +50,14 @@
  *    cannot honour is not claimed.
  *  - No write path exists: no enable, no disable, no reset, no PLL start. The
  *    MDSS-owned branches keep their owner, and the backend never reads the
- *    window, so the old writer's first handoff stays exactly as it was. */
+ *    window, so the old writer's first handoff stays exactly as it was.
+ *  - C5-01 publishes one power domain, the MDSS core GDSC, from this same
+ *    window: its identity, its ownership (this side holds no vote over it), the
+ *    clock that must be on before its word may be read, and the state decoded
+ *    from one read of GDSCR 0x3000. Still no store: a domain the display driver
+ *    powers is described here, not driven. The capability word carries the query
+ *    bit alone, so a caller that wants power-on is refused by the contract
+ *    instead of by a write it should not have made. */
 #ifndef IOQCOM_DISPCC_H
 #define IOQCOM_DISPCC_H
 
@@ -81,6 +88,11 @@ enum : uint32_t {
 	kIOQcomDispMdp=1,        /* disp_cc_mdss_mdp_clk, CBCR 0x200c */
 	kIOQcomDispMdpSrc=2,     /* disp_cc_mdss_mdp_clk_src, RCG 0x20c8 */
 	kIOQcomDispClockCount=2,
+	/* C5-01: the MDSS core power domain, GDSCR 0x3000. It is a domain, not a
+	 * clock, and its ID lives in its own space: asking this backend for a clock
+	 * with this ID must fail exactly as asking for a domain with ID 1 does. */
+	kIOQcomDispMdssCoreGdsc=3,
+	kIOQcomDispDomainCount=1,
 };
 
 /* The vendor register numbers these two identities name, kept here so the
@@ -89,6 +101,9 @@ enum : uint32_t {
 enum : uint32_t {
 	kIOQcomDispMdpEnableOffset=0x200c,
 	kIOQcomDispMdpSrcCmdOffset=0x20c8,
+	/* C5-01: GDSCR of the MDSS core domain. The same word the display driver
+	 * reads and the only one it ever writes, at the same offset. */
+	kIOQcomDispGdscrOffset=0x3000,
 };
 
 /* C6-02: the field layout of the two registers above, transcribed from the
@@ -143,6 +158,23 @@ enum : uint64_t {
 	kIOQcomDispMdpSrcLowHz=300000000ULL,
 };
 
+/* C5-01: the field layout of GDSCR, transcribed from the vendor gdsc header the
+ * display driver itself is built against. Every field below is one the display
+ * driver relies on: its on-test is "gdsc & 0x80000007 == 0x80000000", i.e. power
+ * on and none of the three low bits, and its only write clears bit 0 to retract
+ * the software collapse request. Nothing else in the word is interpreted. */
+enum : uint32_t {
+	kIOQcomGdscPowerOn=1u<<31,
+	kIOQcomGdscSwOverride=1u<<2,
+	kIOQcomGdscHwControl=1u<<1,
+	kIOQcomGdscSwCollapse=1u<<0,
+	/* The bits the block's own on-test looks at - SweetMDSS's `(gdsc&6u)` and
+	 * `(gdsc&0x80000007u)!=0x80000000u` gates: the power bit set and the three
+	 * switch bits clear is the only pattern this device calls on. */
+	kIOQcomGdscOnMask=kIOQcomGdscPowerOn|kIOQcomGdscHwControl|
+	 kIOQcomGdscSwOverride|kIOQcomGdscSwCollapse
+};
+
 /* The entry and this backend are independent IOServices and IOKit does not
  * order their start, so the provider is awaited for a bounded time and then
  * named once in a single refusal row. */
@@ -162,6 +194,11 @@ class IOQcomDispCC : public IOQcomClockController {
 	};
 	Window fWindow;
 	unsigned fReads, fReadFailures;
+	/* C5-01: latched once, at this backend's first successful read of the
+	 * domain. It is a fact about this side's history - the domain was already on
+	 * when this side first looked, and this side has never voted on it - and not
+	 * a claim about who powered it, which this driver cannot see. */
+	bool fGdscSeen, fGdscInherited;
 	bool fMapped;
 	bool fRegistered;
 	bool validateProperties(IOService *provider);
@@ -176,11 +213,21 @@ class IOQcomDispCC : public IOQcomClockController {
 	 * readable at all; each refused path names itself in phase=decode. */
 	IOReturn decodeBranch(uint32_t localID, IOQcomClockState *state, const char *resource);
 	IOReturn decodeSource(uint32_t localID, IOQcomClockState *state, const char *resource);
+	/* C5-01. The domain's declared facts come from the table below, the same way
+	 * the clock descriptors do; the state is the one read above, decoded into
+	 * named bits. This backend never decides a verdict and never names a supply
+	 * it has not declared. */
+	void publishDomains(void);
 public:
 	uint32_t clockControllerID(void) const APPLE_KEXT_OVERRIDE;
 	IOReturn copyClockInfo(uint32_t localID,IOQcomClockInfo *info) APPLE_KEXT_OVERRIDE;
 	IOReturn copyClockState(uint32_t localID,IOQcomClockState *state) APPLE_KEXT_OVERRIDE;
 	bool copyClockName(uint32_t localID,char *buffer,unsigned size) APPLE_KEXT_OVERRIDE;
+	/* C5-01: one domain, published read-only. Nothing in this class powers it
+	 * on or off, and the capability word says so. */
+	unsigned copyDomainIDs(uint32_t *ids,unsigned max) APPLE_KEXT_OVERRIDE;
+	IOReturn copyDomainInfo(uint32_t localID,IOQcomDomainInfo *info) APPLE_KEXT_OVERRIDE;
+	IOReturn copyDomainState(uint32_t localID,IOQcomDomainState *state) APPLE_KEXT_OVERRIDE;
 	/* The decode's own tally, so a ring reader can tell "no clock was read"
 	 * from "a clock was read and reported Unknown". */
 	unsigned registerReads(void) const { return fReads; }

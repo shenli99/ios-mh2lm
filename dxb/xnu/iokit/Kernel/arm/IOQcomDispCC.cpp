@@ -87,6 +87,38 @@ dispEntry(uint32_t localID)
 	return NULL;
 }
 
+/* C5-01. A declared power domain, held to the same rule as a declared clock:
+ * every field is one the vendor table or the block's wiring states, and the
+ * capability word is what this candidate can honour today.
+ *  - The domain is the MDSS core GDSC at 0x3000. It is not this driver's to
+ *    switch: owned=false says so, and the provider prints it rather than
+ *    inferring ownership from the fact that a state can be read.
+ *  - Its supply is CX because the block is in the MM rail; the enum carries one
+ *    rail and this is it.
+ *  - Its access prerequisite is GCC's disp_cc_ahb_clk, local ID 1 of the GCC
+ *    controller: the same branch the two clock rows above declare, spelled the
+ *    same way. The domain is declared here so the provider can refuse a query
+ *    on a tree whose GCC controller is missing - a domain query is a read of
+ *    this window and needs exactly the same gate. */
+struct DispDomain {
+	uint32_t localID, offset, capabilities, domain, accessController, accessLocalID;
+	bool owned;
+};
+
+static const DispDomain dispDomains[] = {
+	{ kIOQcomDispMdssCoreGdsc, kIOQcomDispGdscrOffset, kIOQcomDomainCapQueryState,
+	  kIOQcomDomainCX, kIOQcomCCGCC, 1, false },
+};
+
+static const DispDomain *
+dispDomainEntry(uint32_t localID)
+{
+	for (unsigned i=0;i<sizeof dispDomains/sizeof dispDomains[0];i++) {
+		if (dispDomains[i].localID==localID) return &dispDomains[i];
+	}
+	return NULL;
+}
+
 /* planID=C6 rows name the controller as "dispcc" and a resource exactly as the
  * provider spells one, "cc2:0x<localID>": a reader has to be able to join the
  * C1 row for a clock to the C6 row that introduced it, and two spellings for
@@ -229,6 +261,88 @@ IOQcomDispCC::publishClocks(void)
 	}
 }
 
+/* C5-01. The declaration row only. It prints the domain's own table entry and
+ * the gate it depends on, in the same hex spelling the C6 clock rows use for
+ * declarations, so the field a reader compares is the field that was declared -
+ * the resolved name of the supply and the verdict belong to the provider's query
+ * row, which is the row that knows whether the gate was satisfied at the time. */
+void
+IOQcomDispCC::publishDomains(void)
+{
+	for (unsigned i=0;i<sizeof dispDomains/sizeof dispDomains[0];i++) {
+		char resource[kIOQcomLogBuf];
+		dispResource(resource,sizeof resource,dispDomains[i].localID);
+		SWEET_LOG_INFO("SWEET CLOCK: planID=C5 resource=%s owner=dispcc phase=domain-publish result=0 gdscr=%#x caps=%#x supply=%#x access=cc%u:0x%x owned=%u writes=0\n",
+		 resource,dispDomains[i].offset,dispDomains[i].capabilities,
+		 dispDomains[i].domain,dispDomains[i].accessController,
+		 dispDomains[i].accessLocalID,dispDomains[i].owned?1:0);
+	}
+}
+
+unsigned
+IOQcomDispCC::copyDomainIDs(uint32_t *ids,unsigned max)
+{
+	unsigned count=sizeof dispDomains/sizeof dispDomains[0];
+	if (ids) {
+		for (unsigned i=0;i<count&&i<max;i++) ids[i]=dispDomains[i].localID;
+	}
+	return count;
+}
+
+IOReturn
+IOQcomDispCC::copyDomainInfo(uint32_t localID,IOQcomDomainInfo *info)
+{
+	if (!info) return kIOReturnBadArgument;
+	memset(info,0,sizeof *info);
+	const DispDomain *entry=dispDomainEntry(localID);
+	if (!entry) return kIOReturnNotFound;
+	info->controller=kIOQcomCCDispCC;
+	info->localID=entry->localID;
+	info->registerOffset=entry->offset;
+	info->capabilities=entry->capabilities;
+	info->accessController=entry->accessController;
+	info->accessLocalID=entry->accessLocalID;
+	info->domain=entry->domain;
+	info->owned=entry->owned;
+	return kIOReturnSuccess;
+}
+
+/* C5-01, one load of GDSCR through the same bounded helper the clock decode
+ * uses. Nothing here sets a verdict and nothing here names a supply: this
+ * function reports what the word says, and the provider decides whether that is
+ * enough to call the domain on. A refused load is NotReady with readable=false,
+ * never a zero raw value that a reader would take for "the domain is off". */
+IOReturn
+IOQcomDispCC::copyDomainState(uint32_t localID,IOQcomDomainState *state)
+{
+	if (!state) return kIOReturnBadArgument;
+	const DispDomain *entry=dispDomainEntry(localID);
+	if (!entry) return kIOReturnNotFound;
+	uint32_t raw=0;
+	if (!readRegister(entry->offset,&raw)) {
+		state->readable=false;
+		state->reads=fReads;
+		return kIOReturnNotReady;
+	}
+	state->raw=raw;
+	state->powerOn=(raw&kIOQcomGdscPowerOn)!=0;
+	state->hwControl=(raw&kIOQcomGdscHwControl)!=0;
+	state->swOverride=(raw&kIOQcomGdscSwOverride)!=0;
+	state->swCollapse=(raw&kIOQcomGdscSwCollapse)!=0;
+	state->deviceOn=(raw&kIOQcomGdscOnMask)==kIOQcomGdscPowerOn;
+	state->readable=true;
+	/* Latched at the first read this side ever takes: "the domain was already on
+	 * when I first looked, and I have never voted on it". A second read must not
+	 * move it, or the field would report the order of the queries. */
+	if (!fGdscSeen) {
+		fGdscSeen=true;
+		fGdscInherited=state->deviceOn;
+	}
+	state->inherited=fGdscInherited;
+	state->reads=fReads;
+	return kIOReturnSuccess;
+}
+
 bool
 IOQcomDispCC::start(IOService *provider)
 {
@@ -244,6 +358,8 @@ IOQcomDispCC::start(IOService *provider)
 	 * the running instance's counts alone. */
 	fReads=0;
 	fReadFailures=0;
+	fGdscSeen=false;
+	fGdscInherited=false;
 	if (!validateProperties(provider)) return false;
 	if (!mapWindow(provider)) {
 		unmapWindow();
@@ -274,6 +390,7 @@ IOQcomDispCC::start(IOService *provider)
 	}
 	fRegistered=true;
 	publishClocks();
+	publishDomains();
 	/* One aggregate row, and the number it prints is the provider's own sum over
 	 * every registered backend, not this driver's opinion of itself. */
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=dispcc phase=register result=0 controller=cc%u:0x0 clocks=%u writes=%llu\n",
