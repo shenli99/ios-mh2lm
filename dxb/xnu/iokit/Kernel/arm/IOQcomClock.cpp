@@ -77,6 +77,36 @@ static void clockResource(char *buffer,unsigned size,uint32_t controller,uint32_
 	snprintf(buffer,size,"cc%u:0x%x",controller,localID);
 }
 
+/* C5-05: the parent identities this tree is able to name. This is a vocabulary,
+ * not a table of what any clock has: whether a given clock's parent map carries
+ * one of these is the clock's own answer, and the answer for a source it does
+ * not list has to be the owner's `no-such-parent` rather than this list's
+ * membership - otherwise the ring would report this driver's vocabulary instead
+ * of the hardware's map. `Local` and `Unknown` are absent on purpose: a local
+ * parent is an identity only together with a controller and a local ID, which no
+ * single source word carries, and `Unknown` has no name to print. */
+static const struct { uint32_t source; const char *name; } clockSources[] = {
+	{ kIOQcomSourceXO, "xo" },
+	{ kIOQcomSourceXODiv4, "xo-div4" },
+	{ kIOQcomSourceGPLL0Main, "gpll0-main" },
+	{ kIOQcomSourceGPLL0Even, "gpll0-even" },
+};
+enum { kIOQcomClockSources=(unsigned)(sizeof clockSources/sizeof clockSources[0]) };
+
+static const char *clockSourceName(uint32_t source)
+{
+	/* Zero is not a missing name, it is the absence of a request: a row that
+	 * nothing named says `none`, and a caller that named an identity nobody here
+	 * has a word for says `unnamed`. Both are honest, and telling them apart is
+	 * the whole difference between "this pass asked for the arrived parent" and
+	 * "this pass asked for something this build cannot name". */
+	if (source==kIOQcomSourceNone) return "none";
+	for (unsigned i=0;i<kIOQcomClockSources;i++) {
+		if (clockSources[i].source==source) return clockSources[i].name;
+	}
+	return "unnamed";
+}
+
 static const char *clockConsumerName(IOService *service)
 {
 	const char *name=service?service->getName():NULL;
@@ -1568,7 +1598,13 @@ IOReturn IOQcomClockProvider::setClockRateInternal(uint32_t controllerID,
  uint64_t hz,IOQcomClockRate *rate,bool log)
 {
 	if (!rate) return kIOReturnBadArgument;
+	/* C5-05: the wanted parent travels in the answer structure, so it has to be
+	 * lifted out before the answer is cleared and put back before the owner runs:
+	 * a request that named a parent must not lose it to this layer's bookkeeping,
+	 * and a refusal row has to print the identity that was asked for. */
+	uint32_t wantedParent=rate->parentSource;
 	memset(rate,0,sizeof *rate);
+	rate->parentSource=wantedParent;
 	rate->requestedHz=hz;
 	if (!consumer) consumer="unknown";
 	if (!phase) phase="rate-set";
@@ -1626,6 +1662,10 @@ IOReturn IOQcomClockProvider::setClockRateInternal(uint32_t controllerID,
 	 * word with its update bit, and the detail word carries whether the update
 	 * retired or timed out. `loads` is dropped for the same reason: the polls it
 	 * was printed beside are the wait, and the reads are the owner's business.
+	 * C5-05 appends the parent identity and the selector pair for the same
+	 * reason: the two fields the card can move are the divider and the selector,
+	 * so a row that printed only one of them could not be read as a change of
+	 * either.
 	 * Worst case (a three-digit divider, two 9-digit rates and a 32-bit word
 	 * pair) stays inside the budget with room to spare. */
 	if (result!=kIOReturnSuccess) {
@@ -1634,20 +1674,26 @@ IOReturn IOQcomClockProvider::setClockRateInternal(uint32_t controllerID,
 		 * silent refusal would look exactly like a request nobody made. It prints
 		 * the word it read, because that word is what most of the refusals are
 		 * about (`update-pending` is bit 0, `root-enabled` is bit 1). */
-		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=%s result=%d detail=%s hz=%llu from-hz=%llu div=%u cfg=%#x cmd=%#x holders=%u stores=%u polls=%u\n",
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=%s result=%d detail=%s hz=%llu from-hz=%llu div=%u cfg=%#x cmd=%#x holders=%u stores=%u polls=%u parent=%s sel=%u\n",
 		 resource,consumer,phase,result,detail,(unsigned long long)rate->requestedHz,
 		 (unsigned long long)rate->fromHz,rate->fromDiv,rate->beforeCfg,
-		 rate->beforeCmd,holders,rate->stores,rate->polls);
+		 rate->beforeCmd,holders,rate->stores,rate->polls,
+		 clockSourceName(rate->parentSource),rate->fromSel);
 		return result;
 	}
 	/* The success row prints the frequencies the owner derived from the words it
 	 * read back, not the number that was asked for: those two differ whenever the
-	 * encoding rounds, and this row exists so the difference is visible. */
-	if (log) SWEET_LOG_INFO("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=%s result=0 detail=%s hz=%llu from-hz=%llu to-hz=%llu div=%u->%u cfg=%#x->%#x cmd=%#x holders=%u stores=%u polls=%u\n",
-	 resource,consumer,phase,detail,(unsigned long long)rate->requestedHz,
+	 * encoding rounds, and this row exists so the difference is visible. The
+	 * request itself is not printed: an answered request is by definition the row
+	 * below, because the table only answers when an encoding produces exactly the
+	 * number asked for - two integers that a reader can only compare, on a row
+	 * that has no budget for the comparison. */
+	if (log) SWEET_LOG_INFO("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=%s result=0 detail=%s from-hz=%llu to-hz=%llu div=%u->%u cfg=%#x->%#x cmd=%#x holders=%u stores=%u polls=%u parent=%s sel=%u->%u\n",
+	 resource,consumer,phase,detail,
 	 (unsigned long long)rate->fromHz,(unsigned long long)rate->toHz,rate->fromDiv,
 	 rate->toDiv,rate->beforeCfg,rate->afterCfg,rate->beforeCmd,holders,
-	 rate->stores,rate->polls);
+	 rate->stores,rate->polls,clockSourceName(rate->parentSource),rate->fromSel,
+	 rate->toSel);
 	return kIOReturnSuccess;
 }
 
@@ -1669,6 +1715,12 @@ IOReturn IOQcomClockProvider::setClockRateInternal(uint32_t controllerID,
  * so the restore then finds the arrival encoding already in place and reports
  * `already-encoded` with zero stores, which is a cheaper and more honest proof
  * than trusting that the refusal was clean.
+ *
+ * C5-05 runs first inside a sample: the same request shape, with the parent
+ * named instead of inherited, asked of every identity this tree can name. It is
+ * a sweep of refusals around the one success - the map's verdict for sources
+ * this board never selected - and it is what turns "the selector did not move"
+ * from an absence into a reading.
  *
  * The pass runs last of the domain writes and before the terminal row, because
  * that terminal row claims how many stores the whole diagnostic made. */
@@ -1705,6 +1757,11 @@ IOQcomClockProvider::diagnoseRate(IOService *consumer,uint64_t *totalStores)
 	}
 	const char *consumerName=clockConsumerName(consumer);
 	unsigned attempts=0,refusals=0,changed=0,restored=0,skipped=0;
+	/* C5-05 counts its own rows and keeps them out of the attempt/refusal pair
+	 * above on purpose: `attempts` and `refusals` are the tallies of the one
+	 * configuration change this pass claims, and folding four map probes into
+	 * them would make a boot that changed nothing look busier than it was. */
+	unsigned parents=0,parentRefusals=0;
 	uint64_t stores=0,polls=0;
 	const char *doneDetail=count?"no-change":"no-sample";
 	for (unsigned i=0;i<count;i++) {
@@ -1729,8 +1786,38 @@ IOQcomClockProvider::diagnoseRate(IOService *consumer,uint64_t *totalStores)
 			 state.rateKnown?1:0,(unsigned long long)state.configuredHz);
 			continue;
 		}
+		/* C5-05: put every parent identity this tree can name in front of this
+		 * sample's own map, at the rate the sample already produces. The owner
+		 * answers for each: the source it lists and can price comes back
+		 * `already-encoded` with no store, a source it lists but cannot price
+		 * comes back `parent-rate-unknown`, and a source no row lists comes back
+		 * `no-such-parent`. Asking at the arrival rate is what keeps the sweep
+		 * write-free - the only encoding that produces that rate from a parent
+		 * this backend accepts is the one already in the field - and it is the
+		 * only way a refusal can be on the ring at all: an unasked parent and a
+		 * refused one would otherwise read the same.
+		 *
+		 * The arrived source is asked too, on purpose. Its row is the positive
+		 * control: it is the one identity the map has to resolve and price for
+		 * the pass to have got this far, so if it ever comes back anything else
+		 * the ring says so before the forward request runs. */
+		for (unsigned p=0;p<kIOQcomClockSources;p++) {
+			IOQcomClockRate probe;
+			memset(&probe,0,sizeof probe);
+			probe.parentSource=clockSources[p].source;
+			IOReturn tried=setClockRateInternal(sample.controller,sample.localID,0,
+			 consumerName,"rate-parent",state.configuredHz,&probe,true);
+			parents++;
+			if (tried!=kIOReturnSuccess) parentRefusals++;
+			stores+=probe.stores;
+			polls+=probe.polls;
+		}
 		IOQcomClockRate forward;
 		memset(&forward,0,sizeof forward);
+		/* The forward and the restore name the parent they mean. The rate is a
+		 * property of the pair, so a request that named none would be asking the
+		 * owner to guess which parent this pass had in mind. */
+		forward.parentSource=state.selected.source;
 		IOReturn set=setClockRateInternal(sample.controller,sample.localID,0,consumerName,
 		 "rate-set",state.configuredHz/2,&forward,true);
 		attempts++;
@@ -1740,6 +1827,7 @@ IOQcomClockProvider::diagnoseRate(IOService *consumer,uint64_t *totalStores)
 		if (forward.changed) { changed++; doneDetail="rate-changed"; }
 		IOQcomClockRate back;
 		memset(&back,0,sizeof back);
+		back.parentSource=state.selected.source;
 		IOReturn restore=setClockRateInternal(sample.controller,sample.localID,0,consumerName,
 		 "rate-restore",state.configuredHz,&back,true);
 		attempts++;
@@ -1755,10 +1843,10 @@ IOQcomClockProvider::diagnoseRate(IOService *consumer,uint64_t *totalStores)
 		stores+=back.stores;
 		polls+=back.polls;
 	}
-	SWEET_LOG_INFO("SWEET CLOCK: planID=C5 consumer=%s phase=rate-done result=0 detail=%s samples=%u attempts=%u refusals=%u changed=%u restored=%u skipped=%u stores=%llu polls=%llu writes=%llu\n",
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C5 consumer=%s phase=rate-done result=0 detail=%s samples=%u attempts=%u refusals=%u changed=%u restored=%u skipped=%u stores=%llu polls=%llu writes=%llu parents=%u parent-refusals=%u\n",
 	 consumerName,doneDetail,count,attempts,refusals,changed,restored,
 	 skipped,(unsigned long long)stores,(unsigned long long)polls,
-	 (unsigned long long)registeredWrites());
+	 (unsigned long long)registeredWrites(),parents,parentRefusals);
 	if (totalStores) *totalStores=stores;
 	return changed;
 }

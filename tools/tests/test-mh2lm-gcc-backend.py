@@ -78,11 +78,15 @@ assert prelude.count(_anchor) == 1
 prelude = prelude.replace(_anchor, '''/* C5-04 device model: reads left before the divider block drops CMD_UPDATE, a
  * block that never drops it, and a block that ignores the field it was given. */
 static unsigned gccRateUpdatePolls=0;
-static bool gccRateUpdateStuck=false,gccRateCfgIgnored=false;
+static bool gccRateUpdateStuck=false,gccRateCfgIgnored=false,gccRateStrayBit=false;
 ''' + _anchor)
 _write_anchor = '''static void writeReg(uintptr_t b,uint32_t o,uint32_t v){'''
 prelude = prelude.replace(_write_anchor, _write_anchor + '''
  if(b==0x00133000u&&o==0x014u&&gccRateCfgIgnored)v=regs[b+o];	/* field not taken */
+ /* C5-05: the word comes back carrying a bit the driver does not own. The store
+  * is a read-modify-write over three fields, so a device that keeps a fourth one
+  * is a device this driver must not claim to have written whole. */
+ if(b==0x00133000u&&o==0x014u&&gccRateStrayBit)v|=0x10000u;
  if(b==0x00133000u&&o==0x010u&&(v&1u)&&!gccRateUpdateStuck)gccRateUpdatePolls=2;''')
 prelude = prelude.replace('''static void writeReg(uintptr_t b,uint32_t o,uint32_t v){''',
  '''static void writeReg(uintptr_t b,uint32_t o,uint32_t v){
@@ -1066,6 +1070,46 @@ int main(){
   assert(g->setClockRate(5,19200000,&rate)==kIOReturnSuccess);
   assert(!rate.changed&&rate.completed&&rate.stores==0&&rate.polls==0);
   assert(std::string(rate.detail)=="already-encoded");
+  /* ---- C5-05: the parent is an identity, resolved through the row's map ---- */
+  /* Naming the parent the boot arrived on is the same request it already was:
+   * the map turns the name into the selector the field holds, so the store puts
+   * back what it found and the row reports 0->0 instead of pretending a mux
+   * moved. That identity is the only shape a parent request can take on this
+   * board: the sample's map lists GPLL0 (selectors 1 and 6) and this tree cannot
+   * price it, which is the case just below. */
+  resetGccRegs();
+  memset(&rate,0,sizeof rate);rate.parentSource=kIOQcomSourceXO;
+  assert(g->setClockRate(5,19200000,&rate)==kIOReturnSuccess);
+  assert(!rate.changed&&rate.stores==0&&rate.polls==0);
+  assert(rate.parentSource==kIOQcomSourceXO);	/* the one it used, not the one asked */
+  assert(rate.fromSel==0&&rate.toSel==0);
+  assert(std::string(rate.detail)=="already-encoded");
+  /* a name the row's map does not carry: xo/4 is priced but gcc_parent_map_0 has
+   * no selector for it, so the answer is "no such parent" and not "unknown rate".
+   * The two words point a reader at different tables, so they are not merged. */
+  memset(&rate,0,sizeof rate);rate.parentSource=kIOQcomSourceXODiv4;
+  assert(g->setClockRate(5,4800000,&rate)==kIOReturnUnsupported);
+  assert(std::string(rate.detail)=="no-such-parent"&&rate.stores==0);
+  assert(rate.parentSource==kIOQcomSourceXODiv4);	/* the refused name, for the row */
+  /* a name in the map whose rate this tree does not know: refused before any
+   * arithmetic, because halving a guess is worse than saying no */
+  memset(&rate,0,sizeof rate);rate.parentSource=kIOQcomSourceGPLL0Main;
+  assert(g->setClockRate(5,9600000,&rate)==kIOReturnUnsupported);
+  assert(std::string(rate.detail)=="parent-rate-unknown"&&rate.stores==0);
+  /* an identity nobody has a word for is the caller's bug, and it lands on the
+   * same refusal as a name the map lacks: the map is what decides, not a list of
+   * names this build happens to know */
+  memset(&rate,0,sizeof rate);rate.parentSource=99u;
+  assert(g->setClockRate(5,9600000,&rate)==kIOReturnUnsupported);
+  assert(std::string(rate.detail)=="no-such-parent"&&rate.stores==0);
+  /* a block that keeps a bit outside the three fields this driver owns: the
+   * store is a read-modify-write, so a fourth bit that moved means the word is
+   * not the word that was written and the rate was never verified */
+  resetGccRegs();gccRateStrayBit=true;
+  memset(&rate,0,sizeof rate);
+  assert(g->setClockRate(5,9600000,&rate)==kIOReturnIOError);
+  assert(std::string(rate.detail)=="stray-bits"&&rate.stores==2);
+  gccRateStrayBit=false;
   /* the table is exact: a rate the encoding cannot produce is refused by name,
    * never rounded to the nearest entry. 9 MHz is a real request shape (half of
    * the /2 step) and the answer must be no. */
@@ -1108,7 +1152,7 @@ int main(){
   resetGccRegs();setReg(0x00133014u,0x0,0x100u);
   memset(&rate,0,sizeof rate);
   assert(g->setClockRate(5,9600000,&rate)==kIOReturnUnsupported);
-  assert(std::string(rate.detail)=="parent-not-fixed"&&rate.stores==0);
+  assert(std::string(rate.detail)=="parent-rate-unknown"&&rate.stores==0);
   /* a block that takes the field and then does not report it back */
   resetGccRegs();gccRateCfgIgnored=true;
   memset(&rate,0,sizeof rate);
@@ -1155,7 +1199,8 @@ int main(){
   assert(logged("diag-done result=0 detail=rate-applied votes=0 writes=4 "
    "withdrawals=0 controllers=2 probes=11"));
   assert(logged("phase=rate-done result=0 detail=rate-changed samples=1 attempts=2 "
-   "refusals=0 changed=1 restored=1 skipped=0 stores=4 polls=4"));
+   "refusals=0 changed=1 restored=1 skipped=0 stores=4 polls=4 writes=4 "
+   "parents=4 parent-refusals=3"));
   /* every listed resource was bound and queried through the provider */
   assert(counted("phase=diag result=0 info=0 state=0")>=6);	/* every GCC clock */
   assert(writes()==4);	/* the rate pass: CFG+CMD out, CFG+CMD back */
@@ -2156,7 +2201,13 @@ int main(){
         "and named refusals for a branch, an unknown ID, a pending update, an "
         "enabled root, a mux mode this card does not own, an unknown source, a "
         "parent without a known rate, a field the block did not take, and a block "
-        "that never finishes the update\n");
+        "that never finishes the update, and the C5-05 parent: an identity "
+        "resolved to the selector the sample's own map gives it, the same request "
+        "reported as already encoded with 0->0 rather than as a mux that moved, "
+        "name-bearing refusals for a source the map does not list (priced, so the "
+        "word is the map's and not the table's), for a listed source this tree "
+        "cannot price, and for an identity no word exists for, and a neighbour bit "
+        "outside the three fields the store owns caught as stray-bits\n");
  return 0;
 }
 '''

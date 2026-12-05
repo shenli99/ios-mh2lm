@@ -206,11 +206,18 @@ static const GccClock *gccFind(uint32_t localID)
  * with, and this card's whole claim is that the words it prints are the words
  * the hardware holds.
  *
- * The table is small because the card is small: one divider encoding type, one
- * parent, no M/N/D. A rate outside it is refused by name, not rounded silently. */
-static const struct { uint64_t hz; uint32_t div; const char *name; } gccRateTable[] = {
-	{ kGccXoHz, 0, "bypass" },
-	{ kGccXoHz / 2, 3, "div2" },
+ * C5-05 turns the two absolute rates into a ratio of whatever parent the
+ * request names: what the field encodes is the divider, and the rate that
+ * divider produces is a function of the parent's own rate. A table kept in
+ * hertz would only be right for the one source it was written for, and the
+ * request that names a different parent would be refused for a reason that has
+ * nothing to do with the encoding.
+ *
+ * The table is small because the card is small: one divider encoding type, no
+ * M/N/D. A rate outside it is refused by name, not rounded silently. */
+static const struct { uint32_t num, den, div; const char *name; } gccRateTable[] = {
+	{ 1, 1, 0, "bypass" },
+	{ 1, 2, 3, "div2" },
 };
 enum : unsigned { kGccRateCount = sizeof gccRateTable / sizeof gccRateTable[0] };
 /* The vendor's own bound for `update_config`: up to 500 x 1 us, then it gives up
@@ -2258,9 +2265,20 @@ IOQcomGCC::copyClockState(uint32_t localID,IOQcomClockState *state)
  * the live word, then the request itself. `update-pending` and `root-enabled` are
  * Busy rather than BadArgument because neither is the caller's error - the block
  * is mid-handshake or the boot left the root running, and a caller that retried
- * later could legitimately succeed. `mode-unsupported` and `parent-not-fixed` are
- * Unsupported because they say this encoding is not the one the card covers,
- * which no amount of waiting changes.
+ * later could legitimately succeed. `mode-unsupported`, `src-invalid`,
+ * `no-such-parent` and `parent-rate-unknown` are Unsupported because they say
+ * this encoding is not the one the card covers, which no amount of waiting
+ * changes.
+ *
+ * C5-05 gives the request a parent by identity. `no-such-parent` means the map
+ * this row declares does not carry that source at all, and `parent-rate-unknown`
+ * means it does and this tree cannot price it - the two are kept apart because
+ * the first is a request outside the hardware's own table and the second is a
+ * gap in this tree's knowledge, and a reader of the ring has to be able to tell
+ * which one it hit. Naming a source the map lists lets the store move the
+ * selector as well as the divider; the mask then owns exactly those three fields
+ * (selector, divider, mode), and a read-back that differs anywhere else in the
+ * word is `stray-bits`.
  *
  * The write is two stores and one bounded wait, in the vendor's order: the CFG
  * field first, then CMD_UPDATE, then poll until the hardware clears UPDATE. The
@@ -2268,16 +2286,21 @@ IOQcomGCC::copyClockState(uint32_t localID,IOQcomClockState *state)
  * store put it - no retry and no rollback (plan §3.5): a driver that silently
  * undid its own store would make the next read of this page unexplainable.
  *
- * What the row proves: the divider field moved, the parent selector and mode did
- * not, the update handshake closed, and the rate printed as `to-hz` is derived
- * from the field that was read back - never copied from the request. What it does
+ * What the row proves: the fields this backend owns moved to the values the
+ * decision named, no other bit in the word did, the update handshake closed, and
+ * the rate printed as `to-hz` is derived from the fields that were read back
+ * with the requested parent's rate - never copied from the request. What it does
  * not prove: that any consumer of this clock sees that rate. The root stays off
  * for this card, so the divider is configuration and the row says only that. */
 IOReturn
 IOQcomGCC::setClockRate(uint32_t localID,uint64_t hz,IOQcomClockRate *rate)
 {
 	if (!rate) return kIOReturnBadArgument;
+	/* C5-05: the wanted parent is an input, so it has to survive the wipe of the
+	 * answer. None is the C5-04 request: inherit the selector the boot left. */
+	const uint32_t wanted=rate->parentSource;
 	memset(rate,0,sizeof *rate);
+	rate->parentSource=wanted;
 	rate->requestedHz=hz;
 	rate->detail="no-attempt";
 	const GccClock *entry=gccFind(localID);
@@ -2301,34 +2324,58 @@ IOQcomGCC::setClockRate(uint32_t localID,uint64_t hz,IOQcomClockRate *rate)
 	const unsigned sel=(cfg>>kGccCfgSrcSelShift)&kGccCfgSrcSelMask;
 	const unsigned mode=(cfg>>kGccCfgModeShift)&kGccCfgModeMask;
 	rate->fromDiv=div;
+	rate->fromSel=sel;
 	if (mode!=0) { rate->detail="mode-unsupported"; return kIOReturnUnsupported; }
 	const IOQcomClockParent *match=NULL;
 	for (unsigned i=0;i<entry->parents;i++) {
 		if (entry->parent[i].localID==sel) { match=&entry->parent[i]; break; }
 	}
 	if (!match) { rate->detail="src-invalid"; return kIOReturnUnsupported; }
-	uint64_t parentHz=0;
-	if (!gccFixedRate(*match,&parentHz)) {
-		rate->detail="parent-not-fixed";
+	/* The arrival parent prices the arrival rate; the requested parent prices
+	 * the target. Refusing to write when the arrival cannot be priced is what
+	 * keeps `from-hz` a reading instead of a guess standing next to a real
+	 * `to-hz`; both ends of a change have to be readable for it to be a change
+	 * this card can claim. */
+	uint64_t fromParentHz=0;
+	if (!gccFixedRate(*match,&fromParentHz)) {
+		rate->detail="parent-rate-unknown";
 		return kIOReturnUnsupported;
 	}
 	/* Derived exactly as copyClockState() derives it, so the two directions of
 	 * this one field can never disagree about what a field value means. */
-	rate->fromHz=div?((parentHz*2)/(div+1)):parentHz;
+	rate->fromHz=div?((fromParentHz*2)/(div+1)):fromParentHz;
+	/* C5-05: identity -> selector through this row's own parent map. A source
+	 * the map does not list and a source it lists but this tree cannot price are
+	 * two different answers, and both name the identity that was asked for. */
+	const uint32_t wantSource=wanted?wanted:match->source;
+	const IOQcomClockParent *target=NULL;
+	for (unsigned i=0;i<entry->parents;i++) {
+		if (entry->parent[i].source==wantSource) { target=&entry->parent[i]; break; }
+	}
+	if (!target) { rate->detail="no-such-parent"; return kIOReturnUnsupported; }
+	uint64_t parentHz=0;
+	if (!gccFixedRate(*target,&parentHz)) {
+		rate->detail="parent-rate-unknown";
+		return kIOReturnUnsupported;
+	}
+	rate->parentSource=wantSource;
+	const uint32_t newSel=target->localID;
 	if (cmd&kGccCmdUpdate) { rate->detail="update-pending"; return kIOReturnBusy; }
 	if (cmd&kGccCmdRootEn) { rate->detail="root-enabled"; return kIOReturnBusy; }
 	uint32_t newDiv=0;
 	bool legal=false;
 	for (unsigned i=0;i<kGccRateCount;i++) {
-		if (gccRateTable[i].hz==hz) { newDiv=gccRateTable[i].div; legal=true; break; }
+		uint64_t produced=(parentHz*(uint64_t)gccRateTable[i].num)/gccRateTable[i].den;
+		if (produced==hz) { newDiv=gccRateTable[i].div; legal=true; break; }
 	}
 	if (!legal) { rate->detail="rate-unsupported"; return kIOReturnUnsupported; }
-	if (newDiv==div) {
+	if (newDiv==div&&newSel==sel) {
 		/* The encoding the request asks for is the one already in place. Storing
 		 * it would produce a write row claiming a change that did not happen, so
 		 * the answer is the honest one: nothing to do, and the derived rate is
 		 * the arrival rate. */
 		rate->toDiv=div;
+		rate->toSel=sel;
 		rate->toHz=rate->fromHz;
 		rate->afterCmd=cmd;
 		rate->afterCfg=cfg;
@@ -2350,7 +2397,15 @@ IOQcomGCC::setClockRate(uint32_t localID,uint64_t hz,IOQcomClockRate *rate)
 		rate->detail="state-changed";
 		return kIOReturnBusy;
 	}
-	const uint32_t newCfg=(cfg&~((uint32_t)kGccCfgSrcDivMask))|newDiv;
+	/* C5-05 owns three fields, not one: the divider, the selector and the mode
+	 * (written as 0 - this backend has no encoding for any other). Everything
+	 * else in the word is preserved by the mask, and the read-back checks that
+	 * too, so a store that quietly rewrote a neighbour is not a success. */
+	const uint32_t owned=kGccCfgSrcDivMask|
+	 ((uint32_t)kGccCfgSrcSelMask<<kGccCfgSrcSelShift)|
+	 ((uint32_t)kGccCfgModeMask<<kGccCfgModeShift);
+	const uint32_t newCfg=(cfg&~owned)|(newDiv&kGccCfgSrcDivMask)|
+	 ((uint32_t)newSel<<kGccCfgSrcSelShift);
 	if (!writeRegister(entry->window,entry->offset+kGccCfgRegOffset,newCfg,
 	 "rate-divider",kGccRateConsumer,"C5","rate-store")) {
 		rate->detail="cfg-store-failed";
@@ -2390,19 +2445,46 @@ IOQcomGCC::setClockRate(uint32_t localID,uint64_t hz,IOQcomClockRate *rate)
 	const unsigned backSel=(backCfg>>kGccCfgSrcSelShift)&kGccCfgSrcSelMask;
 	const unsigned backMode=(backCfg>>kGccCfgModeShift)&kGccCfgModeMask;
 	rate->toDiv=backDiv;
-	/* Recomputed from the read-back, not from the request: the divider's own
-	 * arithmetic decides the rate, and this row reports what the field now
-	 * encodes rather than what was asked for. */
+	rate->toSel=backSel;
+	/* Recomputed from the read-back with the requested parent's rate, not from
+	 * the request: the divider's own arithmetic decides the rate, and this row
+	 * reports what the field now encodes rather than what was asked for. */
 	rate->toHz=backDiv?((parentHz*2)/(backDiv+1)):parentHz;
-	rate->changed=(backDiv!=div);
-	if (backDiv!=newDiv||backSel!=sel||backMode!=mode) {
+	rate->changed=(backDiv!=div)||(backSel!=sel);
+	if (backDiv!=newDiv||backSel!=newSel||backMode!=mode) {
 		/* The field did not take the value the store wrote, or something else in
 		 * the word moved with it. Either way this write is not the one claimed. */
 		rate->detail="readback-diverged";
 		return kIOReturnIOError;
 	}
+	if ((backCfg&~owned)!=(cfg&~owned)) {
+		/* The fields this backend owns read back as written and a bit it does
+		 * not own did not: the store rewrote a neighbour of the mask. Named, not
+		 * rounded off into a success. */
+		rate->detail="stray-bits";
+		return kIOReturnIOError;
+	}
 	rate->completed=true;
-	rate->detail="divider-set";
+	/* The divider's word first, and it is the only two-word ladder this store
+	 * can reach: the read-back above leaves exactly the fields this store wrote,
+	 * the entry condition above that refused the case where neither moved, and
+	 * so a request that moved both is a divider move - the field it counts by.
+	 * `already-encoded` is not a third arm here because it is answered before
+	 * any store, in the same function's first half; a body that reached this line
+	 * with neither field moved would be a store that changed nothing,
+	 * which the read-back would have caught as a divergence from the word
+	 * written rather than as a word this ladder had to name.
+	 *
+	 * `parent-set` is unreachable in this tree, and it is written rather than
+	 * dropped because the day it happens is the day the driver needs it: the
+	 * arrival parent has to be priceable for any of this to run at all, and only
+	 * XO is both listed in the sample's map and priced by the fixed table, so the
+	 * reached selector and the wanted one carry the same number. When C5-07 and
+	 * C5-09 price GPLL0 the first genuine mux move lands on this line and reports
+	 * the selector it moved instead of a divider that did not. No ring has
+	 * carried this word and none will until then, and the fixture cannot build
+	 * it either, for the same reason: an arrival selector of 1 cannot be priced. */
+	rate->detail=(backDiv!=div)?"divider-set":"parent-set";
 	return kIOReturnSuccess;
 }
 

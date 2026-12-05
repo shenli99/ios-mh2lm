@@ -95,6 +95,15 @@ struct IOQcomClockRate {
 	uint64_t fromHz, toHz;      /* derived from the fields, 0 when the parent rate is untrusted */
 	uint32_t beforeCmd, beforeCfg, afterCmd, afterCfg;
 	uint32_t fromDiv, toDiv;    /* raw divider field values, not the derivation */
+	/* C5-05: the parent is part of the request, not of the background. A caller
+	 * that leaves this at None inherits the selector the boot arrived on (the
+	 * C5-04 request); naming a source asks the owner to resolve that identity
+	 * through its own parent map, so a source the row does not carry, or one
+	 * whose rate this tree cannot price, is refused before the field is written.
+	 * The row then prints both ends of the selector, because a card that moved
+	 * the mux has to be able to be read as having moved it. */
+	uint32_t parentSource;      /* in: wanted source, None = the arrived one; out: the one used */
+	uint32_t fromSel, toSel;    /* raw SRC_SEL field values, never the parent identity */
 	uint32_t stores, polls, loads;
 	bool changed, completed;
 	const char *detail;
