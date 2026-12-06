@@ -23,14 +23,19 @@ enum : uint32_t {
 	kSweetClockLeaseMdpCoreCount     = 3u,
 	kSweetClockLeaseMdpScanMask      = 0x7fu,
 	kSweetClockLeaseMdpScanCount     = 7u,
+	kSweetClockLeaseRscMask          = 0x381u,
+	kSweetClockLeaseRscCount         = 4u,
 	kSweetClockLeaseMaxHandles       = 8u,
 	kSweetDispClockLocalMdp          = 1u,
+	kSweetDispClockLocalNonGdscAhb   = 5u,
 	kSweetDispClockLocalAhb          = 7u,
 	kSweetDispClockLocalVsync        = 8u,
 	kSweetDispClockLocalEsc0         = 9u,
 	kSweetDispClockLocalByte0        = 10u,
 	kSweetDispClockLocalByte0Intf    = 11u,
 	kSweetDispClockLocalPclk0        = 12u,
+	kSweetDispClockLocalRsccAhb      = 13u,
+	kSweetDispClockLocalRsccVsync    = 14u,
 };
 
 enum : uint64_t {

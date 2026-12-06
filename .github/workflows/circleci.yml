@@ -346,6 +346,15 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.h 'kIOQcomDispRsccVsync=14,'
             require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'phase=rsc-branch-handoff result=0 mask=%#x branches=%u mode=halt writes=%llu'
             require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'if (entry->branch>=kSweetDispBranchRsccAhb) phase="rsc-branch-write";'
+            # C6-06: display RSC access-clock lease binding through IOQcomClockProvider public handles + access fence.
+            require_marker xnu/iokit/Kernel/arm/SweetClockLeaseDoor.h 'kSweetClockLeaseRscMask          = 0x381u'
+            require_marker xnu/iokit/Kernel/arm/SweetClockLeaseDoor.h 'kSweetClockLeaseRscCount         = 4u'
+            require_marker xnu/iokit/Kernel/arm/IOQcomClock.cpp 'phase=rsc-bind result=0 binding=%u generation=%llu handles=%u mask=%#x first-handle=%llu'
+            require_marker xnu/iokit/Kernel/arm/IOQcomClock.cpp 'phase=rsc-lease-acquire result=0 role=%s token=%llu generation=%llu mask=%#x holders=%u handles=%u'
+            require_marker xnu/iokit/Kernel/arm/IOQcomClock.cpp 'phase=rsc-lease-release result=0 role=%s token=%llu generation=%llu mask=%#x holders=%u'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSClock.inc 'IOReturn SweetMDSS::ensureRscClockBinding(void)'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSClock.inc 'bool SweetMDSS::rscClockLeaseProviderValid(uint64_t token) const'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSNoC.inc 'SWEET MDSS NOC ADMIT: gate=clock-provider-lease token=%llu binding=%u'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

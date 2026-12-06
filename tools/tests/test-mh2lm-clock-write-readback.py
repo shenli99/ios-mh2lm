@@ -30,7 +30,7 @@ static void diagnostics(bool timeout,const char*reason="",bool current=false,
  assert(count("SWEET MDSS CLOCK RSC PREFLIGHT:")==unsigned(timeout));
  if(!timeout)return;
  auto post=message("SWEET MDSS CLOCK READBACK:"),history=message("SWEET MDSS CLOCK OBSERVED:");
- assert(field(post,"valid")==unsigned(written&&branch==7));
+ assert(field(post,"valid")==unsigned(written));
  if(!written){assert(field(post,"pa")==0&&field(history,"wait-samples")==0);}
  if(written&&branch==7){assert(field(post,"branch")==7&&field(post,"pa")==bases[1]+0x4004);}
  auto admission=message("SWEET MDSS CLOCK RSC PREFLIGHT:");

@@ -231,7 +231,9 @@ int main(){
   assert(cc.disp->registerWrites()==0u);
   assert(cc.disp->ownsHandoffClock(kIOQcomDispRsccAhb));
   assert(cc.disp->ownsHandoffClock(kIOQcomDispRsccVsync));
-  assert(!cc.disp->ownsHandoffClock(kIOQcomDispNonGdscAhb)); /* voted stays distinct */
+  assert(cc.disp->ownsHandoffClock(kIOQcomDispNonGdscAhb)); /* all 10 display branches owned (C6-03/03b/03c/06) */
+  assert(!cc.disp->ownsHandoffClock(0u));
+  assert(!cc.disp->ownsHandoffClock(2u));
   assert(!cc.disp->ownsHandoffClock(99u));
 
   size_t p7=logPos("SWEET CLOCK: planID=C6 resource=cc2:0x5 owner=dispcc phase=branch-handoff result=0 branch=7 cbcr=0x4004 mode=voted writes=0");

@@ -1937,7 +1937,7 @@ IOQcomDispCC::ownsHandoffClock(uint32_t localID) const
 {
 	if (!fRegistered||!fMapped||!fWindow.base) return false;
 	for (unsigned i=0;i<sizeof dispHandoffBranches/sizeof dispHandoffBranches[0];i++) {
-		if (!dispHandoffBranches[i].voted&&dispHandoffBranches[i].localID==localID)
+		if (dispHandoffBranches[i].localID==localID)
 			return true;
 	}
 	return false;

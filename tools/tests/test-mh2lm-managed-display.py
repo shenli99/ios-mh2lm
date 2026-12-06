@@ -64,7 +64,7 @@ struct Harness {
  static IOReturn fixtureLeaseBind(void*ctx,IOService*,const char*,uint32_t ctrl,const uint32_t*,unsigned count,uint32_t mask,SweetClockLeaseBindOp*op){
   auto*st=(FixtureLeaseState*)ctx;
   memset(op,0,sizeof *op);op->controller=ctrl;op->mask=mask;op->owner="IOQcomClockProvider-fixture";op->stage="bind";
-  if((count!=kSweetClockLeaseDsiCount&&count!=kSweetClockLeaseMdpCoreCount)||!mask){op->detail="bad-argument";return kIOReturnBadArgument;}
+  if((count!=kSweetClockLeaseDsiCount&&count!=kSweetClockLeaseMdpCoreCount&&count!=kSweetClockLeaseRscCount)||!mask){op->detail="bad-argument";return kIOReturnBadArgument;}
   uint32_t bid=st->nextBinding++;st->groups[bid]={mask,count,0};
   op->bindingID=bid;op->handleCount=count;op->generation=2;op->firstHandleToken=16;op->detail="bound";
   return kIOReturnSuccess;

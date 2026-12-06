@@ -14,6 +14,64 @@ static void report(unsigned id,bool result){
  for(auto&o:trace)printf("%u %llx %x\n",unsigned(o.write),(unsigned long long)o.addr,o.value);
 }
 int main(){
+ struct NocDiagDoorGuard {
+  uint64_t writes=0;
+  SweetDispBranchDoor branchDoor{};
+  SweetClockLeaseDoor leaseDoor{};
+  struct LeaseSt {
+   uint32_t nextBid=1; uint64_t nextTok=kSweetClockLeaseTokenBase;
+   struct Grp { uint32_t mask=0, count=0, holders=0; };
+   std::map<uint32_t,Grp> groups; std::map<uint64_t,uint32_t> toks;
+  } ls;
+  static IOReturn vote(void*ctx,uint32_t branch,bool enable,SweetDispBranchOp*op){
+   auto*w=(uint64_t*)ctx;memset(op,0,sizeof *op);op->branch=branch;op->enable=enable;op->owner="IOQcomDispCC-fixture";
+   uint32_t off=sweet_disp_branch_handoff_offset(branch);
+   if(!sweet_disp_branch_is_handoff(branch)||!off){op->stage="handoff";op->detail="branch-not-owned";return kIOReturnNotFound;}
+   op->offset=off;uint32_t before=readReg(bases[1],off);uint32_t want=enable?(before|1u):(before&~1u);
+   writeReg(bases[1],off,want);if(w)(*w)++;
+   op->before=before;op->want=want;op->stores=1u;op->ownerWrites=w?*w:0;op->physicalAddress=bases[1]+off;
+   op->immediate=readReg(bases[1],off);op->immediateValid=true;op->stage="completion";op->detail="branch-op";
+   return kIOReturnSuccess;
+  }
+  static uint64_t writesFn(void*ctx){return ctx?*(uint64_t*)ctx:0;}
+  static IOReturn lBind(void*ctx,IOService*,const char*,uint32_t ctrl,const uint32_t*,unsigned count,uint32_t mask,SweetClockLeaseBindOp*op){
+   auto*st=(LeaseSt*)ctx;memset(op,0,sizeof *op);op->controller=ctrl;op->mask=mask;op->owner="IOQcomClockProvider-fixture";op->stage="bind";
+   uint32_t bid=st->nextBid++;st->groups[bid]={mask,count,0};
+   op->bindingID=bid;op->handleCount=count;op->generation=2;op->firstHandleToken=16;op->detail="bound";return kIOReturnSuccess;
+  }
+  static void lUnbind(void*ctx,uint32_t bid){
+   auto*st=(LeaseSt*)ctx;st->groups.erase(bid);
+   for(auto it=st->toks.begin();it!=st->toks.end();){if(it->second==bid)it=st->toks.erase(it);else ++it;}
+  }
+  static IOReturn lAcq(void*ctx,uint32_t bid,const char*,uint32_t mask,bool,SweetClockLeaseOp*op){
+   auto*st=(LeaseSt*)ctx;memset(op,0,sizeof *op);op->bindingID=bid;op->mask=mask;op->owner="IOQcomClockProvider-fixture";op->stage="lease";
+   auto g=st->groups.find(bid);if(g==st->groups.end()||g->second.mask!=mask)return kIOReturnNotReady;
+   uint64_t t=++st->nextTok;st->toks[t]=bid;g->second.holders++;
+   op->token=t;op->generation=2;op->holders=g->second.holders;op->handleCount=g->second.count;op->detail="acquired";return kIOReturnSuccess;
+  }
+  static IOReturn lRel(void*ctx,uint32_t bid,uint64_t tok,const char*,bool,SweetClockLeaseOp*op){
+   auto*st=(LeaseSt*)ctx;memset(op,0,sizeof *op);op->bindingID=bid;op->token=tok;op->owner="IOQcomClockProvider-fixture";op->stage="lease";
+   auto g=st->groups.find(bid);auto it=st->toks.find(tok);
+   if(g==st->groups.end()||it==st->toks.end()||it->second!=bid)return kIOReturnNotFound;
+   st->toks.erase(it);if(g->second.holders)g->second.holders--;
+   op->mask=g->second.mask;op->generation=2;op->holders=g->second.holders;op->handleCount=g->second.count;op->detail="released";return kIOReturnSuccess;
+  }
+  static IOReturn lVal(void*ctx,uint32_t bid,uint64_t tok,uint64_t*gen){
+   auto*st=(LeaseSt*)ctx;auto g=st->groups.find(bid);auto it=st->toks.find(tok);
+   if(g==st->groups.end()||it==st->toks.end()||it->second!=bid)return kIOReturnNotReady;
+   if(gen)*gen=2;return kIOReturnSuccess;
+  }
+  NocDiagDoorGuard(){
+   branchDoor={"IOQcomDispCC-fixture",&writes,vote,writesFn};
+   leaseDoor={"IOQcomClockProvider-fixture",&ls,lBind,lUnbind,lAcq,lRel,lVal};
+   assert(sweet_disp_branch_door_publish(&branchDoor));
+   assert(sweet_clock_lease_door_publish(&leaseDoor));
+  }
+  ~NocDiagDoorGuard(){
+   sweet_clock_lease_door_withdraw(&leaseDoor);
+   sweet_disp_branch_door_withdraw(&branchDoor);
+  }
+ } nocDiagDoorGuard;
  const char*gates[]={"", "clock-service","clock-service","clock-service","clock-service",
   "link-state","core-state","core-ready","gcc-ahb","dispcc-ahb","gcc-hf","gdsc",
   "clock-lease","clock-lease","clock-lease","root-state","root-source","clock-parent-drift",

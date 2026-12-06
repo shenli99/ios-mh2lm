@@ -53,6 +53,7 @@ IOReturn SweetMDSS::prepareNoCIRQ(void)
 {
  vm_offset_t gic=fMaps[11]->getVirtualAddress();
  if (!fNoCIRQTouched) {
+  if (!noCClocksReady()) return kIOReturnNotPermitted;
   uint32_t irq=dp_rd(fNoCTCSBase,NIRQStatus), enabled=dp_rd(fNoCTCSBase,NIRQEnable);
   if (irq==~0u || enabled==~0u || (irq&enabled) ||
       ((dp_rd(gic,0x114)|dp_rd(gic,0x214)|dp_rd(gic,0x314))&2u)) return kIOReturnBusy;
@@ -346,6 +347,11 @@ bool SweetMDSS::noCClocksReady(void)
  if (rc!=kIOReturnSuccess || lease.state!=SweetClockHeld || lease.mask!=mdssClockMasks[SweetClockRSC]) {
   SWEET_LOG_ERROR("SWEET MDSS NOC ADMIT: gate=clock-lease rc=%#x token=%llu state=%u mask=%#x expected=%#x\n",
       (unsigned)rc,fNoCClockToken,lease.state,lease.mask,mdssClockMasks[SweetClockRSC]);
+  return false;
+ }
+ if (!rscClockLeaseProviderValid(fNoCClockToken)) {
+  SWEET_LOG_ERROR("SWEET MDSS NOC ADMIT: gate=clock-provider-lease token=%llu binding=%u\n",
+      fNoCClockToken,fRscClockBinding);
   return false;
  }
  for (unsigned i=0;i<SweetClockCount;++i) if (lease.mask&(1u<<i)) {

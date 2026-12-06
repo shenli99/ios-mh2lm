@@ -32,7 +32,7 @@ static void diagnostics(bool timeout,const char*reason="",bool current=false,
  assert(count("SWEET MDSS CLOCK RESET:")==unsigned(timeout));
  if(!timeout)return;
  auto post=message("SWEET MDSS CLOCK READBACK:"),history=message("SWEET MDSS CLOCK OBSERVED:");
- assert(field(post,"valid")==unsigned(written&&branch==7));
+ assert(field(post,"valid")==unsigned(written));
  if(!written){assert(field(post,"pa")==0&&field(history,"wait-samples")==0);}
  auto warm=message("SWEET MDSS CLOCK LOCAL: stage=warm-entry"),pre=message("SWEET MDSS CLOCK LOCAL: stage=pre-write"),reset=message("SWEET MDSS CLOCK RESET:");
  assert(field(warm,"valid")==unsigned(!releasing));

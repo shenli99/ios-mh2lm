@@ -77,7 +77,7 @@ int main(){unsigned cases=0;
   if(bad==4)h.r->fClients[0].displayStatus.enabled=false;
   if(bad==5)h.m->fClockIssuedMask=0;
   if(bad==6)h.m->fClockOwnedMask&=~0x80u;
-  if(bad==7)h.m->fClockLeases[h.m->fNoCClockToken-1].state=SweetClockPending;
+  if(bad==7){for(unsigned s=0;s<6;++s)if(h.m->fClockLeases[s].token==h.m->fNoCClockToken)h.m->fClockLeases[s].state=SweetClockPending;}
   assert(!h.m->noCAdmission());for(auto&o:trace)assert(o.addr<DR||o.addr>=DR+0x1c00);
   noPayload();dropClockWrite=0;++cases;
  }
