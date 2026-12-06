@@ -309,6 +309,19 @@ rate 多半是 Unknown，而一个大多数时候只能回答 Unknown 的能力�
 - **预期结果**：扫描消费者的接口迁移通过，C08 第5／6项剩余范围保持。
 - **失败归属**：C6-05 bind／scanout-hold／release。
 
+#### C6-05 实现、本机验证与待 0187 实机闭环（2026-12-06）
+
+- **迁移对象与架构边界**：
+  - **独立 MDP 公共句柄绑定组**：复用 C6-04 已验证的单 owner `SweetClockLeaseDoor` 与 `IOQcomClockProvider` 多消费者组表（`kIOQcomConsumerGroupMax=4`，零 ABI 变更）；`SweetMDSSClock.inc` 新增独立绑定 `fMdpClockBinding`（`ensureMdpClockBinding()`，消费者 `"SweetMDSS-MDP"`，以 `cc2:0x1` MDP 居首绑定全部 7 支扫描所需分支 `0..6` / `mask=0x7f`，严格保留 autorefresh／连续扫描原有引用覆盖）与 `fMdpCoreBinding`（`ensureMdpCoreBinding()`，绑定 `SweetClockCore` 3 支 `0..2` / `mask=0x07`）。
+  - **全路径零本地回退**：`retainDisplayClient(2)`（`mdp-scanout`）、`displayClientHeld(token, 2)`、`releaseDisplayClient(2)` 与 `retainLocalClocks(SweetClockCore)`（`mdp-core`）全部独家经 `IOQcomClockProvider` 签发/校验/释放 `> 0x10000` 的 provider token，彻底消除 `retainDisplayClient` 中的本地 `++fClockNextToken` 回退；各租约槽通过 `fClockLeaseBinding[slot]` 精确绑定所属消费者组；`stopLocalClocks()` 退出统一解绑 `fDsiClockBinding`/`fMdpClockBinding`/`fMdpCoreBinding`。
+  - **独立日志阶段与未迁隔离**：`IOQcomClockProvider` 对 `"SweetMDSS-MDP"` / `"mdp-*"` 独立输出 `phase=mdp-bind`、`phase=mdp-lease-acquire`、`phase=mdp-lease-release`（资源 `cc2:0x1`），与 C6-04 `dsi-*` 互不干扰；早于 provider 的暖接管 `fClockBootToken`（`token=1`）、display RSC 租约 `fNoCClockToken`（`SweetClockRSC` `mask=0x381`，留待 C6-06）以及 DMA buffer／帧提交／引用归零物理策略保持不动。
+- **本机验证（已通过，待 0187 实机闭环）**：
+  - **端到端宿主测试（ASan/UBSan）**：`tools/tests/test-mh2lm-dispcc-mdp-lease-binding.py`（真实 `IOQcomClockProvider`＋`IOQcomDispCC`＋全部 5 扇真实门＋`SweetMDSS` 同编，零夹具门）：验证 0187 同形自然启动（`fMdpClockBinding==2`、`prov->fHandles==14` = 7 DSI0 + 7 MDP、`fMdpClock==65539`、`registerWrites==25` 零多余 MMIO 写）、亮度/DCS 命令完成后 `fMdpClock` 持续有效、完整 OFF/ON 停止排空（`holders=0`）与恢复重取（`token=65543`, `holders=1`）后新帧完成、直接 `SweetClockCore`（`mask=0x07`, 3 句柄）获取与释放、无 provider / 无 DISPCC 零回退拒绝、运行中撤回 DISPCC 令存活扫描租约即时失效（`generation-stale`）、`stop()` 解绑归零（`prov->fHandles==0`）及 ≤254 B 日志预算；全部 21 套时钟／DISPCC／MDSS 宿主回归套件 21/21 全绿。
+  - **变异检验**：10/10 独立变异全杀（100%，含 `mdp-scanout`/`mdp-core` 回退本地 token、跳过 `client==2` 校验、跳过 `fMdpClockBinding`/`fMdpCoreBinding` 解绑、伪造释放、篡改 `mdp-bind`/`mdp-lease-*` 阶段名、错用 DSI 绑定组）。
+  - **ARM64 交叉编译**：基于 `artifact-0186/buildtree` 真 XNU `.CFLAGS`＋`.CXXFLAGS` 环境编译 8 份内核源文件（`SweetClockLeaseDoor.cpp` 18,208 B / 28 符号、`SweetDispBranchDoor.cpp` 10,936 B / 23 符号、`SweetDispPllDoor.cpp` 13,024 B / 24 符号、`SweetDispRcgDoor.cpp` 13,224 B / 24 符号、`SweetDispDomainDoor.cpp` 12,904 B / 24 符号、`IOQcomDispCC.cpp` 336,064 B / 573 符号、`SweetMDSS.cpp` 1,106,704 B / 1,604 符号、`IOQcomClock.cpp` 661,888 B / 972 符号）全部 `rc=0`。
+  - **审计器自检**：`audit-clock-log.py --c6-05`（隐含 `--c6-04`）＋`make-c6-05-ring.py`＋`selftest-c6-05-auditor.py`（12/12 实编 C++ 产物行逐字节一致、16 合成变体 1 正 15 负、与真 `0186` 环双向范围检查）全部 PASS。
+- **待 0187 云端编译与真机收口**：待 `0187` 真机 `fastboot boot` 取环并经二十二旗标链（含 `--c6-05`）通过后，再将 C6 进度由 7/14 推进至 8/14。
+
 ### C6-06 将显示 RSC 访问时钟租约绑定到公共入口
 
 - **目标**：现有 display RSC 操作先通过公共入口取得其访问时钟。
