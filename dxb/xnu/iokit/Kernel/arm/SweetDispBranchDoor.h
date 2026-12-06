@@ -1,14 +1,17 @@
-/* C6-03: single-writer handoff door for migrated display clock branches.
+/* C6-03 / C6-03b: single-writer handoff door for migrated display clock branches.
  *
  * Mirrors SweetAppsDoor (C3-04): the new display clock controller
  * (IOQcomDispCC) publishes its execution table once its DISPCC MMIO window is
  * mapped and validated, and withdraws it before unmapping on stop. SweetMDSS
- * keeps its existing lease ledger and voted/settle rules, but reaches the
- * migrated branch's hardware register ONLY through this door - never through
+ * keeps its existing lease ledger and voted/settle/link rules, but reaches
+ * every migrated branch's CBCR register ONLY through this door - never through
  * a direct dp_wr() fallback.
  *
- * Scope for C6-03: one natural-boot branch, branch=7
- * (disp_cc_mdss_non_gdsc_ahb_clk, CBCR 0x4004, BRANCH_VOTED).
+ * Scope:
+ *  - C6-03:  branch=7 (disp_cc_mdss_non_gdsc_ahb_clk, CBCR 0x4004, BRANCH_VOTED)
+ *  - C6-03b: branches 0..6 (all 7 DSI0 branches, mask=0x7f, BRANCH_HALT):
+ *      0: 0x2080 (ahb), 1: 0x200c (mdp), 2: 0x2024 (vsync), 3: 0x2038 (esc0),
+ *      4: 0x2028 (byte0), 5: 0x202c (byte0_intf), 6: 0x2004 (pclk0).
  */
 #ifndef SWEET_DISP_BRANCH_DOOR_H
 #define SWEET_DISP_BRANCH_DOOR_H
@@ -17,9 +20,47 @@
 #include <IOKit/IOReturn.h>
 
 enum : uint32_t {
-	kSweetDispBranchNonGdscAhb = 7u,
+	kSweetDispBranchAhb             = 0u,
+	kSweetDispBranchMdp             = 1u,
+	kSweetDispBranchVsync           = 2u,
+	kSweetDispBranchEsc0            = 3u,
+	kSweetDispBranchByte0           = 4u,
+	kSweetDispBranchByte0Intf       = 5u,
+	kSweetDispBranchPclk0           = 6u,
+	kSweetDispBranchNonGdscAhb      = 7u,
+	kSweetDispBranchDsiMask         = 0x7fu,
+	kSweetDispBranchDsiCount        = 7u,
+	kSweetDispBranchAhbOffset       = 0x2080u,
+	kSweetDispBranchMdpOffset       = 0x200cu,
+	kSweetDispBranchVsyncOffset     = 0x2024u,
+	kSweetDispBranchEsc0Offset      = 0x2038u,
+	kSweetDispBranchByte0Offset     = 0x2028u,
+	kSweetDispBranchByte0IntfOffset = 0x202cu,
+	kSweetDispBranchPclk0Offset     = 0x2004u,
 	kSweetDispBranchNonGdscAhbOffset = 0x4004u,
 };
+
+static inline bool
+sweet_disp_branch_is_handoff(uint32_t branch)
+{
+	return branch <= kSweetDispBranchNonGdscAhb;
+}
+
+static inline uint32_t
+sweet_disp_branch_handoff_offset(uint32_t branch)
+{
+	switch (branch) {
+	case kSweetDispBranchAhb:        return kSweetDispBranchAhbOffset;
+	case kSweetDispBranchMdp:        return kSweetDispBranchMdpOffset;
+	case kSweetDispBranchVsync:      return kSweetDispBranchVsyncOffset;
+	case kSweetDispBranchEsc0:       return kSweetDispBranchEsc0Offset;
+	case kSweetDispBranchByte0:      return kSweetDispBranchByte0Offset;
+	case kSweetDispBranchByte0Intf:  return kSweetDispBranchByte0IntfOffset;
+	case kSweetDispBranchPclk0:      return kSweetDispBranchPclk0Offset;
+	case kSweetDispBranchNonGdscAhb: return kSweetDispBranchNonGdscAhbOffset;
+	default:                         return 0u;
+	}
+}
 
 struct SweetDispBranchOp {
 	uint32_t branch;          /* MDSS branch index (7 = non_gdsc_ahb) */

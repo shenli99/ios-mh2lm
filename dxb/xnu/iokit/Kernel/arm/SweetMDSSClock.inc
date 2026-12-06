@@ -449,11 +449,12 @@ void SweetMDSS::advanceLocalClocks(void)
    }
    if (!fClockReleasing && i==kSweetDispBranchNonGdscAhb && noCClockDiagnostics()) captureClockLocal(fClockTrace.writeLocal);
    uint32_t want=fClockReleasing ? v&~1u : v|1u;
-   if (i==kSweetDispBranchNonGdscAhb) {
-    /* C6-03: single-writer handoff for disp_cc_mdss_non_gdsc_ahb_clk (0x4004).
-     * SweetMDSS never writes 0x4004 directly; IOQcomDispCC owns the store via
-     * SweetDispBranchDoor. A refusal before store fails the lease with zero
-     * direct fallback writes and leaves hardware untouched. */
+   if (sweet_disp_branch_is_handoff(i)) {
+    /* C6-03 / C6-03b: single-writer handoff for migrated display branches
+     * (0..6 DSI0 branches and 7 non_gdsc_ahb). SweetMDSS never writes their
+     * CBCRs directly; IOQcomDispCC owns the store via SweetDispBranchDoor.
+     * A refusal before store fails the lease with zero direct fallback writes
+     * and leaves hardware untouched. */
     SweetDispBranchOp op={};
     IOReturn hrc=sweet_disp_branch_door_vote(i,!fClockReleasing,&op);
     if (hrc!=kIOReturnSuccess || op.stores!=1u) {

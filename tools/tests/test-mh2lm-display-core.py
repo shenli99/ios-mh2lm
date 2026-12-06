@@ -81,7 +81,13 @@ struct Cold {
  SweetDispDomainDoor domainDoor{};
  uint64_t domainDoorWrites=0;
  bool domainDoorActive=false;
+ SweetDispBranchDoor dispDoor{};
+ uint64_t dispDoorWrites=0;
+ bool dispDoorActive=false;
  Cold(){
+  dispDoor.name="IOQcomDispCC-fixture";dispDoor.context=&dispDoorWrites;
+  dispDoor.voteBranch=Harness::fixtureDispVote;dispDoor.writes=Harness::fixtureDispWrites;
+  dispDoorActive=sweet_disp_branch_door_publish(&dispDoor);assert(dispDoorActive);
   pllDoor.name="IOQcomDispCC-fixture";pllDoor.context=&pllDoorWrites;
   pllDoor.queryPll=Harness::fixturePllQuery;pllDoor.stepPll=Harness::fixturePllStep;pllDoor.writes=Harness::fixturePllWrites;
   pllDoorActive=sweet_disp_pll_door_publish(&pllDoor);assert(pllDoorActive);
@@ -115,6 +121,7 @@ struct Cold {
   if(domainDoorActive){sweet_disp_domain_door_withdraw(&domainDoor);domainDoorActive=false;}
   if(rcgDoorActive){sweet_disp_rcg_door_withdraw(&rcgDoor);rcgDoorActive=false;}
   if(pllDoorActive){sweet_disp_pll_door_withdraw(&pllDoor);pllDoorActive=false;}
+  if(dispDoorActive){sweet_disp_branch_door_withdraw(&dispDoor);dispDoorActive=false;}
   m->release();queued.clear();destroy(r,n);dropNub(n);assert(!live&&!liveMaps&&!rawBlocks&&subscriptions.empty());rpmhOwner=0;}
 };
 int main(){

@@ -119,6 +119,16 @@ enum : uint32_t {
 	 * in its own handoff identity space so C6-01/C6-02's two-clock listing
 	 * stays unchanged while IOQcomDispCC takes single-writer ownership. */
 	kIOQcomDispAhbSrc=6,
+	/* C6-03b: DSI0 branch handoff IDs (branches 0 and 2..6; branch 1 reuses
+	 * kIOQcomDispMdp=1). Live in the handoff identity space so C6-01/C6-02's
+	 * two-clock listing stays unchanged while IOQcomDispCC takes single-writer
+	 * ownership of all 7 DSI0 branches (mask 0x7f). */
+	kIOQcomDispAhb=7,        /* branch 0: disp_cc_mdss_ahb_clk, CBCR 0x2080 */
+	kIOQcomDispVsync=8,      /* branch 2: disp_cc_mdss_vsync_clk, CBCR 0x2024 */
+	kIOQcomDispEsc0=9,       /* branch 3: disp_cc_mdss_esc0_clk, CBCR 0x2038 */
+	kIOQcomDispByte0=10,     /* branch 4: disp_cc_mdss_byte0_clk, CBCR 0x2028 */
+	kIOQcomDispByte0Intf=11, /* branch 5: disp_cc_mdss_byte0_intf_clk, CBCR 0x202c */
+	kIOQcomDispPclk0=12,     /* branch 6: disp_cc_mdss_pclk0_clk, CBCR 0x2004 */
 };
 
 /* The vendor register numbers these two identities name, kept here so the

@@ -179,25 +179,28 @@ struct Harness {
  }
  static uint64_t fixturePllWrites(void*ctx){return ctx?*(uint64_t*)ctx:0;}
  static IOReturn fixtureDispVote(void*ctx,uint32_t branch,bool enable,SweetDispBranchOp*op){
-  auto*self=(Harness*)ctx;
+  auto*w=(uint64_t*)ctx;
   if(!op)return kIOReturnBadArgument;
   memset(op,0,sizeof *op);
-  op->branch=branch;op->offset=kSweetDispBranchNonGdscAhbOffset;op->enable=enable;
-  op->owner="IOQcomDispCC-fixture";op->ownerWrites=self->dispDoorWrites;
-  if(branch!=kSweetDispBranchNonGdscAhb){op->stage="handoff";op->detail="branch-not-owned";return kIOReturnNotFound;}
-  uint32_t before=readReg(bases[1],kSweetDispBranchNonGdscAhbOffset);
+  op->branch=branch;op->enable=enable;
+  op->owner="IOQcomDispCC-fixture";op->ownerWrites=w?*w:0;
+  uint32_t off=sweet_disp_branch_handoff_offset(branch);
+  if(!sweet_disp_branch_is_handoff(branch)||!off){op->stage="handoff";op->detail="branch-not-owned";return kIOReturnNotFound;}
+  op->offset=off;
+  uint32_t before=readReg(bases[1],off);
   uint32_t want=enable?(before|1u):(before&~1u);
-  writeReg(bases[1],kSweetDispBranchNonGdscAhbOffset,want);
-  self->dispDoorWrites++;
-  op->before=before;op->want=want;op->stores=1u;op->ownerWrites=self->dispDoorWrites;
-  op->physicalAddress=bases[1]+kSweetDispBranchNonGdscAhbOffset;
-  op->immediate=readReg(bases[1],kSweetDispBranchNonGdscAhbOffset);
-  op->immediateValid=true;op->stage="completion";op->detail=enable?"voted-enable":"voted-disable";
+  writeReg(bases[1],off,want);
+  if(w)(*w)++;
+  op->before=before;op->want=want;op->stores=1u;op->ownerWrites=w?*w:0;
+  op->physicalAddress=bases[1]+off;
+  op->immediate=readReg(bases[1],off);
+  op->immediateValid=true;op->stage="completion";
+  op->detail=(branch==kSweetDispBranchNonGdscAhb)?(enable?"voted-enable":"voted-disable"):(enable?"branch-enable":"branch-disable");
   return kIOReturnSuccess;
  }
- static uint64_t fixtureDispWrites(void*ctx){return ((Harness*)ctx)->dispDoorWrites;}
+ static uint64_t fixtureDispWrites(void*ctx){return ctx?*(uint64_t*)ctx:0;}
  Harness(){
-  dispDoor.name="IOQcomDispCC-fixture";dispDoor.context=this;
+  dispDoor.name="IOQcomDispCC-fixture";dispDoor.context=&dispDoorWrites;
   dispDoor.voteBranch=Harness::fixtureDispVote;dispDoor.writes=Harness::fixtureDispWrites;
   dispDoorActive=sweet_disp_branch_door_publish(&dispDoor);assert(dispDoorActive);
   pllDoor.name="IOQcomDispCC-fixture";pllDoor.context=&pllDoorWrites;

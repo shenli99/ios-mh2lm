@@ -28,17 +28,17 @@ disp_h = (arm / 'IOQcomDispCC.h').read_text()
 door_h = (arm / 'SweetDispBranchDoor.h').read_text()
 door_cpp = (arm / 'SweetDispBranchDoor.cpp').read_text()
 
-# SweetMDSSClock.inc must route branch=7 exclusively through SweetDispBranchDoor
-# and must have no direct dp_wr path reachable for branch=7 (0x4004).
-assert 'if (i==kSweetDispBranchNonGdscAhb)' in clock_inc
+# SweetMDSSClock.inc must route migrated branches (0..7) exclusively through
+# SweetDispBranchDoor and must have no direct dp_wr path reachable for 0..7.
+assert 'if (sweet_disp_branch_is_handoff(i))' in clock_inc
 assert 'sweet_disp_branch_door_vote(i,!fClockReleasing,&op)' in clock_inc
 assert clock_inc.count('dp_wr(dp_dispcc,b.cbcr,want);') == 1
 assert 'dp_wr(dp_dispcc,0x4004' not in clock_inc
-branch7_if_idx = clock_inc.index('if (i==kSweetDispBranchNonGdscAhb)')
+branch7_if_idx = clock_inc.index('if (sweet_disp_branch_is_handoff(i))')
 branch7_else_idx = clock_inc.index('} else {', branch7_if_idx)
 dp_wr_idx = clock_inc.index('dp_wr(dp_dispcc,b.cbcr,want);')
 assert branch7_if_idx < branch7_else_idx < dp_wr_idx, (
-    'dp_wr must live strictly in the else branch away from branch=7')
+    'dp_wr must live strictly in the else branch away from migrated branches 0..7')
 assert 'dp_wr(' not in clock_inc[branch7_if_idx:branch7_else_idx]
 
 # IOQcomDispCC.cpp keeps exactly one volatile device store statement inside writeRegister().
@@ -423,10 +423,10 @@ int main(){
   messages.clear();trace.clear();
   RealDispCC cc;cc.start();
   SweetDispBranchOp op={};
-  /* Unpublished branch IDs are refused with zero stores */
-  assert(cc.disp->voteHandoffBranch(6,true,&op)==kIOReturnNotFound);
-  assert(op.stores==0&&cc.disp->registerWrites()==0&&strcmp(op.stage,"handoff")==0&&strcmp(op.detail,"branch-not-owned")==0);
+  /* Unpublished branch IDs (8, 9, out-of-range) are refused with zero stores */
   assert(cc.disp->voteHandoffBranch(8,true,&op)==kIOReturnNotFound);
+  assert(op.stores==0&&cc.disp->registerWrites()==0&&strcmp(op.stage,"handoff")==0&&strcmp(op.detail,"branch-not-owned")==0);
+  assert(cc.disp->voteHandoffBranch(9,true,&op)==kIOReturnNotFound);
   assert(op.stores==0&&cc.disp->registerWrites()==0);
   /* Unmapped window is refused with zero stores */
   auto savedBase=cc.disp->fWindow.base;

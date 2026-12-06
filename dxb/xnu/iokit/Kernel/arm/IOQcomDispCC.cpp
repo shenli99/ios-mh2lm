@@ -370,7 +370,36 @@ IOQcomDispCC::publishPlls(void)
 	}
 }
 
-/* ------------------------------------------- C6-03 branch handoff (0x4004) */
+/* ----------------------------------- C6-03 / C6-03b branch handoff (0..7) */
+
+struct DispHandoffBranch {
+	uint32_t branch, localID, offset;
+	bool voted;
+};
+
+/* Migrated display clock branches exclusively owned by IOQcomDispCC:
+ *  - C6-03b (branches 0..6, mask=0x7f): all 7 DSI0 branches (BRANCH_HALT)
+ *  - C6-03  (branch 7): disp_cc_mdss_non_gdsc_ahb_clk (0x4004, BRANCH_VOTED)
+ * Unmigrated RSC branches 8..9 (0x400c, 0x4008) stay refused with NotFound. */
+static const DispHandoffBranch dispHandoffBranches[] = {
+	{ kSweetDispBranchAhb,        kIOQcomDispAhb,        kSweetDispBranchAhbOffset,        false },
+	{ kSweetDispBranchMdp,        kIOQcomDispMdp,        kSweetDispBranchMdpOffset,        false },
+	{ kSweetDispBranchVsync,      kIOQcomDispVsync,      kSweetDispBranchVsyncOffset,      false },
+	{ kSweetDispBranchEsc0,       kIOQcomDispEsc0,       kSweetDispBranchEsc0Offset,       false },
+	{ kSweetDispBranchByte0,      kIOQcomDispByte0,      kSweetDispBranchByte0Offset,      false },
+	{ kSweetDispBranchByte0Intf,  kIOQcomDispByte0Intf,  kSweetDispBranchByte0IntfOffset,  false },
+	{ kSweetDispBranchPclk0,      kIOQcomDispPclk0,      kSweetDispBranchPclk0Offset,      false },
+	{ kSweetDispBranchNonGdscAhb, kIOQcomDispNonGdscAhb, kSweetDispBranchNonGdscAhbOffset, true  },
+};
+
+static const DispHandoffBranch *
+findHandoffBranch(uint32_t branch)
+{
+	for (unsigned i=0;i<sizeof dispHandoffBranches/sizeof dispHandoffBranches[0];i++) {
+		if (dispHandoffBranches[i].branch==branch) return &dispHandoffBranches[i];
+	}
+	return NULL;
+}
 
 IOReturn
 IOQcomDispCC::handoffBranchVoteThunk(void *context,uint32_t branch,bool enable,
@@ -406,6 +435,10 @@ IOQcomDispCC::publishBranchHandoff(void)
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s owner=dispcc phase=branch-handoff result=0 branch=%u cbcr=%#x mode=voted writes=%llu\n",
 	 resource,(unsigned)kSweetDispBranchNonGdscAhb,
 	 (unsigned)kIOQcomDispNonGdscAhbOffset,(unsigned long long)fWrites);
+	dispResource(resource,sizeof resource,kIOQcomDispAhb);
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s owner=dispcc phase=dsi-branch-handoff result=0 mask=%#x branches=%u mode=halt writes=%llu\n",
+	 resource,(unsigned)kSweetDispBranchDsiMask,
+	 (unsigned)kSweetDispBranchDsiCount,(unsigned long long)fWrites);
 	return true;
 }
 
@@ -418,11 +451,10 @@ IOQcomDispCC::withdrawBranchHandoff(void)
 	memset(&fBranchDoor,0,sizeof fBranchDoor);
 }
 
-/* C6-03 single-writer execution for disp_cc_mdss_non_gdsc_ahb_clk (branch=7,
- * CBCR 0x4004, BRANCH_VOTED). Every load goes through the bounded load helper
- * and the single store goes through the bounded store helper, preserving all
- * unrelated CBCR bits and returning the immediate post-write readback word as
- * diagnostic evidence. */
+/* C6-03 / C6-03b single-writer execution for migrated display branches (0..7).
+ * Every load goes through the bounded load helper and the single store goes
+ * through the bounded store helper, preserving all unrelated CBCR bits and
+ * returning the immediate post-write readback word as diagnostic evidence. */
 IOReturn
 IOQcomDispCC::voteHandoffBranch(uint32_t branch,bool enable,SweetDispBranchOp *op)
 {
@@ -433,53 +465,57 @@ IOQcomDispCC::voteHandoffBranch(uint32_t branch,bool enable,SweetDispBranchOp *o
 	op->owner="IOQcomDispCC";
 	op->ownerWrites=fWrites;
 	char resource[kIOQcomLogBuf];
-	dispResource(resource,sizeof resource,kIOQcomDispNonGdscAhb);
-	if (branch!=kSweetDispBranchNonGdscAhb) {
+	const DispHandoffBranch *entry=findHandoffBranch(branch);
+	if (!entry) {
+		dispResource(resource,sizeof resource,kIOQcomDispNonGdscAhb);
 		op->stage="handoff";
 		op->detail="branch-not-owned";
 		SWEET_LOG_WARN("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=branch-write result=%d stage=handoff detail=branch-not-owned branch=%u writes=%llu\n",
 		 resource,kIOReturnNotFound,branch,(unsigned long long)fWrites);
 		return kIOReturnNotFound;
 	}
-	op->offset=kIOQcomDispNonGdscAhbOffset;
+	dispResource(resource,sizeof resource,entry->localID);
+	const char *phase=entry->voted?"branch-write":"dsi-branch-write";
+	op->offset=entry->offset;
 	if (!fRegistered||!fMapped||!fWindow.base) {
 		op->stage="handoff";
 		op->detail="window-absent";
-		SWEET_LOG_ERROR("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=branch-write result=%d stage=handoff detail=window-absent branch=%u writes=%llu\n",
-		 resource,kIOReturnNotReady,branch,(unsigned long long)fWrites);
+		SWEET_LOG_ERROR("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=%s result=%d stage=handoff detail=window-absent branch=%u writes=%llu\n",
+		 resource,phase,kIOReturnNotReady,branch,(unsigned long long)fWrites);
 		return kIOReturnNotReady;
 	}
 	uint32_t before=0;
-	if (!readRegister(kIOQcomDispNonGdscAhbOffset,&before)) {
+	if (!readRegister(entry->offset,&before)) {
 		op->stage="write";
 		op->detail="read-refused";
-		SWEET_LOG_ERROR("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=branch-write result=%d stage=write detail=read-refused branch=%u writes=%llu\n",
-		 resource,kIOReturnNotReady,branch,(unsigned long long)fWrites);
+		SWEET_LOG_ERROR("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=%s result=%d stage=write detail=read-refused branch=%u writes=%llu\n",
+		 resource,phase,kIOReturnNotReady,branch,(unsigned long long)fWrites);
 		return kIOReturnNotReady;
 	}
 	const uint32_t want=enable?(before|kIOQcomDispBranchEnable)
 	                          :(before&~kIOQcomDispBranchEnable);
 	op->before=before;
 	op->want=want;
-	if (!writeRegister(kIOQcomDispNonGdscAhbOffset,want)) {
+	if (!writeRegister(entry->offset,want)) {
 		op->stage="write";
 		op->detail="write-refused";
-		SWEET_LOG_ERROR("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=branch-write result=%d stage=write detail=write-refused branch=%u writes=%llu\n",
-		 resource,kIOReturnNotReady,branch,(unsigned long long)fWrites);
+		SWEET_LOG_ERROR("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=%s result=%d stage=write detail=write-refused branch=%u writes=%llu\n",
+		 resource,phase,kIOReturnNotReady,branch,(unsigned long long)fWrites);
 		return kIOReturnNotReady;
 	}
 	op->stores=1u;
 	op->ownerWrites=fWrites;
-	op->physicalAddress=fWindow.physical+kIOQcomDispNonGdscAhbOffset;
+	op->physicalAddress=fWindow.physical+entry->offset;
 	uint32_t immediate=0;
-	if (readRegister(kIOQcomDispNonGdscAhbOffset,&immediate)) {
+	if (readRegister(entry->offset,&immediate)) {
 		op->immediate=immediate;
 		op->immediateValid=true;
 	}
 	op->stage="completion";
-	op->detail=enable?"voted-enable":"voted-disable";
-	SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=branch-write result=0 branch=%u cbcr=%#x enable=%u before=%#x want=%#x immediate=%#x stores=%u writes=%llu\n",
-	 resource,branch,(unsigned)kIOQcomDispNonGdscAhbOffset,enable?1u:0u,
+	op->detail=entry->voted?(enable?"voted-enable":"voted-disable")
+	                       :(enable?"branch-enable":"branch-disable");
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=%s result=0 branch=%u cbcr=%#x enable=%u before=%#x want=%#x immediate=%#x stores=%u writes=%llu\n",
+	 resource,phase,branch,(unsigned)entry->offset,enable?1u:0u,
 	 before,want,op->immediate,op->stores,(unsigned long long)fWrites);
 	return kIOReturnSuccess;
 }

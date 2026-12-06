@@ -309,6 +309,7 @@ class SweetMDSS : public SweetDisplayBackend {
  bool linkWarmAdmission(void);
  bool linkConfiguration(void);
  bool linkWrite(uint32_t,uint32_t);
+ bool linkHandoffBranch(uint32_t,bool,IOReturn * = NULL);
  IOReturn beginLink(bool = false);
  IOReturn resumeLink(void);
  bool linkDormantConfiguration(void);

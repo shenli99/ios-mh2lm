@@ -471,8 +471,22 @@ void SweetMDSS::advanceCoreResources(void)
     if (!(fCoreCursor&1u)) {
      if (!(v&1u)) {
       if (!fCoreCold || !(v&CBCR_OFF)) { finishCoreResources(kIOReturnNotReady); return; }
+      /* C6-03b: single-writer handoff for AHB (0, 0x2080) and MDP (1, 0x200c).
+       * Never fall back to a direct dp_wr(). */
+      SweetDispBranchOp op={};
+      IOReturn hrc=sweet_disp_branch_door_vote(i,true,&op);
+      if (hrc!=kIOReturnSuccess || op.stores!=1u) {
+       SWEET_LOG_ERROR("SWEET MDSS CORE: branch-handoff branch=%u result=%d stage=%s detail=%s owner=%s direct-writes=%u owner-writes=%llu\n",
+           i,(int)hrc,op.stage?op.stage:"handoff",op.detail?op.detail:"refused",
+           op.owner?op.owner:"none",fClockDirectWrites[i],
+           (unsigned long long)op.ownerWrites);
+       if (op.stores) { fCoreOwnedBranches|=1u<<i; fClockTouched=true; }
+       finishCoreResources(hrc!=kIOReturnSuccess ? hrc : kIOReturnIOError); return;
+      }
       fCoreOwnedBranches|=1u<<i; fClockTouched=true;
-      dp_wr(dp_dispcc,off,v|1u);
+      SWEET_LOG_INFO("SWEET MDSS CORE: branch-handoff branch=%u owner=%s enable=1 before=%#x want=%#x immediate=%#x direct-writes=%u owner-writes=%llu\n",
+          i,op.owner?op.owner:"unknown",op.before,op.want,op.immediate,
+          fClockDirectWrites[i],(unsigned long long)op.ownerWrites);
      }
      ++fCoreCursor; fCoreStepDeadline=now+10000000ULL;
     } else {

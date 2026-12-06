@@ -12,6 +12,9 @@ static const SweetLinkRegister linkPHYCommon[]={
 };
 static const uint8_t linkTiming[14]={0,0x21,8,8,0x25,0x22,9,8,6,3,4,0,0x1b,0x18};
 static const uint32_t linkGates[3]={0x202c,0x2004,0x2028}; /* OFF: intf,pixel,byte; ON: byte,pixel,intf */
+static const uint32_t linkGateBranches[3]={
+ kSweetDispBranchByte0Intf,kSweetDispBranchPclk0,kSweetDispBranchByte0
+};
 static const uint32_t linkRoots[2]={0x2110,0x2098};
 /* LG v2.2 ops used by v2.3: wrapper bit0=1 masks PHY reset propagation;
  * bits5/7/9 permit PHY0 pixel/byte/PHY dynamic gating. PHY1 bits untouched. */
@@ -97,6 +100,26 @@ bool SweetMDSS::linkWrite(uint32_t offset,uint32_t value)
  vm_offset_t p=fMaps[12]->getVirtualAddress();
  dp_wr(p,offset,value); observeLineage("phy-pll-write",p,offset,value,~0u,true); return true;
 }
+/* C6-03b: single-writer handoff for DSI0 link/LP branches (3=esc0, 4=byte0,
+ * 5=byte0_intf, 6=pclk0). Zero direct CBCR fallback writes in SweetMDSSLink. */
+bool SweetMDSS::linkHandoffBranch(uint32_t branch,bool enable,IOReturn *rcOut)
+{
+ SweetDispBranchOp op={};
+ IOReturn hrc=sweet_disp_branch_door_vote(branch,enable,&op);
+ if (hrc!=kIOReturnSuccess || op.stores!=1u) {
+  SWEET_LOG_ERROR("SWEET MDSS LINK: branch-handoff branch=%u result=%d stage=%s detail=%s owner=%s direct-writes=%u owner-writes=%llu\n",
+      branch,(int)hrc,op.stage?op.stage:"handoff",op.detail?op.detail:"refused",
+      op.owner?op.owner:"none",fClockDirectWrites[branch],
+      (unsigned long long)op.ownerWrites);
+  if (rcOut) *rcOut=hrc!=kIOReturnSuccess ? hrc : kIOReturnIOError;
+  return false;
+ }
+ SWEET_LOG_INFO("SWEET MDSS LINK: branch-handoff branch=%u owner=%s enable=%u before=%#x want=%#x immediate=%#x direct-writes=%u owner-writes=%llu\n",
+     branch,op.owner?op.owner:"unknown",(unsigned)enable,op.before,op.want,
+     op.immediate,fClockDirectWrites[branch],(unsigned long long)op.ownerWrites);
+ if (rcOut) *rcOut=kIOReturnSuccess;
+ return true;
+}
 IOReturn SweetMDSS::beginLink(bool powerDown)
 {
  if (powerDown) {
@@ -178,7 +201,10 @@ void SweetMDSS::advanceLink(void)
    setProperty("SweetDisplaySuspendedClockMask",(unsigned long long)fLinkSuspendedMask,32);
   }
   for (unsigned n=0;n<3;++n) {
-   uint32_t b=linkGates[n]; dp_wr(dp_dispcc,b,dp_rd(dp_dispcc,b)&~1u);
+   uint32_t b=linkGates[n]; IOReturn hrc=kIOReturnSuccess;
+   if (!linkHandoffBranch(linkGateBranches[n],false,&hrc)) {
+    finishLink(hrc,"link gate disable handoff"); return;
+   }
    observeLineage("link-gate-disable",dp_dispcc,b,0,1u,true);
   }
   fLinkPhase=LinkGatesOff; fLinkStepDeadline=now+10000000ULL; break;
@@ -204,7 +230,12 @@ void SweetMDSS::advanceLink(void)
    * ESC too; neither its Held state nor bit0 alone proves physical halt. */
   fLinkSuspendedMask=linkParkedMask();
   setProperty("SweetDisplaySuspendedClockMask",(unsigned long long)fLinkSuspendedMask,32);
-  dp_wr(dp_dispcc,0x2038,dp_rd(dp_dispcc,0x2038)&~1u);
+  {
+   IOReturn hrc=kIOReturnSuccess;
+   if (!linkHandoffBranch(kSweetDispBranchEsc0,false,&hrc)) {
+    finishLink(hrc,"ESC0 disable handoff"); return;
+   }
+  }
   observeLineage("link-esc-disable",dp_dispcc,0x2038,0,1u,true);
   SWEET_LOG_INFO("SWEET PANEL LINEAGE: ULPS entered after HS stop; ESC0 halt pending\n");
   fLinkPhase=LinkLPStop;fLinkStepDeadline=now+10000000ULL;break;
@@ -404,7 +435,10 @@ void SweetMDSS::advanceLink(void)
   observeLineage("link-byte-divider",dp_dispcc,0x2128,divider,~0u,true);
   /* Reverse gate order: byte -> pixel -> intf. Check actual CLK_OFF below. */
   for (unsigned n=3;n>0;--n) {
-   uint32_t b=linkGates[n-1]; dp_wr(dp_dispcc,b,dp_rd(dp_dispcc,b)|1u);
+   uint32_t b=linkGates[n-1]; IOReturn hrc=kIOReturnSuccess;
+   if (!linkHandoffBranch(linkGateBranches[n-1],true,&hrc)) {
+    finishLink(hrc,"link gate enable handoff"); return;
+   }
    observeLineage("link-gate-enable",dp_dispcc,b,1u,1u,true);
   }
   fLinkPhase=LinkGatesOn; fLinkStepDeadline=now+10000000ULL; break;
@@ -543,7 +577,10 @@ IOReturn SweetMDSS::resumeLink(void)
  if (fLifecycleLineage) {
   uint32_t parent[6]={};
   if (!clockParent(3,parent,false) || !clockEnableParentReady(3,parent)) return kIOReturnNotReady;
-  dp_wr(dp_dispcc,0x2038,dp_rd(dp_dispcc,0x2038)|1u);
+  {
+   IOReturn hrc=kIOReturnSuccess;
+   if (!linkHandoffBranch(kSweetDispBranchEsc0,true,&hrc)) return hrc;
+  }
   observeLineage("link-esc-enable",dp_dispcc,0x2038,1u,1u,true);
  }
  fLinkPhase=fLifecycleLineage ? LinkLPStart : LinkBiasOff;

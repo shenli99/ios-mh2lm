@@ -30,7 +30,33 @@ tests = r'''
 static unsigned writes(){unsigned n=0;for(auto op:trace)if(op.write)++n;return n;}
 static IOService*nub(){auto*n=new IOService;uint32_t one=1;
  n->properties["sweet,display-resource-abi"]=OSData::withBytes(&one,4);return n;}
+static uint64_t fixtureBranchWrites=0;
+static IOReturn fixtureBranchVote(void*ctx,uint32_t branch,bool enable,SweetDispBranchOp*op){
+ auto*w=(uint64_t*)ctx;
+ if(!op)return kIOReturnBadArgument;
+ memset(op,0,sizeof *op);
+ op->branch=branch;op->enable=enable;
+ op->owner="IOQcomDispCC-fixture";op->ownerWrites=w?*w:0;
+ uint32_t off=sweet_disp_branch_handoff_offset(branch);
+ if(!sweet_disp_branch_is_handoff(branch)||!off){op->stage="handoff";op->detail="branch-not-owned";return kIOReturnNotFound;}
+ op->offset=off;
+ uint32_t before=readReg(bases[1],off);
+ uint32_t want=enable?(before|1u):(before&~1u);
+ writeReg(bases[1],off,want);
+ if(w)(*w)++;
+ op->before=before;op->want=want;op->stores=1u;op->ownerWrites=w?*w:0;
+ op->physicalAddress=bases[1]+off;
+ op->immediate=readReg(bases[1],off);
+ op->immediateValid=true;op->stage="completion";
+ op->detail=(branch==kSweetDispBranchNonGdscAhb)?(enable?"voted-enable":"voted-disable"):(enable?"branch-enable":"branch-disable");
+ return kIOReturnSuccess;
+}
+static uint64_t fixtureBranchWritesFn(void*ctx){return ctx?*(uint64_t*)ctx:0;}
+static SweetDispBranchDoor fixtureBranchDoor={"IOQcomDispCC-fixture",&fixtureBranchWrites,fixtureBranchVote,fixtureBranchWritesFn};
 static void fixtures(){
+ sweet_disp_branch_door_withdraw(nullptr);
+ fixtureBranchWrites=0;
+ assert(sweet_disp_branch_door_publish(&fixtureBranchDoor));
  resetRegs();resourceMode=2;clockMode=1;dropClockWrite=0;fakeTicks=1000000;
  regs[bases[0]+0x38]=1;regs[bases[1]+0x3000]=0x80000000;
  const unsigned branches[]={0x2080,0x200c,0x2024,0x2038,0x2028,0x202c,0x2004};

@@ -310,6 +310,14 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'IOQcomDispCC::holdHandoffDomain(uint32_t domain,bool allowCold,'
             require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'phase=gdsc-handoff result=0 domain=%u gdscr=%#x mode=warm-hold writes=%llu'
             require_marker xnu/iokit/Kernel/arm/SweetMDSSCore.inc 'sweet_disp_domain_door_hold(kSweetDispDomainMdssCoreGdsc,fCoreCold,&op)'
+            # C6-03b: single-writer DSI0 7-branch (0..6, mask=0x7f) handoff from SweetMDSSLink/Core/Clock to IOQcomDispCC.
+            require_marker xnu/iokit/Kernel/arm/SweetDispBranchDoor.h 'kSweetDispBranchDsiMask         = 0x7fu'
+            require_marker xnu/iokit/Kernel/arm/SweetDispBranchDoor.h 'sweet_disp_branch_is_handoff(uint32_t branch)'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'phase=dsi-branch-handoff result=0 mask=%#x branches=%u mode=halt writes=%llu'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'const char *phase=entry->voted?"branch-write":"dsi-branch-write";'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSClock.inc 'if (sweet_disp_branch_is_handoff(i)) {'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSCore.inc 'IOReturn hrc=sweet_disp_branch_door_vote(i,true,&op);'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSLink.inc 'bool SweetMDSS::linkHandoffBranch(uint32_t branch,bool enable,IOReturn *rcOut)'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1
