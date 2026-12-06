@@ -8,6 +8,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOLocks.h>
 #include <kern/thread_call.h>
+#include "SweetClockLeaseDoor.h"
 
 enum IOQcomClockControllerID : uint32_t { kIOQcomCCNone=0, kIOQcomCCGCC=1, kIOQcomCCDispCC=2,
  kIOQcomCCRPMh=3, kIOQcomCCDiagnostic=7, kIOQcomCCMax=8 };
@@ -430,6 +431,9 @@ public:
   * device log identifies a resource without a second name table; false means
   * the backend has no name and the caller prints the numeric identity. */
  virtual bool copyClockName(uint32_t localID,char *buffer,unsigned size);
+ /* C6-04: true iff this controller owns localID as a migrated handoff clock
+  * that consumers may bind through IOQcomClockProvider::acquireClockHandle(). */
+ virtual bool ownsHandoffClock(uint32_t localID) const;
  /* C5-01: the domains this controller owns, as local IDs. A controller that
   * publishes none returns 0, which is also what every backend that has not
   * implemented this answers: an ID the owner does not list is refused rather
@@ -684,6 +688,42 @@ class IOQcomClockProvider : public IOService {
 	 uint32_t excludeLocalID, uint32_t excludeRateToken);
 	unsigned diagnoseRateScaleUp(IOService *consumer, uint64_t *totalStores);
 	unsigned diagnoseRateScaleDown(IOService *consumer, uint64_t *totalStores);
+	/* C6-04: consumer clock-group handle binding and provider-issued lease
+	 * ledger exposed through SweetClockLeaseDoor. fLock protects the tables;
+	 * retained IOQcomClockHandle pointers are always released outside fLock. */
+	enum : unsigned { kIOQcomConsumerGroupMax=4, kIOQcomConsumerLeaseMax=8 };
+	struct ConsumerGroup {
+		uint32_t bindingID, controller, mask, handleCount, holders;
+		uint64_t generation, firstHandleToken;
+		uint32_t localIDs[kSweetClockLeaseMaxHandles];
+		IOQcomClockHandle *handles[kSweetClockLeaseMaxHandles];
+		char consumerName[32];
+		bool active;
+	};
+	struct ConsumerLease {
+		uint64_t token, generation;
+		uint32_t bindingID, controller, mask;
+		bool active;
+	};
+	ConsumerGroup fConsumerGroups[kIOQcomConsumerGroupMax];
+	ConsumerLease fConsumerLeases[kIOQcomConsumerLeaseMax];
+	uint32_t fNextBindingID;
+	uint64_t fNextConsumerToken;
+	SweetClockLeaseDoor fClockLeaseDoor;
+	bool fClockLeaseDoorPublished;
+	void publishClockLeaseDoor(void);
+	void withdrawClockLeaseDoor(void);
+	void consumerLeaseForget(uint32_t controller);
+	static IOReturn clockLeaseBindThunk(void *context, IOService *consumer,
+	 const char *groupName, uint32_t controller, const uint32_t *localIDs,
+	 unsigned count, uint32_t mask, SweetClockLeaseBindOp *op);
+	static void clockLeaseUnbindThunk(void *context, uint32_t bindingID);
+	static IOReturn clockLeaseAcquireThunk(void *context, uint32_t bindingID,
+	 const char *role, uint32_t mask, bool silent, SweetClockLeaseOp *op);
+	static IOReturn clockLeaseReleaseThunk(void *context, uint32_t bindingID,
+	 uint64_t token, const char *role, bool silent, SweetClockLeaseOp *op);
+	static IOReturn clockLeaseValidateThunk(void *context, uint32_t bindingID,
+	 uint64_t token, uint64_t *generationOut);
  static void diagnose(thread_call_param_t,thread_call_param_t);
  void runDiagnostics(void);
 public:
@@ -707,6 +747,23 @@ public:
  * sweet,clocks properties. NotFound: no such name/ID; NotReady: the named
  * controller is not registered (yet). No hardware access. */
  IOReturn acquireClock(IOService *consumer,const char *name,IOQcomClockHandle **out);
+ /* C6-04: bind one migrated handoff clock by (controller, local ID) without
+  * requiring ADT binding properties. Verifies controller->ownsHandoffClock()
+  * and touches no hardware register. */
+ IOReturn acquireClockHandle(IOService *consumer,uint32_t controller,uint32_t localID,
+  IOQcomClockHandle **out);
+ /* C6-04: bind a group of migrated clocks into real IOQcomClockHandles and
+  * acquire/release/validate provider-issued consumer lease tokens. */
+ IOReturn bindConsumerClockGroup(IOService *consumer,const char *groupName,
+  uint32_t controller,const uint32_t *localIDs,unsigned count,uint32_t mask,
+  SweetClockLeaseBindOp *op);
+ void unbindConsumerClockGroup(uint32_t bindingID);
+ IOReturn acquireConsumerLease(uint32_t bindingID,const char *role,uint32_t mask,
+  bool silent,SweetClockLeaseOp *op);
+ IOReturn releaseConsumerLease(uint32_t bindingID,uint64_t token,const char *role,
+  bool silent,SweetClockLeaseOp *op);
+ IOReturn validateConsumerLease(uint32_t bindingID,uint64_t token,
+  uint64_t *generationOut);
  /* C5-01: a reference to a domain the owning controller publishes, named by
   * (controller, local ID) the way the published listing prints it. The
   * descriptor is read from the owner's table, so this call touches no register.

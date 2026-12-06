@@ -16,6 +16,7 @@
 #include "SweetDispPllDoor.h"
 #include "SweetDispRcgDoor.h"
 #include "SweetDispDomainDoor.h"
+#include "SweetClockLeaseDoor.h"
 #include "SweetDSILink.h"
 #include "SweetPanelProfile.h"
 #include "SweetPanelSDRColor.h"
@@ -351,6 +352,11 @@ class SweetMDSS : public SweetDisplayBackend {
  SweetClockLease fClockLeases[ClockLeaseSlots];
  /* Owner tags describe the real ledger slots; there is no second refcount. */
  unsigned fClockClient[ClockLeaseSlots];
+ /* C6-04: DSI0 public clock-handle binding and provider-owned lease slots. */
+ uint32_t fDsiClockBinding;
+ uint64_t fDsiClockGeneration;
+ bool fClockProviderOwned[ClockLeaseSlots];
+ IOReturn ensureDsiClockBinding(void);
  enum DisplayClientState { ClientsBoot, ClientsPreparing, ClientsActive, ClientsStopping, ClientsOff };
  unsigned fDisplayClientState;
  uint64_t fPanelDSIClock, fMdpClock;

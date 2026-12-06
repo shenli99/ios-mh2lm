@@ -143,6 +143,9 @@ helpers = helpers.replace(
 helpers = helpers.replace(
     '  domainDoorActive=sweet_disp_domain_door_publish(&domainDoor);assert(domainDoorActive);',
     '  domainDoorActive=false; /* C6-09 test uses real IOQcomDispCC */')
+helpers = helpers.replace(
+    '  leaseDoorActive=sweet_clock_lease_door_publish(&leaseDoor);assert(leaseDoorActive);',
+    '  leaseDoorActive=false; /* C6-09 test uses real IOQcomClockProvider */')
 assert helpers.count('C6-09 test uses real IOQcomDispCC') == 4
 
 clock_header = re.sub(r'^#include.*\n', '', (arm / 'IOQcomClock.h').read_text(), flags=re.M)

@@ -53,10 +53,40 @@ static IOReturn fixtureBranchVote(void*ctx,uint32_t branch,bool enable,SweetDisp
 }
 static uint64_t fixtureBranchWritesFn(void*ctx){return ctx?*(uint64_t*)ctx:0;}
 static SweetDispBranchDoor fixtureBranchDoor={"IOQcomDispCC-fixture",&fixtureBranchWrites,fixtureBranchVote,fixtureBranchWritesFn};
+static struct { uint32_t bid=0, mask=0, holders=0; uint64_t nextTok=kSweetClockLeaseTokenBase; std::map<uint64_t,uint32_t> toks; } fixtureLeaseState;
+static IOReturn fixtureClockLeaseBind(void*,IOService*,const char*,uint32_t ctrl,const uint32_t*,unsigned count,uint32_t mask,SweetClockLeaseBindOp*op){
+ memset(op,0,sizeof *op);op->controller=ctrl;op->mask=mask;op->owner="IOQcomClockProvider-fixture";op->stage="bind";
+ fixtureLeaseState.bid++;fixtureLeaseState.mask=mask;fixtureLeaseState.holders=0;fixtureLeaseState.toks.clear();
+ op->bindingID=fixtureLeaseState.bid;op->handleCount=count;op->generation=2;op->firstHandleToken=16;op->detail="bound";
+ return kIOReturnSuccess;
+}
+static void fixtureClockLeaseUnbind(void*,uint32_t bid){if(fixtureLeaseState.bid==bid){fixtureLeaseState.bid=0;fixtureLeaseState.holders=0;fixtureLeaseState.toks.clear();}}
+static IOReturn fixtureClockLeaseAcq(void*,uint32_t bid,const char*,uint32_t mask,bool,SweetClockLeaseOp*op){
+ memset(op,0,sizeof *op);op->bindingID=bid;op->mask=mask;op->owner="IOQcomClockProvider-fixture";op->stage="lease";
+ if(!bid||bid!=fixtureLeaseState.bid||mask!=fixtureLeaseState.mask)return kIOReturnNotReady;
+ uint64_t t=++fixtureLeaseState.nextTok;fixtureLeaseState.toks[t]=bid;fixtureLeaseState.holders++;
+ op->token=t;op->generation=2;op->holders=fixtureLeaseState.holders;op->handleCount=kSweetClockLeaseDsiCount;op->detail="acquired";
+ return kIOReturnSuccess;
+}
+static IOReturn fixtureClockLeaseRel(void*,uint32_t bid,uint64_t tok,const char*,bool,SweetClockLeaseOp*op){
+ memset(op,0,sizeof *op);op->bindingID=bid;op->token=tok;op->owner="IOQcomClockProvider-fixture";op->stage="lease";
+ auto it=fixtureLeaseState.toks.find(tok);if(it==fixtureLeaseState.toks.end()||it->second!=bid)return kIOReturnNotFound;
+ fixtureLeaseState.toks.erase(it);if(fixtureLeaseState.holders)fixtureLeaseState.holders--;
+ op->mask=fixtureLeaseState.mask;op->generation=2;op->holders=fixtureLeaseState.holders;op->handleCount=kSweetClockLeaseDsiCount;op->detail="released";
+ return kIOReturnSuccess;
+}
+static IOReturn fixtureClockLeaseVal(void*,uint32_t bid,uint64_t tok,uint64_t*g){
+ auto it=fixtureLeaseState.toks.find(tok);if(it==fixtureLeaseState.toks.end()||it->second!=bid||bid!=fixtureLeaseState.bid)return kIOReturnNotReady;
+ if(g)*g=2;return kIOReturnSuccess;
+}
+static SweetClockLeaseDoor fixtureClockLeaseDoor={"IOQcomClockProvider-fixture",&fixtureLeaseState,fixtureClockLeaseBind,fixtureClockLeaseUnbind,fixtureClockLeaseAcq,fixtureClockLeaseRel,fixtureClockLeaseVal};
 static void fixtures(){
  sweet_disp_branch_door_withdraw(nullptr);
+ sweet_clock_lease_door_withdraw(nullptr);
  fixtureBranchWrites=0;
+ fixtureLeaseState.bid=0;fixtureLeaseState.holders=0;fixtureLeaseState.toks.clear();
  assert(sweet_disp_branch_door_publish(&fixtureBranchDoor));
+ assert(sweet_clock_lease_door_publish(&fixtureClockLeaseDoor));
  resetRegs();resourceMode=2;clockMode=1;dropClockWrite=0;fakeTicks=1000000;
  regs[bases[0]+0x38]=1;regs[bases[1]+0x3000]=0x80000000;
  const unsigned branches[]={0x2080,0x200c,0x2024,0x2038,0x2028,0x202c,0x2004};

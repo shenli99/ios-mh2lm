@@ -76,12 +76,14 @@ prelude = prelude.replace('if(rpmhNub){assert(i<4);',
 assert 'dispccNub' in prelude
 
 arm = Path(sys.argv[1]).resolve()/'iokit/Kernel/arm'
-header = re.sub(r'^#include.*\n', '', (arm/'IOQcomClock.h').read_text(), flags=re.M)
+lease_door_header = re.sub(r'^#include.*\n', '', (arm/'SweetClockLeaseDoor.h').read_text(), flags=re.M)
+lease_door_source = re.sub(r'^#include.*\n', '', (arm/'SweetClockLeaseDoor.cpp').read_text(), flags=re.M)
+header = lease_door_header + '\n' + re.sub(r'^#include.*\n', '', (arm/'IOQcomClock.h').read_text(), flags=re.M)
 header = header.replace('class IOQcomClockHandle : public OSObject {',
                         'struct IOQcomClockHandle : public OSObject {')
 header = header.replace('class IOQcomClockProvider : public IOService {',
                         'struct IOQcomClockProvider : public IOService {')
-provider = re.sub(r'^#include.*\n', '', (arm/'IOQcomClock.cpp').read_text(), flags=re.M)
+provider = lease_door_source + '\n' + re.sub(r'^#include.*\n', '', (arm/'IOQcomClock.cpp').read_text(), flags=re.M)
 
 disp_door_header = re.sub(r'^#include.*\n', '', (arm/'SweetDispBranchDoor.h').read_text(), flags=re.M)
 disp_door_source = re.sub(r'^#include.*\n', '', (arm/'SweetDispBranchDoor.cpp').read_text(), flags=re.M)

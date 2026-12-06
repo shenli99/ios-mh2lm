@@ -321,6 +321,11 @@ bool IOQcomClockController::copyClockName(uint32_t,char *,unsigned)
 	return false;
 }
 
+bool IOQcomClockController::ownsHandoffClock(uint32_t) const
+{
+	return false;
+}
+
 /* C5-01: a controller publishes no domain until a card gives it one to publish.
  * The three defaults answer for the whole family, so a backend that never
  * implemented a domain cannot answer as if it owned one. */
@@ -713,6 +718,12 @@ bool IOQcomClockProvider::start(IOService *provider)
 	fNextRateToken=1;
 	memset(fRateEntries,0,sizeof fRateEntries);
 	fPowerProvider=NULL;
+	memset(fConsumerGroups,0,sizeof fConsumerGroups);
+	memset(fConsumerLeases,0,sizeof fConsumerLeases);
+	fNextBindingID=1;
+	fNextConsumerToken=kSweetClockLeaseTokenBase;
+	memset(&fClockLeaseDoor,0,sizeof fClockLeaseDoor);
+	fClockLeaseDoorPublished=false;
 	fStopping=false;
 	fDiagCall=thread_call_allocate(diagnose,this);
 	if (!fDiagCall) {
@@ -724,6 +735,7 @@ bool IOQcomClockProvider::start(IOService *provider)
 	}
 	fReady=true;
 	__atomic_store_n(&gPublishedProvider,this,__ATOMIC_RELEASE);
+	publishClockLeaseDoor();
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C1 phase=start result=0 detail=entry-ready bindings=%u\n",
 	 clockDeclaredBindings(provider));
 	/* Diagnostics are opt-in: the default boot performs no clock request and
@@ -748,9 +760,11 @@ bool IOQcomClockProvider::start(IOService *provider)
 void IOQcomClockProvider::stop(IOService *provider)
 {
 	bool first=!fStopping;
+	withdrawClockLeaseDoor();
 	IOQcomClockController *dead[kIOQcomCCMax];
 	IOQcomPowerCornerProvider *deadPower=NULL;
-	unsigned deadCount=0;
+	IOQcomClockHandle *deadHandles[kIOQcomConsumerGroupMax*kSweetClockLeaseMaxHandles];
+	unsigned deadCount=0, deadHandleCount=0;
 	thread_call_t call=NULL;
 	if (fLock) {
 		IOLockLock(fLock);
@@ -767,6 +781,17 @@ void IOQcomClockProvider::stop(IOService *provider)
 			fSlots[id].generation=0;
 			fSlots[id].active=false;
 		}
+		for (unsigned g=0;g<kIOQcomConsumerGroupMax;g++) {
+			if (!fConsumerGroups[g].active) continue;
+			for (unsigned h=0;h<fConsumerGroups[g].handleCount&&h<kSweetClockLeaseMaxHandles;h++) {
+				if (fConsumerGroups[g].handles[h])
+					deadHandles[deadHandleCount++]=fConsumerGroups[g].handles[h];
+				fConsumerGroups[g].handles[h]=NULL;
+			}
+			fConsumerGroups[g].active=false;
+		}
+		memset(fConsumerGroups,0,sizeof fConsumerGroups);
+		memset(fConsumerLeases,0,sizeof fConsumerLeases);
 		/* Every registration is gone, so every demand entry is void. */
 		memset(fLedger,0,sizeof fLedger);
 		memset(fRateEntries,0,sizeof fRateEntries);
@@ -777,6 +802,7 @@ void IOQcomClockProvider::stop(IOService *provider)
 		thread_call_cancel_wait(call);
 		thread_call_free(call);
 	}
+	for (unsigned i=0;i<deadHandleCount;i++) OSSafeReleaseNULL(deadHandles[i]);
 	OSSafeReleaseNULL(deadPower);
 	for (unsigned i=0;i<deadCount;i++) OSSafeReleaseNULL(dead[i]);
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C1 phase=stop result=0 withdrawn=%u\n",deadCount);
@@ -886,6 +912,7 @@ IOReturn IOQcomClockProvider::withdrawController(IOQcomClockController *controll
 	 * entries are dropped before anyone can mistake them for a replacement's state. */
 	ledgerForget(victim->clockControllerID());
 	rateConstraintForget(victim->clockControllerID());
+	consumerLeaseForget(victim->clockControllerID());
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C1 resource=cc%u consumer=provider phase=withdraw result=0\n",
 	 victim->clockControllerID());
 	victim->release();
@@ -1271,6 +1298,459 @@ IOReturn IOQcomClockProvider::acquireClock(IOService *consumer,const char *name,
 	 (unsigned long long)generation,count);
 	*out=handle;
 	return kIOReturnSuccess;
+}
+
+/* C6-04: bind one migrated handoff clock into a real IOQcomClockHandle without
+ * requiring ADT properties. Touches zero hardware registers. */
+IOReturn IOQcomClockProvider::acquireClockHandle(IOService *consumer,
+ uint32_t controllerID,uint32_t localID,IOQcomClockHandle **out)
+{
+	if (out) *out=NULL;
+	if (!consumer||!out||controllerID==0||controllerID>=kIOQcomCCMax||localID==0)
+		return kIOReturnBadArgument;
+	IOQcomClockController *controller=NULL;
+	uint64_t generation=0;
+	IOReturn result=retainController(controllerID,0,&controller,&generation);
+	if (result!=kIOReturnSuccess) return kIOReturnNotReady;
+	if (!controller->ownsHandoffClock(localID)) {
+		controller->release();
+		return kIOReturnNotFound;
+	}
+	IOQcomClockHandle *handle=OSTypeAlloc(IOQcomClockHandle);
+	if (!handle||!handle->init()) {
+		OSSafeReleaseNULL(handle);
+		controller->release();
+		return kIOReturnNoMemory;
+	}
+	handle->fProvider=this;
+	retain();
+	handle->fConsumer=consumer;
+	consumer->retain();
+	handle->fController=controllerID;
+	handle->fLocalID=localID;
+	handle->fGeneration=generation;
+	handle->fToken=0;
+	IOLockLock(fLock);
+	Slot &slot=fSlots[controllerID];
+	bool live=fReady&&!fStopping&&slot.active&&slot.generation==generation&&
+	 slot.controller==controller;
+	if (live) {
+		fNextToken++;
+		if (fNextToken==0) fNextToken=1;
+		handle->fToken=fNextToken;
+		fHandles++;
+	}
+	IOLockUnlock(fLock);
+	controller->release();
+	if (!live) {
+		handle->release();
+		return kIOReturnNotReady;
+	}
+	*out=handle;
+	return kIOReturnSuccess;
+}
+
+IOReturn IOQcomClockProvider::clockLeaseBindThunk(void *context,IOService *consumer,
+ const char *groupName,uint32_t controller,const uint32_t *localIDs,unsigned count,
+ uint32_t mask,SweetClockLeaseBindOp *op)
+{
+	IOQcomClockProvider *self=(IOQcomClockProvider *)context;
+	return self?self->bindConsumerClockGroup(consumer,groupName,controller,localIDs,count,mask,op):kIOReturnNotReady;
+}
+
+void IOQcomClockProvider::clockLeaseUnbindThunk(void *context,uint32_t bindingID)
+{
+	IOQcomClockProvider *self=(IOQcomClockProvider *)context;
+	if (self) self->unbindConsumerClockGroup(bindingID);
+}
+
+IOReturn IOQcomClockProvider::clockLeaseAcquireThunk(void *context,uint32_t bindingID,
+ const char *role,uint32_t mask,bool silent,SweetClockLeaseOp *op)
+{
+	IOQcomClockProvider *self=(IOQcomClockProvider *)context;
+	return self?self->acquireConsumerLease(bindingID,role,mask,silent,op):kIOReturnNotReady;
+}
+
+IOReturn IOQcomClockProvider::clockLeaseReleaseThunk(void *context,uint32_t bindingID,
+ uint64_t token,const char *role,bool silent,SweetClockLeaseOp *op)
+{
+	IOQcomClockProvider *self=(IOQcomClockProvider *)context;
+	return self?self->releaseConsumerLease(bindingID,token,role,silent,op):kIOReturnNotReady;
+}
+
+IOReturn IOQcomClockProvider::clockLeaseValidateThunk(void *context,uint32_t bindingID,
+ uint64_t token,uint64_t *generationOut)
+{
+	IOQcomClockProvider *self=(IOQcomClockProvider *)context;
+	return self?self->validateConsumerLease(bindingID,token,generationOut):kIOReturnNotReady;
+}
+
+void IOQcomClockProvider::publishClockLeaseDoor(void)
+{
+	fClockLeaseDoor.name="IOQcomClockProvider";
+	fClockLeaseDoor.context=this;
+	fClockLeaseDoor.bindGroup=IOQcomClockProvider::clockLeaseBindThunk;
+	fClockLeaseDoor.unbindGroup=IOQcomClockProvider::clockLeaseUnbindThunk;
+	fClockLeaseDoor.acquireLease=IOQcomClockProvider::clockLeaseAcquireThunk;
+	fClockLeaseDoor.releaseLease=IOQcomClockProvider::clockLeaseReleaseThunk;
+	fClockLeaseDoor.validateLease=IOQcomClockProvider::clockLeaseValidateThunk;
+	if (!sweet_clock_lease_door_publish(&fClockLeaseDoor)) {
+		memset(&fClockLeaseDoor,0,sizeof fClockLeaseDoor);
+		fClockLeaseDoorPublished=false;
+		return;
+	}
+	fClockLeaseDoorPublished=true;
+}
+
+void IOQcomClockProvider::withdrawClockLeaseDoor(void)
+{
+	if (!fClockLeaseDoorPublished) return;
+	sweet_clock_lease_door_withdraw(&fClockLeaseDoor);
+	fClockLeaseDoorPublished=false;
+	memset(&fClockLeaseDoor,0,sizeof fClockLeaseDoor);
+}
+
+void IOQcomClockProvider::consumerLeaseForget(uint32_t controller)
+{
+	if (!fLock) return;
+	IOLockLock(fLock);
+	for (unsigned i=0;i<kIOQcomConsumerLeaseMax;i++) {
+		if (fConsumerLeases[i].active&&fConsumerLeases[i].controller==controller) {
+			fConsumerLeases[i].active=false;
+			fConsumerLeases[i].token=0;
+		}
+	}
+	for (unsigned g=0;g<kIOQcomConsumerGroupMax;g++) {
+		if (fConsumerGroups[g].active&&fConsumerGroups[g].controller==controller) {
+			fConsumerGroups[g].holders=0;
+		}
+	}
+	IOLockUnlock(fLock);
+}
+
+IOReturn IOQcomClockProvider::bindConsumerClockGroup(IOService *consumer,
+ const char *groupName,uint32_t controller,const uint32_t *localIDs,unsigned count,
+ uint32_t mask,SweetClockLeaseBindOp *op)
+{
+	if (!op) return kIOReturnBadArgument;
+	memset(op,0,sizeof *op);
+	op->controller=controller;
+	op->mask=mask;
+	op->owner="IOQcomClockProvider";
+	op->stage="bind";
+	if (!consumer||!localIDs||count==0||count>kSweetClockLeaseMaxHandles||!mask||
+	    controller==0||controller>=kIOQcomCCMax) {
+		op->detail="bad-argument";
+		return kIOReturnBadArgument;
+	}
+	if (!fLock) {
+		op->detail="provider-not-ready";
+		return kIOReturnNotReady;
+	}
+	const char *cname=groupName&&*groupName?groupName:clockConsumerName(consumer);
+	IOQcomClockHandle *bound[kSweetClockLeaseMaxHandles]={};
+	uint64_t gen=0;
+	for (unsigned i=0;i<count;i++) {
+		IOReturn rc=acquireClockHandle(consumer,controller,localIDs[i],&bound[i]);
+		if (rc!=kIOReturnSuccess) {
+			for (unsigned j=0;j<i;j++) OSSafeReleaseNULL(bound[j]);
+			op->detail=(rc==kIOReturnNotFound)?"clock-not-owned":"controller-absent";
+			char res[kIOQcomLogBuf];
+			clockResource(res,sizeof res,controller,localIDs[i]);
+			SWEET_LOG_WARN("SWEET CLOCK: planID=C6 resource=%s consumer=%s phase=dsi-bind result=%d detail=%s index=%u\n",
+			 res,cname,rc,op->detail,i);
+			return rc;
+		}
+		if (i==0) gen=bound[i]->generation();
+		else if (bound[i]->generation()!=gen) {
+			for (unsigned j=0;j<=i;j++) OSSafeReleaseNULL(bound[j]);
+			op->detail="generation-changed";
+			return kIOReturnNotReady;
+		}
+	}
+	uint32_t bid=0;
+	IOReturn rc=kIOReturnNoResources;
+	IOLockLock(fLock);
+	bool live=fReady&&!fStopping&&fSlots[controller].active&&
+	 fSlots[controller].generation==gen;
+	if (!live) {
+		rc=kIOReturnNotReady;
+		op->detail="registration-withdrawn";
+	} else {
+		for (unsigned g=0;g<kIOQcomConsumerGroupMax;g++) {
+			if (fConsumerGroups[g].active) continue;
+			bid=fNextBindingID++;
+			if (fNextBindingID==0) fNextBindingID=1;
+			ConsumerGroup &grp=fConsumerGroups[g];
+			memset(&grp,0,sizeof grp);
+			grp.bindingID=bid;
+			grp.controller=controller;
+			grp.mask=mask;
+			grp.handleCount=count;
+			grp.holders=0;
+			grp.generation=gen;
+			grp.firstHandleToken=bound[0]->token();
+			for (unsigned i=0;i<count;i++) {
+				grp.localIDs[i]=localIDs[i];
+				grp.handles[i]=bound[i];
+			}
+			snprintf(grp.consumerName,sizeof grp.consumerName,"%s",cname);
+			grp.active=true;
+			rc=kIOReturnSuccess;
+			break;
+		}
+		if (rc==kIOReturnNoResources) op->detail="group-slots-full";
+	}
+	IOLockUnlock(fLock);
+	if (rc!=kIOReturnSuccess) {
+		for (unsigned i=0;i<count;i++) OSSafeReleaseNULL(bound[i]);
+		return rc;
+	}
+	op->bindingID=bid;
+	op->handleCount=count;
+	op->generation=gen;
+	op->firstHandleToken=bound[0]->token();
+	op->detail="bound";
+	char res[kIOQcomLogBuf];
+	clockResource(res,sizeof res,controller,localIDs[0]);
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=%s phase=dsi-bind result=0 binding=%u generation=%llu handles=%u mask=%#x first-handle=%llu\n",
+	 res,cname,bid,(unsigned long long)gen,count,mask,
+	 (unsigned long long)op->firstHandleToken);
+	return kIOReturnSuccess;
+}
+
+void IOQcomClockProvider::unbindConsumerClockGroup(uint32_t bindingID)
+{
+	if (!bindingID||!fLock) return;
+	IOQcomClockHandle *dead[kSweetClockLeaseMaxHandles]={};
+	unsigned deadCount=0;
+	IOLockLock(fLock);
+	for (unsigned i=0;i<kIOQcomConsumerLeaseMax;i++) {
+		if (fConsumerLeases[i].active&&fConsumerLeases[i].bindingID==bindingID) {
+			fConsumerLeases[i].active=false;
+			fConsumerLeases[i].token=0;
+		}
+	}
+	for (unsigned g=0;g<kIOQcomConsumerGroupMax;g++) {
+		if (!fConsumerGroups[g].active||fConsumerGroups[g].bindingID!=bindingID) continue;
+		for (unsigned h=0;h<fConsumerGroups[g].handleCount&&h<kSweetClockLeaseMaxHandles;h++) {
+			dead[deadCount++]=fConsumerGroups[g].handles[h];
+			fConsumerGroups[g].handles[h]=NULL;
+		}
+		fConsumerGroups[g].active=false;
+		fConsumerGroups[g].holders=0;
+		break;
+	}
+	IOLockUnlock(fLock);
+	for (unsigned i=0;i<deadCount;i++) OSSafeReleaseNULL(dead[i]);
+}
+
+IOReturn IOQcomClockProvider::acquireConsumerLease(uint32_t bindingID,
+ const char *role,uint32_t mask,bool silent,SweetClockLeaseOp *op)
+{
+	if (!op) return kIOReturnBadArgument;
+	memset(op,0,sizeof *op);
+	op->bindingID=bindingID;
+	op->mask=mask;
+	op->owner="IOQcomClockProvider";
+	op->stage="lease";
+	if (!bindingID||!role||!*role||!mask) {
+		op->detail="bad-argument";
+		return kIOReturnBadArgument;
+	}
+	if (!fLock) {
+		op->detail="provider-not-ready";
+		return kIOReturnNotReady;
+	}
+	IOReturn rc=kIOReturnNotFound;
+	uint32_t controller=0, firstLocal=0, holders=0, handleCount=0;
+	uint64_t token=0, gen=0;
+	char cname[32]="SweetMDSS";
+	IOLockLock(fLock);
+	if (!fReady||fStopping) {
+		rc=kIOReturnNotReady;
+		op->detail="provider-stopped";
+	} else {
+		ConsumerGroup *grp=NULL;
+		for (unsigned g=0;g<kIOQcomConsumerGroupMax;g++) {
+			if (fConsumerGroups[g].active&&fConsumerGroups[g].bindingID==bindingID) {
+				grp=&fConsumerGroups[g];
+				break;
+			}
+		}
+		if (!grp) {
+			rc=kIOReturnNotFound;
+			op->detail="binding-not-found";
+		} else if (grp->mask!=mask) {
+			rc=kIOReturnBadArgument;
+			op->detail="mask-mismatch";
+		} else if (!fSlots[grp->controller].active||
+		           fSlots[grp->controller].generation!=grp->generation) {
+			rc=kIOReturnNotReady;
+			op->detail="generation-stale";
+		} else {
+			unsigned slot=kIOQcomConsumerLeaseMax;
+			for (unsigned i=0;i<kIOQcomConsumerLeaseMax;i++) {
+				if (!fConsumerLeases[i].active) { slot=i; break; }
+			}
+			if (slot==kIOQcomConsumerLeaseMax) {
+				rc=kIOReturnNoResources;
+				op->detail="lease-slots-full";
+			} else {
+				token=++fNextConsumerToken;
+				if (token<=kSweetClockLeaseTokenBase) {
+					fNextConsumerToken=kSweetClockLeaseTokenBase+1;
+					token=fNextConsumerToken;
+				}
+				fConsumerLeases[slot].token=token;
+				fConsumerLeases[slot].generation=grp->generation;
+				fConsumerLeases[slot].bindingID=bindingID;
+				fConsumerLeases[slot].controller=grp->controller;
+				fConsumerLeases[slot].mask=mask;
+				fConsumerLeases[slot].active=true;
+				grp->holders++;
+				controller=grp->controller;
+				firstLocal=grp->localIDs[0];
+				holders=grp->holders;
+				handleCount=grp->handleCount;
+				gen=grp->generation;
+				snprintf(cname,sizeof cname,"%s",grp->consumerName);
+				rc=kIOReturnSuccess;
+				op->detail="acquired";
+			}
+		}
+	}
+	IOLockUnlock(fLock);
+	if (rc!=kIOReturnSuccess) return rc;
+	op->token=token;
+	op->generation=gen;
+	op->holders=holders;
+	op->handleCount=handleCount;
+	if (!silent) {
+		char res[kIOQcomLogBuf];
+		clockResource(res,sizeof res,controller,firstLocal);
+		SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=%s phase=dsi-lease-acquire result=0 role=%s token=%llu generation=%llu mask=%#x holders=%u handles=%u\n",
+		 res,cname,role,(unsigned long long)token,(unsigned long long)gen,
+		 mask,holders,handleCount);
+	}
+	return kIOReturnSuccess;
+}
+
+IOReturn IOQcomClockProvider::releaseConsumerLease(uint32_t bindingID,
+ uint64_t token,const char *role,bool silent,SweetClockLeaseOp *op)
+{
+	if (!op) return kIOReturnBadArgument;
+	memset(op,0,sizeof *op);
+	op->bindingID=bindingID;
+	op->token=token;
+	op->owner="IOQcomClockProvider";
+	op->stage="lease";
+	if (!bindingID||!token||!role||!*role) {
+		op->detail="bad-argument";
+		return kIOReturnBadArgument;
+	}
+	if (!fLock) {
+		op->detail="provider-not-ready";
+		return kIOReturnNotReady;
+	}
+	IOReturn rc=kIOReturnNotFound;
+	uint32_t controller=0, firstLocal=0, mask=0, holders=0, handleCount=0;
+	uint64_t gen=0;
+	char cname[32]="SweetMDSS";
+	IOLockLock(fLock);
+	if (!fReady||fStopping) {
+		rc=kIOReturnNotReady;
+		op->detail="provider-stopped";
+	} else {
+		ConsumerGroup *grp=NULL;
+		for (unsigned g=0;g<kIOQcomConsumerGroupMax;g++) {
+			if (fConsumerGroups[g].active&&fConsumerGroups[g].bindingID==bindingID) {
+				grp=&fConsumerGroups[g];
+				break;
+			}
+		}
+		if (!grp) {
+			rc=kIOReturnNotFound;
+			op->detail="binding-not-found";
+		} else if (!fSlots[grp->controller].active||
+		           fSlots[grp->controller].generation!=grp->generation) {
+			rc=kIOReturnNotReady;
+			op->detail="generation-stale";
+		} else {
+			for (unsigned i=0;i<kIOQcomConsumerLeaseMax;i++) {
+				if (!fConsumerLeases[i].active||fConsumerLeases[i].token!=token||
+				    fConsumerLeases[i].bindingID!=bindingID) continue;
+				fConsumerLeases[i].active=false;
+				fConsumerLeases[i].token=0;
+				if (grp->holders) grp->holders--;
+				controller=grp->controller;
+				firstLocal=grp->localIDs[0];
+				mask=grp->mask;
+				holders=grp->holders;
+				handleCount=grp->handleCount;
+				gen=grp->generation;
+				snprintf(cname,sizeof cname,"%s",grp->consumerName);
+				rc=kIOReturnSuccess;
+				op->detail="released";
+				break;
+			}
+			if (rc!=kIOReturnSuccess) op->detail="token-not-found";
+		}
+	}
+	IOLockUnlock(fLock);
+	if (rc!=kIOReturnSuccess) return rc;
+	op->mask=mask;
+	op->generation=gen;
+	op->holders=holders;
+	op->handleCount=handleCount;
+	if (!silent) {
+		char res[kIOQcomLogBuf];
+		clockResource(res,sizeof res,controller,firstLocal);
+		SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=%s phase=dsi-lease-release result=0 role=%s token=%llu generation=%llu mask=%#x holders=%u\n",
+		 res,cname,role,(unsigned long long)token,(unsigned long long)gen,
+		 mask,holders);
+	}
+	return kIOReturnSuccess;
+}
+
+IOReturn IOQcomClockProvider::validateConsumerLease(uint32_t bindingID,
+ uint64_t token,uint64_t *generationOut)
+{
+	if (generationOut) *generationOut=0;
+	if (!bindingID||!token) return kIOReturnBadArgument;
+	if (!fLock) return kIOReturnNotReady;
+	IOReturn rc=kIOReturnNotFound;
+	uint64_t gen=0;
+	IOLockLock(fLock);
+	if (!fReady||fStopping) {
+		rc=kIOReturnNotReady;
+	} else {
+		ConsumerGroup *grp=NULL;
+		for (unsigned g=0;g<kIOQcomConsumerGroupMax;g++) {
+			if (fConsumerGroups[g].active&&fConsumerGroups[g].bindingID==bindingID) {
+				grp=&fConsumerGroups[g];
+				break;
+			}
+		}
+		if (!grp) {
+			rc=kIOReturnNotFound;
+		} else if (!fSlots[grp->controller].active||
+		           fSlots[grp->controller].generation!=grp->generation) {
+			rc=kIOReturnNotReady;
+		} else {
+			for (unsigned i=0;i<kIOQcomConsumerLeaseMax;i++) {
+				if (fConsumerLeases[i].active&&fConsumerLeases[i].token==token&&
+				    fConsumerLeases[i].bindingID==bindingID) {
+					gen=grp->generation;
+					rc=kIOReturnSuccess;
+					break;
+				}
+			}
+		}
+	}
+	IOLockUnlock(fLock);
+	if (rc==kIOReturnSuccess&&generationOut) *generationOut=gen;
+	return rc;
 }
 
 /* C5-01. A domain is named by the pair the published listing prints - the same

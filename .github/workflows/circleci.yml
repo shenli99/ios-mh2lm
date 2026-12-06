@@ -318,6 +318,17 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/SweetMDSSClock.inc 'if (sweet_disp_branch_is_handoff(i)) {'
             require_marker xnu/iokit/Kernel/arm/SweetMDSSCore.inc 'IOReturn hrc=sweet_disp_branch_door_vote(i,true,&op);'
             require_marker xnu/iokit/Kernel/arm/SweetMDSSLink.inc 'bool SweetMDSS::linkHandoffBranch(uint32_t branch,bool enable,IOReturn *rcOut)'
+            # C6-04: DSI0 consumer clock-lease migration onto IOQcomClockProvider's public clock-handle entry.
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/SweetClockLeaseDoor.cpp'
+            require_marker xnu/iokit/Kernel/arm/SweetClockLeaseDoor.h 'kSweetClockLeaseTokenBase = 0x10000ULL'
+            require_marker xnu/iokit/Kernel/arm/SweetClockLeaseDoor.h 'sweet_clock_lease_door_acquire('
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'IOQcomDispCC::ownsHandoffClock(uint32_t localID) const'
+            require_marker xnu/iokit/Kernel/arm/IOQcomClock.cpp 'IOQcomClockProvider::acquireClockHandle('
+            require_marker xnu/iokit/Kernel/arm/IOQcomClock.cpp 'IOQcomClockProvider::bindConsumerClockGroup('
+            require_marker xnu/iokit/Kernel/arm/IOQcomClock.cpp 'phase=dsi-bind result=0 binding=%u generation=%llu handles=%u mask=%#x first-handle=%llu'
+            require_marker xnu/iokit/Kernel/arm/IOQcomClock.cpp 'phase=dsi-lease-acquire result=0 role=%s token=%llu generation=%llu mask=%#x holders=%u handles=%u'
+            require_marker xnu/iokit/Kernel/arm/IOQcomClock.cpp 'phase=dsi-lease-release result=0 role=%s token=%llu generation=%llu mask=%#x holders=%u'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSClock.inc 'IOReturn SweetMDSS::ensureDsiClockBinding(void)'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

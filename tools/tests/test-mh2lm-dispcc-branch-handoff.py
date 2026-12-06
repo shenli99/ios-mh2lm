@@ -129,6 +129,9 @@ helpers = helpers.replace(
 helpers = helpers.replace(
     '  domainDoorActive=sweet_disp_domain_door_publish(&domainDoor);assert(domainDoorActive);',
     '  domainDoorActive=false; /* C6-03 test uses real IOQcomDispCC for GDSC too */')
+helpers = helpers.replace(
+    '  leaseDoorActive=sweet_clock_lease_door_publish(&leaseDoor);assert(leaseDoorActive);',
+    '  leaseDoorActive=false; /* C6-03 test uses real IOQcomClockProvider */')
 assert 'C6-03 test uses real IOQcomDispCC' in helpers
 assert 'C6-03 test uses real IOQcomDispCC for PLL1 too' in helpers
 assert 'C6-03 test uses real IOQcomDispCC for AHB RCG too' in helpers

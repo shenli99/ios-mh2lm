@@ -376,6 +376,7 @@ class IOQcomDispCC : public IOQcomClockController {
 	static uint64_t handoffDomainWritesThunk(void *context);
 public:
 	uint32_t clockControllerID(void) const APPLE_KEXT_OVERRIDE;
+	bool ownsHandoffClock(uint32_t localID) const APPLE_KEXT_OVERRIDE;
 	IOReturn copyClockInfo(uint32_t localID,IOQcomClockInfo *info) APPLE_KEXT_OVERRIDE;
 	IOReturn copyClockState(uint32_t localID,IOQcomClockState *state) APPLE_KEXT_OVERRIDE;
 	bool copyClockName(uint32_t localID,char *buffer,unsigned size) APPLE_KEXT_OVERRIDE;

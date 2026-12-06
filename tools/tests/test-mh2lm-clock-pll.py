@@ -26,8 +26,10 @@ prelude = ns['prelude']
 extra = ns['extra']
 
 arm = Path(sys.argv[1]).resolve() / 'iokit/Kernel/arm'
-clock_header = (arm / 'IOQcomClock.h').read_text()
-clock_source = (arm / 'IOQcomClock.cpp').read_text()
+lease_door_header = re.sub(r'^#include.*\n', '', (arm / 'SweetClockLeaseDoor.h').read_text(), flags=re.M)
+lease_door_source = re.sub(r'^#include.*\n', '', (arm / 'SweetClockLeaseDoor.cpp').read_text(), flags=re.M)
+clock_header = lease_door_header + '\n' + (arm / 'IOQcomClock.h').read_text()
+clock_source = lease_door_source + '\n' + (arm / 'IOQcomClock.cpp').read_text()
 disp_door_header = re.sub(r'^#include.*\n', '', (arm / 'SweetDispBranchDoor.h').read_text(), flags=re.M)
 disp_door_source = re.sub(r'^#include.*\n', '', (arm / 'SweetDispBranchDoor.cpp').read_text(), flags=re.M)
 disp_pll_door_header = re.sub(r'^#include.*\n', '', (arm / 'SweetDispPllDoor.h').read_text(), flags=re.M)

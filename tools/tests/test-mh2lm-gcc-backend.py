@@ -154,7 +154,9 @@ static void IODelay(unsigned us){(void)us;++gccDelayCalls;}
 '''
 
 arm = Path(sys.argv[1]).resolve()/'iokit/Kernel/arm'
-header = re.sub(r'^#include.*\n', '', (arm/'IOQcomClock.h').read_text(), flags=re.M)
+lease_door_header = re.sub(r'^#include.*\n', '', (arm/'SweetClockLeaseDoor.h').read_text(), flags=re.M)
+lease_door_source = re.sub(r'^#include.*\n', '', (arm/'SweetClockLeaseDoor.cpp').read_text(), flags=re.M)
+header = lease_door_header + '\n' + re.sub(r'^#include.*\n', '', (arm/'IOQcomClock.h').read_text(), flags=re.M)
 gcc_header = re.sub(r'^#include.*\n', '', (arm/'IOQcomGCC.h').read_text(), flags=re.M)
 # The contract classes keep their members implicitly private; the harness seeds
 # windows and inspects counters, so it widens access by type, not by macro.
@@ -166,7 +168,7 @@ gcc_header = gcc_header.replace('class IOQcomGCC : public IOQcomClockController 
                                 'struct IOQcomGCC : public IOQcomClockController {')
 assert 'struct IOQcomGCC' in gcc_header
 
-provider = re.sub(r'^#include.*\n', '', (arm/'IOQcomClock.cpp').read_text(), flags=re.M)
+provider = lease_door_source + '\n' + re.sub(r'^#include.*\n', '', (arm/'IOQcomClock.cpp').read_text(), flags=re.M)
 raw = (arm/'IOQcomGCC.cpp').read_text()
 # Structural evidence: exactly one device memory load and exactly one store,
 # both inside their accessor, and the store sits between its barriers in the

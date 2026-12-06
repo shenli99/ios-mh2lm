@@ -52,6 +52,50 @@ struct Harness {
  SweetDispDomainDoor domainDoor{};
  uint64_t domainDoorWrites=0;
  bool domainDoorActive=false;
+ SweetClockLeaseDoor leaseDoor{};
+ struct FixtureLeaseState {
+  uint32_t nextBinding=1;
+  uint64_t nextToken=kSweetClockLeaseTokenBase;
+  uint32_t boundID=0, boundMask=0, holders=0;
+  std::map<uint64_t,uint32_t> tokens;
+ } leaseState;
+ bool leaseDoorActive=false;
+ static IOReturn fixtureLeaseBind(void*ctx,IOService*,const char*,uint32_t ctrl,const uint32_t*,unsigned count,uint32_t mask,SweetClockLeaseBindOp*op){
+  auto*st=(FixtureLeaseState*)ctx;
+  memset(op,0,sizeof *op);op->controller=ctrl;op->mask=mask;op->owner="IOQcomClockProvider-fixture";op->stage="bind";
+  if(count!=kSweetClockLeaseDsiCount||!mask){op->detail="bad-argument";return kIOReturnBadArgument;}
+  st->boundID=st->nextBinding++;st->boundMask=mask;st->holders=0;st->tokens.clear();
+  op->bindingID=st->boundID;op->handleCount=count;op->generation=2;op->firstHandleToken=16;op->detail="bound";
+  return kIOReturnSuccess;
+ }
+ static void fixtureLeaseUnbind(void*ctx,uint32_t bid){
+  auto*st=(FixtureLeaseState*)ctx;
+  if(st->boundID==bid){st->boundID=0;st->holders=0;st->tokens.clear();}
+ }
+ static IOReturn fixtureLeaseAcquire(void*ctx,uint32_t bid,const char*,uint32_t mask,bool,SweetClockLeaseOp*op){
+  auto*st=(FixtureLeaseState*)ctx;
+  memset(op,0,sizeof *op);op->bindingID=bid;op->mask=mask;op->owner="IOQcomClockProvider-fixture";op->stage="lease";
+  if(!bid||bid!=st->boundID||mask!=st->boundMask){op->detail="binding-not-found";return kIOReturnNotReady;}
+  uint64_t tok=++st->nextToken;st->tokens[tok]=bid;st->holders++;
+  op->token=tok;op->generation=2;op->holders=st->holders;op->handleCount=kSweetClockLeaseDsiCount;op->detail="acquired";
+  return kIOReturnSuccess;
+ }
+ static IOReturn fixtureLeaseRelease(void*ctx,uint32_t bid,uint64_t tok,const char*,bool,SweetClockLeaseOp*op){
+  auto*st=(FixtureLeaseState*)ctx;
+  memset(op,0,sizeof *op);op->bindingID=bid;op->token=tok;op->owner="IOQcomClockProvider-fixture";op->stage="lease";
+  auto it=st->tokens.find(tok);
+  if(it==st->tokens.end()||it->second!=bid){op->detail="token-not-found";return kIOReturnNotFound;}
+  st->tokens.erase(it);if(st->holders)st->holders--;
+  op->mask=st->boundMask;op->generation=2;op->holders=st->holders;op->handleCount=kSweetClockLeaseDsiCount;op->detail="released";
+  return kIOReturnSuccess;
+ }
+ static IOReturn fixtureLeaseValidate(void*ctx,uint32_t bid,uint64_t tok,uint64_t*gen){
+  auto*st=(FixtureLeaseState*)ctx;
+  auto it=st->tokens.find(tok);
+  if(it==st->tokens.end()||it->second!=bid||bid!=st->boundID)return kIOReturnNotReady;
+  if(gen)*gen=2;
+  return kIOReturnSuccess;
+ }
  static IOReturn fixtureDomainQuery(void*ctx,uint32_t domain,SweetDispDomainQuery*out){
   auto*w=(uint64_t*)ctx;
   if(!out)return kIOReturnBadArgument;
@@ -212,6 +256,11 @@ struct Harness {
   domainDoor.name="IOQcomDispCC-fixture";domainDoor.context=&domainDoorWrites;
   domainDoor.queryDomain=Harness::fixtureDomainQuery;domainDoor.holdDomain=Harness::fixtureDomainHold;domainDoor.writes=Harness::fixtureDomainWrites;
   domainDoorActive=sweet_disp_domain_door_publish(&domainDoor);assert(domainDoorActive);
+  leaseDoor.name="IOQcomClockProvider-fixture";leaseDoor.context=&leaseState;
+  leaseDoor.bindGroup=Harness::fixtureLeaseBind;leaseDoor.unbindGroup=Harness::fixtureLeaseUnbind;
+  leaseDoor.acquireLease=Harness::fixtureLeaseAcquire;leaseDoor.releaseLease=Harness::fixtureLeaseRelease;
+  leaseDoor.validateLease=Harness::fixtureLeaseValidate;
+  leaseDoorActive=sweet_clock_lease_door_publish(&leaseDoor);assert(leaseDoorActive);
   warmFixture();n=nub();r=make(n);d=displayNub();m=displayMake(d,r);
   assert(m->fManagedEnabled&&m->fManagedState==SweetMDSS::ManagedIdle&&!writes());
   irqTimer(m);assert(m->fIrqState==SweetMDSS::IrqProbe);assert(sweet_mdss_irq(115));fakeTicks+=50000000;irqTimer(m);
@@ -230,6 +279,7 @@ struct Harness {
  }
  ~Harness(){
   m->stop(d);auto before=trace.size();scan();assert(trace.size()==before);
+  if(leaseDoorActive){sweet_clock_lease_door_withdraw(&leaseDoor);leaseDoorActive=false;}
   if(domainDoorActive){sweet_disp_domain_door_withdraw(&domainDoor);domainDoorActive=false;}
   if(rcgDoorActive){sweet_disp_rcg_door_withdraw(&rcgDoor);rcgDoorActive=false;}
   if(pllDoorActive){sweet_disp_pll_door_withdraw(&pllDoor);pllDoorActive=false;}

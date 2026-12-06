@@ -100,8 +100,10 @@ static bool thread_call_enter_delayed(thread_call_t c,uint64_t when){
 '''
 
 arm = Path(sys.argv[1]).resolve()/'iokit/Kernel/arm'
-header = (arm/'IOQcomClock.h').read_text()
-source = (arm/'IOQcomClock.cpp').read_text()
+lease_door_header = re.sub(r'^#include.*\n', '', (arm/'SweetClockLeaseDoor.h').read_text(), flags=re.M)
+lease_door_source = re.sub(r'^#include.*\n', '', (arm/'SweetClockLeaseDoor.cpp').read_text(), flags=re.M)
+header = lease_door_header + '\n' + (arm/'IOQcomClock.h').read_text()
+source = lease_door_source + '\n' + (arm/'IOQcomClock.cpp').read_text()
 header = re.sub(r'^#include.*\n', '', header, flags=re.M)
 # The contract classes keep their members implicitly private; the harness has to
 # seed slots and observe counters, so it widens access by type, not by macro.
