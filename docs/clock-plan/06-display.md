@@ -1,12 +1,20 @@
 # C6：DISPCC 与现有显示资源逐项迁移
 
-[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：C6-01 与 C6-02 已在设备上**验收通过**（0156 抓只读 DISPCC 后端的成窗、登记、十三个探针与四条依赖拒绝，初始化写计数为零；0157 在同一只环里既复验了诊断清单的期限修正（清单从 0156-1 的第 4126 行挪到 0157-0 的第 314 行，补丁 `0261` 并入基线），又读出了 MDSS 自己读过的两处寄存器原值——`0x200c=0x221`、`0x20c8=0`／`0x20cc=0x100107`，`sel=1 div=7` 如实回 `hz=0 known=0`，补丁 `0262`）。C6-03 起的写交接卡仍须先满足总计划第 4 节的 C6 入口条件，未满足时记 blockedBy=C6-entry。
+[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：C6-01 与 C6-02 已在设备上**验收通过**（0156 抓只读 DISPCC 后端的成窗、登记、十三个探针与四条依赖拒绝，初始化写计数为零；0157 在同一只环里既复验了诊断清单的期限修正（清单从 0156-1 的第 4126 行挪到 0157-0 的第 314 行，补丁 `0261` 并入基线），又读出了 MDSS 自己读过的两处寄存器原值——`0x200c=0x221`、`0x20c8=0`／`0x20cc=0x100107`，`sel=1 div=7` 如实回 `hz=0 known=0`，补丁 `0262`）。C6 入口条件（b）（MDSS 时钟账本接口冻结）已于 2026-12-06 在基线 `424256c` 正式登记；**C6-03（`branch=7`, `0x4004`, `disp_cc_mdss_non_gdsc_ahb_clk`）已完成代码与本机全套验证，待 0180 云端编译与实机环收口**。
 
 ## 阶段目标与退出条件
 
 把当前已经运行的显示资源分批迁入公共接口。**本阶段只迁移所有权和调用边界，不新增冷初始化、最后使用者物理转换或重建算法。** C08／PD4 剩余能力仍按原计划验收。
 
 **入口条件**：C6-01／02 只读卡可随时进行。C6-03 起的写交接卡须满足[总计划第 4 节](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#4-阶段入口与依赖)的 C6 入口条件（PD4 收口，或已记录 MDSS 时钟账本接口冻结）；未满足时这些卡记 blockedBy=C6-entry。
+
+### C6 入口条件（b）：MDSS 时钟账本接口冻结记录（2026-12-06）
+
+- **冻结基线**：`424256c`（C5 已完成 10/12 实机收口至 C5-12，仅 C5-08/09 待 C6-08 PLL 交接）。
+- **冻结范围（`SweetMDSSClock.inc` / `SweetDisplayClock.h`）**：
+  - 租约账本字段：`fClockLeases[6]`、`fClockClient[6]`、`fClockReferences[10]`、`fClockOwnedMask`、`fClockKnownMask`、`fClockIssuedMask`、`fClockDirectWrites[10]`、`fClockVoteSettleAt`。
+  - 租约与生命周期入口：`setupLocalClocks`、`retainLocalClocks`、`releaseLocalClocks`、`localClockStatus`、`advanceLocalClocks`、`finishLocalClocks`、`localClocksReady`、`prepareDisplayClients`、`startMDPClient`、`stopMDPClient`、`retainDSITransferClock`、`releaseDSITransferClock`。
+- **冻结纪律**：此后 C6 逐项迁移期间，禁止在 C6 卡片之外并行修改上述显示时钟账本与生命周期逻辑；如需调整，必须先修订对应 C6 卡片边界与所有权表，严禁出现双 writer。
 
 每次转交一个寄存器资源集之前，必须列明旧／新方、在途条件、保留票和不可逆边界；可采用“下一次启动只启用新 owner”的切换，不能在线强抢。共享 CC 窗口可以只读重叠，实际写操作必须逐资源唯一。
 
@@ -209,6 +217,20 @@ rate 多半是 Unknown，而一个大多数时候只能回答 Unknown 的能力�
 - **实机检验**：该 branch 的一次原有自然请求命中新 owner，旧 writer 计数不再增长，画面及相关生命周期保持。
 - **预期结果**：一个 branch 的单写者迁移通过；其余 branch 仍按所有权表管理。
 - **失败归属**：C6-03/<branch-ID> handoff／write／completion。
+
+#### C6-03 迁移对象与本机验证记录（`branch=7` / `0x4004`，待 0180 实机环）
+
+- **迁移对象与交接单**：
+  - **资源**：`branch=7`（`disp_cc_mdss_non_gdsc_ahb_clk`，CBCR `0x4004`，`BRANCH_VOTED`，`IOQcomDispCC` 侧资源 ID `cc2:0x5`）——0179 实机环（第 2385～2389 行）已证其余 9 个显示 branch 均由 ABL 继承开启，唯有 `branch=7` 在每次自然启动中执行真实硬件寄存器写入（`owned=0x80`），因此作为首张单 writer 迁移卡可在首次真机启动直接验证自然路径写交接。
+  - **旧方 → 新方**：`SweetMDSSClock.inc`（旧直接 `dp_wr(dp_dispcc, 0x4004, ...)`）→ `IOQcomDispCC::voteHandoffBranch()`（经 `IOQcomDispCC::writeRegister()` 唯一写辅助执行，通过单 owner `SweetDispBranchDoor` 发布）。
+  - **在途条件与不可逆边界**：`IOQcomDispCC::start()` 验证并映射 `0x0af00000/0x20000` 后在 `phase=register` 前发布 `SweetDispBranchDoor`（零写，`phase=branch-handoff ... writes=0`），`stop()` 在解除窗口映射前先持门锁撤回；第二 owner 抢占按 `ExclusiveAccess` 拒绝。`SweetMDSSClock.inc` 中 `i==kSweetDispBranchNonGdscAhb` 分支彻底消除 `dp_wr`，若新 owner 缺席或已停止，直接失败且零直接回退写入（`fClockDirectWrites[7]==0`）；释放失败时保留 `fClockOwnedMask` 不假称已释放；写后 `CLK_OFF` 超时保留 `fClockOwnedMask`/`fClockIssuedMask` 与回读诊断证据；`enable`/`voted`/10 µs `settle` 规则与既有租约账本完全保留。
+- **本机验证（已通过，尚未实机收口）**：
+  - **源码与单 writer 静态断言＋端到端宿主测试**：`tools/tests/test-mh2lm-dispcc-branch-handoff.py`（真实 `IOQcomClockProvider`＋`IOQcomDispCC`＋`SweetDispBranchDoor`＋`SweetMDSS`/`SweetMDSSClock.inc` 同编，ASan/UBSan PASS）：覆盖 0179 同形零回读自然接管（`registerWrites==1`, `fClockDirectWrites[7]==0`, `SweetScanoutActive`）、保留非 bit0 位（`0x2000`）＋共享引用＋末位释放 10 µs `settle`、单 owner 门互斥与伪造撤门拒绝、acquire/release 两端缺 owner 零回退拒绝与所有权保留、未发布 branch/未映射窗口拒绝、写后超时保留与 ≤254 B 日志预算。
+  - **回归测试**：`test-mh2lm-dispcc-backend.py`、`test-mh2lm-clock-domain.py`、`test-mh2lm-clock-pll.py`、`test-mh2lm-clock-provider.py`、`test-mh2lm-gcc-backend.py`、`test-mh2lm-rpmhcc-backend.py`、`test-mh2lm-clock-rate-arb.py`、`test-mh2lm-clock-scale-up.py`、`test-mh2lm-clock-scale-down.py`、`test-mh2lm-rsc-clock-votes.py`、`test-mh2lm-voted-halt-completion.py`、`test-mh2lm-clock-write-readback.py`、`test-mh2lm-clock-timeout-diagnostics.py`、`test-mh2lm-rsc-local-reset-evidence.py`、`test-mh2lm-display-clocks.py`、`test-mh2lm-display-noc.py`、`test-mh2lm-display-core.py`（共 18/18 PASS）。
+  - **变异检验**：9/9 独立变异全杀（100%，含 `M1` 回退直接 `dp_wr`、`M2` 绕过 handoff、`M3` 破坏无关 CBCR 位、`M4/M5` 门互斥/伪造撤门、`M6` 跳过 `stop()` 撤门、`M7/M8` 跳过 ID/窗口门、`M9` 零写拒绝误标 `owned`）。
+  - **ARM64 交叉编译**：基于 `artifact-0179/buildtree` 真 XNU 宏/头环境编译 `SweetDispBranchDoor.cpp`（3,080 B / 24 符号）、`IOQcomDispCC.cpp`（54,240 B / 492 符号）、`SweetMDSS.cpp`（310,128 B / 1,571 符号）、`IOQcomClock.cpp`（199,704 B / 991 符号）全部 `rc=0`。
+  - **审计器自检**：`audit-clock-log.py --c6-03` ＋ `make-c6-03-ring.py` ＋ `selftest-c6-03-auditor.py`（3/3 实编 C++ 产物行逐字节一致、14 合成环变体 1 正 13 负、与真 0179 环双向范围检查）全部 PASS。
+- **待实机验证（0180）**：待 0180 云端编译产包、`fastboot boot` 真机开机并提取环后，用 `--c6-03` 审计真机自然 `branch=7` 写命中 `IOQcomDispCC`（`writes=1`, `direct-writes=0`）且亮屏/触摸与显示生命周期保持正常后再收口本卡。
 
 ### C6-04 将 DSI0 租约调用绑定到公共 clock 句柄
 
