@@ -13,6 +13,7 @@
 #include "SweetTouchPanel.h"
 #include "SweetDisplayClock.h"
 #include "SweetDispBranchDoor.h"
+#include "SweetDispPllDoor.h"
 #include "SweetDSILink.h"
 #include "SweetPanelProfile.h"
 #include "SweetPanelSDRColor.h"
@@ -390,6 +391,7 @@ class SweetMDSS : public SweetDisplayBackend {
  unsigned fCoreProfile, fCorePhase, fCorePLL, fCoreCursor, fCoreRoot;
  unsigned fCoreInheritedPLL, fCoreOwnedBranches;
  unsigned fCoreProgrammedPLL;
+ unsigned fCorePllDirectWrites[2];
  uint64_t fCoreCN0, fCoreDeadline, fCoreStepDeadline, fCoreWait;
  uint32_t fCoreRootCFG;
  bool fCoreCold;

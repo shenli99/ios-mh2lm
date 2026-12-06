@@ -44,7 +44,7 @@ assert 'dp_wr(' not in clock_inc[branch7_if_idx:branch7_else_idx]
 # IOQcomDispCC.cpp keeps exactly one volatile device store statement inside writeRegister().
 assert disp_cpp.count('*(volatile uint32_t *)') == 1
 assert disp_cpp.count('*(volatile uint32_t *)((uintptr_t)base+offset)=value;') == 1
-assert disp_cpp.count('writeRegister(') == 7
+assert disp_cpp.count('writeRegister(') == 8
 assert 'kIOQcomDispNonGdscAhb=5,' in disp_h
 assert 'kSweetDispBranchNonGdscAhbOffset = 0x4004u' in door_h
 assert 'sweet_disp_branch_door_publish' in door_cpp
@@ -116,11 +116,15 @@ prelude = prelude.replace(
     1)
 assert 'dispccNub' in prelude
 
-# Disable the fixture door in Harness so ONLY real IOQcomDispCC owns the door!
+# Disable the fixture doors in Harness so ONLY real IOQcomDispCC owns the doors!
 helpers = helpers.replace(
     '  dispDoorActive=sweet_disp_branch_door_publish(&dispDoor);assert(dispDoorActive);',
     '  dispDoorActive=false; /* C6-03 test uses real IOQcomDispCC, never a fixture door */')
+helpers = helpers.replace(
+    '  pllDoorActive=sweet_disp_pll_door_publish(&pllDoor);assert(pllDoorActive);',
+    '  pllDoorActive=false; /* C6-03 test uses real IOQcomDispCC for PLL1 too */')
 assert 'C6-03 test uses real IOQcomDispCC' in helpers
+assert 'C6-03 test uses real IOQcomDispCC for PLL1 too' in helpers
 
 clock_header = re.sub(r'^#include.*\n', '', (arm / 'IOQcomClock.h').read_text(), flags=re.M)
 clock_header = clock_header.replace('class IOQcomClockHandle : public OSObject {',
@@ -350,12 +354,15 @@ int main(){
  /* ---- 4. Owner absent on acquire: refused with ZERO direct MDSS fallback write ---- */
  {
   messages.clear();trace.clear();
-  assert(sweet_disp_branch_door()==nullptr);
+  RealDispCC cc;cc.start();
   Harness h;
   regs[bases[1]+0x4004]=0x2000u;
   regs[bases[1]+0x400c]=0x80004000u;
   regs[bases[1]+0x4008]=0x80008000u;
   configReady(h);
+  /* Withdraw only the branch door right before branch=7 acquisition (keeping PLL1 door alive) */
+  cc.disp->withdrawBranchHandoff();
+  assert(sweet_disp_branch_door()==nullptr);
   for(unsigned j=0;j<4000&&h.m->fManagedState!=SweetMDSS::ManagedFault;++j)stepRSC(h);
   assert(h.m->fManagedState==SweetMDSS::ManagedFault);
   assert(branch7TraceWrites()==0);
@@ -367,6 +374,7 @@ int main(){
   assert(logged("SWEET MDSS CLOCK: branch-handoff branch=7 result="+std::to_string(kIOReturnNotReady)+" stage=handoff detail=owner-absent owner=none direct-writes=0 owner-writes=0"));
   assert(!sourceWritten());
   checkLogBudget();
+  cc.stop();
  }
 
  /* ---- 5. Owner withdrawn before release: zero fallback write, ownership retained ---- */
@@ -380,8 +388,8 @@ int main(){
   configReady(h);
   for(unsigned j=0;j<4000&&h.m->fNoCPhase!=NData;++j)stepRSC(h);
   assert(h.m->fNoCPhase==NData&&cc.disp->registerWrites()==1&&(h.m->fClockOwnedMask&0x80u));
-  /* Withdraw IOQcomDispCC before release */
-  cc.stop();
+  /* Withdraw branch door before release (keeping PLL1 door alive so release reaches branch=7) */
+  cc.disp->withdrawBranchHandoff();
   assert(sweet_disp_branch_door()==nullptr);
   auto tok=h.m->fNoCClockToken;
   h.m->fNoCTarget.registerPeak=0;h.m->fNoCCursor=h.m->fNoCCount;
@@ -395,6 +403,7 @@ int main(){
   assert(h.m->fClockDirectWrites[7]==0);
   assert(h.m->fClockOwnedMask&0x80u); /* uncertain withdrawal ownership retained */
   checkLogBudget();
+  cc.stop();
  }
 
  /* ---- 6. Direct IOQcomDispCC refusals & post-write CLK_OFF timeout retention ---- */

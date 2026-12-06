@@ -15,8 +15,23 @@ bool SweetMDSS::coreConfigAccessible(void)
 bool SweetMDSS::corePLLReady(unsigned pll)
 {
  if (pll>1) return false;
- uint32_t b=pll*0x1000u, mode=dp_rd(dp_dispcc,b);
  bool configured=(fCoreProgrammedPLL&(1u<<pll))!=0;
+ if (pll==kSweetDispPll1) {
+  /* C6-08: disp_cc_pll1 (0x1000) is owned by IOQcomDispCC via SweetDispPllDoor. */
+  SweetDispPllQuery q={};
+  if (sweet_disp_pll_door_query(pll,&q)!=kIOReturnSuccess || !q.readable) return false;
+  if (!(q.mode&0x80000000u) || (q.mode&0x00700080u)) return false;
+  if (configured) {
+   observeLineageValue("core-pll-mode",kSweetDispPll1BaseOffset,5u,q.mode,5u,false);
+   observeLineageValue("core-pll-opmode",kSweetDispPll1BaseOffset+0x38u,1u,q.opmode,~0u,false);
+   observeLineageValue("core-pll-output",kSweetDispPll1BaseOffset+0xcu,1u,q.userCtl,1u,false);
+   observeLineageValue("core-pll-L",kSweetDispPll1BaseOffset+4u,0x1fu,q.lVal,~0u,false);
+   observeLineageValue("core-pll-alpha",kSweetDispPll1BaseOffset+0x40u,0x4000u,q.alphaVal,~0u,false);
+   return true;
+  }
+  return q.ready;
+ }
+ uint32_t b=pll*0x1000u, mode=dp_rd(dp_dispcc,b);
  if (!(mode&0x80000000u) || (mode&0x00700080u)) return false;
  if (configured) {
   observeLineage("core-pll-mode",dp_dispcc,b,5u,5u);
@@ -32,9 +47,14 @@ bool SweetMDSS::corePLLReady(unsigned pll)
 bool SweetMDSS::corePLLAdmissible(unsigned pll)
 {
  if (corePLLReady(pll)) return true; /* Keep a live PLL; never retune it. */
- uint32_t b=pll*0x1000u, mode=dp_rd(dp_dispcc,b);
- /* Partially running/FSM-controlled/unknown state is not a cold PLL. */
- if ((mode&0xf0700081u) || dp_rd(dp_dispcc,b+0x38)!=0) return false;
+ if (pll==kSweetDispPll1) {
+  SweetDispPllQuery q={};
+  if (sweet_disp_pll_door_query(pll,&q)!=kIOReturnSuccess || !q.readable || !q.admissible) return false;
+ } else {
+  uint32_t b=pll*0x1000u, mode=dp_rd(dp_dispcc,b);
+  /* Partially running/FSM-controlled/unknown state is not a cold PLL. */
+  if ((mode&0xf0700081u) || dp_rd(dp_dispcc,b+0x38)!=0) return false;
+ }
  /* All DISPCC roots which can select these core PLLs, per LG's parent maps.
   * An enabled orphan root is a fault, not permission to restart its parent. */
  const uint32_t roots[]={0x22bc,0x22a4,0x20c8,0x20e0};
@@ -103,6 +123,7 @@ IOReturn SweetMDSS::beginCoreResources(SweetCoreStart kind)
  fCoreCold=cold; fCorePhase=CoreConfigVote;
  fCoreDeadline=scanout_now()+500000000ULL; fCoreResult=kIOReturnSuccess;
  fCoreWait=0; fCorePLL=fCoreCursor=fCoreRoot=0;
+ fCorePllDirectWrites[0]=fCorePllDirectWrites[1]=0;
  fClockTimer->setTimeoutUS(1);
  setProperty("SweetDisplayCoreState",(unsigned long long)fCorePhase,32);
  return kIOReturnSuccess;
@@ -172,40 +193,123 @@ void SweetMDSS::advanceCoreResources(void)
    case CorePLL:
     if (corePLLReady(fCorePLL)) {
      fCoreInheritedPLL|=1u<<fCorePLL;
+     if (fCorePLL==kSweetDispPll1) {
+      SweetDispPllQuery q={};
+      (void)sweet_disp_pll_door_query(fCorePLL,&q);
+      SWEET_LOG_INFO("SWEET MDSS CORE: pll-handoff pll=%u owner=%s inherited=1 steps=0 direct-writes=%u owner-writes=%llu mode=%#x\n",
+          fCorePLL,q.owner?q.owner:"unknown",fCorePllDirectWrites[fCorePLL],
+          (unsigned long long)q.ownerWrites,q.mode);
+     }
      if (++fCorePLL==2) { fCorePLL=0; fCorePhase=CoreRoot; }
     } else if (!corePLLAdmissible(fCorePLL)) { finishCoreResources(kIOReturnNotReady); return; }
     else { fCoreProgrammedPLL|=1u<<fCorePLL; fCorePhase=CorePLLConfig; fCoreCursor=0; }
     break;
    case CorePLLConfig: {
-    /* TRION v2: no v1 TEST_CTL_HI=2 write. One bounded write per timer.
-     * Configure only STANDBY/output-disabled PLLs; never reset a live parent. */
-    const uint32_t offsets[]={4,8,0x40,0x18,0x1c,0x20,0x10,0x14,0,0,0x38,0};
-    const uint32_t values[]={fCorePLL ? 0x1fu : 0x47u,0x44u,
-        fCorePLL ? 0x4000u : 0xe000u,0x20485699u,0x2267u,0x24u,0x805u,0xd0u,0,0,0,0};
-    unsigned c=fCoreCursor; uint32_t value=values[c];
-    if (c==8) value=dp_rd(dp_dispcc,b)|(1u<<23);
-    if (c==9) value=dp_rd(dp_dispcc,b)&~1u;
-    if (c==11) value=dp_rd(dp_dispcc,b)|4u;
-    fClockTouched=true; dp_wr(dp_dispcc,b+offsets[c],value);
-    /* Configuration readback is diagnostic; LOCK remains the completion. */
-    uint32_t mask=c==8 ? 1u<<23 : (c==9 ? 1u : (c==11 ? 4u : ~0u));
-    observeLineage("core-pll-write",dp_dispcc,b+offsets[c],value,mask,true);
+    unsigned c=fCoreCursor;
+    if (fCorePLL==kSweetDispPll1) {
+     /* C6-08: disp_cc_pll1 (0x1000) writes execute solely through IOQcomDispCC.
+      * Any refusal fails core bring-up with zero direct MDSS fallback write. */
+     SweetDispPllOp op={};
+     IOReturn prc=sweet_disp_pll_door_step(fCorePLL,kSweetDispPllStepConfig,c,&op);
+     if (prc!=kIOReturnSuccess || op.stores!=1u) {
+      SWEET_LOG_ERROR("SWEET MDSS CORE: pll-handoff pll=%u result=%d stage=%s detail=%s owner=%s direct-writes=%u owner-writes=%llu\n",
+          fCorePLL,(int)prc,op.stage?op.stage:"config",op.detail?op.detail:"refused",
+          op.owner?op.owner:"none",fCorePllDirectWrites[fCorePLL],
+          (unsigned long long)op.ownerWrites);
+      finishCoreResources(prc!=kIOReturnSuccess ? prc : kIOReturnIOError); return;
+     }
+     fClockTouched=true;
+     uint32_t mask=c==8 ? 1u<<23 : (c==9 ? 1u : (c==11 ? 4u : ~0u));
+     observeLineageValue("core-pll-write",op.offset,op.value,op.value,mask,true);
+    } else {
+     /* TRION v2: no v1 TEST_CTL_HI=2 write. One bounded write per timer.
+      * Configure only STANDBY/output-disabled PLLs; never reset a live parent. */
+     const uint32_t offsets[]={4,8,0x40,0x18,0x1c,0x20,0x10,0x14,0,0,0x38,0};
+     const uint32_t values[]={0x47u,0x44u,0xe000u,0x20485699u,0x2267u,0x24u,0x805u,0xd0u,0,0,0,0};
+     uint32_t value=values[c];
+     if (c==8) value=dp_rd(dp_dispcc,b)|(1u<<23);
+     if (c==9) value=dp_rd(dp_dispcc,b)&~1u;
+     if (c==11) value=dp_rd(dp_dispcc,b)|4u;
+     fClockTouched=true; dp_wr(dp_dispcc,b+offsets[c],value);
+     ++fCorePllDirectWrites[fCorePLL];
+     /* Configuration readback is diagnostic; LOCK remains the completion. */
+     uint32_t mask=c==8 ? 1u<<23 : (c==9 ? 1u : (c==11 ? 4u : ~0u));
+     observeLineage("core-pll-write",dp_dispcc,b+offsets[c],value,mask,true);
+    }
     if (++fCoreCursor==12) fCorePhase=CorePLLRun;
     break;
    }
    case CorePLLRun:
-    fClockTouched=true; dp_wr(dp_dispcc,b+0x38,1u);
-    observeLineage("core-pll-run",dp_dispcc,b+0x38,1u,~0u,true);
+    if (fCorePLL==kSweetDispPll1) {
+     SweetDispPllOp op={};
+     IOReturn prc=sweet_disp_pll_door_step(fCorePLL,kSweetDispPllStepRun,0,&op);
+     if (prc!=kIOReturnSuccess || op.stores!=1u) {
+      SWEET_LOG_ERROR("SWEET MDSS CORE: pll-handoff pll=%u result=%d stage=%s detail=%s owner=%s direct-writes=%u owner-writes=%llu\n",
+          fCorePLL,(int)prc,op.stage?op.stage:"run",op.detail?op.detail:"refused",
+          op.owner?op.owner:"none",fCorePllDirectWrites[fCorePLL],
+          (unsigned long long)op.ownerWrites);
+      finishCoreResources(prc!=kIOReturnSuccess ? prc : kIOReturnIOError); return;
+     }
+     fClockTouched=true;
+     observeLineageValue("core-pll-run",op.offset,1u,op.value,~0u,true);
+    } else {
+     fClockTouched=true; dp_wr(dp_dispcc,b+0x38,1u);
+     ++fCorePllDirectWrites[fCorePLL];
+     observeLineage("core-pll-run",dp_dispcc,b+0x38,1u,~0u,true);
+    }
     fCorePhase=CorePLLLock; fCoreStepDeadline=now+1000000ULL; break;
    case CorePLLLock:
-    if (dp_rd(dp_dispcc,b)&0x80000000u) fCorePhase=CorePLLOut;
-    else if (now>=fCoreStepDeadline) { finishCoreResources(kIOReturnTimeout); return; }
+    if (fCorePLL==kSweetDispPll1) {
+     SweetDispPllQuery q={};
+     IOReturn prc=sweet_disp_pll_door_query(fCorePLL,&q);
+     if (prc!=kIOReturnSuccess || !q.readable) {
+      SWEET_LOG_ERROR("SWEET MDSS CORE: pll-handoff pll=%u result=%d stage=lock detail=%s owner=%s direct-writes=%u owner-writes=%llu\n",
+          fCorePLL,(int)prc,q.detail?q.detail:"query-refused",
+          q.owner?q.owner:"none",fCorePllDirectWrites[fCorePLL],
+          (unsigned long long)q.ownerWrites);
+      finishCoreResources(prc!=kIOReturnSuccess ? prc : kIOReturnNotReady); return;
+     }
+     if (q.locked) fCorePhase=CorePLLOut;
+     else if (now>=fCoreStepDeadline) { finishCoreResources(kIOReturnTimeout); return; }
+    } else {
+     if (dp_rd(dp_dispcc,b)&0x80000000u) fCorePhase=CorePLLOut;
+     else if (now>=fCoreStepDeadline) { finishCoreResources(kIOReturnTimeout); return; }
+    }
     break;
    case CorePLLOut:
-    dp_wr(dp_dispcc,b+0xc,dp_rd(dp_dispcc,b+0xc)|7u);
+    if (fCorePLL==kSweetDispPll1) {
+     SweetDispPllOp op={};
+     IOReturn prc=sweet_disp_pll_door_step(fCorePLL,kSweetDispPllStepOut,0,&op);
+     if (prc!=kIOReturnSuccess || op.stores!=1u) {
+      SWEET_LOG_ERROR("SWEET MDSS CORE: pll-handoff pll=%u result=%d stage=%s detail=%s owner=%s direct-writes=%u owner-writes=%llu\n",
+          fCorePLL,(int)prc,op.stage?op.stage:"out",op.detail?op.detail:"refused",
+          op.owner?op.owner:"none",fCorePllDirectWrites[fCorePLL],
+          (unsigned long long)op.ownerWrites);
+      finishCoreResources(prc!=kIOReturnSuccess ? prc : kIOReturnIOError); return;
+     }
+    } else {
+     dp_wr(dp_dispcc,b+0xc,dp_rd(dp_dispcc,b+0xc)|7u);
+     ++fCorePllDirectWrites[fCorePLL];
+    }
     fCorePhase=CorePLLGlobal; break;
    case CorePLLGlobal:
-    dp_wr(dp_dispcc,b,dp_rd(dp_dispcc,b)|1u);
+    if (fCorePLL==kSweetDispPll1) {
+     SweetDispPllOp op={};
+     IOReturn prc=sweet_disp_pll_door_step(fCorePLL,kSweetDispPllStepGlobal,0,&op);
+     if (prc!=kIOReturnSuccess || op.stores!=1u) {
+      SWEET_LOG_ERROR("SWEET MDSS CORE: pll-handoff pll=%u result=%d stage=%s detail=%s owner=%s direct-writes=%u owner-writes=%llu\n",
+          fCorePLL,(int)prc,op.stage?op.stage:"global",op.detail?op.detail:"refused",
+          op.owner?op.owner:"none",fCorePllDirectWrites[fCorePLL],
+          (unsigned long long)op.ownerWrites);
+      finishCoreResources(prc!=kIOReturnSuccess ? prc : kIOReturnIOError); return;
+     }
+     SWEET_LOG_INFO("SWEET MDSS CORE: pll-handoff pll=%u owner=%s inherited=0 steps=15 direct-writes=%u owner-writes=%llu mode=%#x\n",
+         fCorePLL,op.owner?op.owner:"unknown",fCorePllDirectWrites[fCorePLL],
+         (unsigned long long)op.ownerWrites,op.mode);
+    } else {
+     dp_wr(dp_dispcc,b,dp_rd(dp_dispcc,b)|1u);
+     ++fCorePllDirectWrites[fCorePLL];
+    }
     if (!corePLLReady(fCorePLL)) { finishCoreResources(kIOReturnIOError); return; }
     if (++fCorePLL==2) { fCorePLL=0; fCorePhase=CoreRoot; }
     else fCorePhase=CorePLL;

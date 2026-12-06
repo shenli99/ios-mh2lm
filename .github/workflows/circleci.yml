@@ -292,6 +292,12 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'IOQcomDispCC::voteHandoffBranch(uint32_t branch,bool enable,SweetDispBranchOp *op)'
             require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'phase=branch-handoff result=0 branch=%u cbcr=%#x mode=voted writes=%llu'
             require_marker xnu/iokit/Kernel/arm/SweetMDSSClock.inc 'sweet_disp_branch_door_vote(i,!fClockReleasing,&op)'
+            # C6-08: single-writer disp_cc_pll1 (PLL1, base 0x1000) handoff from SweetMDSSCore to IOQcomDispCC.
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/SweetDispPllDoor.cpp'
+            require_marker xnu/iokit/Kernel/arm/SweetDispPllDoor.h 'kSweetDispPll1BaseOffset = 0x1000u'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'IOQcomDispCC::stepHandoffPll(uint32_t pll,uint32_t step,uint32_t cursor,'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'phase=pll-handoff result=0 pll=%u base=%#x target-hz=%llu writes=%llu'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSCore.inc 'sweet_disp_pll_door_step(fCorePLL,kSweetDispPllStepConfig,c,&op)'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

@@ -72,7 +72,13 @@ static bool coreWrite(uintptr_t start,uintptr_t end){for(auto op:trace)if(op.wri
 // DMA ledger exists. No production cold boot entry or DSI is being simulated.
 struct Cold {
  IOService*n;SweetRPMh*r;SweetMDSS*m;
+ SweetDispPllDoor pllDoor{};
+ uint64_t pllDoorWrites=0;
+ bool pllDoorActive=false;
  Cold(){
+  pllDoor.name="IOQcomDispCC-fixture";pllDoor.context=&pllDoorWrites;
+  pllDoor.queryPll=Harness::fixturePllQuery;pllDoor.stepPll=Harness::fixturePllStep;pllDoor.writes=Harness::fixturePllWrites;
+  pllDoorActive=sweet_disp_pll_door_publish(&pllDoor);assert(pllDoorActive);
   warmFixture();coreFixture();n=nub();r=make(n);m=new SweetMDSS();
   m->fLoop=IOWorkLoop::workLoop();m->fGate=IOCommandGate::commandGate(m);
   assert(m->fLoop->addEventSource(m->fGate)==0);m->fGateAdded=true;
@@ -94,6 +100,7 @@ struct Cold {
  void step(){::step(m,r);physical(m);}
  void finish(){for(unsigned i=0;i<4000&&m->coreBusy();++i)step();assert(m->fCorePhase==CoreReady&&m->coreReady());}
  ~Cold(){m->stop(n);auto before=trace.size();SweetMDSS::clockTimerAction(m,m->fClockTimer);assert(before==trace.size());
+  if(pllDoorActive){sweet_disp_pll_door_withdraw(&pllDoor);pllDoorActive=false;}
   m->release();queued.clear();destroy(r,n);dropNub(n);assert(!live&&!liveMaps&&!rawBlocks&&subscriptions.empty());rpmhOwner=0;}
 };
 int main(){

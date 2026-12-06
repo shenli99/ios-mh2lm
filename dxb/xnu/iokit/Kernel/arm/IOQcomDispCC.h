@@ -73,6 +73,7 @@
 
 #include "IOQcomClock.h"
 #include "SweetDispBranchDoor.h"
+#include "SweetDispPllDoor.h"
 #include <IOKit/IOMemoryDescriptor.h>
 
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
@@ -289,6 +290,10 @@ class IOQcomDispCC : public IOQcomClockController {
 	 * (disp_cc_mdss_non_gdsc_ahb_clk, 0x4004). Withdrawn before unmapWindow. */
 	SweetDispBranchDoor fBranchDoor;
 	bool fBranchDoorPublished;
+	/* C6-08: single-writer handoff door published for disp_cc_pll1 (PLL1,
+	 * base 0x1000). Withdrawn before unmapWindow. */
+	SweetDispPllDoor fPllDoor;
+	bool fPllDoorPublished;
 	bool validateProperties(IOService *provider);
 	bool mapWindow(IOService *provider);
 	void unmapWindow(void);
@@ -318,6 +323,14 @@ class IOQcomDispCC : public IOQcomClockController {
 	static IOReturn handoffBranchVoteThunk(void *context,uint32_t branch,bool enable,
 	 SweetDispBranchOp *op);
 	static uint64_t handoffBranchWritesThunk(void *context);
+	/* C6-08: publish/withdraw single-writer disp_cc_pll1 handoff door (zero stores). */
+	bool publishPllHandoff(void);
+	void withdrawPllHandoff(void);
+	static IOReturn handoffPllQueryThunk(void *context,uint32_t pll,
+	 SweetDispPllQuery *out);
+	static IOReturn handoffPllStepThunk(void *context,uint32_t pll,uint32_t step,
+	 uint32_t cursor,SweetDispPllOp *op);
+	static uint64_t handoffPllWritesThunk(void *context);
 public:
 	uint32_t clockControllerID(void) const APPLE_KEXT_OVERRIDE;
 	IOReturn copyClockInfo(uint32_t localID,IOQcomClockInfo *info) APPLE_KEXT_OVERRIDE;
@@ -344,6 +357,11 @@ public:
 	/* C6-03: execute one voted branch write (branch=7, CBCR 0x4004) through
 	 * this controller's single counted writeRegister() helper. */
 	IOReturn voteHandoffBranch(uint32_t branch,bool enable,SweetDispBranchOp *op);
+	/* C6-08: read-only query and bounded single-step execution for disp_cc_pll1
+	 * (PLL1, base 0x1000) through this controller's single bounded helpers. */
+	IOReturn queryHandoffPll(uint32_t pll,SweetDispPllQuery *out);
+	IOReturn stepHandoffPll(uint32_t pll,uint32_t step,uint32_t cursor,
+	 SweetDispPllOp *op);
 	/* The decode's own tally, so a ring reader can tell "no clock was read"
 	 * from "a clock was read and reported Unknown". */
 	unsigned registerReads(void) const { return fReads; }

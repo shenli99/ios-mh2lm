@@ -30,6 +30,8 @@ clock_header = (arm / 'IOQcomClock.h').read_text()
 clock_source = (arm / 'IOQcomClock.cpp').read_text()
 disp_door_header = re.sub(r'^#include.*\n', '', (arm / 'SweetDispBranchDoor.h').read_text(), flags=re.M)
 disp_door_source = re.sub(r'^#include.*\n', '', (arm / 'SweetDispBranchDoor.cpp').read_text(), flags=re.M)
+disp_pll_door_header = re.sub(r'^#include.*\n', '', (arm / 'SweetDispPllDoor.h').read_text(), flags=re.M)
+disp_pll_door_source = re.sub(r'^#include.*\n', '', (arm / 'SweetDispPllDoor.cpp').read_text(), flags=re.M)
 disp_header = (arm / 'IOQcomDispCC.h').read_text()
 disp_original = (arm / 'IOQcomDispCC.cpp').read_text()
 
@@ -510,7 +512,7 @@ int main(){
   for(auto&m:messages){
    std::string s=m; while(!s.empty()&&(s.back()=='\n'||s.back()=='\r')) s.pop_back();
    assert(s.size()+7<=254);
-   if(dump && s.find("phase=pll-")!=std::string::npos) fprintf(stderr,"%s\n",s.c_str());
+   if(dump && s.find("planID=C5")!=std::string::npos && s.find("phase=pll-")!=std::string::npos) fprintf(stderr,"%s\n",s.c_str());
   }
   IOService::publishedServices().clear();
   mdss->release(); diag->release();
@@ -531,8 +533,8 @@ int main(){
 with tempfile.TemporaryDirectory(prefix='mh2lm-c5-pll-') as tmp:
     cpp = Path(tmp) / 'test.cpp'
     binary = Path(tmp) / 'test'
-    cpp.write_text('\n'.join([prelude, extra, clock_header, disp_door_header, clock_source,
-                              disp_door_source, disp_header, disp_source, tests]))
+    cpp.write_text('\n'.join([prelude, extra, clock_header, disp_door_header, disp_pll_door_header,
+                              clock_source, disp_door_source, disp_pll_door_source, disp_header, disp_source, tests]))
     subprocess.run([os.environ.get('CXX', 'clang++-19'), '-std=c++17', '-g', '-pthread',
                     '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
                     str(cpp), '-o', str(binary)], check=True)

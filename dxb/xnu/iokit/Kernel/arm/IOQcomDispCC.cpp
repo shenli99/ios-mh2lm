@@ -484,6 +484,318 @@ IOQcomDispCC::voteHandoffBranch(uint32_t branch,bool enable,SweetDispBranchOp *o
 	return kIOReturnSuccess;
 }
 
+/* ------------------------------------------- C6-08 disp_cc_pll1 handoff (0x1000) */
+
+struct DispPllConfigStep {
+	uint32_t offset, value, setMask, clearMask;
+};
+
+/* SM8150-v2 Trion configuration sequence for disp_cc_pll1 (600 MHz: L=0x1f,
+ * CAL_L=0x44, ALPHA=0x4000). Reuses the verified SweetMDSSCore.inc sequence
+ * verbatim without touching v1 TEST_CTL_HI (0x24..0x2c) or adding frequencies. */
+static const DispPllConfigStep dispPll1Config[kSweetDispPll1ConfigSteps] = {
+	{ 0x04u, kIOQcomDispPll1ExpectedL,     0u,                 0u },
+	{ 0x08u, kIOQcomDispPll1ExpectedCal,   0u,                 0u },
+	{ 0x40u, kIOQcomDispPll1ExpectedAlpha, 0u,                 0u },
+	{ 0x18u, 0x20485699u,                  0u,                 0u },
+	{ 0x1cu, 0x2267u,                      0u,                 0u },
+	{ 0x20u, 0x24u,                        0u,                 0u },
+	{ 0x10u, 0x805u,                       0u,                 0u },
+	{ 0x14u, 0xd0u,                        0u,                 0u },
+	{ 0x00u, 0u,                           1u<<23,             0u },
+	{ 0x00u, 0u,                           0u,                 kIOQcomTrionOutCtrl },
+	{ 0x38u, kIOQcomTrionStandby,          0u,                 0u },
+	{ 0x00u, 0u,                           kIOQcomTrionResetN, 0u },
+};
+
+IOReturn
+IOQcomDispCC::handoffPllQueryThunk(void *context,uint32_t pll,SweetDispPllQuery *out)
+{
+	IOQcomDispCC *self=(IOQcomDispCC *)context;
+	if (!self) return kIOReturnNotReady;
+	return self->queryHandoffPll(pll,out);
+}
+
+IOReturn
+IOQcomDispCC::handoffPllStepThunk(void *context,uint32_t pll,uint32_t step,
+ uint32_t cursor,SweetDispPllOp *op)
+{
+	IOQcomDispCC *self=(IOQcomDispCC *)context;
+	if (!self) return kIOReturnNotReady;
+	return self->stepHandoffPll(pll,step,cursor,op);
+}
+
+uint64_t
+IOQcomDispCC::handoffPllWritesThunk(void *context)
+{
+	IOQcomDispCC *self=(IOQcomDispCC *)context;
+	return self?self->registerWrites():0ULL;
+}
+
+bool
+IOQcomDispCC::publishPllHandoff(void)
+{
+	fPllDoor.name="IOQcomDispCC";
+	fPllDoor.context=this;
+	fPllDoor.queryPll=IOQcomDispCC::handoffPllQueryThunk;
+	fPllDoor.stepPll=IOQcomDispCC::handoffPllStepThunk;
+	fPllDoor.writes=IOQcomDispCC::handoffPllWritesThunk;
+	if (!sweet_disp_pll_door_publish(&fPllDoor)) {
+		memset(&fPllDoor,0,sizeof fPllDoor);
+		fPllDoorPublished=false;
+		return false;
+	}
+	fPllDoorPublished=true;
+	char resource[kIOQcomLogBuf];
+	dispResource(resource,sizeof resource,kIOQcomDispPll1);
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s owner=dispcc phase=pll-handoff result=0 pll=%u base=%#x target-hz=%llu writes=%llu\n",
+	 resource,(unsigned)kSweetDispPll1,(unsigned)kIOQcomDispPll1Offset,
+	 (unsigned long long)trionCalcRate(kIOQcomDispXoHz,kIOQcomDispPll1ExpectedL,
+	  kIOQcomDispPll1ExpectedAlpha),
+	 (unsigned long long)fWrites);
+	return true;
+}
+
+void
+IOQcomDispCC::withdrawPllHandoff(void)
+{
+	if (!fPllDoorPublished) return;
+	sweet_disp_pll_door_withdraw(&fPllDoor);
+	fPllDoorPublished=false;
+	memset(&fPllDoor,0,sizeof fPllDoor);
+}
+
+IOReturn
+IOQcomDispCC::queryHandoffPll(uint32_t pll,SweetDispPllQuery *out)
+{
+	if (!out) return kIOReturnBadArgument;
+	memset(out,0,sizeof *out);
+	out->pll=pll;
+	out->owner="IOQcomDispCC";
+	out->ownerWrites=fWrites;
+	if (pll!=kSweetDispPll1) {
+		out->detail="pll-not-owned";
+		return kIOReturnNotFound;
+	}
+	if (!fRegistered||!fMapped||!fWindow.base) {
+		out->detail="window-absent";
+		return kIOReturnNotReady;
+	}
+	uint32_t mode=0,lVal=0,calVal=0,userCtl=0,opmode=0,alphaVal=0;
+	if (!readRegister(kIOQcomDispPll1Offset+kIOQcomTrionModeOffset,&mode)||
+	 !readRegister(kIOQcomDispPll1Offset+kIOQcomTrionLOffset,&lVal)||
+	 !readRegister(kIOQcomDispPll1Offset+kIOQcomTrionCalLOffset,&calVal)||
+	 !readRegister(kIOQcomDispPll1Offset+kIOQcomTrionUserCtlOffset,&userCtl)||
+	 !readRegister(kIOQcomDispPll1Offset+kIOQcomTrionOpmodeOffset,&opmode)||
+	 !readRegister(kIOQcomDispPll1Offset+kIOQcomTrionAlphaOffset,&alphaVal)) {
+		out->detail="read-refused";
+		return kIOReturnNotReady;
+	}
+	out->mode=mode;
+	out->lVal=lVal;
+	out->calVal=calVal;
+	out->userCtl=userCtl;
+	out->opmode=opmode;
+	out->alphaVal=alphaVal;
+	out->readable=true;
+	out->locked=(mode&kIOQcomTrionLockDet)!=0;
+	const bool noFsmOrUpdate=(mode&(kIOQcomTrionFsmEna|kIOQcomTrionFsmReset|
+	 kIOQcomTrionUpdate|kIOQcomTrionOfflineReq))==0;
+	out->ready=out->locked&&noFsmOrUpdate&&
+	 (mode&(kIOQcomTrionOutCtrl|kIOQcomTrionResetN))==(kIOQcomTrionOutCtrl|kIOQcomTrionResetN)&&
+	 opmode==kIOQcomTrionRun&&(userCtl&1u)!=0&&
+	 lVal==kIOQcomDispPll1ExpectedL&&alphaVal==kIOQcomDispPll1ExpectedAlpha;
+	out->admissible=(mode&kIOQcomTrionLiveMask)==0&&opmode==kIOQcomTrionStandby;
+	out->detail=out->ready?"ready":(out->admissible?"admissible":"not-admissible");
+	return kIOReturnSuccess;
+}
+
+/* C6-08 single-writer execution for disp_cc_pll1 (PLL1, base 0x1000). Every
+ * register load goes through the bounded load helper and every store goes
+ * through the single bounded store helper in this file. Never retunes a live
+ * or FSM-controlled PLL, never writes v1 TEST_CTL_HI, and never rolls back a
+ * partial run. */
+IOReturn
+IOQcomDispCC::stepHandoffPll(uint32_t pll,uint32_t step,uint32_t cursor,
+ SweetDispPllOp *op)
+{
+	if (!op) return kIOReturnBadArgument;
+	memset(op,0,sizeof *op);
+	op->pll=pll;
+	op->step=step;
+	op->cursor=cursor;
+	op->owner="IOQcomDispCC";
+	op->ownerWrites=fWrites;
+	char resource[kIOQcomLogBuf];
+	dispResource(resource,sizeof resource,kIOQcomDispPll1);
+	if (pll!=kSweetDispPll1) {
+		op->stage="handoff";
+		op->detail="pll-not-owned";
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=pll-handoff-op result=%d stage=handoff detail=pll-not-owned pll=%u writes=%llu\n",
+		 resource,kIOReturnNotFound,pll,(unsigned long long)fWrites);
+		return kIOReturnNotFound;
+	}
+	if (!fRegistered||!fMapped||!fWindow.base) {
+		op->stage="handoff";
+		op->detail="window-absent";
+		SWEET_LOG_ERROR("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=pll-handoff-op result=%d stage=handoff detail=window-absent pll=%u writes=%llu\n",
+		 resource,kIOReturnNotReady,pll,(unsigned long long)fWrites);
+		return kIOReturnNotReady;
+	}
+	uint32_t regOff=0, want=0;
+	const char *stageName="handoff";
+	switch (step) {
+	case kSweetDispPllStepConfig: {
+		stageName="config";
+		if (cursor>=kSweetDispPll1ConfigSteps) {
+			op->stage=stageName;
+			op->detail="bad-cursor";
+			return kIOReturnBadArgument;
+		}
+		if (cursor==0) {
+			uint32_t mode=0, opmode=0;
+			if (!readRegister(kIOQcomDispPll1Offset+kIOQcomTrionModeOffset,&mode)||
+			 !readRegister(kIOQcomDispPll1Offset+kIOQcomTrionOpmodeOffset,&opmode)) {
+				op->stage=stageName;
+				op->detail="read-refused";
+				return kIOReturnNotReady;
+			}
+			if (mode&(kIOQcomTrionFsmEna|kIOQcomTrionFsmReset)) {
+				op->stage=stageName;
+				op->detail="fsm-controlled";
+				SWEET_LOG_WARN("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=pll-handoff-op result=%d stage=config detail=fsm-controlled pll=%u writes=%llu\n",
+				 resource,kIOReturnBusy,pll,(unsigned long long)fWrites);
+				return kIOReturnBusy;
+			}
+			if ((mode&kIOQcomTrionLockDet)&&(mode&kIOQcomTrionOutCtrl)&&opmode==kIOQcomTrionRun) {
+				op->stage=stageName;
+				op->detail="already-running";
+				SWEET_LOG_WARN("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=pll-handoff-op result=%d stage=config detail=already-running pll=%u writes=%llu\n",
+				 resource,kIOReturnBusy,pll,(unsigned long long)fWrites);
+				return kIOReturnBusy;
+			}
+			if ((mode&kIOQcomTrionLiveMask)||opmode!=kIOQcomTrionStandby) {
+				op->stage=stageName;
+				op->detail="partial-state";
+				SWEET_LOG_WARN("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=pll-handoff-op result=%d stage=config detail=partial-state pll=%u writes=%llu\n",
+				 resource,kIOReturnBusy,pll,(unsigned long long)fWrites);
+				return kIOReturnBusy;
+			}
+		}
+		const DispPllConfigStep &s=dispPll1Config[cursor];
+		regOff=s.offset;
+		if (s.setMask||s.clearMask) {
+			uint32_t cur=0;
+			if (!readRegister(kIOQcomDispPll1Offset+regOff,&cur)) {
+				op->stage=stageName;
+				op->detail="read-refused";
+				return kIOReturnNotReady;
+			}
+			want=(cur&~s.clearMask)|s.setMask;
+		} else {
+			want=s.value;
+		}
+		break;
+	}
+	case kSweetDispPllStepRun: {
+		stageName="run";
+		uint32_t mode=0;
+		if (!readRegister(kIOQcomDispPll1Offset+kIOQcomTrionModeOffset,&mode)) {
+			op->stage=stageName;
+			op->detail="read-refused";
+			return kIOReturnNotReady;
+		}
+		if (mode&(kIOQcomTrionFsmEna|kIOQcomTrionFsmReset)) {
+			op->stage=stageName;
+			op->detail="fsm-controlled";
+			return kIOReturnBusy;
+		}
+		regOff=kIOQcomTrionOpmodeOffset;
+		want=kIOQcomTrionRun;
+		break;
+	}
+	case kSweetDispPllStepOut: {
+		stageName="out";
+		uint32_t mode=0, user=0;
+		if (!readRegister(kIOQcomDispPll1Offset+kIOQcomTrionModeOffset,&mode)||
+		 !readRegister(kIOQcomDispPll1Offset+kIOQcomTrionUserCtlOffset,&user)) {
+			op->stage=stageName;
+			op->detail="read-refused";
+			return kIOReturnNotReady;
+		}
+		if (!(mode&kIOQcomTrionLockDet)) {
+			op->stage=stageName;
+			op->detail="not-locked";
+			return kIOReturnNotReady;
+		}
+		regOff=kIOQcomTrionUserCtlOffset;
+		want=user|kIOQcomTrionOutMask;
+		break;
+	}
+	case kSweetDispPllStepGlobal: {
+		stageName="global";
+		uint32_t mode=0;
+		if (!readRegister(kIOQcomDispPll1Offset+kIOQcomTrionModeOffset,&mode)) {
+			op->stage=stageName;
+			op->detail="read-refused";
+			return kIOReturnNotReady;
+		}
+		if (!(mode&kIOQcomTrionLockDet)) {
+			op->stage=stageName;
+			op->detail="not-locked";
+			return kIOReturnNotReady;
+		}
+		regOff=kIOQcomTrionModeOffset;
+		want=mode|kIOQcomTrionOutCtrl;
+		break;
+	}
+	default:
+		op->stage="handoff";
+		op->detail="bad-step";
+		return kIOReturnBadArgument;
+	}
+
+	const uint32_t fullOff=kIOQcomDispPll1Offset+regOff;
+	op->offset=fullOff;
+	op->value=want;
+	op->stage=stageName;
+	if (!writeRegister(fullOff,want)) {
+		op->detail="write-refused";
+		SWEET_LOG_ERROR("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=pll-handoff-op result=%d stage=%s detail=write-refused pll=%u writes=%llu\n",
+		 resource,kIOReturnNotReady,stageName,pll,(unsigned long long)fWrites);
+		return kIOReturnNotReady;
+	}
+	op->stores=1u;
+	op->ownerWrites=fWrites;
+	if (step==kSweetDispPllStepConfig) {
+		op->detail=(cursor+1u==kSweetDispPll1ConfigSteps)?"config-complete":"config-step";
+		if (cursor+1u==kSweetDispPll1ConfigSteps) {
+			SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=pll-config result=0 pll=%u steps=%u l=%#x cal=%#x alpha=%#x writes=%llu\n",
+			 resource,pll,(unsigned)kSweetDispPll1ConfigSteps,
+			 (unsigned)kIOQcomDispPll1ExpectedL,(unsigned)kIOQcomDispPll1ExpectedCal,
+			 (unsigned)kIOQcomDispPll1ExpectedAlpha,(unsigned long long)fWrites);
+		}
+	} else if (step==kSweetDispPllStepRun) {
+		op->detail="run-issued";
+		SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=pll-run result=0 pll=%u opmode=%#x stores=1 writes=%llu\n",
+		 resource,pll,want,(unsigned long long)fWrites);
+	} else if (step==kSweetDispPllStepOut) {
+		op->detail="output-enabled";
+	} else if (step==kSweetDispPllStepGlobal) {
+		uint32_t backMode=0, backUser=0, backOp=0;
+		(void)readRegister(kIOQcomDispPll1Offset+kIOQcomTrionModeOffset,&backMode);
+		(void)readRegister(kIOQcomDispPll1Offset+kIOQcomTrionUserCtlOffset,&backUser);
+		(void)readRegister(kIOQcomDispPll1Offset+kIOQcomTrionOpmodeOffset,&backOp);
+		op->mode=backMode;
+		op->userCtl=backUser;
+		op->opmode=backOp;
+		op->detail="global-enabled";
+		SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=pll-enable result=0 pll=%u mode=%#x user=%#x opmode=%#x stores=2 writes=%llu\n",
+		 resource,pll,backMode,backUser,backOp,(unsigned long long)fWrites);
+	}
+	return kIOReturnSuccess;
+}
+
 unsigned
 IOQcomDispCC::copyDomainIDs(uint32_t *ids,unsigned max)
 {
@@ -1005,6 +1317,8 @@ IOQcomDispCC::start(IOService *provider)
 	fPllPartial=false;
 	fBranchDoorPublished=false;
 	memset(&fBranchDoor,0,sizeof fBranchDoor);
+	fPllDoorPublished=false;
+	memset(&fPllDoor,0,sizeof fPllDoor);
 	if (!validateProperties(provider)) return false;
 	if (!mapWindow(provider)) {
 		unmapWindow();
@@ -1043,6 +1357,13 @@ IOQcomDispCC::start(IOService *provider)
 		unmapWindow();
 		return false;
 	}
+	if (!publishPllHandoff()) {
+		withdrawBranchHandoff();
+		entry->withdrawController(this);
+		fRegistered=false;
+		unmapWindow();
+		return false;
+	}
 	/* One aggregate row, and the number it prints is the provider's own sum over
 	 * every registered backend, not this driver's opinion of itself. */
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=dispcc phase=register result=0 controller=cc%u:0x0 clocks=%u writes=%llu\n",
@@ -1056,6 +1377,7 @@ IOQcomDispCC::stop(IOService *provider)
 {
 	unsigned released=fMapped?1:0;
 	unsigned withdrawn=0;
+	withdrawPllHandoff();
 	withdrawBranchHandoff();
 	if (fRegistered) {
 		IOQcomClockProvider *entry=IOQcomClockProvider::publishedProvider();
@@ -1071,6 +1393,7 @@ IOQcomDispCC::stop(IOService *provider)
 void
 IOQcomDispCC::free(void)
 {
+	withdrawPllHandoff();
 	withdrawBranchHandoff();
 	unmapWindow();
 	super::free();

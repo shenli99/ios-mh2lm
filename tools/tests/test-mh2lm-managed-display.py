@@ -43,6 +43,50 @@ struct Harness {
  SweetDispBranchDoor dispDoor{};
  uint64_t dispDoorWrites=0;
  bool dispDoorActive=false;
+ SweetDispPllDoor pllDoor{};
+ uint64_t pllDoorWrites=0;
+ bool pllDoorActive=false;
+ static IOReturn fixturePllQuery(void*ctx,uint32_t pll,SweetDispPllQuery*out){
+  auto*w=(uint64_t*)ctx;
+  if(!out)return kIOReturnBadArgument;
+  memset(out,0,sizeof *out);
+  out->pll=pll;out->owner="IOQcomDispCC-fixture";out->ownerWrites=w?*w:0;
+  if(pll!=kSweetDispPll1){out->detail="pll-not-owned";return kIOReturnNotFound;}
+  uint32_t b=kSweetDispPll1BaseOffset;
+  out->mode=readReg(bases[1],b);out->lVal=readReg(bases[1],b+4);out->calVal=readReg(bases[1],b+8);
+  out->userCtl=readReg(bases[1],b+0xc);out->opmode=readReg(bases[1],b+0x38);out->alphaVal=readReg(bases[1],b+0x40);
+  out->readable=true;out->locked=(out->mode&0x80000000u)!=0;
+  out->ready=out->locked&&!(out->mode&0x00700080u)&&(out->mode&5u)==5u&&out->opmode==1u&&(out->userCtl&1u)&&out->lVal==0x1fu&&out->alphaVal==0x4000u;
+  out->admissible=!(out->mode&0xf0700081u)&&out->opmode==0u;
+  out->detail=out->ready?"ready":(out->admissible?"admissible":"not-admissible");
+  return kIOReturnSuccess;
+ }
+ static IOReturn fixturePllStep(void*ctx,uint32_t pll,uint32_t step,uint32_t cursor,SweetDispPllOp*op){
+  auto*w=(uint64_t*)ctx;
+  if(!op)return kIOReturnBadArgument;
+  memset(op,0,sizeof *op);
+  op->pll=pll;op->step=step;op->cursor=cursor;op->owner="IOQcomDispCC-fixture";op->ownerWrites=w?*w:0;
+  if(pll!=kSweetDispPll1){op->stage="handoff";op->detail="pll-not-owned";return kIOReturnNotFound;}
+  uint32_t b=kSweetDispPll1BaseOffset,off=0,val=0;
+  if(step==kSweetDispPllStepConfig){
+   const uint32_t offsets[]={4,8,0x40,0x18,0x1c,0x20,0x10,0x14,0,0,0x38,0};
+   const uint32_t values[]={0x1fu,0x44u,0x4000u,0x20485699u,0x2267u,0x24u,0x805u,0xd0u,0,0,0,0};
+   off=offsets[cursor];val=values[cursor];
+   if(cursor==8)val=readReg(bases[1],b)|(1u<<23);
+   if(cursor==9)val=readReg(bases[1],b)&~1u;
+   if(cursor==11)val=readReg(bases[1],b)|4u;
+   op->stage="config";
+  }else if(step==kSweetDispPllStepRun){off=0x38;val=1u;op->stage="run";}
+  else if(step==kSweetDispPllStepOut){off=0xc;val=readReg(bases[1],b+0xc)|7u;op->stage="out";}
+  else if(step==kSweetDispPllStepGlobal){off=0;val=readReg(bases[1],b)|1u;op->stage="global";}
+  else return kIOReturnBadArgument;
+  writeReg(bases[1],b+off,val);
+  if(w)(*w)++;
+  op->offset=b+off;op->value=val;op->stores=1u;op->ownerWrites=w?*w:0;
+  if(step==kSweetDispPllStepGlobal){op->mode=readReg(bases[1],b);op->userCtl=readReg(bases[1],b+0xc);op->opmode=readReg(bases[1],b+0x38);}
+  return kIOReturnSuccess;
+ }
+ static uint64_t fixturePllWrites(void*ctx){return ctx?*(uint64_t*)ctx:0;}
  static IOReturn fixtureDispVote(void*ctx,uint32_t branch,bool enable,SweetDispBranchOp*op){
   auto*self=(Harness*)ctx;
   if(!op)return kIOReturnBadArgument;
@@ -65,6 +109,9 @@ struct Harness {
   dispDoor.name="IOQcomDispCC-fixture";dispDoor.context=this;
   dispDoor.voteBranch=Harness::fixtureDispVote;dispDoor.writes=Harness::fixtureDispWrites;
   dispDoorActive=sweet_disp_branch_door_publish(&dispDoor);assert(dispDoorActive);
+  pllDoor.name="IOQcomDispCC-fixture";pllDoor.context=&pllDoorWrites;
+  pllDoor.queryPll=Harness::fixturePllQuery;pllDoor.stepPll=Harness::fixturePllStep;pllDoor.writes=Harness::fixturePllWrites;
+  pllDoorActive=sweet_disp_pll_door_publish(&pllDoor);assert(pllDoorActive);
   warmFixture();n=nub();r=make(n);d=displayNub();m=displayMake(d,r);
   assert(m->fManagedEnabled&&m->fManagedState==SweetMDSS::ManagedIdle&&!writes());
   irqTimer(m);assert(m->fIrqState==SweetMDSS::IrqProbe);assert(sweet_mdss_irq(115));fakeTicks+=50000000;irqTimer(m);
@@ -83,6 +130,7 @@ struct Harness {
  }
  ~Harness(){
   m->stop(d);auto before=trace.size();scan();assert(trace.size()==before);
+  if(pllDoorActive){sweet_disp_pll_door_withdraw(&pllDoor);pllDoorActive=false;}
   if(dispDoorActive){sweet_disp_branch_door_withdraw(&dispDoor);dispDoorActive=false;}
   m->detachVsync(channel);channel->close();channel->release();wl->removeEventSource(event);event->release();wl->release();
   bool pinned=pool->pinned;m->release();queued.clear();pool->release();if(pinned)pool->release(); // simulated reboot
