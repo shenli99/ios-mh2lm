@@ -277,6 +277,19 @@ rate 多半是 Unknown，而一个大多数时候只能回答 Unknown 的能力�
 - **预期结果**：既有范围内的域操作归属清楚；无实际写证据时只记绑定／只读通过，写交接仍未验。主动上／下电能力另按 C5 证据登记。
 - **失败归属**：C6-07 handoff／domain-operation。
 
+#### C6-07 迁移对象、代码实现与本机验证（MDSS Core GDSC `0x3000` / `cc2:0x3`，待 0184 云端编译与实机环，2026-12-06）
+
+- **迁移对象与交接单**：
+  - **资源**：MDSS core GDSC（`domain=0`，`GDSCR=0x3000`，`IOQcomDispCC` 侧既有资源 ID `cc2:0x3`）。每次自然暖启动中，`SweetMDSSCore.inc` 均在 `CoreDomain` 对 `0x3000` 写入 1 笔 HLOS 非塌缩持票（`before & ~SW_COLLAPSE`，不新增冷态上电或掉电路径，不强制运行未验的 C5-02/C5-03），因此首次真机启动即可验证自然路径写交接并彻底清零 `SweetMDSSCore.inc` 对 `0x3000` 的直写。
+  - **旧方 → 新方**：`SweetMDSSCore.inc`（`corePreflight`/`coreReady`/`beginCoreResources`/`advanceCoreResources`/`CoreDomain`/`CoreDomainWait` 全部 `0x3000` 读写）→ `IOQcomDispCC::queryHandoffDomain()` / `IOQcomDispCC::holdHandoffDomain()`（经单 owner `SweetDispDomainDoor` 发布，唯一写入经 `IOQcomDispCC::writeRegister()` 执行）。`SweetMDSSClock.inc` 早期只读准入检查（早于 `IOQcomDispCC` 启动）保持不动且零写。
+  - **在途条件与不可逆边界**：`IOQcomDispCC::start()` 在 `rcg-handoff` 之后、`dispcc phase=register` 之前零写发布 `phase=gdsc-handoff ... domain=0 gdscr=0x3000 mode=warm-hold writes=0`，`stop()` 解映射前持门锁撤回；`holdHandoffDomain()` 严守 warm-only 边界（`allowCold=false` 拒绝断电态 `not-powered-on`）、拒绝 `HW_CONTROL`（`hw-control`）、`SW_OVERRIDE`（`sw-override`）、未拥有 `domain!=0`（`domain-not-owned`）与未映射窗口（`window-absent`），均零写入；`SweetMDSSCore.inc` 彻底移除 `0x3000` 直写与回退写（`fCoreDomainDirectWrites==0`）。
+- **本机验证（已通过，尚未实机收口）**：
+  - **端到端宿主测试（ASan/UBSan）**：`tools/tests/test-mh2lm-dispcc-gdsc-handoff.py`（真实 `IOQcomClockProvider`＋`IOQcomDispCC`＋四道单写者门＋`SweetMDSS`/`SweetMDSSCore.inc` 同编）：验证 0184 同形自然启动累计写 `GDSC (1) → PLL1 (16) → AHB RCG (18) → branch=7 (19) → SweetScanoutActive` 且零直写、`SW_COLLAPSE` 清除且高 31 位保留、单 owner 互斥与 `stop()` 先于 `free()` 撤门、启动前缺 owner 及 `CoreDomain`/`CoreDomainWait` 中途撤门零回退、全部拒绝矩阵（零写入）与 ≤254 B 日志预算；既有 DISPCC/MDSS 套件共 10/10 全绿。
+  - **变异检验**：9/9 独立变异全杀（100%）。
+  - **ARM64 交叉编译**：基于 `artifact-0183/buildtree` 真 XNU 环境编译 `SweetDispDomainDoor.cpp`（12,904 B / 24 符号 / 0 告警）及 `SweetDispRcgDoor`/`SweetDispPllDoor`/`SweetDispBranchDoor`/`IOQcomDispCC`/`SweetMDSS`/`IOQcomClock` 共 7 文件全部 `rc=0`。
+  - **审计器自检**：`audit-clock-log.py --c6-07` ＋ `make-c6-07-ring.py` ＋ `selftest-c6-07-auditor.py`（3/3 实编 C++ 产物行逐字节一致、18 合成环变体 1 正 17 负、与真 0183 环双向范围检查，并跨卡对账 `1 → 16 → 18 → 19`）及 `selftest-c6-09`/`c6-08`/`c6-03`/`c5-12` 全部回归通过。
+- **待实机环（0184）**：已加 5 条 CI 源码门，待推送触发 0184 云端构建、打包实机刷入并经 `--c6-07` 审计闭合后方更新 C6 实机计数（当前仍为 **5/14**）。
+
 ### C6-08 转交一颗显示 PLL 的既有操作
 
 - **目标**：一颗已用显示 core PLL 的已有控制归属 DISPCC。
