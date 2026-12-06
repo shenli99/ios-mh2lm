@@ -1036,7 +1036,12 @@ IOQcomDispCC::stepHandoffRcg(uint32_t root,uint32_t step,uint32_t parentSel,
 			op->detail="read-refused";
 			return kIOReturnNotReady;
 		}
-		if (before&0xf1u) {
+		/* SM8150 hardware sets CMD_DIRTY_CFG (bit 4, 0x10) as soon as CFG_RCGR
+		 * (0x22c0) is written (observed on 0182: cmd=0x10 right after program).
+		 * Refuse an already-pending CMD_UPDATE (bit 0) or unexpected M/N/D
+		 * dirty bits (bits 7:5), while allowing DIRTY_CFG (0x10) to be latched
+		 * by setting CMD_UPDATE (bit 0). */
+		if (before&0xe1u) {
 			op->stage=stageName;
 			op->detail="update-pending";
 			SWEET_LOG_WARN("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=rcg-handoff-op result=%d stage=update detail=update-pending root=%u cmd=%#x writes=%llu\n",

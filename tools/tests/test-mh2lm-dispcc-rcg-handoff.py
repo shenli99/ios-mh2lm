@@ -106,6 +106,25 @@ static void clock_interval_to_deadline(uint32_t interval,uint32_t scale,uint64_t
 static constexpr uint32_t kMillisecondScale=1000000u;
 '''
 prelude = prelude.replace(
+    'if(o!=0x3000)regs[b+o]|=1u<<26; // autonomous PCAL status may change during MODE writes',
+    'if(o!=0x3000)regs[b+o]|=1u<<26; // autonomous PCAL status may change during MODE writes\n'
+    '   return;\n'
+    '  }\n'
+    '  if(o==0x22c0){\n'
+    '   /* Real SM8150 hardware sets CMD_DIRTY_CFG (0x10) on CFG_RCGR write (0182 finding). */\n'
+    '   trace.push_back({true,b+o,v});regs[b+o]=v;regs[b+0x22bc]|=0x10u;\n'
+    '   return;\n'
+    '  }\n'
+    '  if(false){',
+    1)
+assert 'CMD_DIRTY_CFG (0x10)' in prelude
+# On real SM8150 hardware, DIRTY_CFG (0x10) stays latched until software writes CMD_UPDATE (bit 0).
+helpers = helpers.replace(
+    'if(physicalUpdate)regs[root]&=~0xf1u;',
+    'if(physicalUpdate&&(regs[root]&1u))regs[root]&=~0xf1u;',
+    1)
+assert 'if(physicalUpdate&&(regs[root]&1u))regs[root]&=~0xf1u;' in helpers
+prelude = prelude.replace(
     'if(rpmhNub){assert(i<4);',
     'if(dispccNub){assert(i==0);m->customPA=0x0af00000;m->customSize=dispccLength;}\n'
     'if(rpmhNub){assert(i<4);',
@@ -249,7 +268,7 @@ int main(){
    assert(cc.disp->registerWrites()==18u);
    assert(h.m->fClockDirectWrites[7]==0u&&h.m->fCoreRootDirectWrites[0]==0u);
    assert(logged("SWEET CLOCK: planID=C6 resource=cc2:0x6 consumer=SweetMDSS phase=rcg-program result=0 root=0 cfg-off=0x22c0 before=0x1 want=0x40f sel=4 div=15 hz=75000000 stores=1 writes=16"));
-   assert(logged("SWEET CLOCK: planID=C6 resource=cc2:0x6 consumer=SweetMDSS phase=rcg-update result=0 root=0 cmd-off=0x22bc before=0 want=0x1 stores=1 writes=17"));
+   assert(logged("SWEET CLOCK: planID=C6 resource=cc2:0x6 consumer=SweetMDSS phase=rcg-update result=0 root=0 cmd-off=0x22bc before=0x10 want=0x11 stores=1 writes=17"));
    assert(logged("SWEET MDSS CORE: rcg-handoff root=0 owner=IOQcomDispCC cmd=0 cfg=0x40f sel=4 div=15 hz=75000000 direct-writes=0 owner-writes=17"));
    assert(logged("SWEET CLOCK: planID=C6 resource=cc2:0x5 consumer=SweetMDSS phase=branch-write result=0 branch=7 cbcr=0x4004 enable=1 before=0 want=0x1 immediate=0 stores=1 writes=18"));
    assert(logged("SWEET MDSS CLOCK: branch-handoff branch=7 owner=IOQcomDispCC enable=1 before=0 want=0x1 immediate=0 direct-writes=0 owner-writes=18"));
@@ -280,14 +299,19 @@ int main(){
   regs[bases[1]+0x22bc]=0u;regs[bases[1]+0x22c0]=0x5a100301u;
   SweetDispRcgOp op={};
   SweetDispRcgQuery q={};
-  /* Program 75 MHz: mask 0x10371f cleared, 0x5a000000 preserved -> 0x5a00040f */
+  /* Program 75 MHz: mask 0x10371f cleared, 0x5a000000 preserved -> 0x5a00040f.
+   * Hardware sets CMD_DIRTY_CFG (0x10); Update must accept 0x10 and write 0x11. */
   assert(cc.disp->stepHandoffRcg(0,kSweetDispRcgStepProgram,kSweetDispRcgSelPll1Main,75000000ULL,&op)==kIOReturnSuccess);
   assert(op.stores==1u&&op.before==0x5a100301u&&op.want==0x5a00040fu&&op.sel==4u&&op.div==15u&&op.targetHz==75000000ULL);
-  assert(regs[bases[1]+0x22c0]==0x5a00040fu&&cc.disp->registerWrites()==1u);
+  assert(regs[bases[1]+0x22c0]==0x5a00040fu&&regs[bases[1]+0x22bc]==0x10u&&cc.disp->registerWrites()==1u);
+  assert(cc.disp->stepHandoffRcg(0,kSweetDispRcgStepUpdate,kSweetDispRcgSelPll1Main,75000000ULL,&op)==kIOReturnSuccess);
+  assert(op.stores==1u&&op.before==0x10u&&op.want==0x11u&&cc.disp->registerWrites()==2u);
+  regs[bases[1]+0x22bc]=0u; /* simulate hardware update completion */
   assert(cc.disp->queryHandoffRcg(0,&q)==kIOReturnSuccess&&q.rateKnown&&q.decodedHz==75000000ULL&&q.cfg==0x5a00040fu);
   /* Program XO 19.2 MHz: preserves 0x5a000000u -> 0x5a000000u */
   assert(cc.disp->stepHandoffRcg(0,kSweetDispRcgStepProgram,kSweetDispRcgSelXo,19200000ULL,&op)==kIOReturnSuccess);
   assert(op.stores==1u&&op.before==0x5a00040fu&&op.want==0x5a000000u&&op.sel==0u&&op.div==0u&&op.targetHz==19200000ULL);
+  regs[bases[1]+0x22bc]=0u;
   assert(cc.disp->queryHandoffRcg(0,&q)==kIOReturnSuccess&&q.rateKnown&&q.decodedHz==19200000ULL);
   checkLogBudget();
   cc.stop();
@@ -398,10 +422,16 @@ int main(){
   assert(cc.disp->stepHandoffRcg(0,kSweetDispRcgStepProgram,kSweetDispRcgSelPll1Main,75000000ULL,&op)==kIOReturnNotReady);
   assert(strcmp(op.detail,"parent-not-ready")==0&&op.stores==0);
   regs[bases[1]+0x1000]=0x80000005u;regs[bases[1]+0x1038]=1u;
-  /* Pending update refused on both Program and Update with zero stores */
-  regs[bases[1]+0x22bc]=1u;
+  /* Pending update refused on both Program and Update with zero stores.
+   * On Program, DIRTY_CFG (0x10) is also refused; on Update, DIRTY_CFG alone
+   * is expected, while CMD_UPDATE (0x1 / 0x11) or M/N/D dirty (0x20) is refused. */
+  regs[bases[1]+0x22bc]=0x10u;
   assert(cc.disp->stepHandoffRcg(0,kSweetDispRcgStepProgram,kSweetDispRcgSelPll1Main,75000000ULL,&op)==kIOReturnBusy);
   assert(strcmp(op.detail,"update-pending")==0&&op.stores==0);
+  regs[bases[1]+0x22bc]=0x11u;
+  assert(cc.disp->stepHandoffRcg(0,kSweetDispRcgStepUpdate,kSweetDispRcgSelPll1Main,75000000ULL,&op)==kIOReturnBusy);
+  assert(strcmp(op.detail,"update-pending")==0&&op.stores==0);
+  regs[bases[1]+0x22bc]=0x20u;
   assert(cc.disp->stepHandoffRcg(0,kSweetDispRcgStepUpdate,kSweetDispRcgSelPll1Main,75000000ULL,&op)==kIOReturnBusy);
   assert(strcmp(op.detail,"update-pending")==0&&op.stores==0);
   regs[bases[1]+0x22bc]=0u;

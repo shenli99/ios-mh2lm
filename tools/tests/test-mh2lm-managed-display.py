@@ -89,7 +89,7 @@ struct Harness {
   }
   if(step==kSweetDispRcgStepUpdate){
    uint32_t before=readReg(bases[1],kSweetDispRcgAhbCmdOffset);
-   if(before&0xf1u){op->stage="update";op->detail="update-pending";return kIOReturnBusy;}
+   if(before&0xe1u){op->stage="update";op->detail="update-pending";return kIOReturnBusy;}
    uint32_t want=before|1u;
    writeReg(bases[1],kSweetDispRcgAhbCmdOffset,want);
    if(w)(*w)++;
