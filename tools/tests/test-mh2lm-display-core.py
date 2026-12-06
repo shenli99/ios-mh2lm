@@ -75,10 +75,16 @@ struct Cold {
  SweetDispPllDoor pllDoor{};
  uint64_t pllDoorWrites=0;
  bool pllDoorActive=false;
+ SweetDispRcgDoor rcgDoor{};
+ uint64_t rcgDoorWrites=0;
+ bool rcgDoorActive=false;
  Cold(){
   pllDoor.name="IOQcomDispCC-fixture";pllDoor.context=&pllDoorWrites;
   pllDoor.queryPll=Harness::fixturePllQuery;pllDoor.stepPll=Harness::fixturePllStep;pllDoor.writes=Harness::fixturePllWrites;
   pllDoorActive=sweet_disp_pll_door_publish(&pllDoor);assert(pllDoorActive);
+  rcgDoor.name="IOQcomDispCC-fixture";rcgDoor.context=&rcgDoorWrites;
+  rcgDoor.queryRcg=Harness::fixtureRcgQuery;rcgDoor.stepRcg=Harness::fixtureRcgStep;rcgDoor.writes=Harness::fixtureRcgWrites;
+  rcgDoorActive=sweet_disp_rcg_door_publish(&rcgDoor);assert(rcgDoorActive);
   warmFixture();coreFixture();n=nub();r=make(n);m=new SweetMDSS();
   m->fLoop=IOWorkLoop::workLoop();m->fGate=IOCommandGate::commandGate(m);
   assert(m->fLoop->addEventSource(m->fGate)==0);m->fGateAdded=true;
@@ -100,6 +106,7 @@ struct Cold {
  void step(){::step(m,r);physical(m);}
  void finish(){for(unsigned i=0;i<4000&&m->coreBusy();++i)step();assert(m->fCorePhase==CoreReady&&m->coreReady());}
  ~Cold(){m->stop(n);auto before=trace.size();SweetMDSS::clockTimerAction(m,m->fClockTimer);assert(before==trace.size());
+  if(rcgDoorActive){sweet_disp_rcg_door_withdraw(&rcgDoor);rcgDoorActive=false;}
   if(pllDoorActive){sweet_disp_pll_door_withdraw(&pllDoor);pllDoorActive=false;}
   m->release();queued.clear();destroy(r,n);dropNub(n);assert(!live&&!liveMaps&&!rawBlocks&&subscriptions.empty());rpmhOwner=0;}
 };

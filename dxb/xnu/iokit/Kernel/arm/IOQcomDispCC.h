@@ -74,6 +74,7 @@
 #include "IOQcomClock.h"
 #include "SweetDispBranchDoor.h"
 #include "SweetDispPllDoor.h"
+#include "SweetDispRcgDoor.h"
 #include <IOKit/IOMemoryDescriptor.h>
 
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
@@ -113,6 +114,10 @@ enum : uint32_t {
 	 * in its own handoff identity space so C6-01/C6-02's two-clock listing
 	 * stays unchanged while IOQcomDispCC takes single-writer ownership. */
 	kIOQcomDispNonGdscAhb=5,
+	/* C6-09: disp_cc_mdss_ahb_clk_src (RCG CMD 0x22bc / CFG 0x22c0). Lives
+	 * in its own handoff identity space so C6-01/C6-02's two-clock listing
+	 * stays unchanged while IOQcomDispCC takes single-writer ownership. */
+	kIOQcomDispAhbSrc=6,
 };
 
 /* The vendor register numbers these two identities name, kept here so the
@@ -128,6 +133,9 @@ enum : uint32_t {
 	kIOQcomDispPll1Offset=0x1000,
 	/* C6-03: disp_cc_mdss_non_gdsc_ahb_clk CBCR offset (BRANCH_VOTED). */
 	kIOQcomDispNonGdscAhbOffset=kSweetDispBranchNonGdscAhbOffset,
+	/* C6-09: disp_cc_mdss_ahb_clk_src CMD/CFG offsets. */
+	kIOQcomDispAhbCmdOffset=kSweetDispRcgAhbCmdOffset,
+	kIOQcomDispAhbCfgOffset=kSweetDispRcgAhbCfgOffset,
 };
 
 /* C6-02: the field layout of the two registers above, transcribed from the
@@ -294,6 +302,10 @@ class IOQcomDispCC : public IOQcomClockController {
 	 * base 0x1000). Withdrawn before unmapWindow. */
 	SweetDispPllDoor fPllDoor;
 	bool fPllDoorPublished;
+	/* C6-09: single-writer handoff door published for disp_cc_mdss_ahb_clk_src
+	 * (root=0, CMD 0x22bc / CFG 0x22c0). Withdrawn before unmapWindow. */
+	SweetDispRcgDoor fRcgDoor;
+	bool fRcgDoorPublished;
 	bool validateProperties(IOService *provider);
 	bool mapWindow(IOService *provider);
 	void unmapWindow(void);
@@ -331,6 +343,14 @@ class IOQcomDispCC : public IOQcomClockController {
 	static IOReturn handoffPllStepThunk(void *context,uint32_t pll,uint32_t step,
 	 uint32_t cursor,SweetDispPllOp *op);
 	static uint64_t handoffPllWritesThunk(void *context);
+	/* C6-09: publish/withdraw single-writer AHB RCG handoff door (zero stores). */
+	bool publishRcgHandoff(void);
+	void withdrawRcgHandoff(void);
+	static IOReturn handoffRcgQueryThunk(void *context,uint32_t root,
+	 SweetDispRcgQuery *out);
+	static IOReturn handoffRcgStepThunk(void *context,uint32_t root,uint32_t step,
+	 uint32_t parentSel,uint64_t targetHz,SweetDispRcgOp *op);
+	static uint64_t handoffRcgWritesThunk(void *context);
 public:
 	uint32_t clockControllerID(void) const APPLE_KEXT_OVERRIDE;
 	IOReturn copyClockInfo(uint32_t localID,IOQcomClockInfo *info) APPLE_KEXT_OVERRIDE;
@@ -362,6 +382,11 @@ public:
 	IOReturn queryHandoffPll(uint32_t pll,SweetDispPllQuery *out);
 	IOReturn stepHandoffPll(uint32_t pll,uint32_t step,uint32_t cursor,
 	 SweetDispPllOp *op);
+	/* C6-09: read-only query and bounded single-step execution for
+	 * disp_cc_mdss_ahb_clk_src (root=0, CMD 0x22bc / CFG 0x22c0). */
+	IOReturn queryHandoffRcg(uint32_t root,SweetDispRcgQuery *out);
+	IOReturn stepHandoffRcg(uint32_t root,uint32_t step,uint32_t parentSel,
+	 uint64_t targetHz,SweetDispRcgOp *op);
 	/* The decode's own tally, so a ring reader can tell "no clock was read"
 	 * from "a clock was read and reported Unknown". */
 	unsigned registerReads(void) const { return fReads; }

@@ -796,6 +796,288 @@ IOQcomDispCC::stepHandoffPll(uint32_t pll,uint32_t step,uint32_t cursor,
 	return kIOReturnSuccess;
 }
 
+/* ------------------------------------------- C6-09 AHB RCG handoff (0x22bc) */
+
+struct DispRcgRate {
+	uint32_t parentSel, div, cfgBits;
+	uint64_t hz;
+};
+
+/* Verified disp_cc_mdss_ahb_clk_src parent-map and rate points from
+ * dispcc-sm8150.c (ftbl_disp_cc_mdss_ahb_clk_src):
+ *   - sel=0 (bi_tcxo, 19.2 MHz), hid_div=0  -> 19.2 MHz (CFG bits 0x000)
+ *   - sel=4 (disp_cc_pll1_out_main, 600 MHz), hid_div=15 -> 75 MHz (CFG 0x40f)
+ * No M/N/D mode or new parent selectors are admitted in C6-09. */
+static const DispRcgRate dispAhbRcgRates[] = {
+	{ kSweetDispRcgSelXo,       0u,  0x000u, kIOQcomDispXoHz },
+	{ kSweetDispRcgSelPll1Main, 15u, 0x40fu, 75000000ULL },
+};
+
+IOReturn
+IOQcomDispCC::handoffRcgQueryThunk(void *context,uint32_t root,SweetDispRcgQuery *out)
+{
+	IOQcomDispCC *self=(IOQcomDispCC *)context;
+	if (!self) return kIOReturnNotReady;
+	return self->queryHandoffRcg(root,out);
+}
+
+IOReturn
+IOQcomDispCC::handoffRcgStepThunk(void *context,uint32_t root,uint32_t step,
+ uint32_t parentSel,uint64_t targetHz,SweetDispRcgOp *op)
+{
+	IOQcomDispCC *self=(IOQcomDispCC *)context;
+	if (!self) return kIOReturnNotReady;
+	return self->stepHandoffRcg(root,step,parentSel,targetHz,op);
+}
+
+uint64_t
+IOQcomDispCC::handoffRcgWritesThunk(void *context)
+{
+	IOQcomDispCC *self=(IOQcomDispCC *)context;
+	return self?self->registerWrites():0ULL;
+}
+
+bool
+IOQcomDispCC::publishRcgHandoff(void)
+{
+	fRcgDoor.name="IOQcomDispCC";
+	fRcgDoor.context=this;
+	fRcgDoor.queryRcg=IOQcomDispCC::handoffRcgQueryThunk;
+	fRcgDoor.stepRcg=IOQcomDispCC::handoffRcgStepThunk;
+	fRcgDoor.writes=IOQcomDispCC::handoffRcgWritesThunk;
+	if (!sweet_disp_rcg_door_publish(&fRcgDoor)) {
+		memset(&fRcgDoor,0,sizeof fRcgDoor);
+		fRcgDoorPublished=false;
+		return false;
+	}
+	fRcgDoorPublished=true;
+	char resource[kIOQcomLogBuf];
+	dispResource(resource,sizeof resource,kIOQcomDispAhbSrc);
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s owner=dispcc phase=rcg-handoff result=0 root=%u cmd=%#x cfg=%#x target-hz=75000000 writes=%llu\n",
+	 resource,(unsigned)kSweetDispRcgAhb,(unsigned)kIOQcomDispAhbCmdOffset,
+	 (unsigned)kIOQcomDispAhbCfgOffset,(unsigned long long)fWrites);
+	return true;
+}
+
+void
+IOQcomDispCC::withdrawRcgHandoff(void)
+{
+	if (!fRcgDoorPublished) return;
+	sweet_disp_rcg_door_withdraw(&fRcgDoor);
+	fRcgDoorPublished=false;
+	memset(&fRcgDoor,0,sizeof fRcgDoor);
+}
+
+IOReturn
+IOQcomDispCC::queryHandoffRcg(uint32_t root,SweetDispRcgQuery *out)
+{
+	if (!out) return kIOReturnBadArgument;
+	memset(out,0,sizeof *out);
+	out->root=root;
+	out->owner="IOQcomDispCC";
+	out->ownerWrites=fWrites;
+	if (root!=kSweetDispRcgAhb) {
+		out->detail="root-not-owned";
+		return kIOReturnNotFound;
+	}
+	if (!fRegistered||!fMapped||!fWindow.base) {
+		out->detail="window-absent";
+		return kIOReturnNotReady;
+	}
+	uint32_t cmd=0, cfg=0;
+	if (!readRegister(kIOQcomDispAhbCmdOffset,&cmd)||
+	 !readRegister(kIOQcomDispAhbCfgOffset,&cfg)) {
+		out->detail="read-refused";
+		return kIOReturnNotReady;
+	}
+	out->cmd=cmd;
+	out->cfg=cfg;
+	out->sel=(cfg>>kIOQcomDispCfgSrcSelShift)&kIOQcomDispCfgSrcSelMask;
+	out->div=cfg&kIOQcomDispCfgSrcDivMask;
+	out->mode=(cfg>>kIOQcomDispCfgModeShift)&kIOQcomDispCfgModeMask;
+	out->readable=true;
+	out->updatePending=(cmd&0xf1u)!=0;
+	out->rootOff=(cmd&kIOQcomDispCmdRootOff)!=0;
+	if (out->updatePending) {
+		out->detail="update-pending";
+		return kIOReturnSuccess;
+	}
+	if (out->mode!=0) {
+		out->detail="mode-unsupported";
+		return kIOReturnSuccess;
+	}
+	if (out->sel==kSweetDispRcgSelXo) {
+		uint64_t parentHz=kIOQcomDispXoHz;
+		out->decodedHz=out->div?(parentHz*2ULL)/(out->div+1u):parentHz;
+		out->rateKnown=true;
+		out->detail="configured";
+		return kIOReturnSuccess;
+	}
+	if (out->sel==kSweetDispRcgSelPll1Main) {
+		SweetDispPllQuery pq={};
+		if (queryHandoffPll(kSweetDispPll1,&pq)==kIOReturnSuccess&&
+		 pq.readable&&pq.locked&&pq.lVal) {
+			uint64_t parentHz=trionCalcRate(kIOQcomDispXoHz,pq.lVal,pq.alphaVal);
+			if (parentHz) {
+				out->decodedHz=out->div?(parentHz*2ULL)/(out->div+1u):parentHz;
+				out->rateKnown=true;
+				out->detail="configured";
+				return kIOReturnSuccess;
+			}
+		}
+		out->detail="parent-not-ready";
+		return kIOReturnSuccess;
+	}
+	out->detail="src-unknown";
+	return kIOReturnSuccess;
+}
+
+/* C6-09 single-writer execution for disp_cc_mdss_ahb_clk_src (root=0,
+ * CMD 0x22bc, CFG 0x22c0). Every load goes through the bounded load helper
+ * and every store goes through the single bounded store helper in this file.
+ * Preserves CFG bits outside kSweetDispRcgCfgMask (0x10371f) and refuses
+ * unverified parents, unsupported rates, unready PLL1 or pending updates with
+ * zero stores. */
+IOReturn
+IOQcomDispCC::stepHandoffRcg(uint32_t root,uint32_t step,uint32_t parentSel,
+ uint64_t targetHz,SweetDispRcgOp *op)
+{
+	if (!op) return kIOReturnBadArgument;
+	memset(op,0,sizeof *op);
+	op->root=root;
+	op->step=step;
+	op->targetHz=targetHz;
+	op->owner="IOQcomDispCC";
+	op->ownerWrites=fWrites;
+	char resource[kIOQcomLogBuf];
+	dispResource(resource,sizeof resource,kIOQcomDispAhbSrc);
+	if (root!=kSweetDispRcgAhb) {
+		op->stage="handoff";
+		op->detail="root-not-owned";
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=rcg-handoff-op result=%d stage=handoff detail=root-not-owned root=%u writes=%llu\n",
+		 resource,kIOReturnNotFound,root,(unsigned long long)fWrites);
+		return kIOReturnNotFound;
+	}
+	if (!fRegistered||!fMapped||!fWindow.base) {
+		op->stage="handoff";
+		op->detail="window-absent";
+		SWEET_LOG_ERROR("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=rcg-handoff-op result=%d stage=handoff detail=window-absent root=%u writes=%llu\n",
+		 resource,kIOReturnNotReady,root,(unsigned long long)fWrites);
+		return kIOReturnNotReady;
+	}
+	uint32_t fullOff=0, before=0, want=0;
+	const char *stageName="handoff";
+	switch (step) {
+	case kSweetDispRcgStepProgram: {
+		stageName="program";
+		if (parentSel!=kSweetDispRcgSelXo&&parentSel!=kSweetDispRcgSelPll1Main) {
+			op->stage=stageName;
+			op->detail="parent-not-allowed";
+			SWEET_LOG_WARN("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=rcg-handoff-op result=%d stage=program detail=parent-not-allowed root=%u sel=%u hz=%llu writes=%llu\n",
+			 resource,kIOReturnBadArgument,root,parentSel,
+			 (unsigned long long)targetHz,(unsigned long long)fWrites);
+			return kIOReturnBadArgument;
+		}
+		const DispRcgRate *rate=NULL;
+		for (unsigned i=0;i<sizeof dispAhbRcgRates/sizeof dispAhbRcgRates[0];i++) {
+			if (dispAhbRcgRates[i].parentSel==parentSel&&
+			 dispAhbRcgRates[i].hz==targetHz) {
+				rate=&dispAhbRcgRates[i];
+				break;
+			}
+		}
+		if (!rate) {
+			op->stage=stageName;
+			op->detail="rate-unsupported";
+			SWEET_LOG_WARN("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=rcg-handoff-op result=%d stage=program detail=rate-unsupported root=%u sel=%u hz=%llu writes=%llu\n",
+			 resource,kIOReturnBadArgument,root,parentSel,
+			 (unsigned long long)targetHz,(unsigned long long)fWrites);
+			return kIOReturnBadArgument;
+		}
+		uint32_t cmd=0;
+		if (!readRegister(kIOQcomDispAhbCmdOffset,&cmd)) {
+			op->stage=stageName;
+			op->detail="read-refused";
+			return kIOReturnNotReady;
+		}
+		if (cmd&0xf1u) {
+			op->stage=stageName;
+			op->detail="update-pending";
+			SWEET_LOG_WARN("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=rcg-handoff-op result=%d stage=program detail=update-pending root=%u cmd=%#x writes=%llu\n",
+			 resource,kIOReturnBusy,root,cmd,(unsigned long long)fWrites);
+			return kIOReturnBusy;
+		}
+		if (parentSel==kSweetDispRcgSelPll1Main) {
+			SweetDispPllQuery pq={};
+			if (queryHandoffPll(kSweetDispPll1,&pq)!=kIOReturnSuccess||!pq.ready) {
+				op->stage=stageName;
+				op->detail="parent-not-ready";
+				SWEET_LOG_WARN("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=rcg-handoff-op result=%d stage=program detail=parent-not-ready root=%u sel=%u writes=%llu\n",
+				 resource,kIOReturnNotReady,root,parentSel,(unsigned long long)fWrites);
+				return kIOReturnNotReady;
+			}
+		}
+		if (!readRegister(kIOQcomDispAhbCfgOffset,&before)) {
+			op->stage=stageName;
+			op->detail="read-refused";
+			return kIOReturnNotReady;
+		}
+		fullOff=kIOQcomDispAhbCfgOffset;
+		want=(before&~kSweetDispRcgCfgMask)|rate->cfgBits;
+		op->sel=rate->parentSel;
+		op->div=rate->div;
+		op->targetHz=rate->hz;
+		break;
+	}
+	case kSweetDispRcgStepUpdate: {
+		stageName="update";
+		if (!readRegister(kIOQcomDispAhbCmdOffset,&before)) {
+			op->stage=stageName;
+			op->detail="read-refused";
+			return kIOReturnNotReady;
+		}
+		if (before&0xf1u) {
+			op->stage=stageName;
+			op->detail="update-pending";
+			SWEET_LOG_WARN("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=rcg-handoff-op result=%d stage=update detail=update-pending root=%u cmd=%#x writes=%llu\n",
+			 resource,kIOReturnBusy,root,before,(unsigned long long)fWrites);
+			return kIOReturnBusy;
+		}
+		fullOff=kIOQcomDispAhbCmdOffset;
+		want=before|kIOQcomDispCmdUpdate;
+		break;
+	}
+	default:
+		op->stage="handoff";
+		op->detail="bad-step";
+		return kIOReturnBadArgument;
+	}
+
+	op->offset=fullOff;
+	op->before=before;
+	op->want=want;
+	op->stage=stageName;
+	if (!writeRegister(fullOff,want)) {
+		op->detail="write-refused";
+		SWEET_LOG_ERROR("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=rcg-handoff-op result=%d stage=%s detail=write-refused root=%u writes=%llu\n",
+		 resource,kIOReturnNotReady,stageName,root,(unsigned long long)fWrites);
+		return kIOReturnNotReady;
+	}
+	op->stores=1u;
+	op->ownerWrites=fWrites;
+	if (step==kSweetDispRcgStepProgram) {
+		op->detail="cfg-programmed";
+		SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=rcg-program result=0 root=%u cfg-off=%#x before=%#x want=%#x sel=%u div=%u hz=%llu stores=1 writes=%llu\n",
+		 resource,root,fullOff,before,want,op->sel,op->div,
+		 (unsigned long long)op->targetHz,(unsigned long long)fWrites);
+	} else {
+		op->detail="update-issued";
+		SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=rcg-update result=0 root=%u cmd-off=%#x before=%#x want=%#x stores=1 writes=%llu\n",
+		 resource,root,fullOff,before,want,(unsigned long long)fWrites);
+	}
+	return kIOReturnSuccess;
+}
+
 unsigned
 IOQcomDispCC::copyDomainIDs(uint32_t *ids,unsigned max)
 {
@@ -1319,6 +1601,8 @@ IOQcomDispCC::start(IOService *provider)
 	memset(&fBranchDoor,0,sizeof fBranchDoor);
 	fPllDoorPublished=false;
 	memset(&fPllDoor,0,sizeof fPllDoor);
+	fRcgDoorPublished=false;
+	memset(&fRcgDoor,0,sizeof fRcgDoor);
 	if (!validateProperties(provider)) return false;
 	if (!mapWindow(provider)) {
 		unmapWindow();
@@ -1364,6 +1648,14 @@ IOQcomDispCC::start(IOService *provider)
 		unmapWindow();
 		return false;
 	}
+	if (!publishRcgHandoff()) {
+		withdrawPllHandoff();
+		withdrawBranchHandoff();
+		entry->withdrawController(this);
+		fRegistered=false;
+		unmapWindow();
+		return false;
+	}
 	/* One aggregate row, and the number it prints is the provider's own sum over
 	 * every registered backend, not this driver's opinion of itself. */
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=dispcc phase=register result=0 controller=cc%u:0x0 clocks=%u writes=%llu\n",
@@ -1377,6 +1669,7 @@ IOQcomDispCC::stop(IOService *provider)
 {
 	unsigned released=fMapped?1:0;
 	unsigned withdrawn=0;
+	withdrawRcgHandoff();
 	withdrawPllHandoff();
 	withdrawBranchHandoff();
 	if (fRegistered) {
@@ -1393,6 +1686,7 @@ IOQcomDispCC::stop(IOService *provider)
 void
 IOQcomDispCC::free(void)
 {
+	withdrawRcgHandoff();
 	withdrawPllHandoff();
 	withdrawBranchHandoff();
 	unmapWindow();

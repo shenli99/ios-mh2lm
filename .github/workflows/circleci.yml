@@ -298,6 +298,12 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'IOQcomDispCC::stepHandoffPll(uint32_t pll,uint32_t step,uint32_t cursor,'
             require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'phase=pll-handoff result=0 pll=%u base=%#x target-hz=%llu writes=%llu'
             require_marker xnu/iokit/Kernel/arm/SweetMDSSCore.inc 'sweet_disp_pll_door_step(fCorePLL,kSweetDispPllStepConfig,c,&op)'
+            # C6-09: single-writer disp_cc_mdss_ahb_clk_src (0x22bc/0x22c0) handoff from SweetMDSSCore to IOQcomDispCC.
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/SweetDispRcgDoor.cpp'
+            require_marker xnu/iokit/Kernel/arm/SweetDispRcgDoor.h 'kSweetDispRcgAhbCmdOffset = 0x22bcu'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'IOQcomDispCC::stepHandoffRcg(uint32_t root,uint32_t step,uint32_t parentSel,'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'phase=rcg-handoff result=0 root=%u cmd=%#x cfg=%#x target-hz=75000000 writes=%llu'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSCore.inc 'sweet_disp_rcg_door_step(kSweetDispRcgAhb,kSweetDispRcgStepProgram,'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

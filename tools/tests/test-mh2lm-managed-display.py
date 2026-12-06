@@ -46,6 +46,60 @@ struct Harness {
  SweetDispPllDoor pllDoor{};
  uint64_t pllDoorWrites=0;
  bool pllDoorActive=false;
+ SweetDispRcgDoor rcgDoor{};
+ uint64_t rcgDoorWrites=0;
+ bool rcgDoorActive=false;
+ static IOReturn fixtureRcgQuery(void*ctx,uint32_t root,SweetDispRcgQuery*out){
+  auto*w=(uint64_t*)ctx;
+  if(!out)return kIOReturnBadArgument;
+  memset(out,0,sizeof *out);
+  out->root=root;out->owner="IOQcomDispCC-fixture";out->ownerWrites=w?*w:0;
+  if(root!=kSweetDispRcgAhb){out->detail="root-not-owned";return kIOReturnNotFound;}
+  out->cmd=readReg(bases[1],kSweetDispRcgAhbCmdOffset);
+  out->cfg=readReg(bases[1],kSweetDispRcgAhbCfgOffset);
+  out->sel=(out->cfg>>8)&7u;out->div=out->cfg&0x1fu;out->mode=(out->cfg>>12)&3u;
+  out->readable=true;out->updatePending=(out->cmd&0xf1u)!=0;out->rootOff=(out->cmd&0x80000000u)!=0;
+  if(!out->updatePending&&out->mode==0){
+   if(out->sel==kSweetDispRcgSelXo){out->decodedHz=out->div?(19200000ULL*2ULL)/(out->div+1u):19200000ULL;out->rateKnown=true;}
+   else if(out->sel==kSweetDispRcgSelPll1Main){out->decodedHz=out->div?(600000000ULL*2ULL)/(out->div+1u):600000000ULL;out->rateKnown=true;}
+  }
+  out->detail=out->updatePending?"update-pending":(out->rateKnown?"configured":"src-unknown");
+  return kIOReturnSuccess;
+ }
+ static IOReturn fixtureRcgStep(void*ctx,uint32_t root,uint32_t step,uint32_t parentSel,uint64_t targetHz,SweetDispRcgOp*op){
+  auto*w=(uint64_t*)ctx;
+  if(!op)return kIOReturnBadArgument;
+  memset(op,0,sizeof *op);
+  op->root=root;op->step=step;op->targetHz=targetHz;op->owner="IOQcomDispCC-fixture";op->ownerWrites=w?*w:0;
+  if(root!=kSweetDispRcgAhb){op->stage="handoff";op->detail="root-not-owned";return kIOReturnNotFound;}
+  if(step==kSweetDispRcgStepProgram){
+   uint32_t cmd=readReg(bases[1],kSweetDispRcgAhbCmdOffset);
+   if(cmd&0xf1u){op->stage="program";op->detail="update-pending";return kIOReturnBusy;}
+   uint32_t cfgBits=0,div=0;
+   if(parentSel==kSweetDispRcgSelPll1Main&&targetHz==75000000ULL){cfgBits=0x40fu;div=15u;}
+   else if(parentSel==kSweetDispRcgSelXo&&targetHz==19200000ULL){cfgBits=0u;div=0u;}
+   else{op->stage="program";op->detail="rate-unsupported";return kIOReturnBadArgument;}
+   uint32_t before=readReg(bases[1],kSweetDispRcgAhbCfgOffset);
+   uint32_t want=(before&~kSweetDispRcgCfgMask)|cfgBits;
+   writeReg(bases[1],kSweetDispRcgAhbCfgOffset,want);
+   if(w)(*w)++;
+   op->offset=kSweetDispRcgAhbCfgOffset;op->before=before;op->want=want;op->sel=parentSel;op->div=div;
+   op->stores=1u;op->ownerWrites=w?*w:0;op->stage="program";op->detail="cfg-programmed";
+   return kIOReturnSuccess;
+  }
+  if(step==kSweetDispRcgStepUpdate){
+   uint32_t before=readReg(bases[1],kSweetDispRcgAhbCmdOffset);
+   if(before&0xf1u){op->stage="update";op->detail="update-pending";return kIOReturnBusy;}
+   uint32_t want=before|1u;
+   writeReg(bases[1],kSweetDispRcgAhbCmdOffset,want);
+   if(w)(*w)++;
+   op->offset=kSweetDispRcgAhbCmdOffset;op->before=before;op->want=want;
+   op->stores=1u;op->ownerWrites=w?*w:0;op->stage="update";op->detail="update-issued";
+   return kIOReturnSuccess;
+  }
+  return kIOReturnBadArgument;
+ }
+ static uint64_t fixtureRcgWrites(void*ctx){return ctx?*(uint64_t*)ctx:0;}
  static IOReturn fixturePllQuery(void*ctx,uint32_t pll,SweetDispPllQuery*out){
   auto*w=(uint64_t*)ctx;
   if(!out)return kIOReturnBadArgument;
@@ -112,6 +166,9 @@ struct Harness {
   pllDoor.name="IOQcomDispCC-fixture";pllDoor.context=&pllDoorWrites;
   pllDoor.queryPll=Harness::fixturePllQuery;pllDoor.stepPll=Harness::fixturePllStep;pllDoor.writes=Harness::fixturePllWrites;
   pllDoorActive=sweet_disp_pll_door_publish(&pllDoor);assert(pllDoorActive);
+  rcgDoor.name="IOQcomDispCC-fixture";rcgDoor.context=&rcgDoorWrites;
+  rcgDoor.queryRcg=Harness::fixtureRcgQuery;rcgDoor.stepRcg=Harness::fixtureRcgStep;rcgDoor.writes=Harness::fixtureRcgWrites;
+  rcgDoorActive=sweet_disp_rcg_door_publish(&rcgDoor);assert(rcgDoorActive);
   warmFixture();n=nub();r=make(n);d=displayNub();m=displayMake(d,r);
   assert(m->fManagedEnabled&&m->fManagedState==SweetMDSS::ManagedIdle&&!writes());
   irqTimer(m);assert(m->fIrqState==SweetMDSS::IrqProbe);assert(sweet_mdss_irq(115));fakeTicks+=50000000;irqTimer(m);
@@ -130,6 +187,7 @@ struct Harness {
  }
  ~Harness(){
   m->stop(d);auto before=trace.size();scan();assert(trace.size()==before);
+  if(rcgDoorActive){sweet_disp_rcg_door_withdraw(&rcgDoor);rcgDoorActive=false;}
   if(pllDoorActive){sweet_disp_pll_door_withdraw(&pllDoor);pllDoorActive=false;}
   if(dispDoorActive){sweet_disp_branch_door_withdraw(&dispDoor);dispDoorActive=false;}
   m->detachVsync(channel);channel->close();channel->release();wl->removeEventSource(event);event->release();wl->release();

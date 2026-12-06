@@ -59,8 +59,17 @@ bool SweetMDSS::corePLLAdmissible(unsigned pll)
   * An enabled orphan root is a fault, not permission to restart its parent. */
  const uint32_t roots[]={0x22bc,0x22a4,0x20c8,0x20e0};
  for (unsigned i=0;i<4;++i) {
-  uint32_t cmd=dp_rd(dp_dispcc,roots[i]);
-  unsigned source=(dp_rd(dp_dispcc,roots[i]+4)>>8)&7u;
+  uint32_t cmd=0;
+  unsigned source=0;
+  if (i==0) {
+   /* C6-09: disp_cc_mdss_ahb_clk_src (0x22bc/0x22c0) is owned by IOQcomDispCC. */
+   SweetDispRcgQuery rq={};
+   if (sweet_disp_rcg_door_query(kSweetDispRcgAhb,&rq)!=kIOReturnSuccess || !rq.readable) return false;
+   cmd=rq.cmd; source=rq.sel;
+  } else {
+   cmd=dp_rd(dp_dispcc,roots[i]);
+   source=(dp_rd(dp_dispcc,roots[i]+4)>>8)&7u;
+  }
   bool selected=pll ? source==4 || source==5 : (i>=2 && source==1);
   if (selected && (!(cmd&0x80000000u) || (cmd&0xf3u))) return false;
  }
@@ -71,9 +80,9 @@ bool SweetMDSS::corePreflight(void)
  if (fCoreProfile!=2 || !coreConfigAccessible() || clockBusy() || noCBusy() || dsiBusy()) return false;
  if (dp_rd(dp_dispcc,0x3000)&6u) return false; /* No forced HW_CONTROL/OVERRIDE takeover. */
  for (unsigned pll=0;pll<2;++pll) if (!corePLLAdmissible(pll)) return false;
- const uint32_t roots[]={0x22bc,0x20c8};
- for (unsigned r=0;r<2;++r)
-  if (dp_rd(dp_dispcc,roots[r])&0xf1u) return false;
+ SweetDispRcgQuery rq={};
+ if (sweet_disp_rcg_door_query(kSweetDispRcgAhb,&rq)!=kIOReturnSuccess || !rq.readable || rq.updatePending) return false;
+ if (dp_rd(dp_dispcc,0x20c8u)&0xf1u) return false;
  return true;
 }
 bool SweetMDSS::coreReady(void)
@@ -81,11 +90,14 @@ bool SweetMDSS::coreReady(void)
  if (fCorePhase!=CoreReady || !coreConfigAccessible() ||
      (dp_rd(dp_dispcc,0x3000)&0x80000007u)!=0x80000000u ||
      !corePLLReady(0) || !corePLLReady(1)) return false;
- const uint32_t roots[]={0x22bc,0x20c8}, cfg[]={0x40fu,0x100105u};
- for (unsigned i=0;i<2;++i) {
-  if (dp_rd(dp_dispcc,roots[i])&0x800000f1u) return false;
-  observeLineage("core-ready-root",dp_dispcc,roots[i]+4,cfg[i],0x10371fu);
+ {
+  SweetDispRcgQuery rq={};
+  if (sweet_disp_rcg_door_query(kSweetDispRcgAhb,&rq)!=kIOReturnSuccess || !rq.readable) return false;
+  if (rq.cmd&0x800000f1u) return false;
+  observeLineageValue("core-ready-root",kSweetDispRcgAhbCfgOffset,0x40fu,rq.cfg,0x10371fu,false);
  }
+ if (dp_rd(dp_dispcc,0x20c8u)&0x800000f1u) return false;
+ observeLineage("core-ready-root",dp_dispcc,0x20ccu,0x100105u,0x10371fu);
  const uint32_t branches[]={0x2080,0x200c};
  for (unsigned i=0;i<2;++i) {
   uint32_t v=dp_rd(dp_dispcc,branches[i]);
@@ -124,6 +136,7 @@ IOReturn SweetMDSS::beginCoreResources(SweetCoreStart kind)
  fCoreDeadline=scanout_now()+500000000ULL; fCoreResult=kIOReturnSuccess;
  fCoreWait=0; fCorePLL=fCoreCursor=fCoreRoot=0;
  fCorePllDirectWrites[0]=fCorePllDirectWrites[1]=0;
+ fCoreRootDirectWrites[0]=fCoreRootDirectWrites[1]=0;
  fClockTimer->setTimeoutUS(1);
  setProperty("SweetDisplayCoreState",(unsigned long long)fCorePhase,32);
  return kIOReturnSuccess;
@@ -316,31 +329,90 @@ void SweetMDSS::advanceCoreResources(void)
     break;
    case CoreRoot: {
     if (!corePLLReady(0) || !corePLLReady(1)) { finishCoreResources(kIOReturnNotReady); return; }
-    uint32_t root=fCoreRoot ? 0x20c8u : 0x22bcu;
-    uint32_t cmd=dp_rd(dp_dispcc,root);
-    if (cmd&0xf1u) { finishCoreResources(kIOReturnBusy); return; }
-    /* LG's highest AHB75MHz: PLL1(600)/8; MDP460MHz: PLL0(1380)/3.
-     * MDP uses HW_CLK_CTRL_MODE. Preserve unrelated/reserved CFG bits. */
-    uint32_t cfg=dp_rd(dp_dispcc,root+4);
-    fCoreRootCFG=(cfg&~0x10371fu)|(fCoreRoot ? 0x100105u : 0x40fu);
-    fClockTouched=true; dp_wr(dp_dispcc,root+4,fCoreRootCFG);
-    observeLineage("core-rcg-config",dp_dispcc,root+4,fCoreRootCFG,~0u,true);
+    if (fCoreRoot==kSweetDispRcgAhb) {
+     /* C6-09: disp_cc_mdss_ahb_clk_src (root=0, 0x22bc/0x22c0) writes execute
+      * solely through IOQcomDispCC via SweetDispRcgDoor. Any refusal fails
+      * core bring-up with zero direct MDSS fallback write. */
+     SweetDispRcgOp op={};
+     IOReturn rrc=sweet_disp_rcg_door_step(kSweetDispRcgAhb,kSweetDispRcgStepProgram,
+         kSweetDispRcgSelPll1Main,75000000ULL,&op);
+     if (rrc!=kIOReturnSuccess || op.stores!=1u) {
+      SWEET_LOG_ERROR("SWEET MDSS CORE: rcg-handoff root=%u result=%d stage=%s detail=%s owner=%s direct-writes=%u owner-writes=%llu\n",
+          fCoreRoot,(int)rrc,op.stage?op.stage:"program",op.detail?op.detail:"refused",
+          op.owner?op.owner:"none",fCoreRootDirectWrites[fCoreRoot],
+          (unsigned long long)op.ownerWrites);
+      finishCoreResources(rrc!=kIOReturnSuccess ? rrc : kIOReturnIOError); return;
+     }
+     fCoreRootCFG=op.want;
+     fClockTouched=true;
+     observeLineageValue("core-rcg-config",op.offset,fCoreRootCFG,op.want,~0u,true);
+    } else {
+     uint32_t root=0x20c8u;
+     uint32_t cmd=dp_rd(dp_dispcc,root);
+     if (cmd&0xf1u) { finishCoreResources(kIOReturnBusy); return; }
+     /* LG's highest MDP460MHz: PLL0(1380)/3. MDP uses HW_CLK_CTRL_MODE.
+      * Preserve unrelated/reserved CFG bits. */
+     uint32_t cfg=dp_rd(dp_dispcc,root+4);
+     fCoreRootCFG=(cfg&~0x10371fu)|0x100105u;
+     fClockTouched=true; dp_wr(dp_dispcc,root+4,fCoreRootCFG);
+     ++fCoreRootDirectWrites[fCoreRoot];
+     observeLineage("core-rcg-config",dp_dispcc,root+4,fCoreRootCFG,~0u,true);
+    }
     fCorePhase=CoreRootUpdate; break;
    }
    case CoreRootUpdate: {
-    uint32_t root=fCoreRoot ? 0x20c8u : 0x22bcu;
-    dp_wr(dp_dispcc,root,dp_rd(dp_dispcc,root)|1u);
+    if (fCoreRoot==kSweetDispRcgAhb) {
+     SweetDispRcgOp op={};
+     IOReturn rrc=sweet_disp_rcg_door_step(kSweetDispRcgAhb,kSweetDispRcgStepUpdate,
+         kSweetDispRcgSelPll1Main,75000000ULL,&op);
+     if (rrc!=kIOReturnSuccess || op.stores!=1u) {
+      SWEET_LOG_ERROR("SWEET MDSS CORE: rcg-handoff root=%u result=%d stage=%s detail=%s owner=%s direct-writes=%u owner-writes=%llu\n",
+          fCoreRoot,(int)rrc,op.stage?op.stage:"update",op.detail?op.detail:"refused",
+          op.owner?op.owner:"none",fCoreRootDirectWrites[fCoreRoot],
+          (unsigned long long)op.ownerWrites);
+      finishCoreResources(rrc!=kIOReturnSuccess ? rrc : kIOReturnIOError); return;
+     }
+    } else {
+     uint32_t root=0x20c8u;
+     dp_wr(dp_dispcc,root,dp_rd(dp_dispcc,root)|1u);
+     ++fCoreRootDirectWrites[fCoreRoot];
+    }
     fCoreStepDeadline=now+500000ULL; fCorePhase=CoreRootWait; break;
    }
    case CoreRootWait: {
-    uint32_t root=fCoreRoot ? 0x20c8u : 0x22bcu, cmd=dp_rd(dp_dispcc,root);
-    if (cmd&0xf1u) {
-     if (now>=fCoreStepDeadline) { finishCoreResources(kIOReturnTimeout); return; }
-     break;
-    }
-    observeLineage("core-rcg-updated",dp_dispcc,root+4,fCoreRootCFG);
-    if (!fCoreCold && (cmd&0x80000000u)) {
-     finishCoreResources(kIOReturnNotReady); return;
+    uint32_t root=fCoreRoot ? 0x20c8u : kSweetDispRcgAhbCmdOffset;
+    if (fCoreRoot==kSweetDispRcgAhb) {
+     SweetDispRcgQuery q={};
+     IOReturn rrc=sweet_disp_rcg_door_query(kSweetDispRcgAhb,&q);
+     if (rrc!=kIOReturnSuccess || !q.readable) {
+      SWEET_LOG_ERROR("SWEET MDSS CORE: rcg-handoff root=%u result=%d stage=wait detail=%s owner=%s direct-writes=%u owner-writes=%llu\n",
+          fCoreRoot,(int)rrc,q.detail?q.detail:"query-refused",
+          q.owner?q.owner:"none",fCoreRootDirectWrites[fCoreRoot],
+          (unsigned long long)q.ownerWrites);
+      finishCoreResources(rrc!=kIOReturnSuccess ? rrc : kIOReturnNotReady); return;
+     }
+     if (q.updatePending) {
+      if (now>=fCoreStepDeadline) { finishCoreResources(kIOReturnTimeout); return; }
+      break;
+     }
+     observeLineageValue("core-rcg-updated",kSweetDispRcgAhbCfgOffset,fCoreRootCFG,q.cfg,~0u,false);
+     if (!fCoreCold && q.rootOff) {
+      finishCoreResources(kIOReturnNotReady); return;
+     }
+     SWEET_LOG_INFO("SWEET MDSS CORE: rcg-handoff root=%u owner=%s cmd=%#x cfg=%#x sel=%u div=%u hz=%llu direct-writes=%u owner-writes=%llu\n",
+         fCoreRoot,q.owner?q.owner:"unknown",q.cmd,q.cfg,q.sel,q.div,
+         (unsigned long long)q.decodedHz,fCoreRootDirectWrites[fCoreRoot],
+         (unsigned long long)q.ownerWrites);
+    } else {
+     uint32_t cmd=dp_rd(dp_dispcc,root);
+     if (cmd&0xf1u) {
+      if (now>=fCoreStepDeadline) { finishCoreResources(kIOReturnTimeout); return; }
+      break;
+     }
+     observeLineage("core-rcg-updated",dp_dispcc,root+4,fCoreRootCFG);
+     if (!fCoreCold && (cmd&0x80000000u)) {
+      finishCoreResources(kIOReturnNotReady); return;
+     }
     }
     /* Deliberately commit ONLY this controlled root to existing leases.
      * Other parent changes are diagnosed; retain each requested snapshot. */
@@ -362,8 +434,17 @@ void SweetMDSS::advanceCoreResources(void)
      }
      ++fCoreCursor; fCoreStepDeadline=now+10000000ULL;
     } else {
-     uint32_t root=i ? 0x20c8u : 0x22bcu;
-     if ((v&CBCR_OFF) || (dp_rd(dp_dispcc,root)&0x800000f1u)) {
+     uint32_t rootCmd=0;
+     if (i==0) {
+      SweetDispRcgQuery q={};
+      if (sweet_disp_rcg_door_query(kSweetDispRcgAhb,&q)!=kIOReturnSuccess || !q.readable) {
+       finishCoreResources(kIOReturnNotReady); return;
+      }
+      rootCmd=q.cmd;
+     } else {
+      rootCmd=dp_rd(dp_dispcc,0x20c8u);
+     }
+     if ((v&CBCR_OFF) || (rootCmd&0x800000f1u)) {
       if (now>=fCoreStepDeadline) { finishCoreResources(kIOReturnTimeout); return; }
       break;
      }
