@@ -237,6 +237,27 @@ rate 多半是 Unknown，而一个大多数时候只能回答 Unknown 的能力�
   - **双向不兜底实测成立**：真 `0180` 交 `--c5-12` 拒（报含 C6-03 行），真 `0179` 交 `--c6-03` 报 `predates C6-03`，`--c5-12` 仍收真 `0179`。
   - **边界诚实说明**：`0180` 自然启动仅执行 `branch=7` 的 `enable=1` 路径；末位 `enable=0` 释放及 10 µs settle、缺 owner 零回退拒绝与超时保留已在宿主 ASan/UBSan 真实双端测试与 9/9 变异中覆盖，待后续实际显示停用／休眠路径再补实机释放样本；其余显示 branch（0..6, 8..9）仍按既有所有权表由 `SweetMDSS` 持有。
 
+#### C6-03b DSI0 全部 7 个显示 branch（`0..6` / `mask=0x7f`）单写者迁移——代码与本机验证已落地，待 0185 云端编译与实机环（2026-12-06）
+
+- **为何先做 C6-03b 再做 C6-04**：C6-04 显式要求「前置：DSI0 所需 branch 全部分别完成 C6-03 实例」。`SweetClockDSI0`（`mask=0x7f`）覆盖 `branch 0..6` 共 7 个 `BRANCH_HALT` 时钟（且 `branch 4/5/6` 在每次自然暖启动 PHY0 warm rebuild 中由 `SweetMDSSLink.inc` 真实写入 6 笔），此前仅 `branch=7`（RSC）完成 C6-03。先将 `branch 0..6` 统一收归 `IOQcomDispCC` 单写者并在 `0185` 实机闭环，同时满足 C6-04 与 C6-05（MDP `0..2` 为 `0..6` 子集）的全部底层 branch 单写者前置。
+- **迁移对象与交接单**：
+  - **资源（7 个 DSI0 branch，`mask=0x7f`）**：
+    - `branch=0`：`disp_cc_mdss_ahb_clk`（`0x2080`，`cc2:0x7`）——暖启动由 ABL 继承开启；移除 `SweetMDSSClock.inc` 与 `SweetMDSSCore.inc`（冷 `CoreBranches`）全部直写。
+    - `branch=1`：`disp_cc_mdss_mdp_clk`（`0x200c`，复用 C6-01/02 `cc2:0x1`）——暖启动由 ABL 继承开启；移除 `SweetMDSSClock.inc` 与 `SweetMDSSCore.inc`（冷 `CoreBranches`）全部直写。
+    - `branch=2`：`disp_cc_mdss_vsync_clk`（`0x2024`，`cc2:0x8`）——暖启动由 ABL 继承开启；移除 `SweetMDSSClock.inc` 直写。
+    - `branch=3`：`disp_cc_mdss_esc0_clk`（`0x2038`，`cc2:0x9`）——暖启动由 ABL 继承开启；移除 `SweetMDSSClock.inc` 与 `SweetMDSSLink.inc`（`LinkULPSEntry`/`resumeLink` OFF/ON）全部直写。
+    - `branch=4`：`disp_cc_mdss_byte0_clk`（`0x2028`，`cc2:0xa`）——**每次自然暖启动 PHY0 warm rebuild 真实关/开各 1 写**；移除 `SweetMDSSLink.inc`（`LinkLaneIdle`/`LinkRootWait`）全部直写。
+    - `branch=5`：`disp_cc_mdss_byte0_intf_clk`（`0x202c`，`cc2:0xb`）——**每次自然暖启动 PHY0 warm rebuild 真实关/开各 1 写**；移除 `SweetMDSSLink.inc` 全部直写。
+    - `branch=6`：`disp_cc_mdss_pclk0_clk`（`0x2004`，`cc2:0xc`）——**每次自然暖启动 PHY0 warm rebuild 真实关/开各 1 写**；移除 `SweetMDSSLink.inc` 全部直写。
+  - **未迁范围**：RSC 专用 `branch=8`（`0x400c`）与 `branch=9`（`0x4008`）仍由 `SweetMDSSClock.inc` 持有，`IOQcomDispCC` 拒绝（`branch-not-owned`）；PHY0 PLL（`0x0ae94400`）、link RCG（`0x2110`/`0x2098`）、`0x2128` 分频器与 `0x8000` misc 均保持不动。
+  - **在途条件与不可逆边界**：`IOQcomDispCC::publishBranchHandoff()` 在既有 C6-03 `branch-handoff` 后零写发布 `phase=dsi-branch-handoff result=0 mask=0x7f branches=7 mode=halt writes=0`（位于 `dispcc phase=register clocks=2 writes=0` 之前，保持 C6-01/C6-02 两钟清单不变）；`voteHandoffBranch()` 复用既有唯一 `writeRegister()`（全文件 `writeRegister(` 计数保持 10、`*(volatile uint32_t *)` 保持 1），保留全部无关 CBCR 位并输出 `phase=dsi-branch-write`；`SweetMDSSLink.inc`（`linkHandoffBranch`）、`SweetMDSSCore.inc`（`CoreBranches`）与 `SweetMDSSClock.inc`（`sweet_disp_branch_is_handoff(i)`）对 `0..7` 彻底清零直接 `dp_wr` 与回退写（`fClockDirectWrites[0..7]==0`）。
+- **本机验证（已通过，待 0185 实机环验证）**：
+  - **端到端宿主测试（ASan/UBSan）**：`tools/tests/test-mh2lm-dispcc-dsi-branch-handoff.py`（真实 `IOQcomClockProvider`＋`IOQcomDispCC`＋四扇真实交接门＋`SweetMDSSLink`/`Core`/`Clock` 同编）：验证 0185 同形自然暖启动 25 笔累计写（`GDSC 1 + PLL1 15 + AHB RCG 2 + branch7 1 + link OFF 5/6/4 (20/21/22) + link ON 4/6/5 (23/24/25) → SweetScanoutActive`）、全 7 支 branch（含 `0/1/2/3` 及冷 `CoreBranches`）零直写与非 bit0 位保留、撤门／中途撤门零回退拒绝、`branch=8/9/10` 及未映射窗口零写拒绝与 ≤254 B 日志预算；既有 13 套 DISPCC/MDSS 回归套件（含 `dsi-link`、`display-core`、`display-clocks`、`display-noc`、`rsc-clock-votes`、`voted-halt-completion` 及 C6-03/07/08/09）14/14 全绿。
+  - **变异检验**：10/10 独立变异全杀（100%，含 Link 关/开回退直写、CoreBranches 回退直写、Clock 仅迁 branch7、破坏无关 CBCR 位、错误偏移、放行未迁 branch8、跳过窗口门、跳过发布行、交换 link 顺序）。
+  - **ARM64 交叉编译**：基于 `artifact-0184/buildtree` 真 XNU 宏/头环境编译 7 份内核源文件（`SweetDispBranchDoor.cpp` 10,936 B / 23 符号、`SweetDispPllDoor.cpp` 13,024 B / 24 符号、`SweetDispRcgDoor.cpp` 13,224 B / 24 符号、`SweetDispDomainDoor.cpp` 12,904 B / 24 符号、`IOQcomDispCC.cpp` 331,968 B / 572 符号、`SweetMDSS.cpp` 1,091,928 B / 1,560 符号、`IOQcomClock.cpp` 612,624 B / 926 符号）全部 `rc=0`。
+  - **审计器自检**：`audit-clock-log.py --c6-03b`（隐含 `--c6-07`）＋`make-c6-03b-ring.py`＋`selftest-c6-03b-auditor.py`（13/13 实编 C++ 产物行逐字节一致、18 合成变体 1 正 17 负、与真 `0184` 环双向范围检查）及 `c6-07`/`c6-09`/`c6-08`/`c6-03`/`c5-12` 全部回归 PASS。
+  - **实机待验**：0185 云端构建并实机 `fastboot boot` 后，以 `--c6-03b` 审计 `0185` 真环，核验自然暖启动 `byte0`/`byte0_intf`/`pclk0` 6 笔真实写交接（`writes=20..25`, `direct-writes=0`）及亮屏／显示完整；`0/1/2/3` 自然暖启动保持继承只读（诚实记录在 `branches_inherited_only`），待 0185 实机闭环后再推进 C6-04。
+
 ### C6-04 将 DSI0 租约调用绑定到公共 clock 句柄
 
 - **目标**：DSI0 原有租约仅经统一入口取得其已迁移的时钟。
