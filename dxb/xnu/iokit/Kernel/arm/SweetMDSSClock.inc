@@ -54,6 +54,70 @@ IOReturn SweetMDSS::ensureDsiClockBinding(void)
  return kIOReturnSuccess;
 }
 
+/* C6-05: bind all 7 migrated branches held by the MDP continuous-scanout client
+ * (preserving the exact autorefresh/scanout mask=0x7f coverage, with MDP clock
+ * cc2:0x1 first) to real IOQcomClockHandle instances through IOQcomClockProvider.
+ * Never falls back to local token minting if provider/DISPCC is absent. */
+IOReturn SweetMDSS::ensureMdpClockBinding(void)
+{
+ if (fMdpClockBinding) return kIOReturnSuccess;
+ static const uint32_t mdpScanLocalIDs[kSweetClockLeaseMdpScanCount]={
+  kSweetDispClockLocalMdp,
+  kSweetDispClockLocalAhb,
+  kSweetDispClockLocalVsync,
+  kSweetDispClockLocalEsc0,
+  kSweetDispClockLocalByte0,
+  kSweetDispClockLocalByte0Intf,
+  kSweetDispClockLocalPclk0,
+ };
+ SweetClockLeaseBindOp bop={};
+ IOReturn rc=sweet_clock_lease_door_bind(this,"SweetMDSS-MDP",
+     kSweetClockLeaseControllerDispCC,mdpScanLocalIDs,kSweetClockLeaseMdpScanCount,
+     mdssClockMasks[SweetClockDSI0],&bop);
+ if (rc!=kIOReturnSuccess || !bop.bindingID || bop.handleCount!=kSweetClockLeaseMdpScanCount) {
+  SWEET_LOG_ERROR("SWEET MDSS CLOCK: mdp-bind result=%d stage=%s detail=%s owner=%s\n",
+      (int)rc,bop.stage?bop.stage:"bind",bop.detail?bop.detail:"refused",
+      bop.owner?bop.owner:"none");
+  return rc!=kIOReturnSuccess ? rc : kIOReturnNotReady;
+ }
+ fMdpClockBinding=bop.bindingID;
+ fMdpClockGeneration=bop.generation;
+ SWEET_LOG_INFO("SWEET MDSS CLOCK: mdp-bind owner=%s binding=%u generation=%llu handles=%u mask=%#x first-handle=%llu\n",
+     bop.owner?bop.owner:"unknown",fMdpClockBinding,
+     (unsigned long long)fMdpClockGeneration,bop.handleCount,bop.mask,
+     (unsigned long long)bop.firstHandleToken);
+ return kIOReturnSuccess;
+}
+
+/* C6-05: bind the 3 migrated MDP-core branches (0..2, mask=0x07: mdp, ahb, vsync)
+ * for direct SweetClockMDP leases through IOQcomClockProvider. */
+IOReturn SweetMDSS::ensureMdpCoreBinding(void)
+{
+ if (fMdpCoreBinding) return kIOReturnSuccess;
+ static const uint32_t mdpCoreLocalIDs[kSweetClockLeaseMdpCoreCount]={
+  kSweetDispClockLocalMdp,
+  kSweetDispClockLocalAhb,
+  kSweetDispClockLocalVsync,
+ };
+ SweetClockLeaseBindOp bop={};
+ IOReturn rc=sweet_clock_lease_door_bind(this,"SweetMDSS-MDP-core",
+     kSweetClockLeaseControllerDispCC,mdpCoreLocalIDs,kSweetClockLeaseMdpCoreCount,
+     mdssClockMasks[SweetClockCore],&bop);
+ if (rc!=kIOReturnSuccess || !bop.bindingID || bop.handleCount!=kSweetClockLeaseMdpCoreCount) {
+  SWEET_LOG_ERROR("SWEET MDSS CLOCK: mdp-bind result=%d stage=%s detail=%s owner=%s\n",
+      (int)rc,bop.stage?bop.stage:"bind",bop.detail?bop.detail:"refused",
+      bop.owner?bop.owner:"none");
+  return rc!=kIOReturnSuccess ? rc : kIOReturnNotReady;
+ }
+ fMdpCoreBinding=bop.bindingID;
+ fMdpCoreGeneration=bop.generation;
+ SWEET_LOG_INFO("SWEET MDSS CLOCK: mdp-bind owner=%s binding=%u generation=%llu handles=%u mask=%#x first-handle=%llu\n",
+     bop.owner?bop.owner:"unknown",fMdpCoreBinding,
+     (unsigned long long)fMdpCoreGeneration,bop.handleCount,bop.mask,
+     (unsigned long long)bop.firstHandleToken);
+ return kIOReturnSuccess;
+}
+
 void SweetMDSS::observeClockParent(unsigned branch,const uint32_t *got,const uint32_t *wanted)
 {
  for (unsigned n=0;n<6;++n) if (got[n]!=wanted[n] && fLineageObservations<1024u) {
@@ -284,6 +348,7 @@ IOReturn SweetMDSS::clockRetainAction(OSObject *owner,void *arg,void *output,voi
   * resource/parent/idle check. Bookkeeping preserves inherited votes. */
  uint64_t issuedToken=0;
  bool providerOwned=false;
+ uint32_t leaseBinding=0;
  if (use==SweetClockDSI0 && s->fClockBootToken) {
   /* C6-04: runtime DSI0 leases (managed data clock) acquire tokens exclusively
    * through IOQcomClockProvider's public clock-handle binding. Early warm-boot
@@ -300,7 +365,27 @@ IOReturn SweetMDSS::clockRetainAction(OSObject *owner,void *arg,void *output,voi
   }
   issuedToken=lop.token;
   providerOwned=true;
+  leaseBinding=s->fDsiClockBinding;
   SWEET_LOG_INFO("SWEET MDSS CLOCK: dsi-lease role=dsi0-managed op=acquire token=%llu owner=%s generation=%llu holders=%u mask=%#x\n",
+      (unsigned long long)issuedToken,lop.owner?lop.owner:"unknown",
+      (unsigned long long)lop.generation,lop.holders,lop.mask);
+ } else if (use==SweetClockCore && s->fClockBootToken) {
+  /* C6-05: runtime SweetClockMDP leases (mask=0x07) acquire tokens exclusively
+   * through IOQcomClockProvider with zero fallback to local token minting. */
+  IOReturn brc=s->ensureMdpCoreBinding();
+  if (brc!=kIOReturnSuccess) return brc;
+  SweetClockLeaseOp lop={};
+  IOReturn lrc=sweet_clock_lease_door_acquire(s->fMdpCoreBinding,"mdp-core",mask,false,&lop);
+  if (lrc!=kIOReturnSuccess || !lop.token) {
+   SWEET_LOG_ERROR("SWEET MDSS CLOCK: mdp-lease role=mdp-core op=acquire result=%d stage=%s detail=%s owner=%s\n",
+       (int)lrc,lop.stage?lop.stage:"lease",lop.detail?lop.detail:"refused",
+       lop.owner?lop.owner:"none");
+   return lrc!=kIOReturnSuccess ? lrc : kIOReturnNotReady;
+  }
+  issuedToken=lop.token;
+  providerOwned=true;
+  leaseBinding=s->fMdpCoreBinding;
+  SWEET_LOG_INFO("SWEET MDSS CLOCK: mdp-lease role=mdp-core op=acquire token=%llu owner=%s generation=%llu holders=%u mask=%#x\n",
       (unsigned long long)issuedToken,lop.owner?lop.owner:"unknown",
       (unsigned long long)lop.generation,lop.holders,lop.mask);
  } else {
@@ -311,6 +396,7 @@ IOReturn SweetMDSS::clockRetainAction(OSObject *owner,void *arg,void *output,voi
  s->fClockKnownMask|=mask;
  SweetClockLease &lease=s->fClockLeases[slot]; lease={};s->fClockClient[slot]=0;
  s->fClockProviderOwned[slot]=providerOwned;
+ s->fClockLeaseBinding[slot]=leaseBinding;
  lease.token=issuedToken; lease.mask=mask; lease.state=SweetClockPending;
  lease.inheritedUpstream=true;
  s->fClockOperation=slot+1; s->fClockCursor=0; s->fClockReleaseMask=0;
@@ -346,7 +432,7 @@ IOReturn SweetMDSS::clockReleaseAction(OSObject *owner,void *arg,void *,void *,v
      (s->fMdpClock && token==s->fManagedClock)) return kIOReturnBusy;
  if (token==s->fNoCClockToken && !s->noCCanReleaseClock()) return kIOReturnBusy;
  if (s->fClockProviderOwned[slot] &&
-     sweet_clock_lease_door_validate(s->fDsiClockBinding,token)!=kIOReturnSuccess)
+     sweet_clock_lease_door_validate(s->fClockLeaseBinding[slot],token)!=kIOReturnSuccess)
   return kIOReturnNotReady;
  if (!s->clockPrerequisites()) return kIOReturnNotReady;
  unsigned disable=0;
@@ -598,18 +684,34 @@ void SweetMDSS::finishLocalClocks(IOReturn rc)
   }
  }
  if (rc==kIOReturnSuccess && fClockReleasing && fClockProviderOwned[fClockOperation-1]) {
+  const unsigned opSlot=fClockOperation-1;
+  const bool isMdp=(lease.mask==mdssClockMasks[SweetClockCore]);
+  const char *role=isMdp?"mdp-core":"dsi0-managed";
   SweetClockLeaseOp lop={};
-  IOReturn lrc=sweet_clock_lease_door_release(fDsiClockBinding,lease.token,"dsi0-managed",false,&lop);
+  IOReturn lrc=sweet_clock_lease_door_release(fClockLeaseBinding[opSlot],lease.token,role,false,&lop);
   if (lrc!=kIOReturnSuccess) {
-   SWEET_LOG_ERROR("SWEET MDSS CLOCK: dsi-lease role=dsi0-managed op=release token=%llu result=%d detail=%s owner=%s\n",
-       (unsigned long long)lease.token,(int)lrc,lop.detail?lop.detail:"refused",
-       lop.owner?lop.owner:"none");
+   if (isMdp) {
+    SWEET_LOG_ERROR("SWEET MDSS CLOCK: mdp-lease role=mdp-core op=release token=%llu result=%d detail=%s owner=%s\n",
+        (unsigned long long)lease.token,(int)lrc,lop.detail?lop.detail:"refused",
+        lop.owner?lop.owner:"none");
+   } else {
+    SWEET_LOG_ERROR("SWEET MDSS CLOCK: dsi-lease role=dsi0-managed op=release token=%llu result=%d detail=%s owner=%s\n",
+        (unsigned long long)lease.token,(int)lrc,lop.detail?lop.detail:"refused",
+        lop.owner?lop.owner:"none");
+   }
    rc=lrc;
   } else {
-   fClockProviderOwned[fClockOperation-1]=false;
-   SWEET_LOG_INFO("SWEET MDSS CLOCK: dsi-lease role=dsi0-managed op=release token=%llu owner=%s generation=%llu holders=%u mask=%#x\n",
-       (unsigned long long)lease.token,lop.owner?lop.owner:"unknown",
-       (unsigned long long)lop.generation,lop.holders,lop.mask);
+   fClockProviderOwned[opSlot]=false;
+   fClockLeaseBinding[opSlot]=0;
+   if (isMdp) {
+    SWEET_LOG_INFO("SWEET MDSS CLOCK: mdp-lease role=mdp-core op=release token=%llu owner=%s generation=%llu holders=%u mask=%#x\n",
+        (unsigned long long)lease.token,lop.owner?lop.owner:"unknown",
+        (unsigned long long)lop.generation,lop.holders,lop.mask);
+   } else {
+    SWEET_LOG_INFO("SWEET MDSS CLOCK: dsi-lease role=dsi0-managed op=release token=%llu owner=%s generation=%llu holders=%u mask=%#x\n",
+        (unsigned long long)lease.token,lop.owner?lop.owner:"unknown",
+        (unsigned long long)lop.generation,lop.holders,lop.mask);
+   }
   }
  }
  if (rc==kIOReturnSuccess) {
@@ -622,9 +724,12 @@ void SweetMDSS::finishLocalClocks(IOReturn rc)
       lease.token,lease.state,lease.mask,fClockOwnedMask,fCoreProfile);
  } else {
   if (!fClockReleasing && fClockProviderOwned[fClockOperation-1]) {
+   const unsigned opSlot=fClockOperation-1;
+   const char *role=(lease.mask==mdssClockMasks[SweetClockCore])?"mdp-core":"dsi0-managed";
    SweetClockLeaseOp lop={};
-   (void)sweet_clock_lease_door_release(fDsiClockBinding,lease.token,"dsi0-managed",true,&lop);
-   fClockProviderOwned[fClockOperation-1]=false;
+   (void)sweet_clock_lease_door_release(fClockLeaseBinding[opSlot],lease.token,role,true,&lop);
+   fClockProviderOwned[opSlot]=false;
+   fClockLeaseBinding[opSlot]=0;
   }
   if (fClockReleasing) fClockOwnedMask|=fClockReleaseMask; /* Preserve uncertain withdrawal ownership. */
   fClockFault=true; lease.state=SweetClockFailed;
@@ -707,6 +812,7 @@ bool SweetMDSS::retainDSITransferClock(void)
  }
  SweetClockLease &lease=fClockLeases[slot];lease={};fClockClient[slot]=0;
  fClockProviderOwned[slot]=true;
+ fClockLeaseBinding[slot]=fDsiClockBinding;
  lease.token=lop.token;lease.mask=mask;lease.state=SweetClockHeld;
  lease.result=kIOReturnSuccess;lease.inheritedUpstream=true;
  for (unsigned i=0;i<SweetClockCount;++i) if (mask&(1u<<i)) ++fClockReferences[i];
@@ -738,7 +844,7 @@ bool SweetMDSS::releaseDSITransferClock(void)
  SweetClockLease &lease=fClockLeases[slot];
  /* A retained BOOT/display reference prevents last-user physical OFF. */
  for (unsigned i=0;i<SweetClockCount;++i) if (lease.mask&(1u<<i)) --fClockReferences[i];
- lease.state=SweetClockReleased;fClockProviderOwned[slot]=false;fDsiTransferClock=0;
+ lease.state=SweetClockReleased;fClockProviderOwned[slot]=false;fClockLeaseBinding[slot]=0;fDsiTransferClock=0;
  traceWake("command-clock-released");
  if (!silent) {
   ++fDsiClockLogged;
@@ -759,10 +865,19 @@ void SweetMDSS::stopLocalClocks(void)
    lease.state=SweetClockStopped; lease.result=(int)kIOReturnAborted;
   }
   fClockProviderOwned[i]=false;
+  fClockLeaseBinding[i]=0;
  }
  if (fDsiClockBinding) {
   sweet_clock_lease_door_unbind(fDsiClockBinding);
   fDsiClockBinding=0; fDsiClockGeneration=0;
+ }
+ if (fMdpClockBinding) {
+  sweet_clock_lease_door_unbind(fMdpClockBinding);
+  fMdpClockBinding=0; fMdpClockGeneration=0;
+ }
+ if (fMdpCoreBinding) {
+  sweet_clock_lease_door_unbind(fMdpCoreBinding);
+  fMdpCoreBinding=0; fMdpCoreGeneration=0;
  }
  fClockOperation=0;
  /* No register access or vote withdrawal. Existing scanout/DSI may still
@@ -780,8 +895,11 @@ bool SweetMDSS::displayClientHeld(uint64_t token,unsigned client,bool suspended)
      token==fNoCClockToken || token==fDsiTransferClock) return false;
  for (unsigned i=0;i<ClockLeaseSlots;++i) if (fClockLeases[i].token==token) {
   const SweetClockLease &v=fClockLeases[i];
-  if (client==1 && (!fClockProviderOwned[i] ||
+  if (client==1 && (!fClockProviderOwned[i] || fClockLeaseBinding[i]!=fDsiClockBinding ||
       sweet_clock_lease_door_validate(fDsiClockBinding,token)!=kIOReturnSuccess))
+   return false;
+  if (client==2 && (!fClockProviderOwned[i] || fClockLeaseBinding[i]!=fMdpClockBinding ||
+      sweet_clock_lease_door_validate(fMdpClockBinding,token)!=kIOReturnSuccess))
    return false;
   return fClockClient[i]==client && v.state==SweetClockHeld && !v.uncertain &&
       v.result==kIOReturnSuccess && v.mask==mdssClockMasks[SweetClockDSI0] &&
@@ -846,9 +964,9 @@ bool SweetMDSS::retainDisplayClient(unsigned client,bool dormant)
   if ((mask&(1u<<i)) && (!fClockReferences[i] || fClockReferences[i]==~0u)) return false;
  uint64_t issuedToken=0;
  bool providerOwned=false;
+ uint32_t leaseBinding=0;
  if (client==1) {
-  /* C6-04: DSI0 panel prepare/stop/dormant leases exclusively via IOQcomClockProvider.
-   * MDP client (client==2) remains on the local ledger for C6-05. */
+  /* C6-04: DSI0 panel prepare/stop/dormant leases exclusively via IOQcomClockProvider. */
   if (ensureDsiClockBinding()!=kIOReturnSuccess) return false;
   const char *role=dormant ? "dsi0-dormant" : "dsi0-panel";
   SweetClockLeaseOp lop={};
@@ -861,16 +979,35 @@ bool SweetMDSS::retainDisplayClient(unsigned client,bool dormant)
   }
   issuedToken=lop.token;
   providerOwned=true;
+  leaseBinding=fDsiClockBinding;
   SWEET_LOG_INFO("SWEET MDSS CLOCK: dsi-lease role=%s op=acquire token=%llu owner=%s generation=%llu holders=%u mask=%#x\n",
       role,(unsigned long long)issuedToken,lop.owner?lop.owner:"unknown",
       (unsigned long long)lop.generation,lop.holders,lop.mask);
  } else {
-  issuedToken=++fClockNextToken;
+  /* C6-05: MDP continuous-scanout client (client==2) leases exclusively via
+   * IOQcomClockProvider's public clock-handle binding, preserving exact
+   * autorefresh/scanout coverage with zero local token fallback. */
+  if (ensureMdpClockBinding()!=kIOReturnSuccess) return false;
+  SweetClockLeaseOp lop={};
+  IOReturn lrc=sweet_clock_lease_door_acquire(fMdpClockBinding,"mdp-scanout",mask,false,&lop);
+  if (lrc!=kIOReturnSuccess || !lop.token) {
+   SWEET_LOG_ERROR("SWEET MDSS CLOCK: mdp-lease role=mdp-scanout op=acquire result=%d stage=%s detail=%s owner=%s\n",
+       (int)lrc,lop.stage?lop.stage:"lease",lop.detail?lop.detail:"refused",
+       lop.owner?lop.owner:"none");
+   return false;
+  }
+  issuedToken=lop.token;
+  providerOwned=true;
+  leaseBinding=fMdpClockBinding;
+  SWEET_LOG_INFO("SWEET MDSS CLOCK: mdp-lease role=mdp-scanout op=acquire token=%llu owner=%s generation=%llu holders=%u mask=%#x\n",
+      (unsigned long long)issuedToken,lop.owner?lop.owner:"unknown",
+      (unsigned long long)lop.generation,lop.holders,lop.mask);
  }
  SweetClockLease &v=fClockLeases[slot];v={};
  v.token=issuedToken;v.mask=mask;v.state=SweetClockHeld;
  v.result=kIOReturnSuccess;v.inheritedUpstream=true;fClockClient[slot]=client;
  fClockProviderOwned[slot]=providerOwned;
+ fClockLeaseBinding[slot]=leaseBinding;
  for (unsigned i=0;i<SweetClockCount;++i) if (mask&(1u<<i)) ++fClockReferences[i];
  token=v.token;return true;
 }
@@ -898,7 +1035,22 @@ bool SweetMDSS::releaseDisplayClient(unsigned client)
    return false;
   }
   fClockProviderOwned[slot]=false;
+  fClockLeaseBinding[slot]=0;
   SWEET_LOG_INFO("SWEET MDSS CLOCK: dsi-lease role=dsi0-panel op=release token=%llu owner=%s generation=%llu holders=%u mask=%#x\n",
+      (unsigned long long)token,lop.owner?lop.owner:"unknown",
+      (unsigned long long)lop.generation,lop.holders,lop.mask);
+ } else {
+  SweetClockLeaseOp lop={};
+  IOReturn lrc=sweet_clock_lease_door_release(fMdpClockBinding,token,"mdp-scanout",false,&lop);
+  if (lrc!=kIOReturnSuccess) {
+   SWEET_LOG_ERROR("SWEET MDSS CLOCK: mdp-lease role=mdp-scanout op=release token=%llu result=%d detail=%s owner=%s\n",
+       (unsigned long long)token,(int)lrc,lop.detail?lop.detail:"refused",
+       lop.owner?lop.owner:"none");
+   return false;
+  }
+  fClockProviderOwned[slot]=false;
+  fClockLeaseBinding[slot]=0;
+  SWEET_LOG_INFO("SWEET MDSS CLOCK: mdp-lease role=mdp-scanout op=release token=%llu owner=%s generation=%llu holders=%u mask=%#x\n",
       (unsigned long long)token,lop.owner?lop.owner:"unknown",
       (unsigned long long)lop.generation,lop.holders,lop.mask);
  }

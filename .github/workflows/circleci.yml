@@ -329,6 +329,15 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomClock.cpp 'phase=dsi-lease-acquire result=0 role=%s token=%llu generation=%llu mask=%#x holders=%u handles=%u'
             require_marker xnu/iokit/Kernel/arm/IOQcomClock.cpp 'phase=dsi-lease-release result=0 role=%s token=%llu generation=%llu mask=%#x holders=%u'
             require_marker xnu/iokit/Kernel/arm/SweetMDSSClock.inc 'IOReturn SweetMDSS::ensureDsiClockBinding(void)'
+            # C6-05: MDP scanout & core consumer clock-lease migration onto IOQcomClockProvider public handles.
+            require_marker xnu/iokit/Kernel/arm/SweetClockLeaseDoor.h 'kSweetClockLeaseMdpScanMask      = 0x7fu'
+            require_marker xnu/iokit/Kernel/arm/SweetClockLeaseDoor.h 'kSweetClockLeaseMdpCoreMask      = 0x07u'
+            require_marker xnu/iokit/Kernel/arm/IOQcomClock.cpp 'phase=mdp-bind result=0 binding=%u generation=%llu handles=%u mask=%#x first-handle=%llu'
+            require_marker xnu/iokit/Kernel/arm/IOQcomClock.cpp 'phase=mdp-lease-acquire result=0 role=%s token=%llu generation=%llu mask=%#x holders=%u handles=%u'
+            require_marker xnu/iokit/Kernel/arm/IOQcomClock.cpp 'phase=mdp-lease-release result=0 role=%s token=%llu generation=%llu mask=%#x holders=%u'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSClock.inc 'IOReturn SweetMDSS::ensureMdpClockBinding(void)'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSClock.inc 'IOReturn SweetMDSS::ensureMdpCoreBinding(void)'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSClock.inc 'sweet_clock_lease_door_acquire(fMdpClockBinding,"mdp-scanout",mask,false,&lop)'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

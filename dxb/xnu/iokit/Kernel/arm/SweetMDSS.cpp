@@ -352,11 +352,14 @@ class SweetMDSS : public SweetDisplayBackend {
  SweetClockLease fClockLeases[ClockLeaseSlots];
  /* Owner tags describe the real ledger slots; there is no second refcount. */
  unsigned fClockClient[ClockLeaseSlots];
- /* C6-04: DSI0 public clock-handle binding and provider-owned lease slots. */
- uint32_t fDsiClockBinding;
- uint64_t fDsiClockGeneration;
+ /* C6-04/C6-05: DSI0 & MDP public clock-handle bindings and provider-owned lease slots. */
+ uint32_t fDsiClockBinding, fMdpClockBinding, fMdpCoreBinding;
+ uint64_t fDsiClockGeneration, fMdpClockGeneration, fMdpCoreGeneration;
  bool fClockProviderOwned[ClockLeaseSlots];
+ uint32_t fClockLeaseBinding[ClockLeaseSlots];
  IOReturn ensureDsiClockBinding(void);
+ IOReturn ensureMdpClockBinding(void);
+ IOReturn ensureMdpCoreBinding(void);
  enum DisplayClientState { ClientsBoot, ClientsPreparing, ClientsActive, ClientsStopping, ClientsOff };
  unsigned fDisplayClientState;
  uint64_t fPanelDSIClock, fMdpClock;

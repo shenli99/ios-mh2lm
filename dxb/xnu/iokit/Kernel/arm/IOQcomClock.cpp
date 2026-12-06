@@ -1448,6 +1448,8 @@ IOReturn IOQcomClockProvider::bindConsumerClockGroup(IOService *consumer,
 		return kIOReturnNotReady;
 	}
 	const char *cname=groupName&&*groupName?groupName:clockConsumerName(consumer);
+	const bool isMdp=(strncmp(cname,"SweetMDSS-MDP",13)==0);
+	const char *bindPhase=isMdp?"mdp-bind":"dsi-bind";
 	IOQcomClockHandle *bound[kSweetClockLeaseMaxHandles]={};
 	uint64_t gen=0;
 	for (unsigned i=0;i<count;i++) {
@@ -1457,8 +1459,8 @@ IOReturn IOQcomClockProvider::bindConsumerClockGroup(IOService *consumer,
 			op->detail=(rc==kIOReturnNotFound)?"clock-not-owned":"controller-absent";
 			char res[kIOQcomLogBuf];
 			clockResource(res,sizeof res,controller,localIDs[i]);
-			SWEET_LOG_WARN("SWEET CLOCK: planID=C6 resource=%s consumer=%s phase=dsi-bind result=%d detail=%s index=%u\n",
-			 res,cname,rc,op->detail,i);
+			SWEET_LOG_WARN("SWEET CLOCK: planID=C6 resource=%s consumer=%s phase=%s result=%d detail=%s index=%u\n",
+			 res,cname,bindPhase,rc,op->detail,i);
 			return rc;
 		}
 		if (i==0) gen=bound[i]->generation();
@@ -1513,9 +1515,15 @@ IOReturn IOQcomClockProvider::bindConsumerClockGroup(IOService *consumer,
 	op->detail="bound";
 	char res[kIOQcomLogBuf];
 	clockResource(res,sizeof res,controller,localIDs[0]);
-	SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=%s phase=dsi-bind result=0 binding=%u generation=%llu handles=%u mask=%#x first-handle=%llu\n",
-	 res,cname,bid,(unsigned long long)gen,count,mask,
-	 (unsigned long long)op->firstHandleToken);
+	if (isMdp) {
+		SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=%s phase=mdp-bind result=0 binding=%u generation=%llu handles=%u mask=%#x first-handle=%llu\n",
+		 res,cname,bid,(unsigned long long)gen,count,mask,
+		 (unsigned long long)op->firstHandleToken);
+	} else {
+		SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=%s phase=dsi-bind result=0 binding=%u generation=%llu handles=%u mask=%#x first-handle=%llu\n",
+		 res,cname,bid,(unsigned long long)gen,count,mask,
+		 (unsigned long long)op->firstHandleToken);
+	}
 	return kIOReturnSuccess;
 }
 
@@ -1629,9 +1637,15 @@ IOReturn IOQcomClockProvider::acquireConsumerLease(uint32_t bindingID,
 	if (!silent) {
 		char res[kIOQcomLogBuf];
 		clockResource(res,sizeof res,controller,firstLocal);
-		SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=%s phase=dsi-lease-acquire result=0 role=%s token=%llu generation=%llu mask=%#x holders=%u handles=%u\n",
-		 res,cname,role,(unsigned long long)token,(unsigned long long)gen,
-		 mask,holders,handleCount);
+		if (strncmp(role,"mdp-",4)==0) {
+			SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=%s phase=mdp-lease-acquire result=0 role=%s token=%llu generation=%llu mask=%#x holders=%u handles=%u\n",
+			 res,cname,role,(unsigned long long)token,(unsigned long long)gen,
+			 mask,holders,handleCount);
+		} else {
+			SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=%s phase=dsi-lease-acquire result=0 role=%s token=%llu generation=%llu mask=%#x holders=%u handles=%u\n",
+			 res,cname,role,(unsigned long long)token,(unsigned long long)gen,
+			 mask,holders,handleCount);
+		}
 	}
 	return kIOReturnSuccess;
 }
@@ -1706,9 +1720,15 @@ IOReturn IOQcomClockProvider::releaseConsumerLease(uint32_t bindingID,
 	if (!silent) {
 		char res[kIOQcomLogBuf];
 		clockResource(res,sizeof res,controller,firstLocal);
-		SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=%s phase=dsi-lease-release result=0 role=%s token=%llu generation=%llu mask=%#x holders=%u\n",
-		 res,cname,role,(unsigned long long)token,(unsigned long long)gen,
-		 mask,holders);
+		if (strncmp(role,"mdp-",4)==0) {
+			SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=%s phase=mdp-lease-release result=0 role=%s token=%llu generation=%llu mask=%#x holders=%u\n",
+			 res,cname,role,(unsigned long long)token,(unsigned long long)gen,
+			 mask,holders);
+		} else {
+			SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=%s phase=dsi-lease-release result=0 role=%s token=%llu generation=%llu mask=%#x holders=%u\n",
+			 res,cname,role,(unsigned long long)token,(unsigned long long)gen,
+			 mask,holders);
+		}
 	}
 	return kIOReturnSuccess;
 }
