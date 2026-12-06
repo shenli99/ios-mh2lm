@@ -548,7 +548,7 @@ C5-04 的请求只有"要多快"，父源由 owner 从到达的字段里读出�
 
 ### C5-07 启动一个已配置但未运行的 PLL
 
-状态：**代码、主机夹具、变异检验、ARM64 单编、审计器与合成环自检已落地（2026-12-06），待云端编译与 0175 实机环。**
+状态：**0175 实机收口（2026-12-06）——首次实机采回 `disp_cc_pll1` 启动到达六字（`mode=0 l=0 cal=0 a=0 op=0 usr=0x1`：未配置且仍在复位态），启动门在 `users-present class=SweetMDSS` 零写入干净拦截；真机上既无所有权交接也无“已配置但未运行”的冷态样本，三笔 Trion 启动写由主机夹具＋8/8 变异检验覆盖，待 C6-08 交接后按新环重判。**
 
 - **目标**：按一种 PLL 变体的既定配置启动并建立输出。
 - **前置**：PLL 样本卡、真实供电及访问条件成立；PLL 原本停止且无未知使用者。
@@ -572,7 +572,20 @@ C5-04 的请求只有"要多快"，父源由 owner 从到达的字段里读出�
   - ARM64 单编：以 0174 构建树真实 XNU 头文件在 `iokit/DEVELOPMENT` 下用 `clang++-19 -target arm64-apple-darwin` 编过 `IOQcomClock.cpp`、`IOQcomDispCC.cpp`、`IOQcomGCC.cpp`、`IOQcomRPMhCC.cpp`，四文件全部 `rc=0`、无新增告警类别；
   - 审计器与自检：`audit-clock-log.py --c5-07`（蕴含 `--c5-06`）＋`make-c5-07-ring.py`＋`selftest-c5-07-auditor.py` 输出 `PASS - 16 variants, verdict fields, 6 product rows and 3 scope checks`（含 6 条实编产物行与合成环逐字比对，以及与 `IOReturn.h` 码表核对；`--c5-06` 拒 C5-07 环、`--c5-07` 拒真 0174 环并报 `predates C5-07`、`--c5-06` 仍收真 0174），既有 `c5-03`～`c5-06` 自检全绿。
   - CircleCI 标记：`.github/workflows/circleci.yml` 新增 3 条 `require_marker`（均已本地核对匹配）。
-- **0175 真环待验项**：真环需证 `pll-publish`／`pll-bind`／活门 `cc1:0x1` 重读／`pll-query` 首次实测 `disp_cc_pll1` 启动到达六字／`pll-start` 止于 `stage=admission detail=users-present class=SweetMDSS stores=0 polls=0`／`cc1:0x1` 跨类型拒绝／`pll-done` 账目与全环零新增写入。与 C5-02／C5-03 同理：在 C6-08 完成 `SweetMDSS` 的 PLL 所有权交接前，本板实机环只能证明到达态观测与单写者门禁，不能在真机上执行三笔启动写（该段目前由主机夹具与 8 处变异覆盖）。
+- **0175 真环收口（2026-12-06）**：
+  - **产物与源码**：内核 `kernel.development.mh2lm` 18,130,544 B / `395d5e9c…`（与包内 `SHA256SUMS` 一致），构建树四份源码（`IOQcomClock.{h,cpp}`、`IOQcomDispCC.{h,cpp}`）与仓库 `a0a43a7` 逐字节相同；打包 `out-bs/mk16k-0175.sh` 钉入 19 个 C5-07 符号与 14 条字面量（拿 0174 内核负向测试当场报缺 `__ZN21IOQcomClockController10copyPllIDsEPjj`），19 张镜像两趟逐字节一致，主图 `boot-16k-0175-gpioirq-panel-pipeline.img` 35,545,088 B / `0e753cf4…`（与 `…-dispcc.img` 同 SHA；ADT `8d69b945…` 与固件 `27e7a1d1…` 不变），FAT 抽回 `kernel.macho` 逐字节一致。
+  - **真环审计**：`logs/sweetlog-0175-0.bin`（`dde6acba…`，4,198,400 B，`total=344105` / `flush_sequence=9` / 未回卷，4,090 行），正常进桌面、亮屏与触摸正常；跑十二旗标链（含 `--c5-07`）一次 `rc=0`（报告存档 `scratch/artifact-0128/device-log-review-0175-c5-07.json`）：`clock_error=0`、`error_inventory` 空、`clock_warn=12`（较 0174 净增 C5-07 两条预期拒绝）、`clock_lines_total=160`（净增 7 行：`pll-publish:1`/`pll-bind:2`/`pll-query:1`/`pll-start:1`/`pll-done:1`/活门 `decode:1`），`console_rows.longest=251/254` 未增长。
+  - **实测六行与硬件新发现**：
+    - 第 194 行 `phase=pll-publish result=0 kind=trion offset=0x1000 caps=0x101 supply=0x1 access=cc1:0x1 owned=1 writes=0`
+    - 第 460 行 `phase=pll-bind result=0 generation=2 kind=trion offset=0x1000 access=cc1:0x1 supply=cx caps=0x101 owned=1 reads=0`
+    - 第 461 行 `planID=C2 resource=cc1:0x1 phase=decode result=0 ... enable=1 off=1 raw=0x80000003`（活门实时重读）
+    - 第 462 行 **`phase=pll-query result=0 verdict=stopped mode=0 l=0 cal=0 a=0 op=0 usr=0x1 hz=0 cfg=0 run=0 fsm=0 reads=13`**——首次实机证清 `disp_cc_pll1` 开机到达时不仅处于停止态，而且 **ABL 从未配置过它（`mode=0` 仍在复位态、`l=0`/`cal=0`/`a=0` 全零、`USER_CTL` 硬件复位初值自带 bit0 `0x1`）**。因此即使没有 `SweetMDSS` 活实例挡门，C5-07（禁止写 `L`/`alpha`）也必然在 `in-reset`/`not-configured` 拒绝，本板开机窗口在硬件事实上就不存在“已配置但未运行”的 PLL。
+    - 第 463 行 `[WARN] ... phase=pll-start result=-536870187 stage=admission detail=users-present class=SweetMDSS stores=0 polls=0`（`evidence=refused`、`card_evidence=true`、`unexpected=false`）
+    - 第 464 行 `[WARN] ... resource=cc1:0x1 ... phase=pll-bind result=-536870160 detail=pll-not-published reads=0`
+    - 第 465 行 `phase=pll-done result=0 detail=start-refused plls=1 queries=1 refusals=1 attempts=1 started=0 start-refusals=1 partial=0 writes=0`
+    - 随后第 2314～2329 行 `SweetMDSS` 正常完成 `disp_cc_pll1` 配置与启动（`PLL0=1380MHz PLL1=600MHz inherited-mask=0x1 AHB=75MHz MDP=460MHz cold=0`），零干扰。
+  - **双向不兜底实测成立**：0175 环交 `--c5-06`（去掉 `--c5-07`）`rc=1` 并点名两条新增 `pll-start`/`pll-bind` WARN；0174 环交 `--c5-07` `rc=1` 报 `this ring predates C5-07`；`--c5-06` 仍收 0174（`rc=0`）。
+  - **本卡证不到什么**：真机未执行 `OPMODE=1`→`LOCK_DET`→`USER_CTL`→`MODE.OUTCTRL` 三笔启动写（目前仅主机夹具＋8/8 变异覆盖），也未验证下游运行或输出频率；真机启动实证需待 C6-08 完成 `SweetMDSS` PLL 所有权交接并由前置配置将 PLL 置于已配置停止态后重判。
 
 ### C5-08 停止自己拥有且无使用者的 PLL
 
