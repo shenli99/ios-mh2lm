@@ -143,19 +143,22 @@ struct GccClock {
 	 * A row that declares a width here is also declaring that a verified M/N/D
 	 * layout exists for it; none does in this tree. */
 	unsigned mndWidth;
+	/* C5-11: vendor SM8150 rate-to-corner ceilings (MIN/LOWER/LOW) for CX-domain
+	 * clocks, taken verbatim from gcc-sm8150.c rate_max[]. 0 = none declared. */
+	uint64_t cornerMaxHz[kIOQcomCornerCount];
 };
 
 static const GccClock gccClocks[] = {
 	{ "gcc_disp_ahb_clk", 1, kIOQcomClockBranch, kIOQcomHaltDelay,
 	  kIOQcomCapQueryConfig|kIOQcomCapQueryRate, 0, 0, 0, {{0,0,0}},
-	  0, kSnapshotDispAhb, 0x00c, true, 0 },
+	  0, kSnapshotDispAhb, 0x00c, true, 0, {0,0,0} },
 	{ "gcc_disp_hf_axi_clk", 2, kIOQcomClockBranch, kIOQcomHaltCheck,
 	  kIOQcomCapQueryConfig|kIOQcomCapQueryRate, 0, 0, 0, {{0,0,0}},
-	  0, kSnapshotDispHfAxi, 0x038, false, 0 },
+	  0, kSnapshotDispHfAxi, 0x038, false, 0, {0,0,0} },
 	{ "gcc_disp_xo_clk", 3, kIOQcomClockBranch, kIOQcomHaltDelay,
 	  kIOQcomCapQueryConfig|kIOQcomCapQueryRate, 0, 0, 1,
 	  {{kIOQcomSourceXO,0,0}},
-	  0, kSnapshotDispXo, 0x048, true, 0 },
+	  0, kSnapshotDispXo, 0x048, true, 0, {0,0,0} },
 	/* The C2-03 sample: vendor offset 0x33008, one enable bit, halt check,
 	 * XO parent, no GDSC, and unused by the iOS device tree.
 	 *
@@ -167,20 +170,22 @@ static const GccClock gccClocks[] = {
 	{ "gcc_pdm_xo4_clk", kIOQcomGccGateLocalID, kIOQcomClockBranch, kIOQcomHaltCheck,
 	  kIOQcomCapQueryConfig|kIOQcomCapQueryRate, 0, 0, 1,
 	  {{kIOQcomSourceXO,0,0}},
-	  1, kSnapshotPdmXo4, 0x008, false, 0 },
+	  1, kSnapshotPdmXo4, 0x008, false, 0, {0,0,0} },
 	/* The one C2-02 sample: mnd_width 0, hid_width 5, gcc_parent_map_0. C5-04 adds
 	 * the rate capability, and only here: this is the one row whose divider this
 	 * tree has a verified encoding for, and the one row whose parent table is
 	 * fixed. A row that declared it without a table in gccRateTable would be
-	 * advertising a capability its own setClockRate() cannot honour. */
+	 * advertising a capability its own setClockRate() cannot honour.
+	 * C5-11 adds the vendor SM8150 CX rate_max ceilings from gcc-sm8150.c:
+	 * VDD_MIN=9.6 MHz, VDD_LOWER=19.2 MHz, VDD_LOW=60 MHz. */
 	{ "gcc_pdm2_clk_src", kIOQcomGccSampleLocalID, kIOQcomClockRCG, kIOQcomHaltDelay,
 	  kIOQcomCapQueryConfig|kIOQcomCapQueryRate|kIOQcomCapSetRate, kIOQcomDomainCX, 0, 3,
 	  {{kIOQcomSourceXO,0,0},{kIOQcomSourceGPLL0Main,0,1},{kIOQcomSourceGPLL0Even,0,6}},
-	  1, kSnapshotPdm2SrcCmd, 0x010, false, 0 },
+	  1, kSnapshotPdm2SrcCmd, 0x010, false, 0, {9600000ULL,19200000ULL,60000000ULL} },
 	{ "gcc_pdm2_clk", 6, kIOQcomClockBranch, kIOQcomHaltCheck,
 	  kIOQcomCapQueryConfig|kIOQcomCapQueryRate, 0, 0, 1,
 	  {{kIOQcomSourceLocal,kIOQcomCCGCC,kIOQcomGccSampleLocalID}},
-	  1, kSnapshotPdm2, 0x00c, false, 0 },
+	  1, kSnapshotPdm2, 0x00c, false, 0, {0,0,0} },
 	/* The C2-08 counter reference, declared as the branch it really is. This
 	 * is the only XO/4 parent in the tree: gcc_pdm_xo4_clk is a plain XO gate,
 	 * so the measurement demand and the C2-03 sample demand are two identities
@@ -188,7 +193,7 @@ static const GccClock gccClocks[] = {
 	{ "gcc_xo_div4_clk", kIOQcomGccMeasureReferenceLocalID, kIOQcomClockBranch,
 	  kIOQcomHaltCheck, kIOQcomCapQueryConfig|kIOQcomCapQueryRate, 0, 0, 1,
 	  {{kIOQcomSourceXODiv4,0,0}},
-	  kGccWindowXoDiv4, kSnapshotXoDiv4, kGccXoDiv4Offset, false, 0 },
+	  kGccWindowXoDiv4, kSnapshotXoDiv4, kGccXoDiv4Offset, false, 0, {0,0,0} },
 };
 enum : unsigned { kGccClockCount=sizeof gccClocks/sizeof gccClocks[0] };
 
@@ -2219,6 +2224,7 @@ IOQcomGCC::copyClockInfo(uint32_t localID,IOQcomClockInfo *info)
 	info->accessDeps=entry->accessDeps;
 	info->possibleCount=entry->parents;
 	for (unsigned i=0;i<entry->parents&&i<kIOQcomMaxParents;i++) info->possible[i]=entry->parent[i];
+	for (unsigned i=0;i<kIOQcomCornerCount;i++) info->cornerMaxHz[i]=entry->cornerMaxHz[i];
 	info->pinned=entry->pinned;
 	/* The enable bit observed before this candidate touched anything. */
 	if (entry->snapshot<kIOQcomGccSnapshotCount&&fSnapshot[entry->snapshot].valid) {

@@ -274,6 +274,12 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomClock.h 'struct IOQcomRateConstraint'
             require_marker xnu/iokit/Kernel/arm/IOQcomClock.cpp 'IOQcomClockProvider::requestRateConstraintInternal('
             require_marker xnu/iokit/Kernel/arm/IOQcomClock.cpp 'phase=arb-done result=0 detail=%s samples=%u'
+            # C5-11: upward clock scaling coordinated after real RPMh ARC corner completion.
+            require_marker xnu/iokit/Kernel/arm/IOQcomClock.h 'class IOQcomPowerCornerProvider : public OSObject'
+            require_marker xnu/iokit/Kernel/arm/IOQcomClock.cpp 'IOQcomClockProvider::beginScaledRateUp('
+            require_marker xnu/iokit/Kernel/arm/IOQcomClock.cpp 'phase=scale-done result=0 detail=%s samples=%u'
+            require_marker xnu/iokit/Kernel/arm/IOQcomGCC.cpp '{9600000ULL,19200000ULL,60000000ULL}'
+            require_marker xnu/iokit/Kernel/arm/IOQcomRPMhCC.cpp 'class IOQcomRPMhCornerBridge : public IOQcomPowerCornerProvider'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

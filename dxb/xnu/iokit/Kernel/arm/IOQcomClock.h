@@ -141,6 +141,63 @@ struct IOQcomRateArbitration {
  const char *detail;         /* static reason word */
 };
 
+/* C5-11: semantic corner levels matching IOQcomClockInfo::cornerMaxHz[]
+ * (index 0 = MIN_SVS, 1 = LOW_SVS, 2 = SVS) plus Off = 0. Never millivolts and
+ * never raw ARC DB indices. */
+enum IOQcomCornerLevel : uint32_t {
+ kIOQcomCornerOff=0,
+ kIOQcomCornerMinSVS=1,
+ kIOQcomCornerLowSVS=2,
+ kIOQcomCornerSVS=3,
+ kIOQcomCornerNominal=4,
+ kIOQcomCornerTurbo=5
+};
+enum IOQcomPowerCornerState : uint32_t {
+ kIOQcomPowerIdle=0,
+ kIOQcomPowerPending=1,
+ kIOQcomPowerComplete=2,
+ kIOQcomPowerFailed=3,
+ kIOQcomPowerUncertain=4
+};
+struct IOQcomPowerCornerStatus {
+ uint64_t token;
+ uint32_t domain;            /* kIOQcomDomainCX */
+ uint32_t corner;            /* IOQcomCornerLevel */
+ uint32_t state;             /* IOQcomPowerCornerState */
+ IOReturn result;
+ uint32_t appliedLevel;      /* raw DB level confirmed for domain */
+ bool confirmed, uncertain;
+};
+/* Abstract asynchronous power-corner provider registered with IOQcomClockProvider.
+ * Never invoked under IOQcomClockProvider::fLock (no cross-provider lock wait). */
+class IOQcomPowerCornerProvider : public OSObject {
+ OSDeclareAbstractStructors(IOQcomPowerCornerProvider);
+public:
+ virtual uint32_t powerDomainID(void) const=0;
+ virtual bool supportsCorner(uint32_t corner) const=0;
+ virtual IOReturn requestCorner(uint32_t corner,uint64_t *token)=0;
+ virtual IOReturn copyCornerStatus(uint64_t token,IOQcomPowerCornerStatus *status)=0;
+};
+enum IOQcomRateScaleState : uint32_t {
+ kIOQcomScaleIdle=0,
+ kIOQcomScaleWaitingPower=1,
+ kIOQcomScaleComplete=2,
+ kIOQcomScaleFailed=3
+};
+struct IOQcomRateScaleOp {
+ uint32_t controller, localID, domain, parentSource;
+ uint64_t fromHz, toHz, resolvedHz;
+ uint32_t fromCorner, toCorner;
+ uint32_t state;             /* IOQcomRateScaleState */
+ uint64_t powerToken;
+ uint32_t appliedLevel;
+ uint32_t rateToken;
+ uint32_t stores, polls, powerPolls;
+ bool powerRequested, powerConfirmed, powerUncertain, powerHeld, clockApplied;
+ const char *stage;          /* "power-request", "power-wait", or "clock-apply" */
+ const char *detail;         /* static reason word */
+};
+
 /* C5-01 power domain: a resource a later power layer can name, described and
  * queried through the clock provider because the CC that owns the register is
  * already the only writer of that page. What this card publishes is the
@@ -586,6 +643,12 @@ class IOQcomClockProvider : public IOService {
 	IOReturn releaseRateConstraintInternal(uint32_t token, const char *consumer,
 	 IOQcomRateArbitration *arb, bool log);
 	unsigned diagnoseRateArbitration(IOService *consumer, uint64_t *totalStores);
+	/* C5-11: optional registered asynchronous power-corner provider. fLock is
+	 * held only to retain/release this pointer, never across power/clock calls. */
+	IOQcomPowerCornerProvider *fPowerProvider;
+	IOReturn retainPowerProvider(IOQcomPowerCornerProvider **out);
+	static uint32_t requiredCornerForRate(const IOQcomClockInfo *info, uint64_t hz);
+	unsigned diagnoseRateScaleUp(IOService *consumer, uint64_t *totalStores);
  static void diagnose(thread_call_param_t,thread_call_param_t);
  void runDiagnostics(void);
 public:
@@ -650,6 +713,16 @@ public:
   IOQcomRateArbitration *arb);
  IOReturn inspectRateConstraints(uint32_t controller,uint32_t localID,
   IOQcomRateArbitration *arb);
+ /* C5-11: register/withdraw asynchronous power-corner provider and coordinate
+  * one upward corner-raise -> clock-rate-raise sequence without holding fLock
+  * across providers. Never lowers power if clock-apply fails. */
+ IOReturn registerPowerProvider(IOQcomPowerCornerProvider *power);
+ IOReturn withdrawPowerProvider(IOQcomPowerCornerProvider *power);
+ IOReturn beginScaledRateUp(uint32_t controller,uint32_t localID,const char *consumer,
+  uint64_t targetHz,uint32_t parentSource,IOQcomRateScaleOp *op);
+ IOReturn advanceScaledRateUp(const char *consumer,IOQcomRateScaleOp *op);
+ IOReturn scaleRateUp(uint32_t controller,uint32_t localID,const char *consumer,
+  uint64_t targetHz,uint32_t parentSource,unsigned maxWaitMs,IOQcomRateScaleOp *op);
 };
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

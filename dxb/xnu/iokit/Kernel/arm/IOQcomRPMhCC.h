@@ -154,6 +154,9 @@ class IOQcomRPMhCC : public IOQcomClockController {
 	uint32_t fAppliedLevel;
 	bool fApplied;
 	bool fResolved, fRegistered;
+	/* C5-11: asynchronous CX power-corner bridge over SweetRPMh's C4-08 ARC
+	 * chain, registered with IOQcomClockProvider while this backend is active. */
+	IOQcomPowerCornerProvider *fCornerBridge;
 	bool validateProperties(IOService *);
 	const IOQcomRpmClock *vendorEntry(const char *);
 	SweetRPMh *copyBackend(void);

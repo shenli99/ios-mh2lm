@@ -304,7 +304,8 @@ static void sleepStep(){
  /* One flight, one latch: a listing walks more than one command through the
   * same page, and this machine has to answer each of them. The command's own
   * token is the identity that changes, so it is what re-arms the latch. */
- const uint64_t flight=s->fClients[s->fClientIndex].clockStatus.token;
+ const uint64_t stage=(s->fArcRequest&&s->fARC)?uint64_t(s->fARC->fStage):0;
+ const uint64_t flight=s->fFlightGeneration?((s->fFlightGeneration<<8)|stage):s->fClients[s->fClientIndex].clockStatus.token;
  if(flight!=sleepFlight){sleepFlight=flight;sleepLatched=0;}
  if(sleepTicksLeft==0)return;
  if(sleepTicksLeft>0)--sleepTicksLeft;
@@ -1038,6 +1039,99 @@ int main(){
   assert(!b->start(n));
   assert(logged("phase=register result="+badArgument+" detail=resource-absent"));
   assert(writes()==0);
+  b->release();n->release();}
+
+ /* --- C5-11: end-to-end scaleRateUp over real SweetRPMh + IOQcomRPMhARC --- */
+ {struct ScaleMockRCG : IOQcomClockController {
+   uint64_t hz=9600000ULL;
+   unsigned setCalls=0;
+   uint32_t clockControllerID(void) const APPLE_KEXT_OVERRIDE { return 4; }
+   IOReturn copyClockInfo(uint32_t id,IOQcomClockInfo*info) APPLE_KEXT_OVERRIDE {
+    if(id!=1||!info)return kIOReturnNotFound;
+    memset(info,0,sizeof *info);
+    info->controller=4;info->localID=1;info->kind=kIOQcomClockRCG;info->halt=kIOQcomHaltDelay;
+    info->capabilities=kIOQcomCapQueryConfig|kIOQcomCapQueryRate|kIOQcomCapSetRate;
+    info->domain=kIOQcomDomainCX;info->possibleCount=1;info->possible[0]={kIOQcomSourceXO,0,0};
+    info->cornerMaxHz[0]=9600000ULL;info->cornerMaxHz[1]=19200000ULL;info->cornerMaxHz[2]=60000000ULL;
+    return kIOReturnSuccess;
+   }
+   IOReturn copyClockState(uint32_t id,IOQcomClockState*st) APPLE_KEXT_OVERRIDE {
+    if(id!=1||!st)return kIOReturnNotFound;
+    memset(st,0,sizeof *st);st->configuredHz=hz;st->rateKnown=true;st->selected.source=kIOQcomSourceXO;
+    return kIOReturnSuccess;
+   }
+   IOReturn setClockRate(uint32_t id,uint64_t target,IOQcomClockRate*r) APPLE_KEXT_OVERRIDE {
+    if(id!=1||!r)return kIOReturnNotFound;
+    setCalls++;r->fromHz=hz;hz=target;r->toHz=hz;r->parentSource=kIOQcomSourceXO;
+    r->stores=2;r->polls=1;r->changed=true;r->completed=true;r->detail="divider-set";
+    return kIOReturnSuccess;
+   }
+  };
+  /* First: synthetic arcFixtures() has cx={0,16,48,64,...}, so ARC lands on
+   * cx=48 (MIN_SVS) instead of 64 (LOW_SVS). The bridge must refuse to round
+   * 48 up to LOW_SVS and leave the clock untouched. */
+  dropOwner();clockEntry(0x30008,8);
+  ownerNub=nub();owner=ownerMake(ownerNub);publishOwner(owner);
+  messages.clear();
+  auto*rcg=new ScaleMockRCG();rcg->init();
+  assert(provider->registerController(rcg)==kIOReturnSuccess);
+  auto*n=rpmhccNub();auto*b=rpmhcc();assert(b->start(n));
+  sleepOwner=owner;sleepLatched=0;sleepFlight=0;sleepTicksLeft=-1;sleepCorrupt=0;sleepBadAck=0;
+  IOQcomRateScaleOp op{};
+  assert(provider->scaleRateUp(4,1,"scale-up",19200000ULL,kIOQcomSourceXO,40,&op)!=kIOReturnSuccess);
+  assert(op.state==kIOQcomScaleFailed&&!op.powerConfirmed&&!op.clockApplied);
+  assert(std::string(op.detail)=="power-failed"&&logged("display ARC ACTIVE ACK corner=1 cx=48"));
+  assert(rcg->hz==9600000ULL&&rcg->setCalls==0);
+  /* SVS (60 MHz) is beyond what the display ARC CX floor provides -> refused with 0 writes */
+  assert(provider->scaleRateUp(4,1,"scale-up",60000000ULL,kIOQcomSourceXO,40,&op)==kIOReturnUnsupported);
+  assert(std::string(op.detail)=="corner-unsupported"&&rcg->setCalls==0);
+  sleepOwner=nullptr;b->stop(n);b->release();n->release();
+
+  /* Second: real SM8150 cx.lvl ladder ({0,16,64,128,192,256,320,384}, matching
+   * silicon 0176 where selector 2 = 64 = LOW_SVS). Full end-to-end scaleRateUp! */
+  dropOwner();clockEntry(0x30008,8);
+  {const unsigned cxReal[8]={0,16,64,128,192,256,320,384};
+   for(unsigned k=0;k<8;k+=2)regs[DB+312+2*k]=cxReal[k]|(cxReal[k+1]<<16);}
+  ownerNub=nub();owner=ownerMake(ownerNub);publishOwner(owner);
+  messages.clear();
+  n=rpmhccNub();b=rpmhcc();assert(b->start(n));
+  sleepOwner=owner;sleepLatched=0;sleepFlight=0;sleepTicksLeft=-1;sleepCorrupt=0;sleepBadAck=0;
+  assert(provider->scaleRateUp(4,1,"scale-up",19200000ULL,kIOQcomSourceXO,40,&op)==kIOReturnSuccess);
+  assert(op.state==kIOQcomScaleComplete&&op.powerConfirmed&&op.clockApplied&&op.powerHeld);
+  assert(op.appliedLevel==64&&op.resolvedHz==19200000ULL&&rcg->hz==19200000ULL&&rcg->setCalls==1);
+  assert(logged("SWEET RPMH ARC: supplies=3"));
+  assert(logged("display ARC ACTIVE ACK corner=1 cx=64"));
+  assert(logged("phase=scale-power-ack result=0 stage=power-wait domain=cx corner=low-svs"));
+  assert(logged("phase=scale-apply result=0 stage=clock-apply detail=scale-applied"));
+  /* Order check: ARC ACTIVE ACK < scale-power-ack < scale-apply */
+  size_t iArcAck=0, iScaleAck=0, iApply=0;
+  for(size_t i=0;i<messages.size();i++){
+   if(messages[i].find("display ARC ACTIVE ACK corner=1")!=std::string::npos)iArcAck=i+1;
+   if(messages[i].find("phase=scale-power-ack")!=std::string::npos)iScaleAck=i+1;
+   if(messages[i].find("phase=scale-apply")!=std::string::npos)iApply=i+1;
+  }
+  assert(iArcAck>0&&iArcAck<iScaleAck&&iScaleAck<iApply);
+  IOQcomRateArbitration rel{};
+  assert(provider->releaseRateConstraint(op.rateToken,"scale-up",&rel)==kIOReturnSuccess);
+  /* A second consumer (MDSS-like) raising to Turbo succeeds over our held LowSVS vote */
+  uint64_t mdssId=0, mdssTok=0;
+  assert(owner->attachConsumer(&mdssId)==kIOReturnSuccess);
+  assert(owner->requestDisplayPower(mdssId,SweetDisplayTurbo,&mdssTok)==kIOReturnSuccess);
+  SweetDisplayPowerStatus mst{};
+  for(unsigned t=0;t<40;t++){
+   assert(owner->copyDisplayPowerStatus(mdssId,mdssTok,&mst)==kIOReturnSuccess);
+   if(mst.state!=SweetRPMhPending)break;
+   IOSleep(1);
+  }
+  assert(mst.state==SweetRPMhComplete&&!mst.uncertain&&mst.appliedLevels[SweetDisplayCX]>=64);
+  assert(logged("display ARC ACTIVE ACK corner=4"));
+  sleepOwner=nullptr;
+  b->stop(n);
+  /* After stop, bridge is withdrawn -> scaleRateUp refuses with power-provider-absent */
+  rcg->hz=9600000ULL;
+  assert(provider->scaleRateUp(4,1,"scale-up",19200000ULL,kIOQcomSourceXO,5,&op)==kIOReturnUnsupported);
+  assert(std::string(op.detail)=="power-provider-absent"&&rcg->hz==9600000ULL);
+  assert(provider->withdrawController(rcg)==kIOReturnSuccess);rcg->release();
   b->release();n->release();}
 
  /* --- an ACK that is not a completion ---------------------------------- */

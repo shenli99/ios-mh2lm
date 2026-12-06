@@ -353,7 +353,102 @@ IOQcomRPMhCC::releaseResources(void)
 	fVoteClient=fVoteToken=fVoteGeneration=0;
 	fAppliedLevel=0;
 	fApplied=false;
+	OSSafeReleaseNULL(fCornerBridge);
 }
+
+/* C5-11: concrete asynchronous power-corner bridge over SweetRPMh's C4-08 ARC
+ * display corner chain (CX/MX/MMCX). Lazily queries metadata and attaches its
+ * own SweetRPMh consumer on first corner request so read-only/default boots
+ * and unit fixtures without ARC tables incur zero extra channel calls. */
+class IOQcomRPMhCornerBridge : public IOQcomPowerCornerProvider {
+	OSDeclareDefaultStructors(IOQcomRPMhCornerBridge);
+	SweetRPMh *fBackend;
+	uint64_t fClient;
+	bool fVoted;
+	/* The display ARC graph pins CX at its minimum floor (on SM8150 cmd-DB,
+	 * selector 2 = 64 = LOW_SVS) and never raises CX to SVS/Nominal/Turbo.
+	 * Advertise only LOW_SVS here, and still verify appliedLevels[CX] >= 64
+	 * on completion so a cmd-DB with a 48 rung is never rounded up to LOW_SVS. */
+	static bool mapCorner(uint32_t corner,SweetDisplayCorner *out) {
+		if (corner!=kIOQcomCornerLowSVS) return false;
+		*out=SweetDisplayLowSVS;
+		return true;
+	}
+public:
+	static IOQcomRPMhCornerBridge *withBackend(SweetRPMh *backend) {
+		if (!backend) return NULL;
+		IOQcomRPMhCornerBridge *b=OSTypeAlloc(IOQcomRPMhCornerBridge);
+		if (!b||!b->init()) { OSSafeReleaseNULL(b); return NULL; }
+		b->fBackend=backend;
+		backend->retain();
+		b->fClient=0;
+		b->fVoted=false;
+		return b;
+	}
+	void detachBackend(void) {
+		if (fClient&&fBackend&&!fVoted) (void)fBackend->detachConsumer(fClient);
+		fClient=0;
+		OSSafeReleaseNULL(fBackend);
+	}
+	void free(void) APPLE_KEXT_OVERRIDE {
+		detachBackend();
+		OSObject::free();
+	}
+	uint32_t powerDomainID(void) const APPLE_KEXT_OVERRIDE { return kIOQcomDomainCX; }
+	bool supportsCorner(uint32_t corner) const APPLE_KEXT_OVERRIDE {
+		SweetDisplayCorner sc=SweetDisplayOff;
+		if (!fBackend||!mapCorner(corner,&sc)) return false;
+		SweetDisplayPowerInfo info;
+		memset(&info,0,sizeof info);
+		return fBackend->displayPowerInfo(&info)==kIOReturnSuccess&&
+		 info.available&&info.supported[sc];
+	}
+	IOReturn requestCorner(uint32_t corner,uint64_t *token) APPLE_KEXT_OVERRIDE {
+		if (token) *token=0;
+		SweetDisplayCorner sc=SweetDisplayOff;
+		if (!token||!mapCorner(corner,&sc)) return kIOReturnBadArgument;
+		if (!fBackend) return kIOReturnNotReady;
+		if (!fClient) {
+			uint64_t id=0;
+			IOReturn rc=fBackend->attachConsumer(&id);
+			if (rc!=kIOReturnSuccess) return rc;
+			fClient=id;
+		}
+		IOReturn rc=fBackend->requestDisplayPower(fClient,sc,token);
+		if (rc==kIOReturnSuccess) fVoted=true;
+		return rc;
+	}
+	IOReturn copyCornerStatus(uint64_t token,IOQcomPowerCornerStatus *status) APPLE_KEXT_OVERRIDE {
+		if (!status||!token) return kIOReturnBadArgument;
+		memset(status,0,sizeof *status);
+		if (!fBackend||!fClient) return kIOReturnNotReady;
+		SweetDisplayPowerStatus dst;
+		memset(&dst,0,sizeof dst);
+		IOReturn rc=fBackend->copyDisplayPowerStatus(fClient,token,&dst);
+		if (rc!=kIOReturnSuccess) return rc;
+		status->token=dst.token;
+		status->domain=kIOQcomDomainCX;
+		status->result=dst.result;
+		status->appliedLevel=dst.appliedLevels[SweetDisplayCX];
+		status->uncertain=dst.uncertain;
+		if (dst.uncertain) {
+			status->state=kIOQcomPowerUncertain;
+			status->confirmed=false;
+		} else if (dst.state==SweetRPMhPending) {
+			status->state=kIOQcomPowerPending;
+			status->confirmed=false;
+		} else if (dst.state==SweetRPMhComplete&&dst.result==kIOReturnSuccess&&
+		 (dst.known&(1u<<SweetDisplayCX))&&dst.appliedLevels[SweetDisplayCX]>=64u) {
+			status->state=kIOQcomPowerComplete;
+			status->confirmed=true;
+		} else {
+			status->state=kIOQcomPowerFailed;
+			status->confirmed=false;
+		}
+		return kIOReturnSuccess;
+	}
+};
+OSDefineMetaClassAndStructors(IOQcomRPMhCornerBridge,IOQcomPowerCornerProvider);
 
 /* No access prerequisite is printed here because none is declared. The DB read
  * needs no controller to be up - the page was mapped by the owner before this
@@ -415,6 +510,8 @@ IOQcomRPMhCC::start(IOService *provider)
 		return false;
 	}
 	fRegistered=true;
+	fCornerBridge=IOQcomRPMhCornerBridge::withBackend(fBackend);
+	if (fCornerBridge) (void)entry->registerPowerProvider(fCornerBridge);
 	publishClocks();
 	/* The write count is the provider's own sum over every registered backend,
 	 * not this driver's opinion of itself. */
@@ -429,8 +526,13 @@ IOQcomRPMhCC::stop(IOService *provider)
 	unsigned withdrawn=0;
 	if (fRegistered) {
 		IOQcomClockProvider *entry=IOQcomClockProvider::publishedProvider();
+		if (entry&&fCornerBridge) (void)entry->withdrawPowerProvider(fCornerBridge);
 		if (entry&&entry->withdrawController(this)==kIOReturnSuccess) withdrawn=1;
 		fRegistered=false;
+	}
+	if (fCornerBridge) {
+		((IOQcomRPMhCornerBridge *)fCornerBridge)->detachBackend();
+		OSSafeReleaseNULL(fCornerBridge);
 	}
 	/* The vote identity is handed back before the channel mapping goes away, so
 	 * a consumer slot is not left behind for a boot that never returns. A refusal
