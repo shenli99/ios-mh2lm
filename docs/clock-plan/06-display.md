@@ -326,7 +326,10 @@ rate 多半是 Unknown，而一个大多数时候只能回答 Unknown 的能力�
   - **变异检验**：9/9 独立变异全杀（100%）。
   - **ARM64 交叉编译**：基于 `artifact-0181/buildtree` 真 XNU 环境编译 `SweetDispRcgDoor.cpp`（13,224 B / 24 符号 / 0 告警）、`SweetDispPllDoor.cpp`、`SweetDispBranchDoor.cpp`、`IOQcomDispCC.cpp`、`SweetMDSS.cpp`、`IOQcomClock.cpp` 全部 `rc=0`。
   - **审计器自检**：`audit-clock-log.py --c6-09` ＋ `make-c6-09-ring.py` ＋ `selftest-c6-09-auditor.py`（4/4 实编 C++ 产物行逐字节一致、18 合成环变体 1 正 17 负、与真 0181 环双向范围检查，并跨卡对账 C6-08 `15` → C6-09 `16/17` → C6-03 `18`）及 `selftest-c6-08`/`c6-03`/`c5-12`/`c5-07` 全部回归通过。
-- **待实机环（0182）**：已加 5 条 CI 源码门，待推送触发 0182 云端构建、打包实机刷入并经 `--c6-09` 审计闭合后方更新 C6 实机计数（当前仍为 **4/14**）。
+- **0182 实机暴露并修复的真实 SM8150 硬件语义（`CMD_DIRTY_CFG = 0x10`）**：
+  - 0182 真机启动（`logs/sweetlog-0182-0.bin`）已证清 `rcg-handoff`（第 209 行零写发布）、C6-08 `PLL1` 15 写（第 2420～2425 行）与 C6-09 `rcg-program`（第 2426 行 `before=0x1 want=0x40f writes=16`、第 2427 行 `got=0x40f mismatch=0`）均准确命中 `IOQcomDispCC`；但在紧随其后的 `rcg-update`（第 2428 行）观测到 SM8150 硬件在 `CFG_RCGR (0x22c0)` 写入后自动置位 `CMD_RCGR` bit 4（`CMD_DIRTY_CFG = 0x10`），而 `stepHandoffRcg()` 误沿用 `Program` 前置掩码 `0xf1u` 把正常的 `cmd=0x10` 判成 `update-pending`，触发零回退保护中止显示接管（无内核 panic、无直写回退）。
+  - 修复：在 `IOQcomDispCC::stepHandoffRcg()` 的 `kSweetDispRcgStepUpdate` 分支改为仅拒绝在途 `CMD_UPDATE`（bit 0）及非法 M/N/D dirty 位（bits 7:5，即 `before & 0xe1u`），允许正常的 `CMD_DIRTY_CFG (0x10)` 经 `want = before | 1`（`0x11`）触发更新并由 `CoreRootWait` 等待 `0xf1u` 清零；同步将 `CMD_DIRTY_CFG (0x10)` 硬件语义补入宿主夹具 `test-mh2lm-dispcc-rcg-handoff.py`（10/10 变异全杀，含 `M10_reject_dirty_cfg_in_update`）与审计器 `--c6-09`（19 变体，且确认拒绝失败的 `0182` 环）。
+- **待实机环（0183）**：推送触发 0183 云端构建、打包实机刷入并经 `--c6-09` 审计闭合后方更新 C6 实机计数（当前仍为 **4/14**）。
 
 ### C6-10 将现有 core 资源协调改用公共句柄
 
