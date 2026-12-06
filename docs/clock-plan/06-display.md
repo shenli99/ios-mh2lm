@@ -287,6 +287,19 @@ rate 多半是 Unknown，而一个大多数时候只能回答 Unknown 的能力�
 - **预期结果**：有实际操作证据时登记该 PLL 的写交接通过；只有查询时保留写未验，不能判整卡实机完成。live retune 仍未授权。
 - **失败归属**：C6-08/<PLL-ID> handoff／PLL-phase。
 
+#### C6-08 迁移对象与本机验证记录（`disp_cc_pll1` / `0x1000`，待 0181 实机环）
+
+- **迁移对象与交接单**：
+  - **资源**：`disp_cc_pll1`（`pll=1`，基址 `0x1000`，`IOQcomDispCC` 侧资源 ID `cc2:0x4`，SM8150-v2 Trion PLL 600 MHz：`L=0x1f`, `CAL_L=0x44`, `ALPHA=0x4000`）。0180 实机环第 2423 行已证 `inherited-mask=0x1`（仅 `PLL0` 继承自 ABL，每次自然开机都由显示侧真实执行 `PLL1` 的全部 15 笔配置／启动／输出写入），因此迁往 `IOQcomDispCC` 可在首次真机启动直接验证自然路径写交接；`PLL0`（`0x0000`）保持不动留待后续 `C6-08b`，不涉及 DSI PHY PLL，不新增频点。
+  - **旧方 → 新方**：`SweetMDSSCore.inc`（`CorePLLConfig`/`CorePLLRun`/`CorePLLLock`/`CorePLLOut`/`CorePLLGlobal` 及 `corePLLReady(1)`/`corePLLAdmissible(1)`）→ `IOQcomDispCC::queryHandoffPll()` / `IOQcomDispCC::stepHandoffPll()`（经单 owner `SweetDispPllDoor` 发布，所有 15 笔写统一通过 `IOQcomDispCC::writeRegister()` 唯一写辅助执行，不写 v1 `TEST_CTL_HI`）。
+  - **在途条件与不可逆边界**：`IOQcomDispCC::start()` 在 `branch-handoff` 之后、`dispcc phase=register` 之前零写发布 `phase=pll-handoff ... pll=1 base=0x1000 target-hz=600000000 writes=0`，`stop()` 解映射前持门锁撤回；`IOQcomDispCC` 自身在 `config cursor=0` 拦截运行态（`already-running`）、FSM 控制（`fsm-controlled`）与半启动态（`partial-state`），在 `out`/`global` 拦截未锁定（`not-locked`），绝不对 live PLL 做 retune；`SweetMDSSCore.inc` 中 `fCorePLL==kSweetDispPll1` 彻底消除 `dp_wr`，缺 owner 或中途撤门零回退直接失败（`fCorePllDirectWrites[1]==0`）。
+- **本机验证（已通过，尚未实机收口）**：
+  - **端到端宿主测试（ASan/UBSan）**：`tools/tests/test-mh2lm-dispcc-pll-handoff.py`（真实 `IOQcomClockProvider`＋`IOQcomDispCC`＋`SweetDispBranchDoor`＋`SweetDispPllDoor`＋`SweetMDSS`/`SweetMDSSCore.inc` 同编）：验证 0180/0181 同形自然启动 15 笔 `PLL1` 写＋第 16 笔 `branch=7` 写全走 `IOQcomDispCC::writeRegister()`（`fCorePllDirectWrites[1]==0`、`fClockDirectWrites[7]==0`、`SweetScanoutActive`、零 v1 `TEST_CTL_HI` 写）、warm 继承零写查询、单 owner 互斥与 `stop()` 先于 `free()` 撤门、启动前缺 owner 与中途撤门零回退、live/FSM/partial/not-locked/未发布 `PLL0`/未映射拒绝、锁定超时及 ≤254 B 日志预算；既有 8 套 DISPCC/MDSS 回归套件（含 C6-03、C5-07、display-core）共 9/9 全绿。
+  - **变异检验**：9/9 独立变异全杀（100%）。
+  - **ARM64 交叉编译**：基于 `artifact-0180/buildtree` 真 XNU 环境编译 `SweetDispPllDoor.cpp`（3,584 B / 25 符号）、`SweetDispBranchDoor.cpp`（3,080 B / 24 符号）、`IOQcomDispCC.cpp`（62,360 B / 528 符号）、`SweetMDSS.cpp`（312,912 B / 1,581 符号）、`IOQcomClock.cpp`（199,704 B / 991 符号）全部 `rc=0`。
+  - **审计器自检**：`audit-clock-log.py --c6-08` ＋ `make-c6-08-ring.py` ＋ `selftest-c6-08-auditor.py`（5/5 实编 C++ 产物行逐字节一致、16 合成环变体 1 正 15 负、与真 0180 环双向范围检查，并跨卡对账 C6-03 `branch=7` 累计 `writes=16`）全绿。
+- **待实机验证（0181）**：待 0181 云端编译、`fastboot boot` 真机开机并提取环后，用 `--c6-08` 核验 `disp_cc_pll1` 自然启动 15 笔写与 `branch=7` 第 16 笔写均命中 `IOQcomDispCC`、`direct-writes=0` 且亮屏与显示生命周期保持正常后再收口本卡。
+
 ### C6-09 转交一个显示 RCG 的既有操作
 
 - **目标**：一个原有显示 core root 的配置操作归属 DISPCC。
