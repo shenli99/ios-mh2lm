@@ -548,6 +548,8 @@ C5-04 的请求只有"要多快"，父源由 owner 从到达的字段里读出�
 
 ### C5-07 启动一个已配置但未运行的 PLL
 
+状态：**代码、主机夹具、变异检验、ARM64 单编、审计器与合成环自检已落地（2026-12-06），待云端编译与 0175 实机环。**
+
 - **目标**：按一种 PLL 变体的既定配置启动并建立输出。
 - **前置**：PLL 样本卡、真实供电及访问条件成立；PLL 原本停止且无未知使用者。
 - **需求与边界**：只一种 PLL、一个已验证配置；不修改 L／alpha 等频率参数，不接管 live／FSM 状态。
@@ -555,6 +557,22 @@ C5-04 的请求只有"要多快"，父源由 owner 从到达的字段里读出�
 - **实机检验**：从已确认停止态进入 lock 和允许输出态，记录实际完成条件；其下游用已验路径验证可运行。lock 不单独证明输出频率准确。
 - **预期结果**：该 PLL 既定配置的主动启动成立。
 - **失败归属**：C5-07 admission／start／lock／output。
+
+#### 样本、边界与本板预期（0175 落地）
+
+- **唯一符合条件的变体与样本**：全芯片 GCC 的 `gpll0`／`gpll7`／`gpll9` 均为 `clk_trion_fixed_pll_ops`（FSM／投票模式，且不在 GCC 已映射的四页窗口内），VIDEOCC／CAMCC／GPUCC／NPUCC 尚未初始化（C7／C9 暂缓）。唯一落在已映射窗口内（DISPCC `0x0af00000/0x20000`）的非 FSM 变体是 **Trion PLL**：`disp_cc_pll0`（`0x0000`）开机已由 ABL 继承运行（0174 `inherited-mask=0x1`），唯有 **`disp_cc_pll1`**（`cc2:0x4`，偏移 `0x1000`，SM8150-v2 既定 600 MHz 配置 `L=0x1f`、`CAL_L=0x44`、`ALPHA=0x4000`）在诊断窗口到来时处于停止态（0174 第 2335 行 `SweetMDSS` 才配置并启动它）。
+- **单写者与供电边界**：`C0-02` 明确 `DISPCC PLL0/PLL1` 的现役 writer 仍是 `SweetMDSSCore.inc`（写交接点在 C6-08），且诊断跑起来时 `SweetMDSS` 已在注册表存活、XNU 侧 `vdd_mm` 尚未投到 SVS_L1／Turbo；同时本板此前从未在 `SweetMDSS` 写入前观测过 `disp_cc_pll1` 的启动到达字。因此本卡分成两层：
+  1. **只读观测（`pll-query`）**：在访问时钟 `cc1:0x1`（`GCC_DISP_AHB_CLK`）现场重读门下，经 `IOQcomDispCC::readRegister` 读出 `MODE`／`L`／`CAL_L`／`USER_CTL`／`OPMODE`／`ALPHA` 六个到达字，按 vendor `alpha_pll_calc_rate`（16 位分数 alpha）重算 `hz`，由 provider 裁定 `verdict`（`stopped`/`running`/`fsm`/`partial`/`unknown`/`unreadable`），零写入；0175 实机环将首次记录 `disp_cc_pll1` 的真实启动到达态。
+  2. **启动门与 Trion 引擎（`pll-start`）**：provider 的 `admitPllStart` 先查活着的竞争所有者 `userClass="SweetMDSS"`（`users-present class=SweetMDSS`、`kIOReturnBusy`、`stores=0 polls=0`），随后才是能力位 `kIOQcomPllCapStart`、供电域 `CX`、`owned`、访问时钟现场重读。过门后 `IOQcomDispCC::startPll` 执行完整 Trion 启动链（不写 `L`/`CAL_L`/`ALPHA`/`CONFIG_CTL`）：先拒 `partial-start-latched`／`fsm-controlled`／`already-running`／`partial-state`／`in-reset`／`not-configured`／`config-mismatch`（零写入），随后按 `stage=start`（写 `OPMODE=1`）→ `stage=lock`（100×1 µs 轮询 `MODE.LOCK_DET`）→ `stage=output`（置 `USER_CTL` 位 2:0 并回读校验，再置 `MODE.OUTCTRL` 并回读校验 `LOCK_DET|RESET_N|OUTCTRL` 且无 FSM）执行三笔 store。`OPMODE=1` 落地后任何失败或超时**不回滚**并锁存 `fPllPartial=true`，使后续 `copyPllState` 永远报 `verdict=partial` 而非 `stopped`，后续 `startPll` 直接以 `partial-start-latched` 拒绝。
+- **行预算**：新增独立 `diagnosePlls` 通道（排在 `diagnoseRate` 之后、`diag-done` 之前），不往已 251/254 B 的 `rate-done` 行追加任何列；全部 6 条 `phase=pll-*` 实编产物行最长 185 B（全字 `0xffffffff` 最坏仍 ≤ 241 B），`diag-done` 保持 215 B 不变。
+- **本地证据**：
+  - 源码：`IOQcomClock.h/.cpp`、`IOQcomDispCC.h/.cpp`（无新文件、无新 ADT 属性、无新 MMIO 窗口，写仍只经 `IOQcomDispCC::writeRegister`，`test-mh2lm-clock-pll.py` 源码断言禁止对 `L`/`CAL_L`/`ALPHA` 调用 `writeRegister`）；
+  - 主机夹具：`tools/tests/test-mh2lm-clock-pll.py` 七段（默认拒绝与句柄计数、provider 门序与活 `SweetMDSS` 拦截、DISPCC 六种写入前拒绝、三笔 store 顺序与 `USER_CTL` 高位保留及 3 次锁轮询验证、100 次锁超时不回滚＋`fPllPartial` 锁存、`USER_CTL`/`MODE` 回读失败锁存、实板形 `diagnosePlls` 与 254 B 预算）在 ASan/UBSan 下 PASS；既有四套时钟测试（`clock-provider`/`dispcc-backend`/`clock-domain`/`gcc-backend`）全绿；
+  - 变异检验：8 处独立变异（跳过 `users-present`、`fsm-controlled`、`already-running`、`in-reset`、`config-mismatch`、锁超时回滚 `OPMODE`、锁超时不锁存 `fPllPartial`、覆盖 `USER_CTL` 高位）8/8 全部当场打红；
+  - ARM64 单编：以 0174 构建树真实 XNU 头文件在 `iokit/DEVELOPMENT` 下用 `clang++-19 -target arm64-apple-darwin` 编过 `IOQcomClock.cpp`、`IOQcomDispCC.cpp`、`IOQcomGCC.cpp`、`IOQcomRPMhCC.cpp`，四文件全部 `rc=0`、无新增告警类别；
+  - 审计器与自检：`audit-clock-log.py --c5-07`（蕴含 `--c5-06`）＋`make-c5-07-ring.py`＋`selftest-c5-07-auditor.py` 输出 `PASS - 16 variants, verdict fields, 6 product rows and 3 scope checks`（含 6 条实编产物行与合成环逐字比对，以及与 `IOReturn.h` 码表核对；`--c5-06` 拒 C5-07 环、`--c5-07` 拒真 0174 环并报 `predates C5-07`、`--c5-06` 仍收真 0174），既有 `c5-03`～`c5-06` 自检全绿。
+  - CircleCI 标记：`.github/workflows/circleci.yml` 新增 3 条 `require_marker`（均已本地核对匹配）。
+- **0175 真环待验项**：真环需证 `pll-publish`／`pll-bind`／活门 `cc1:0x1` 重读／`pll-query` 首次实测 `disp_cc_pll1` 启动到达六字／`pll-start` 止于 `stage=admission detail=users-present class=SweetMDSS stores=0 polls=0`／`cc1:0x1` 跨类型拒绝／`pll-done` 账目与全环零新增写入。与 C5-02／C5-03 同理：在 C6-08 完成 `SweetMDSS` 的 PLL 所有权交接前，本板实机环只能证明到达态观测与单写者门禁，不能在真机上执行三笔启动写（该段目前由主机夹具与 8 处变异覆盖）。
 
 ### C5-08 停止自己拥有且无使用者的 PLL
 
