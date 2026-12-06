@@ -1,6 +1,6 @@
 # C6：DISPCC 与现有显示资源逐项迁移
 
-[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：C6-01 与 C6-02 已在设备上**验收通过**（0156 抓只读 DISPCC 后端的成窗、登记、十三个探针与四条依赖拒绝，初始化写计数为零；0157 在同一只环里既复验了诊断清单的期限修正（清单从 0156-1 的第 4126 行挪到 0157-0 的第 314 行，补丁 `0261` 并入基线），又读出了 MDSS 自己读过的两处寄存器原值——`0x200c=0x221`、`0x20c8=0`／`0x20cc=0x100107`，`sel=1 div=7` 如实回 `hz=0 known=0`，补丁 `0262`）。C6 入口条件（b）（MDSS 时钟账本接口冻结）已于 2026-12-06 在基线 `424256c` 正式登记；**C6-03（`branch=7`, `0x4004`, `disp_cc_mdss_non_gdsc_ahb_clk`）已于 0180 实机收口**（自然启动中 `branch=7` 写入独家命中新 owner `IOQcomDispCC`，`direct-writes=0`、`owner-writes=1`）；**C6-08（`disp_cc_pll1`, `pll=1`, `0x1000`, `cc2:0x4`）已于 0181 实机收口**（自然启动 15 笔配置／启动／输出写全走 `IOQcomDispCC::writeRegister()`，实测 `mode=0xd0800005`/`user=0x7`/`opmode=0x1`/`direct-writes=0`，随后 C6-03 `branch=7` 第 16 写接续，显示与触摸正常；C6 实机收口 4/14）。
+[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：C6-01 与 C6-02 已在设备上**验收通过**（0156 抓只读 DISPCC 后端的成窗、登记、十三个探针与四条依赖拒绝，初始化写计数为零；0157 在同一只环里既复验了诊断清单的期限修正（清单从 0156-1 的第 4126 行挪到 0157-0 的第 314 行，补丁 `0261` 并入基线），又读出了 MDSS 自己读过的两处寄存器原值——`0x200c=0x221`、`0x20c8=0`／`0x20cc=0x100107`，`sel=1 div=7` 如实回 `hz=0 known=0`，补丁 `0262`）。C6 入口条件（b）（MDSS 时钟账本接口冻结）已于 2026-12-06 在基线 `424256c` 正式登记；**C6-03（`branch=7`, `0x4004`, `disp_cc_mdss_non_gdsc_ahb_clk`）已于 0180 实机收口**（自然启动中 `branch=7` 写入独家命中新 owner `IOQcomDispCC`，`direct-writes=0`、`owner-writes=1`）；**C6-08（`disp_cc_pll1`, `pll=1`, `0x1000`, `cc2:0x4`）已于 0181 实机收口**（自然启动 15 笔配置／启动／输出写全走 `IOQcomDispCC::writeRegister()`，实测 `mode=0xd0800005`/`user=0x7`/`opmode=0x1`/`direct-writes=0`）；**C6-09（`disp_cc_mdss_ahb_clk_src`, `root=0`, `0x22bc`/`0x22c0`, `cc2:0x6`）已于 0183 实机收口**（0182 实机抓出并修复 `CMD_DIRTY_CFG=0x10`，0183 自然启动 `CFG=0x40f` 与 `CMD 0x10→0x11` 两写独家命中 `IOQcomDispCC`，`direct-writes=0`）；**C6-07（MDSS core GDSC, `domain=0`, `0x3000`, `cc2:0x3`）已于 0184 实机收口**（自然暖启动 1 笔 HLOS 非塌缩持票 `0xf822f000` 独家命中 `IOQcomDispCC`，`direct-writes=0`，串联 `GDSC (1) → PLL1 (16) → AHB RCG (18) → branch=7 (19)`，显示与触摸正常；C6 实机收口 6/14）。
 
 ## 阶段目标与退出条件
 
@@ -277,18 +277,20 @@ rate 多半是 Unknown，而一个大多数时候只能回答 Unknown 的能力�
 - **预期结果**：既有范围内的域操作归属清楚；无实际写证据时只记绑定／只读通过，写交接仍未验。主动上／下电能力另按 C5 证据登记。
 - **失败归属**：C6-07 handoff／domain-operation。
 
-#### C6-07 迁移对象、代码实现与本机验证（MDSS Core GDSC `0x3000` / `cc2:0x3`，待 0184 云端编译与实机环，2026-12-06）
+#### C6-07 迁移对象、本机验证与 0184 实机收口（MDSS Core GDSC `0x3000` / `cc2:0x3`，2026-12-06）
 
 - **迁移对象与交接单**：
   - **资源**：MDSS core GDSC（`domain=0`，`GDSCR=0x3000`，`IOQcomDispCC` 侧既有资源 ID `cc2:0x3`）。每次自然暖启动中，`SweetMDSSCore.inc` 均在 `CoreDomain` 对 `0x3000` 写入 1 笔 HLOS 非塌缩持票（`before & ~SW_COLLAPSE`，不新增冷态上电或掉电路径，不强制运行未验的 C5-02/C5-03），因此首次真机启动即可验证自然路径写交接并彻底清零 `SweetMDSSCore.inc` 对 `0x3000` 的直写。
   - **旧方 → 新方**：`SweetMDSSCore.inc`（`corePreflight`/`coreReady`/`beginCoreResources`/`advanceCoreResources`/`CoreDomain`/`CoreDomainWait` 全部 `0x3000` 读写）→ `IOQcomDispCC::queryHandoffDomain()` / `IOQcomDispCC::holdHandoffDomain()`（经单 owner `SweetDispDomainDoor` 发布，唯一写入经 `IOQcomDispCC::writeRegister()` 执行）。`SweetMDSSClock.inc` 早期只读准入检查（早于 `IOQcomDispCC` 启动）保持不动且零写。
   - **在途条件与不可逆边界**：`IOQcomDispCC::start()` 在 `rcg-handoff` 之后、`dispcc phase=register` 之前零写发布 `phase=gdsc-handoff ... domain=0 gdscr=0x3000 mode=warm-hold writes=0`，`stop()` 解映射前持门锁撤回；`holdHandoffDomain()` 严守 warm-only 边界（`allowCold=false` 拒绝断电态 `not-powered-on`）、拒绝 `HW_CONTROL`（`hw-control`）、`SW_OVERRIDE`（`sw-override`）、未拥有 `domain!=0`（`domain-not-owned`）与未映射窗口（`window-absent`），均零写入；`SweetMDSSCore.inc` 彻底移除 `0x3000` 直写与回退写（`fCoreDomainDirectWrites==0`）。
-- **本机验证（已通过，尚未实机收口）**：
-  - **端到端宿主测试（ASan/UBSan）**：`tools/tests/test-mh2lm-dispcc-gdsc-handoff.py`（真实 `IOQcomClockProvider`＋`IOQcomDispCC`＋四道单写者门＋`SweetMDSS`/`SweetMDSSCore.inc` 同编）：验证 0184 同形自然启动累计写 `GDSC (1) → PLL1 (16) → AHB RCG (18) → branch=7 (19) → SweetScanoutActive` 且零直写、`SW_COLLAPSE` 清除且高 31 位保留、单 owner 互斥与 `stop()` 先于 `free()` 撤门、启动前缺 owner 及 `CoreDomain`/`CoreDomainWait` 中途撤门零回退、全部拒绝矩阵（零写入）与 ≤254 B 日志预算；既有 DISPCC/MDSS 套件共 10/10 全绿。
-  - **变异检验**：9/9 独立变异全杀（100%）。
-  - **ARM64 交叉编译**：基于 `artifact-0183/buildtree` 真 XNU 环境编译 `SweetDispDomainDoor.cpp`（12,904 B / 24 符号 / 0 告警）及 `SweetDispRcgDoor`/`SweetDispPllDoor`/`SweetDispBranchDoor`/`IOQcomDispCC`/`SweetMDSS`/`IOQcomClock` 共 7 文件全部 `rc=0`。
-  - **审计器自检**：`audit-clock-log.py --c6-07` ＋ `make-c6-07-ring.py` ＋ `selftest-c6-07-auditor.py`（3/3 实编 C++ 产物行逐字节一致、18 合成环变体 1 正 17 负、与真 0183 环双向范围检查，并跨卡对账 `1 → 16 → 18 → 19`）及 `selftest-c6-09`/`c6-08`/`c6-03`/`c5-12` 全部回归通过。
-- **待实机环（0184）**：已加 5 条 CI 源码门，待推送触发 0184 云端构建、打包实机刷入并经 `--c6-07` 审计闭合后方更新 C6 实机计数（当前仍为 **5/14**）。
+- **本机验证（已通过）**：
+  - **端到端宿主测试（ASan/UBSan）**：`tools/tests/test-mh2lm-dispcc-gdsc-handoff.py` ＋ 既有 9 套 DISPCC/MDSS 套件共 10/10 全绿；9/9 独立变异全杀；基于 `artifact-0183/buildtree` 交叉编译 7 份 ARM64 内核文件全部 `rc=0`；`audit-clock-log.py --c6-07` 与 `selftest-c6-07-auditor.py`（3/3 实编 C++ 产物行逐字节一致、18 变体、与真 0183 环双向范围检查）及 `c6-09`/`c6-08`/`c6-03`/`c5-12` 回归全绿。
+- **0184 实机收口证据（2026-12-06）**：
+  - 内核 `kernel.development.mh2lm`（`18,223,392 B`，SHA256 `b5324f1a…`，`SHA256SUMS: OK`，构建树全部 20 份源码与 `4f30aef` 逐字节一致）；打包脚本 `out-bs/mk16k-0184.sh`（新增 12 条 C6-07 符号门＋13 条字面量门；拿 `0183` 内核负向门禁报缺 `__Z22sweet_disp_domain_doorv`；两趟 19 张镜像逐字节一致）；主图 `boot-16k-0184-gpioirq-panel-pipeline.img`（`35,545,088 B`，SHA256 `b1e616fb…`，FAT 抽回 `kernel.macho`/`kernel.macho.adt` 逐字节核对通过）；`fastboot boot` 一次顺利亮屏进桌面、触摸与显示正常。
+  - 真环 `logs/sweetlog-0184-0.bin`（SHA256 `3fdc5584…`，`4,198,400 B`，`total=348179` / `flush_sequence=8` / 未回卷，4,103 行）经十九旗标链（含 `--c6-07`）审计一次 `rc=0`（报告 `scratch/artifact-0128/device-log-review-0184-c6-07.json`）：`clock_error=0`、`error_inventory` 空、`clock_warn=15`（零新增）、`clock_lines_total=215`（较 0183 净增本卡 2 行）、`console_rows.longest=251/254`。
+  - **关键实机行序**：第 203～207 行 `IOQcomDispCC` 依次零写发布 `branch-handoff` → `pll-handoff` → `rcg-handoff` → `gdsc-handoff`（`domain=0 gdscr=0x3000 mode=warm-hold writes=0`）→ `dispcc phase=register clocks=2 writes=0`；第 539 行 `diag-done writes=16` 不变；第 2390～2391 行自然暖启动命中 `IOQcomDispCC`：`phase=gdsc-hold domain=0 gdscr=0x3000 cold=0 before=0xf822f000 want=0xf822f000 stores=1 writes=1` → `SWEET MDSS CORE: gdsc-handoff domain=0 owner=IOQcomDispCC cold=0 before=0xf822f000 want=0xf822f000 after=0xf822f000 direct-writes=0 owner-writes=1`；随后串联 C6-08 `PLL1`（第 2403～2408 行 `writes=13/14/16`, `direct-writes=0`）→ C6-09 `AHB RCG`（第 2409～2412 行 `writes=17/18`, `direct-writes=0`）→ 第 2414 行 `CoreReady` → C6-03 `branch=7`（第 2419～2420 行 `writes=19`, `direct-writes=0`）；四卡均获 `evidence=proven` / `card_evidence=true` / `unexpected=false`。
+  - **双向不兜底实测成立**：真 `0184` 交 `--c6-09` 拒（报含 C6-07 行），真 `0183` 交 `--c6-07` 报 `predates C6-07`，`--c6-09` 仍收真 `0183`。
+  - **边界诚实说明**：本卡仅转交暖启动 HLOS 持票（`warm-hold`，`cold=0`）与 `GDSCR` 状态查询，全内核 `0x3000` 写入已收归 `IOQcomDispCC` 唯一写者；不声称冷态上电（C5-02）或掉电塌缩（C5-03）已在真机执行，这两项仍待未来息屏休眠/停显路径解锁；`SW_COLLAPSE` 清除保留高 31 位、缺 owner / 中途撤门零回退与 `HW_CONTROL`/`SW_OVERRIDE`/暖态断电拒绝均已在宿主 ASan/UBSan 测试与 9/9 变异中覆盖。
 
 ### C6-08 转交一颗显示 PLL 的既有操作
 
