@@ -103,6 +103,10 @@ enum : uint32_t {
 	 * with this ID must fail exactly as asking for a domain with ID 1 does. */
 	kIOQcomDispMdssCoreGdsc=3,
 	kIOQcomDispDomainCount=1,
+	/* C5-07: disp_cc_pll1 (Trion PLL at offset 0x1000). Lives in its own PLL
+	 * identity space so clock/domain listings stay unchanged. */
+	kIOQcomDispPll1=4,
+	kIOQcomDispPllCount=1,
 };
 
 /* The vendor register numbers these two identities name, kept here so the
@@ -114,6 +118,8 @@ enum : uint32_t {
 	/* C5-01: GDSCR of the MDSS core domain. The same word the display driver
 	 * reads and the only one it ever writes, at the same offset. */
 	kIOQcomDispGdscrOffset=0x3000,
+	/* C5-07: disp_cc_pll1 base offset inside DISPCC (dispcc-sm8150.c:301). */
+	kIOQcomDispPll1Offset=0x1000,
 };
 
 /* C6-02: the field layout of the two registers above, transcribed from the
@@ -196,6 +202,47 @@ enum : unsigned {
 	kIOQcomGdscPollSleepMs=1,
 };
 
+/* C5-07: Trion PLL register offsets, bit layout and verified disp_cc_pll1
+ * configuration, transcribed from clk-alpha-pll.c and dispcc-sm8150.c (v2).
+ * C5-07 never writes L/CAL_L/ALPHA/CONFIG_CTL; those constants verify that
+ * the PLL arrived in its known stopped configuration before OPMODE=RUN. */
+enum : uint32_t {
+	kIOQcomTrionModeOffset=0x00,
+	kIOQcomTrionLOffset=0x04,
+	kIOQcomTrionCalLOffset=0x08,
+	kIOQcomTrionUserCtlOffset=0x0c,
+	kIOQcomTrionOpmodeOffset=0x38,
+	kIOQcomTrionAlphaOffset=0x40,
+	kIOQcomTrionOutCtrl=1u<<0,
+	kIOQcomTrionResetN=1u<<2,
+	kIOQcomTrionOfflineReq=1u<<7,
+	kIOQcomTrionFsmEna=1u<<20,
+	kIOQcomTrionFsmReset=1u<<21,
+	kIOQcomTrionUpdate=1u<<22,
+	kIOQcomTrionOfflineAck=1u<<28,
+	kIOQcomTrionAckLatch=1u<<29,
+	kIOQcomTrionActiveFlag=1u<<30,
+	kIOQcomTrionLockDet=1u<<31,
+	/* Bits that must all be clear in PLL_MODE for a stopped, non-FSM PLL
+	 * (matches SweetMDSSCore.inc corePLLAdmissible). */
+	kIOQcomTrionLiveMask=kIOQcomTrionLockDet|kIOQcomTrionActiveFlag|
+	 kIOQcomTrionAckLatch|kIOQcomTrionOfflineAck|kIOQcomTrionUpdate|
+	 kIOQcomTrionFsmReset|kIOQcomTrionFsmEna|kIOQcomTrionOfflineReq|
+	 kIOQcomTrionOutCtrl,
+	kIOQcomTrionOutMask=0x7u,
+	kIOQcomTrionStandby=0u,
+	kIOQcomTrionRun=1u,
+	/* Verified SM8150-v2 disp_cc_pll1 parameters: 19.2 MHz * (0x1f + 0x4000/65536) = 600 MHz. */
+	kIOQcomDispPll1ExpectedL=0x1fu,
+	kIOQcomDispPll1ExpectedCal=0x44u,
+	kIOQcomDispPll1ExpectedAlpha=0x4000u,
+};
+/* Vendor wait_for_pll() budget: 100 polls at 1 us. */
+enum : unsigned {
+	kIOQcomTrionLockPollLimit=100,
+	kIOQcomTrionLockPollDelayUs=1,
+};
+
 /* The entry and this backend are independent IOServices and IOKit does not
  * order their start, so the provider is awaited for a bounded time and then
  * named once in a single refusal row. */
@@ -225,6 +272,10 @@ class IOQcomDispCC : public IOQcomClockController {
 	 * when this side first looked, and this side has never voted on it - and not
 	 * a claim about who powered it, which this driver cannot see. */
 	bool fGdscSeen, fGdscInherited;
+	/* C5-07: latched once OPMODE=RUN landed and a later stage (lock/output)
+	 * failed. Never cleared until stop/restart so a partial start is never
+	 * reported as stopped or releasable. */
+	bool fPllPartial;
 	bool fMapped;
 	bool fRegistered;
 	bool validateProperties(IOService *provider);
@@ -248,6 +299,8 @@ class IOQcomDispCC : public IOQcomClockController {
 	 * named bits. This backend never decides a verdict and never names a supply
 	 * it has not declared. */
 	void publishDomains(void);
+	/* C5-07: publish the one Trion PLL descriptor at start (zero stores). */
+	void publishPlls(void);
 public:
 	uint32_t clockControllerID(void) const APPLE_KEXT_OVERRIDE;
 	IOReturn copyClockInfo(uint32_t localID,IOQcomClockInfo *info) APPLE_KEXT_OVERRIDE;
@@ -265,6 +318,12 @@ public:
 	 * service is live, so the function itself only has to be correct for a domain
 	 * whose users are gone. */
 	IOReturn powerDomainOff(uint32_t localID,IOQcomDomainPower *power) APPLE_KEXT_OVERRIDE;
+	/* C5-07: Trion PLL query and start of an already-configured stopped PLL. */
+	unsigned copyPllIDs(uint32_t *ids,unsigned max) APPLE_KEXT_OVERRIDE;
+	IOReturn copyPllInfo(uint32_t localID,IOQcomPllInfo *info) APPLE_KEXT_OVERRIDE;
+	IOReturn copyPllState(uint32_t localID,IOQcomPllState *state) APPLE_KEXT_OVERRIDE;
+	IOReturn startPll(uint32_t localID,IOQcomPllStart *attempt) APPLE_KEXT_OVERRIDE;
+	bool copyPllName(uint32_t localID,char *buffer,unsigned size) APPLE_KEXT_OVERRIDE;
 	/* The decode's own tally, so a ring reader can tell "no clock was read"
 	 * from "a clock was read and reported Unknown". */
 	unsigned registerReads(void) const { return fReads; }

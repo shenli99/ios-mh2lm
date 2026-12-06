@@ -34,7 +34,7 @@ enum IOQcomClockDep : uint32_t { kIOQcomDepReady=0, kIOQcomDepControllerAbsent=1
  * table for every registered clock and would otherwise hand the parser a
  * table it rejects. */
 enum : unsigned { kIOQcomMaxParents=4, kIOQcomCornerCount=3, kIOQcomBindingMax=16,
- kIOQcomMaxDependencyDepth=8, kIOQcomWalkMax=16, kIOQcomDomainMax=4 };
+ kIOQcomMaxDependencyDepth=8, kIOQcomWalkMax=16, kIOQcomDomainMax=4, kIOQcomPllMax=4 };
 
 struct IOQcomClockParent { uint32_t source, controller, localID; };
 /* C1-04 descriptor: declared facts only. Nothing here powers or votes. */
@@ -223,6 +223,58 @@ struct IOQcomDomainQuiesce {
  uint32_t users;         /* live users the caller knows of: 0, a count, or Unknown */
 };
 
+/* C5-07 PLL: start one already-configured, stopped PLL without writing its
+ * frequency parameters (L/CAL_L/alpha) and without taking over a live or FSM
+ * PLL. The resource lives in its own identity space beside clocks and domains,
+ * and every failure is attributed to one of the card's four stages: admission,
+ * start, lock or output. A partial start is latched and never reported as
+ * stopped or releasable. */
+enum IOQcomPllKind : uint32_t { kIOQcomPllTrion=1 };
+enum IOQcomPllCap : uint32_t { kIOQcomPllCapQueryState=1u<<0,
+ kIOQcomPllCapStart=1u<<8 };
+enum IOQcomPllVerdict : uint32_t { kIOQcomPllUnknown=0, kIOQcomPllStopped=1,
+ kIOQcomPllRunning=2, kIOQcomPllFsm=3, kIOQcomPllPartial=4,
+ kIOQcomPllUnreadable=5 };
+struct IOQcomPllInfo {
+ uint32_t controller, localID;   /* owning CC and its PLL slot */
+ uint32_t kind;                  /* PLL variant: kIOQcomPllTrion */
+ uint32_t registerOffset;        /* PLL_MODE offset inside the owner's window */
+ uint32_t capabilities;          /* what this candidate can honour */
+ uint32_t accessController, accessLocalID; /* clock that must be on before access */
+ uint32_t domain;                /* supply rail required for this PLL */
+ uint64_t parentHz;              /* fixed reference rate, 0 = unknown */
+ uint32_t expectedL, expectedCal, expectedAlpha; /* verified config, never written by C5-07 */
+ bool owned;                     /* true when this backend owns the start sequence */
+ const char *userClass;          /* competing live service class, or NULL */
+};
+struct IOQcomPllState {
+ IOQcomPllInfo identity;
+ uint32_t mode, lVal, calVal, alphaVal, opmode, userCtl;
+ uint32_t verdict;
+ uint64_t configuredHz;          /* derived from L/alpha; lock never proves measured rate */
+ bool readable;
+ bool lockDet, activeFlag, fsmEnabled, resetN, outCtrl, outEnabled;
+ bool configured, stopped, running, partial;
+ unsigned accessEnable;
+ uint32_t accessRaw;
+ uint64_t reads;
+};
+struct IOQcomPllStart {
+ uint32_t beforeMode, afterMode;
+ uint32_t beforeOpmode, afterOpmode;
+ uint32_t beforeUser, afterUser;
+ uint32_t lVal, calVal, alphaVal;
+ uint64_t configuredHz;
+ unsigned stores, polls, reads;
+ bool started;                   /* true once OPMODE=RUN landed; never rolled back */
+ bool locked;                    /* true once LOCK_DET was observed */
+ bool outputEnabled;             /* true once USER_CTL and MODE.OUTCTRL verified */
+ bool partial;                   /* true when started and a later stage failed */
+ bool timedOut;                  /* true when lock wait exhausted */
+ const char *stage;              /* admission / start / lock / output */
+ const char *detail;             /* static reason word */
+};
+
 class IOQcomClockProvider;
 
 /* A controller owns its own identity, resource table and capabilities. The
@@ -279,6 +331,14 @@ public:
   * stopped the users of the domain, so it is a second card and not a flag. */
  virtual IOReturn powerDomainOn(uint32_t localID,IOQcomDomainPower *power);
  virtual IOReturn powerDomainOff(uint32_t localID,IOQcomDomainPower *power);
+ /* C5-07: PLL identity, read-only state decode and start of an already-
+  * configured stopped PLL. Backends without a PLL leave these defaults in
+  * place, so unpublished IDs are refused instead of guessed. */
+ virtual unsigned copyPllIDs(uint32_t *ids,unsigned max);
+ virtual IOReturn copyPllInfo(uint32_t localID,IOQcomPllInfo *info);
+ virtual IOReturn copyPllState(uint32_t localID,IOQcomPllState *state);
+ virtual IOReturn startPll(uint32_t localID,IOQcomPllStart *attempt);
+ virtual bool copyPllName(uint32_t localID,char *buffer,unsigned size);
 };
 
 class IOQcomClockHandle : public OSObject {
@@ -339,10 +399,33 @@ public:
  IOReturn powerOff(const IOQcomDomainQuiesce *quiesce,IOQcomDomainPower *power);
 };
 
+/* C5-07: a consumer reference to one published PLL. Like the domain handle, it
+ * binds an identity and registration generation and routes every register-
+ * touching call through the provider's admission gates. No stop or retune entry
+ * exists here: those belong to C5-08 and C5-09. */
+class IOQcomClockPllHandle : public OSObject {
+ OSDeclareDefaultStructors(IOQcomClockPllHandle);
+ friend class IOQcomClockProvider;
+ IOQcomClockProvider *fProvider;
+ IOService *fConsumer;
+ uint32_t fController, fLocalID;
+ uint64_t fGeneration;
+ bool fCounted;
+public:
+ void free(void) APPLE_KEXT_OVERRIDE;
+ uint32_t controller(void) const { return fController; }
+ uint32_t localID(void) const { return fLocalID; }
+ uint64_t generation(void) const { return fGeneration; }
+ IOReturn copyInfo(IOQcomPllInfo *info);
+ IOReturn copyState(IOQcomPllState *state);
+ IOReturn startPll(IOQcomPllStart *attempt);
+};
+
 class IOQcomClockProvider : public IOService {
  OSDeclareDefaultStructors(IOQcomClockProvider);
  friend class IOQcomClockHandle;
  friend class IOQcomClockDomainHandle;
+ friend class IOQcomClockPllHandle;
  struct Slot { IOQcomClockController *controller; uint64_t generation; bool active; };
  struct Walk { uint32_t controller[kIOQcomWalkMax]; uint32_t localID[kIOQcomWalkMax]; unsigned count; };
  IOLock *fLock;
@@ -409,6 +492,17 @@ class IOQcomClockProvider : public IOService {
   * nothing was - so the row needs both numbers: a pass that stored and changed
   * nothing is not the same statement as one that never wrote. */
  unsigned diagnoseRate(IOService *consumer,uint64_t *totalStores);
+ /* C5-07: PLL state query, start admission and diagnostic pass. Every refusal
+  * happens before the owner stores anything; a competing live user class, a
+  * missing capability, an undeclared supply, an unowned row or an off access
+  * clock all stop here under stage=admission. */
+ IOReturn copyPllStateInternal(uint32_t controller,uint32_t localID,uint64_t generation,
+  const char *consumer,IOQcomPllState *state,bool log);
+ IOReturn admitPllStart(uint32_t controller,uint32_t localID,uint64_t generation,
+  const char *consumer,IOQcomClockController **out,IOQcomPllInfo *info,bool log);
+ IOReturn startPllInternal(uint32_t controller,uint32_t localID,uint64_t generation,
+  const char *consumer,IOQcomPllStart *attempt,bool log);
+ unsigned diagnosePlls(IOService *consumer,uint64_t *totalStores);
 	/* C1-05 ledger. Fixed table, touched only under fLock; acquire is refused
 	 * when the resource's controller is not live, and a token belongs to the
 	 * registration generation it was granted under. */
@@ -454,6 +548,10 @@ public:
   * Neither outcome is a state: a caller that needs one must ask the handle. */
  IOReturn acquireDomain(IOService *consumer,uint32_t controller,uint32_t localID,
   IOQcomClockDomainHandle **out);
+ /* C5-07: bind one published PLL by (controller, local ID). Touches no
+  * register; NotFound when the controller does not publish that PLL ID. */
+ IOReturn acquirePll(IOService *consumer,uint32_t controller,uint32_t localID,
+  IOQcomClockPllHandle **out);
  /* Read-only admission of a bound handle: walks declared clock parents,
  * register-access prerequisites and required supply domains. Success means
  * the execution interfaces may be attempted by this candidate; it does not

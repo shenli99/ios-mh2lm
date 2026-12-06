@@ -131,6 +131,47 @@ dispDomainEntry(uint32_t localID)
 	return NULL;
 }
 
+/* C5-07: one Trion PLL in the already-mapped DISPCC window: disp_cc_pll1 at
+ * offset 0x1000 (600 MHz verified config: L=0x1f, CAL_L=0x44, ALPHA=0x4000).
+ * SweetMDSSCore.inc still owns DISPCC PLL0/PLL1 until C6-08, so userClass names
+ * "SweetMDSS" and keeps live display boots from racing the core bring-up. */
+struct DispPll {
+	const char *name;
+	uint32_t localID, kind, offset, capabilities, domain;
+	uint32_t accessController, accessLocalID;
+	uint64_t parentHz;
+	uint32_t expectedL, expectedCal, expectedAlpha;
+	bool owned;
+	const char *userClass;
+};
+
+static const DispPll dispPlls[] = {
+	{ "disp_cc_pll1", kIOQcomDispPll1, kIOQcomPllTrion, kIOQcomDispPll1Offset,
+	  kIOQcomPllCapQueryState|kIOQcomPllCapStart, kIOQcomDomainCX,
+	  kIOQcomCCGCC, 1, kIOQcomDispXoHz, kIOQcomDispPll1ExpectedL,
+	  kIOQcomDispPll1ExpectedCal, kIOQcomDispPll1ExpectedAlpha, true,
+	  "SweetMDSS" },
+};
+
+static const DispPll *
+dispPllEntry(uint32_t localID)
+{
+	for (unsigned i=0;i<sizeof dispPlls/sizeof dispPlls[0];i++) {
+		if (dispPlls[i].localID==localID) return &dispPlls[i];
+	}
+	return NULL;
+}
+
+/* Vendor alpha_pll_calc_rate() for TRION_PLL (16-bit fractional alpha):
+ * configured rate derived from L and ALPHA, never a measured frequency. */
+static uint64_t
+trionCalcRate(uint64_t parentHz,uint32_t lVal,uint32_t alphaVal)
+{
+	if (!parentHz||!lVal) return 0;
+	uint64_t alpha=alphaVal&0xffffu;
+	return parentHz*(uint64_t)lVal+((parentHz*alpha)>>16);
+}
+
 /* planID=C6 rows name the controller as "dispcc" and a resource exactly as the
  * provider spells one, "cc2:0x<localID>": a reader has to be able to join the
  * C1 row for a clock to the C6 row that introduced it, and two spellings for
@@ -311,6 +352,20 @@ IOQcomDispCC::publishDomains(void)
 		 resource,dispDomains[i].offset,dispDomains[i].capabilities,
 		 dispDomains[i].domain,dispDomains[i].accessController,
 		 dispDomains[i].accessLocalID,dispDomains[i].owned?1:0,
+		 (unsigned long long)fWrites);
+	}
+}
+
+void
+IOQcomDispCC::publishPlls(void)
+{
+	for (unsigned i=0;i<sizeof dispPlls/sizeof dispPlls[0];i++) {
+		char resource[kIOQcomLogBuf];
+		dispResource(resource,sizeof resource,dispPlls[i].localID);
+		SWEET_LOG_INFO("SWEET CLOCK: planID=C5 resource=%s owner=dispcc phase=pll-publish result=0 kind=trion offset=%#x caps=%#x supply=%#x access=cc%u:0x%x owned=%u writes=%llu\n",
+		 resource,dispPlls[i].offset,dispPlls[i].capabilities,
+		 dispPlls[i].domain,dispPlls[i].accessController,
+		 dispPlls[i].accessLocalID,dispPlls[i].owned?1:0,
 		 (unsigned long long)fWrites);
 	}
 }
@@ -545,6 +600,274 @@ IOQcomDispCC::powerDomainOff(uint32_t localID,IOQcomDomainPower *power)
 	return power->completed?kIOReturnSuccess:kIOReturnNotReady;
 }
 
+/* ------------------------------------------------------ Trion PLL, C5-07 */
+
+unsigned
+IOQcomDispCC::copyPllIDs(uint32_t *ids,unsigned max)
+{
+	unsigned count=sizeof dispPlls/sizeof dispPlls[0];
+	if (ids) {
+		for (unsigned i=0;i<count&&i<max;i++) ids[i]=dispPlls[i].localID;
+	}
+	return count;
+}
+
+bool
+IOQcomDispCC::copyPllName(uint32_t localID,char *buffer,unsigned size)
+{
+	if (!buffer||!size) return false;
+	const DispPll *entry=dispPllEntry(localID);
+	if (!entry||!entry->name) return false;
+	snprintf(buffer,size,"%s",entry->name);
+	return true;
+}
+
+IOReturn
+IOQcomDispCC::copyPllInfo(uint32_t localID,IOQcomPllInfo *info)
+{
+	if (!info) return kIOReturnBadArgument;
+	memset(info,0,sizeof *info);
+	const DispPll *entry=dispPllEntry(localID);
+	if (!entry) return kIOReturnNotFound;
+	info->controller=kIOQcomCCDispCC;
+	info->localID=entry->localID;
+	info->kind=entry->kind;
+	info->registerOffset=entry->offset;
+	info->capabilities=entry->capabilities;
+	info->accessController=entry->accessController;
+	info->accessLocalID=entry->accessLocalID;
+	info->domain=entry->domain;
+	info->parentHz=entry->parentHz;
+	info->expectedL=entry->expectedL;
+	info->expectedCal=entry->expectedCal;
+	info->expectedAlpha=entry->expectedAlpha;
+	info->owned=entry->owned;
+	info->userClass=entry->userClass;
+	return kIOReturnSuccess;
+}
+
+/* C5-07 read-only decode of one Trion PLL. Six bounded loads through
+ * readRegister; zero stores; no verdict assignment (the provider owns verdicts). */
+IOReturn
+IOQcomDispCC::copyPllState(uint32_t localID,IOQcomPllState *state)
+{
+	if (!state) return kIOReturnBadArgument;
+	const DispPll *entry=dispPllEntry(localID);
+	if (!entry) return kIOReturnNotFound;
+	uint32_t mode=0,lVal=0,calVal=0,userCtl=0,opmode=0,alphaVal=0;
+	if (!readRegister(entry->offset+kIOQcomTrionModeOffset,&mode)||
+	 !readRegister(entry->offset+kIOQcomTrionLOffset,&lVal)||
+	 !readRegister(entry->offset+kIOQcomTrionCalLOffset,&calVal)||
+	 !readRegister(entry->offset+kIOQcomTrionUserCtlOffset,&userCtl)||
+	 !readRegister(entry->offset+kIOQcomTrionOpmodeOffset,&opmode)||
+	 !readRegister(entry->offset+kIOQcomTrionAlphaOffset,&alphaVal)) {
+		state->readable=false;
+		state->reads=fReads;
+		return kIOReturnNotReady;
+	}
+	state->mode=mode;
+	state->lVal=lVal;
+	state->calVal=calVal;
+	state->userCtl=userCtl;
+	state->opmode=opmode;
+	state->alphaVal=alphaVal;
+	state->lockDet=(mode&kIOQcomTrionLockDet)!=0;
+	state->activeFlag=(mode&kIOQcomTrionActiveFlag)!=0;
+	state->fsmEnabled=(mode&(kIOQcomTrionFsmEna|kIOQcomTrionFsmReset))!=0;
+	state->resetN=(mode&kIOQcomTrionResetN)!=0;
+	state->outCtrl=(mode&kIOQcomTrionOutCtrl)!=0;
+	state->outEnabled=(userCtl&kIOQcomTrionOutMask)==kIOQcomTrionOutMask;
+	state->configured=lVal!=0&&calVal!=0&&state->resetN&&!state->fsmEnabled&&
+	 lVal==entry->expectedL&&calVal==entry->expectedCal&&
+	 (alphaVal&0xffffu)==entry->expectedAlpha;
+	state->running=state->lockDet&&state->outCtrl&&
+	 opmode==kIOQcomTrionRun&&state->outEnabled&&!state->fsmEnabled;
+	state->stopped=(mode&kIOQcomTrionLiveMask)==0&&opmode==kIOQcomTrionStandby;
+	state->partial=fPllPartial||(!state->fsmEnabled&&!state->running&&!state->stopped);
+	state->configuredHz=trionCalcRate(entry->parentHz,lVal,alphaVal);
+	state->readable=true;
+	state->reads=fReads;
+	return kIOReturnSuccess;
+}
+
+/* C5-07 Trion PLL start: clk_trion_pll_enable() without touching L, CAL_L,
+ * ALPHA or CONFIG_CTL. Sequence: verify stopped + configured + non-FSM ->
+ * write OPMODE=RUN (stage=start) -> poll MODE.LOCK_DET within 100x1 us
+ * (stage=lock) -> enable USER_CTL outputs and MODE.OUTCTRL with readback
+ * verification (stage=output). Any failure after OPMODE=RUN latches fPllPartial
+ * and leaves OPMODE untouched so a partial start is never treated as stopped. */
+IOReturn
+IOQcomDispCC::startPll(uint32_t localID,IOQcomPllStart *attempt)
+{
+	if (!attempt) return kIOReturnBadArgument;
+	memset(attempt,0,sizeof *attempt);
+	const DispPll *entry=dispPllEntry(localID);
+	if (!entry) {
+		attempt->stage="admission";
+		attempt->detail="pll-not-published";
+		return kIOReturnNotFound;
+	}
+	if (fPllPartial) {
+		attempt->partial=true;
+		attempt->reads=fReads;
+		attempt->stage="admission";
+		attempt->detail="partial-start-latched";
+		return kIOReturnBusy;
+	}
+	uint32_t mode=0,lVal=0,calVal=0,userCtl=0,opmode=0,alphaVal=0;
+	if (!readRegister(entry->offset+kIOQcomTrionModeOffset,&mode)||
+	 !readRegister(entry->offset+kIOQcomTrionLOffset,&lVal)||
+	 !readRegister(entry->offset+kIOQcomTrionCalLOffset,&calVal)||
+	 !readRegister(entry->offset+kIOQcomTrionUserCtlOffset,&userCtl)||
+	 !readRegister(entry->offset+kIOQcomTrionOpmodeOffset,&opmode)||
+	 !readRegister(entry->offset+kIOQcomTrionAlphaOffset,&alphaVal)) {
+		attempt->reads=fReads;
+		attempt->stage="admission";
+		attempt->detail="read-refused";
+		return kIOReturnNotReady;
+	}
+	attempt->beforeMode=mode;
+	attempt->afterMode=mode;
+	attempt->beforeOpmode=opmode;
+	attempt->afterOpmode=opmode;
+	attempt->beforeUser=userCtl;
+	attempt->afterUser=userCtl;
+	attempt->lVal=lVal;
+	attempt->calVal=calVal;
+	attempt->alphaVal=alphaVal;
+	attempt->configuredHz=trionCalcRate(entry->parentHz,lVal,alphaVal);
+	attempt->reads=fReads;
+	/* Never take over an FSM-controlled PLL. */
+	if (mode&(kIOQcomTrionFsmEna|kIOQcomTrionFsmReset)) {
+		attempt->stage="admission";
+		attempt->detail="fsm-controlled";
+		return kIOReturnUnsupported;
+	}
+	/* Never take over a live PLL or one already in a half-started state. */
+	if ((mode&kIOQcomTrionLockDet)&&(mode&kIOQcomTrionOutCtrl)&&
+	 opmode==kIOQcomTrionRun&&(userCtl&kIOQcomTrionOutMask)==kIOQcomTrionOutMask) {
+		attempt->stage="admission";
+		attempt->detail="already-running";
+		return kIOReturnBusy;
+	}
+	if ((mode&kIOQcomTrionLiveMask)||opmode!=kIOQcomTrionStandby) {
+		attempt->partial=true;
+		attempt->stage="admission";
+		attempt->detail="partial-state";
+		return kIOReturnBusy;
+	}
+	/* A PLL still held in reset is not in standby; C5-07 does not run cold
+	 * calibration or program L/alpha. */
+	if (!(mode&kIOQcomTrionResetN)) {
+		attempt->stage="admission";
+		attempt->detail="in-reset";
+		return kIOReturnNotReady;
+	}
+	if (!lVal||!calVal) {
+		attempt->stage="admission";
+		attempt->detail="not-configured";
+		return kIOReturnNotReady;
+	}
+	if (lVal!=entry->expectedL||calVal!=entry->expectedCal||
+	 (alphaVal&0xffffu)!=entry->expectedAlpha) {
+		attempt->stage="admission";
+		attempt->detail="config-mismatch";
+		return kIOReturnUnsupported;
+	}
+	/* Stage 1 (start): transition OPMODE from STANDBY (0) to RUN (1). */
+	if (!writeRegister(entry->offset+kIOQcomTrionOpmodeOffset,kIOQcomTrionRun)) {
+		attempt->reads=fReads;
+		attempt->stage="start";
+		attempt->detail="opmode-write-failed";
+		return kIOReturnNotReady;
+	}
+	attempt->stores++;
+	attempt->started=true;
+	attempt->afterOpmode=kIOQcomTrionRun;
+	/* Stage 2 (lock): bounded poll of PLL_MODE.LOCK_DET (vendor 100 x 1 us). */
+	for (unsigned i=1;i<=kIOQcomTrionLockPollLimit;i++) {
+		if (i>1) IODelay(kIOQcomTrionLockPollDelayUs);
+		uint32_t word=0;
+		if (!readRegister(entry->offset+kIOQcomTrionModeOffset,&word)) {
+			fPllPartial=true;
+			attempt->partial=true;
+			attempt->reads=fReads;
+			attempt->stage="lock";
+			attempt->detail="lock-read-failed";
+			return kIOReturnNotReady;
+		}
+		attempt->polls++;
+		attempt->afterMode=word;
+		attempt->reads=fReads;
+		if (word&kIOQcomTrionLockDet) {
+			attempt->locked=true;
+			break;
+		}
+	}
+	if (!attempt->locked) {
+		fPllPartial=true;
+		attempt->partial=true;
+		attempt->timedOut=true;
+		attempt->stage="lock";
+		attempt->detail="lock-timeout";
+		return kIOReturnNotReady;
+	}
+	/* Stage 3 (output): enable branch outputs in USER_CTL and read back. */
+	const uint32_t wantUser=userCtl|kIOQcomTrionOutMask;
+	if (!writeRegister(entry->offset+kIOQcomTrionUserCtlOffset,wantUser)) {
+		fPllPartial=true;
+		attempt->partial=true;
+		attempt->reads=fReads;
+		attempt->stage="output";
+		attempt->detail="output-write-failed";
+		return kIOReturnNotReady;
+	}
+	attempt->stores++;
+	uint32_t backUser=0;
+	if (!readRegister(entry->offset+kIOQcomTrionUserCtlOffset,&backUser)||
+	 (backUser&kIOQcomTrionOutMask)!=kIOQcomTrionOutMask) {
+		fPllPartial=true;
+		attempt->partial=true;
+		attempt->afterUser=backUser;
+		attempt->reads=fReads;
+		attempt->stage="output";
+		attempt->detail="output-enable-failed";
+		return kIOReturnIOError;
+	}
+	attempt->afterUser=backUser;
+	/* Stage 4 (output): enable global output (PLL_OUTCTRL) in MODE and verify
+	 * LOCK_DET, RESET_N and OUTCTRL all hold without FSM takeover. */
+	const uint32_t wantMode=attempt->afterMode|kIOQcomTrionOutCtrl;
+	if (!writeRegister(entry->offset+kIOQcomTrionModeOffset,wantMode)) {
+		fPllPartial=true;
+		attempt->partial=true;
+		attempt->reads=fReads;
+		attempt->stage="output";
+		attempt->detail="global-write-failed";
+		return kIOReturnNotReady;
+	}
+	attempt->stores++;
+	uint32_t backMode=0;
+	const uint32_t wantMask=kIOQcomTrionLockDet|kIOQcomTrionResetN|kIOQcomTrionOutCtrl;
+	if (!readRegister(entry->offset+kIOQcomTrionModeOffset,&backMode)||
+	 (backMode&wantMask)!=wantMask||(backMode&kIOQcomTrionFsmEna)) {
+		fPllPartial=true;
+		attempt->partial=true;
+		attempt->afterMode=backMode;
+		attempt->reads=fReads;
+		attempt->stage="output";
+		attempt->detail="global-output-failed";
+		return kIOReturnIOError;
+	}
+	attempt->afterMode=backMode;
+	attempt->reads=fReads;
+	attempt->outputEnabled=true;
+	attempt->partial=false;
+	attempt->stage="output";
+	attempt->detail="pll-started";
+	return kIOReturnSuccess;
+}
+
 bool
 IOQcomDispCC::start(IOService *provider)
 {
@@ -565,6 +888,7 @@ IOQcomDispCC::start(IOService *provider)
 	fReadFailures=0;
 	fGdscSeen=false;
 	fGdscInherited=false;
+	fPllPartial=false;
 	if (!validateProperties(provider)) return false;
 	if (!mapWindow(provider)) {
 		unmapWindow();
@@ -596,6 +920,7 @@ IOQcomDispCC::start(IOService *provider)
 	fRegistered=true;
 	publishClocks();
 	publishDomains();
+	publishPlls();
 	/* One aggregate row, and the number it prints is the provider's own sum over
 	 * every registered backend, not this driver's opinion of itself. */
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=dispcc phase=register result=0 controller=cc%u:0x0 clocks=%u writes=%llu\n",

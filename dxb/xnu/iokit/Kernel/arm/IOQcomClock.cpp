@@ -36,6 +36,7 @@
 OSDefineMetaClassAndAbstractStructors(IOQcomClockController,IOService);
 OSDefineMetaClassAndStructors(IOQcomClockHandle,OSObject);
 OSDefineMetaClassAndStructors(IOQcomClockDomainHandle,OSObject);
+OSDefineMetaClassAndStructors(IOQcomClockPllHandle,OSObject);
 OSDefineMetaClassAndStructors(IOQcomClockProvider,IOService);
 
 enum : unsigned { kIOQcomLogBuf=40, kIOQcomNameMax=32, kIOQcomNameBlobMax=8*(kIOQcomNameMax+1),
@@ -138,6 +139,28 @@ static const char *domainSupplyName(uint32_t domain)
 	switch (domain) {
 	case kIOQcomDomainCX: return "cx";
 	case 0: return "none";
+	default: return "unknown";
+	}
+}
+
+/* C5-07: PLL variant and provider verdict words, printed as names rather than
+ * enum numbers so a ring stays self-describing. */
+static const char *pllKindName(uint32_t kind)
+{
+	switch (kind) {
+	case kIOQcomPllTrion: return "trion";
+	default: return "unknown";
+	}
+}
+
+static const char *pllVerdictName(uint32_t verdict)
+{
+	switch (verdict) {
+	case kIOQcomPllStopped: return "stopped";
+	case kIOQcomPllRunning: return "running";
+	case kIOQcomPllFsm: return "fsm";
+	case kIOQcomPllPartial: return "partial";
+	case kIOQcomPllUnreadable: return "unreadable";
 	default: return "unknown";
 	}
 }
@@ -305,6 +328,36 @@ IOReturn IOQcomClockController::powerDomainOn(uint32_t,IOQcomDomainPower *)
 IOReturn IOQcomClockController::powerDomainOff(uint32_t,IOQcomDomainPower *)
 {
 	return kIOReturnUnsupported;
+}
+
+/* C5-07: PLL defaults refuse until a backend explicitly publishes one. */
+unsigned IOQcomClockController::copyPllIDs(uint32_t *,unsigned)
+{
+	return 0;
+}
+
+IOReturn IOQcomClockController::copyPllInfo(uint32_t,IOQcomPllInfo *)
+{
+	return kIOReturnUnsupported;
+}
+
+IOReturn IOQcomClockController::copyPllState(uint32_t,IOQcomPllState *)
+{
+	return kIOReturnUnsupported;
+}
+
+IOReturn IOQcomClockController::startPll(uint32_t,IOQcomPllStart *attempt)
+{
+	if (attempt) {
+		attempt->stage="admission";
+		attempt->detail="owner-unsupported";
+	}
+	return kIOReturnUnsupported;
+}
+
+bool IOQcomClockController::copyPllName(uint32_t,char *,unsigned)
+{
+	return false;
 }
 
 /* ------------------------------------------------------------------ handle */
@@ -515,6 +568,55 @@ IOReturn IOQcomClockDomainHandle::powerOff(const IOQcomDomainQuiesce *quiesce,
 	if (!power||!fProvider) return kIOReturnBadArgument;
 	return fProvider->setDomainPowerOffInternal(fController,fLocalID,fGeneration,
 	 "handle",quiesce,power,true);
+}
+
+/* -------------------------------------------------------------- pll handle */
+
+/* C5-07: handle for one published PLL, thin for the same reason as the domain
+ * handle. Every hardware-touching method enters the provider's gates first. */
+void IOQcomClockPllHandle::free(void)
+{
+	IOQcomClockProvider *provider=fProvider;
+	IOService *consumer=fConsumer;
+	fProvider=NULL;
+	fConsumer=NULL;
+	if (provider) {
+		if (fCounted&&provider->fLock) {
+			IOLockLock(provider->fLock);
+			if (provider->fHandles) provider->fHandles--;
+			IOLockUnlock(provider->fLock);
+			fCounted=false;
+		}
+		provider->release();
+	}
+	OSSafeReleaseNULL(consumer);
+	OSObject::free();
+}
+
+IOReturn IOQcomClockPllHandle::copyInfo(IOQcomPllInfo *info)
+{
+	if (!info||!fProvider) return kIOReturnBadArgument;
+	IOQcomClockController *controller=NULL;
+	IOReturn result=fProvider->retainController(fController,fGeneration,&controller,NULL);
+	if (result!=kIOReturnSuccess) return result;
+	memset(info,0,sizeof *info);
+	result=controller->copyPllInfo(fLocalID,info);
+	controller->release();
+	return result;
+}
+
+IOReturn IOQcomClockPllHandle::copyState(IOQcomPllState *state)
+{
+	if (!state||!fProvider) return kIOReturnBadArgument;
+	return fProvider->copyPllStateInternal(fController,fLocalID,fGeneration,
+	 "handle",state,true);
+}
+
+IOReturn IOQcomClockPllHandle::startPll(IOQcomPllStart *attempt)
+{
+	if (!attempt||!fProvider) return kIOReturnBadArgument;
+	return fProvider->startPllInternal(fController,fLocalID,fGeneration,
+	 "handle",attempt,true);
 }
 
 /* ---------------------------------------------------------------- provider */
@@ -1982,6 +2084,378 @@ void IOQcomClockProvider::diagnoseDomains(IOService *consumer)
 	 transitions,offAttempts,offRefusals);
 }
 
+/* ----------------------------------------------------------- PLL, C5-07 */
+
+/* C5-07: bind one published PLL by (controller, local ID). Touches no register:
+ * identity is per resource type, so a clock ID in GCC's table is refused as
+ * pll-not-published rather than resolved as a clock. */
+IOReturn IOQcomClockProvider::acquirePll(IOService *consumer,uint32_t controllerID,
+ uint32_t localID,IOQcomClockPllHandle **out)
+{
+	if (out) *out=NULL;
+	if (!consumer||!out||controllerID==0||controllerID>=kIOQcomCCMax||localID==0)
+		return kIOReturnBadArgument;
+	char resource[kIOQcomLogBuf];
+	clockResource(resource,sizeof resource,controllerID,localID);
+	IOQcomClockController *controller=NULL;
+	uint64_t generation=0;
+	IOReturn result=retainController(controllerID,0,&controller,&generation);
+	if (result!=kIOReturnSuccess) {
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=pll-bind result=%d detail=controller-absent reads=0\n",
+		 resource,clockConsumerName(consumer),kIOReturnNotReady);
+		return kIOReturnNotReady;
+	}
+	IOQcomPllInfo info;
+	memset(&info,0,sizeof info);
+	result=controller->copyPllInfo(localID,&info);
+	if (result!=kIOReturnSuccess||info.controller!=controllerID||info.localID!=localID) {
+		controller->release();
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=pll-bind result=%d detail=pll-not-published reads=0\n",
+		 resource,clockConsumerName(consumer),kIOReturnNotFound);
+		return kIOReturnNotFound;
+	}
+	IOQcomClockPllHandle *handle=OSTypeAlloc(IOQcomClockPllHandle);
+	if (!handle||!handle->init()) {
+		OSSafeReleaseNULL(handle);
+		controller->release();
+		return kIOReturnNoMemory;
+	}
+	handle->fProvider=this;
+	retain();
+	handle->fConsumer=consumer;
+	consumer->retain();
+	handle->fController=controllerID;
+	handle->fLocalID=localID;
+	handle->fGeneration=generation;
+	handle->fCounted=false;
+	IOLockLock(fLock);
+	Slot &slot=fSlots[controllerID];
+	bool live=fReady&&!fStopping&&slot.active&&slot.generation==generation&&
+	 slot.controller==controller;
+	if (live) {
+		handle->fCounted=true;
+		fHandles++;
+	}
+	IOLockUnlock(fLock);
+	controller->release();
+	if (!live) {
+		handle->release();
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=pll-bind result=%d detail=registration-withdrawn reads=0\n",
+		 resource,clockConsumerName(consumer),kIOReturnNotReady);
+		return kIOReturnNotReady;
+	}
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=pll-bind result=0 generation=%llu kind=%s offset=%#x access=cc%u:0x%x supply=%s caps=%#x owned=%u reads=0\n",
+	 resource,clockConsumerName(consumer),(unsigned long long)generation,
+	 pllKindName(info.kind),info.registerOffset,info.accessController,
+	 info.accessLocalID,domainSupplyName(info.domain),info.capabilities,
+	 info.owned?1:0);
+	*out=handle;
+	return kIOReturnSuccess;
+}
+
+/* C5-07 read-only PLL state decode, gated identically to domain-query: identity,
+ * capability, declared supply and live re-read of the access clock before the
+ * owner reads a single PLL word. Verdict policy lives here only: a partially
+ * started PLL is never called stopped, and an unnamed supply stays unknown. */
+IOReturn IOQcomClockProvider::copyPllStateInternal(uint32_t controllerID,
+ uint32_t localID,uint64_t generation,const char *consumer,IOQcomPllState *state,
+ bool log)
+{
+	if (!state) return kIOReturnBadArgument;
+	if (!consumer) consumer="unknown";
+	char resource[kIOQcomLogBuf];
+	clockResource(resource,sizeof resource,controllerID,localID);
+	memset(state,0,sizeof *state);
+	state->verdict=kIOQcomPllUnreadable;
+	IOQcomClockController *controller=NULL;
+	IOReturn result=retainController(controllerID,generation,&controller,NULL);
+	if (result!=kIOReturnSuccess) {
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=pll-query result=%d detail=controller-absent reads=0\n",
+		 resource,consumer,kIOReturnNotReady);
+		return kIOReturnNotReady;
+	}
+	IOQcomPllInfo info;
+	memset(&info,0,sizeof info);
+	result=controller->copyPllInfo(localID,&info);
+	if (result!=kIOReturnSuccess||info.controller!=controllerID||info.localID!=localID) {
+		controller->release();
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=pll-query result=%d detail=pll-not-published reads=0\n",
+		 resource,consumer,kIOReturnNotFound);
+		return kIOReturnNotFound;
+	}
+	state->identity=info;
+	if (!(info.capabilities&kIOQcomPllCapQueryState)) {
+		controller->release();
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=pll-query result=%d detail=capability-absent caps=%#x reads=0\n",
+		 resource,consumer,kIOReturnUnsupported,info.capabilities);
+		return kIOReturnUnsupported;
+	}
+	if (info.domain==0) {
+		controller->release();
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=pll-query result=%d detail=supply-absent reads=0\n",
+		 resource,consumer,kIOReturnNotReady);
+		return kIOReturnNotReady;
+	}
+	if (info.accessController) {
+		IOQcomClockController *access=NULL;
+		if (retainController(info.accessController,0,&access,NULL)==kIOReturnSuccess) {
+			IOQcomClockState clock;
+			memset(&clock,0,sizeof clock);
+			if (access->copyClockState(info.accessLocalID,&clock)==kIOReturnSuccess) {
+				state->accessEnable=clock.enableBit?1:0;
+				state->accessRaw=clock.raw[0];
+			}
+			access->release();
+		}
+		if (!state->accessEnable) {
+			controller->release();
+			if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=pll-query result=%d detail=access-absent access=cc%u:0x%x enable=0 reads=0\n",
+			 resource,consumer,kIOReturnNotReady,info.accessController,
+			 info.accessLocalID);
+			return kIOReturnNotReady;
+		}
+	}
+	IOQcomPllState probe;
+	memset(&probe,0,sizeof probe);
+	probe.identity=info;
+	result=controller->copyPllState(localID,&probe);
+	controller->release();
+	if (result!=kIOReturnSuccess||!probe.readable) {
+		state->reads=probe.reads;
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=pll-query result=%d detail=pll-unreadable reads=%llu\n",
+		 resource,consumer,kIOReturnNotReady,(unsigned long long)probe.reads);
+		return kIOReturnNotReady;
+	}
+	state->mode=probe.mode;
+	state->lVal=probe.lVal;
+	state->calVal=probe.calVal;
+	state->alphaVal=probe.alphaVal;
+	state->opmode=probe.opmode;
+	state->userCtl=probe.userCtl;
+	state->configuredHz=probe.configuredHz;
+	state->lockDet=probe.lockDet;
+	state->activeFlag=probe.activeFlag;
+	state->fsmEnabled=probe.fsmEnabled;
+	state->resetN=probe.resetN;
+	state->outCtrl=probe.outCtrl;
+	state->outEnabled=probe.outEnabled;
+	state->configured=probe.configured;
+	state->stopped=probe.stopped;
+	state->running=probe.running;
+	state->partial=probe.partial;
+	state->reads=probe.reads;
+	state->readable=true;
+	/* Verdict policy: partial beats everything so a timed-out or half-started
+	 * PLL is never reported as stopped or releasable. */
+	if (info.domain!=kIOQcomDomainCX) state->verdict=kIOQcomPllUnknown;
+	else if (probe.partial) state->verdict=kIOQcomPllPartial;
+	else if (probe.fsmEnabled) state->verdict=kIOQcomPllFsm;
+	else if (probe.running) state->verdict=kIOQcomPllRunning;
+	else if (probe.stopped) state->verdict=kIOQcomPllStopped;
+	else state->verdict=kIOQcomPllPartial;
+	if (log) SWEET_LOG_INFO("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=pll-query result=0 verdict=%s mode=%#x l=%#x cal=%#x a=%#x op=%#x usr=%#x hz=%llu cfg=%u run=%u fsm=%u reads=%llu\n",
+	 resource,consumer,pllVerdictName(state->verdict),state->mode,state->lVal,
+	 state->calVal,state->alphaVal,state->opmode,state->userCtl,
+	 (unsigned long long)state->configuredHz,state->configured?1:0,
+	 state->running?1:0,state->fsmEnabled?1:0,(unsigned long long)state->reads);
+	return kIOReturnSuccess;
+}
+
+/* C5-07 start admission. Competing live owner (`userClass`) is checked before
+ * capability and access clock so a board where SweetMDSS still owns DISPCC PLL1
+ * (until C6-08) refuses with that exact name and zero stores instead of racing
+ * the display core bring-up. */
+IOReturn IOQcomClockProvider::admitPllStart(uint32_t controllerID,uint32_t localID,
+ uint64_t generation,const char *consumer,IOQcomClockController **out,
+ IOQcomPllInfo *info,bool log)
+{
+	char resource[kIOQcomLogBuf];
+	clockResource(resource,sizeof resource,controllerID,localID);
+	*out=NULL;
+	memset(info,0,sizeof *info);
+	IOQcomClockController *controller=NULL;
+	IOReturn result=retainController(controllerID,generation,&controller,NULL);
+	if (result!=kIOReturnSuccess) {
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=pll-start result=%d stage=admission detail=controller-absent stores=0 polls=0\n",
+		 resource,consumer,kIOReturnNotReady);
+		return kIOReturnNotReady;
+	}
+	result=controller->copyPllInfo(localID,info);
+	if (result!=kIOReturnSuccess||info->controller!=controllerID||info->localID!=localID) {
+		controller->release();
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=pll-start result=%d stage=admission detail=pll-not-published stores=0 polls=0\n",
+		 resource,consumer,kIOReturnNotFound);
+		return kIOReturnNotFound;
+	}
+	if (domainUserPresent(info->userClass)) {
+		controller->release();
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=pll-start result=%d stage=admission detail=users-present class=%s stores=0 polls=0\n",
+		 resource,consumer,kIOReturnBusy,info->userClass);
+		return kIOReturnBusy;
+	}
+	if (!(info->capabilities&kIOQcomPllCapStart)) {
+		controller->release();
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=pll-start result=%d stage=admission detail=capability-absent caps=%#x stores=0 polls=0\n",
+		 resource,consumer,kIOReturnUnsupported,info->capabilities);
+		return kIOReturnUnsupported;
+	}
+	if (info->domain==0) {
+		controller->release();
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=pll-start result=%d stage=admission detail=supply-absent stores=0 polls=0\n",
+		 resource,consumer,kIOReturnNotReady);
+		return kIOReturnNotReady;
+	}
+	if (info->domain!=kIOQcomDomainCX) {
+		controller->release();
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=pll-start result=%d stage=admission detail=supply-unknown supply=%#x stores=0 polls=0\n",
+		 resource,consumer,kIOReturnUnsupported,info->domain);
+		return kIOReturnUnsupported;
+	}
+	if (!info->owned) {
+		controller->release();
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=pll-start result=%d stage=admission detail=not-owned stores=0 polls=0\n",
+		 resource,consumer,kIOReturnUnsupported);
+		return kIOReturnUnsupported;
+	}
+	if (info->accessController) {
+		IOQcomClockController *access=NULL;
+		uint32_t enable=0;
+		if (retainController(info->accessController,0,&access,NULL)==kIOReturnSuccess) {
+			IOQcomClockState clock;
+			memset(&clock,0,sizeof clock);
+			if (access->copyClockState(info->accessLocalID,&clock)==kIOReturnSuccess)
+				enable=clock.enableBit?1:0;
+			access->release();
+		}
+		if (!enable) {
+			controller->release();
+			if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=pll-start result=%d stage=admission detail=access-absent access=cc%u:0x%x enable=0 stores=0 polls=0\n",
+			 resource,consumer,kIOReturnNotReady,info->accessController,
+			 info->accessLocalID);
+			return kIOReturnNotReady;
+		}
+	}
+	*out=controller;
+	return kIOReturnSuccess;
+}
+
+IOReturn IOQcomClockProvider::startPllInternal(uint32_t controllerID,
+ uint32_t localID,uint64_t generation,const char *consumer,IOQcomPllStart *attempt,
+ bool log)
+{
+	if (!attempt) return kIOReturnBadArgument;
+	if (!consumer) consumer="unknown";
+	memset(attempt,0,sizeof *attempt);
+	IOQcomPllInfo info;
+	IOQcomClockController *controller=NULL;
+	IOReturn result=admitPllStart(controllerID,localID,generation,consumer,
+	 &controller,&info,log);
+	if (result!=kIOReturnSuccess) {
+		attempt->stage="admission";
+		if (result==kIOReturnBusy) attempt->detail="users-present";
+		else if (result==kIOReturnNotFound) attempt->detail="pll-not-published";
+		else if (result==kIOReturnUnsupported) {
+			if (!(info.capabilities&kIOQcomPllCapStart)) attempt->detail="capability-absent";
+			else if (info.domain!=kIOQcomDomainCX) attempt->detail="supply-unknown";
+			else attempt->detail="not-owned";
+		} else {
+			if (!info.controller) attempt->detail="controller-absent";
+			else if (info.domain==0) attempt->detail="supply-absent";
+			else attempt->detail="access-absent";
+		}
+		return result;
+	}
+	char resource[kIOQcomLogBuf];
+	clockResource(resource,sizeof resource,controllerID,localID);
+	IOQcomPllStart outcome;
+	memset(&outcome,0,sizeof outcome);
+	result=controller->startPll(localID,&outcome);
+	controller->release();
+	*attempt=outcome;
+	const char *stage=outcome.stage?outcome.stage:"admission";
+	const char *detail=outcome.detail?outcome.detail:"unnamed";
+	if (result!=kIOReturnSuccess) {
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=pll-start result=%d stage=%s detail=%s mode=%#x->%#x op=%#x usr=%#x stores=%u polls=%u part=%u\n",
+		 resource,consumer,result,stage,detail,outcome.beforeMode,outcome.afterMode,
+		 outcome.afterOpmode,outcome.afterUser,outcome.stores,outcome.polls,
+		 outcome.partial?1:0);
+		return result;
+	}
+	if (log) SWEET_LOG_INFO("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=pll-start result=0 stage=%s detail=%s mode=%#x->%#x op=%#x usr=%#x hz=%llu stores=%u polls=%u lock=%u out=%u\n",
+	 resource,consumer,stage,detail,outcome.beforeMode,outcome.afterMode,
+	 outcome.afterOpmode,outcome.afterUser,(unsigned long long)outcome.configuredHz,
+	 outcome.stores,outcome.polls,outcome.locked?1:0,outcome.outputEnabled?1:0);
+	return kIOReturnSuccess;
+}
+
+/* C5-07 diagnostics. Enumerates every controller for published PLLs, queries
+ * each one's arrival registers read-only under the live access-clock gate, then
+ * asks the provider to start it. On this board SweetMDSS still owns DISPCC PLL1
+ * until C6-08, so the query records the real arrival words on the ring and the
+ * start stops at admission with `users-present class=SweetMDSS` and zero stores;
+ * one unpublished pair (cc1:0x1) is also probed to keep type identity visible. */
+unsigned IOQcomClockProvider::diagnosePlls(IOService *consumer,uint64_t *totalStores)
+{
+	if (totalStores) *totalStores=0;
+	if (!consumer) return 0;
+	unsigned published=0,queries=0,refusals=0;
+	unsigned attempts=0,started=0,startRefusals=0,partial=0;
+	uint64_t stores=0;
+	uint32_t withoutPll=0,probeID=0;
+	const char *consumerName=clockConsumerName(consumer);
+	for (uint32_t id=1;id<kIOQcomCCMax;id++) {
+		IOQcomClockController *controller=NULL;
+		if (retainController(id,0,&controller,NULL)!=kIOReturnSuccess) continue;
+		uint32_t ids[kIOQcomPllMax];
+		unsigned count=controller->copyPllIDs(ids,kIOQcomPllMax);
+		controller->release();
+		if (count>kIOQcomPllMax) count=kIOQcomPllMax;
+		if (!count) {
+			if (!withoutPll) { withoutPll=id; probeID=1; }
+			continue;
+		}
+		for (unsigned i=0;i<count;i++) {
+			published++;
+			IOQcomClockPllHandle *handle=NULL;
+			IOReturn result=acquirePll(consumer,id,ids[i],&handle);
+			if (result!=kIOReturnSuccess) { refusals++; continue; }
+			IOQcomPllState state;
+			result=copyPllStateInternal(id,ids[i],handle->generation(),
+			 consumerName,&state,true);
+			if (result==kIOReturnSuccess) queries++; else refusals++;
+			IOQcomPllStart attempt;
+			attempts++;
+			IOReturn startResult=startPllInternal(id,ids[i],handle->generation(),
+			 consumerName,&attempt,true);
+			stores+=attempt.stores;
+			if (startResult==kIOReturnSuccess) {
+				started++;
+			} else {
+				startRefusals++;
+				if (attempt.partial) partial++;
+			}
+			handle->release();
+		}
+	}
+	if (withoutPll) {
+		IOQcomClockPllHandle *handle=NULL;
+		if (acquirePll(consumer,withoutPll,probeID,&handle)==kIOReturnSuccess)
+			handle->release();
+		else refusals++;
+	}
+	const char *detail;
+	if (!published) detail="no-pll";
+	else if (started) detail="pll-started";
+	else if (partial) detail="partial-start";
+	else if (startRefusals) detail="start-refused";
+	else detail="no-start";
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C5 consumer=%s phase=pll-done result=0 detail=%s plls=%u queries=%u refusals=%u attempts=%u started=%u start-refusals=%u partial=%u writes=%llu\n",
+	 consumerName,detail,published,queries,refusals,attempts,started,
+	 startRefusals,partial,(unsigned long long)stores);
+	if (totalStores) *totalStores=stores;
+	return started;
+}
+
 IOReturn IOQcomClockProvider::admitWalk(uint32_t controller,uint32_t localID,
  unsigned depth,Walk *walk,const char *consumer,uint32_t *reason,bool log)
 {
@@ -2455,12 +2929,13 @@ void IOQcomClockProvider::runDiagnostics(void)
 	 * what decides whether the terminal row may still call this pass write-free. */
 	uint64_t rateStores=0;
 	unsigned rates=diagnoseRate(consumer,&rateStores);
+	uint64_t pllStores=0;
+	(void)diagnosePlls(consumer,&pllStores);
 	consumer->release();
-	/* Three outcomes, not two: a rate pass that stored and moved nothing is a
-	 * different statement from a pass that never wrote, and the row must not call
-	 * either of them write-free. */
+	/* Four outcomes: a rate or PLL pass that stored is never called write-free. */
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C1 consumer=sweetclock-diag phase=diag-done result=0 detail=%s votes=%u writes=%llu withdrawals=%u controllers=%u probes=%u repeats=%u invalidations=%u reattempts=%u rates=%u\n",
-	 votes?"votes-applied":(rates?"rate-applied":(rateStores?"rate-incomplete":"zero-writes")),votes,
+	 votes?"votes-applied":(rates?"rate-applied":(rateStores?"rate-incomplete":
+	 (pllStores?"pll-applied":"zero-writes"))),votes,
 	 (unsigned long long)registeredWrites(),withdrawals,registeredControllers(),
 	 count,repeats,invalidations,reattempts,rates);
 }

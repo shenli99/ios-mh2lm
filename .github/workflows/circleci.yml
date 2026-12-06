@@ -266,6 +266,10 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomRPMhCC.cpp 'kIOQcomCapQueryRate|kIOQcomCapEnable|kIOQcomCapDisable'
             require_marker xnu/iokit/Kernel/arm/SweetRPMh.cpp 'clock WITHDRAW ACK address=%#x level=%u generation=%llu'
             require_marker xnu/iokit/Kernel/arm/IOQcomClock.cpp 'detail=%s votes=%u writes=%llu withdrawals=%u'
+            # C5-07: Trion PLL read-only query and start-admission contract.
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'phase=pll-publish result=0 kind=trion'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'IOQcomDispCC::startPll(uint32_t localID,IOQcomPllStart *attempt)'
+            require_marker xnu/iokit/Kernel/arm/IOQcomClock.cpp 'phase=pll-done result=0 detail=%s plls=%u'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

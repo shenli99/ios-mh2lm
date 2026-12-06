@@ -27,9 +27,14 @@ exec(compile(existing.read_text().split('arm = Path(sys.argv[1])')[0], str(exist
 prelude = ns['prelude']
 extra = ns['extra']
 # IOQcomDispCC.h declares its window with IOByteCount, exactly as IOQcomGCC.h
-# does; the kernel scalar typedefs are the only thing the fixture supplies.
+# does; the kernel scalar typedefs and IODelay (for Trion lock polls) are the
+# only primitives the fixture supplies.
 prelude += ('\nusing IOPhysicalAddress=uint64_t;using IOVirtualAddress=uintptr_t;'
-            'using IOByteCount=uint64_t;\n')
+            'using IOByteCount=uint64_t;\n'
+            'static unsigned delayCalls=0;static uint64_t delayUsTotal=0;'
+            'static void (*delayHook)(void)=nullptr;\n'
+            'static void IODelay(unsigned us){++delayCalls;delayUsTotal+=us;'
+            'if(delayHook)delayHook();}\n')
 
 # The diagnostic entry is a 5 s delayed thread call on the device. Queue it so a
 # case can register the real backend first and then run the listing, which is
@@ -132,8 +137,9 @@ assert raw.count('=*(const volatile uint32_t *)(base+offset/sizeof(uint32_t));')
 assert raw.count('*(volatile uint32_t *)')==1, raw.count('*(volatile uint32_t *)')
 assert raw.count('*(volatile uint32_t *)((uintptr_t)base+offset)=value;')==1
 assert raw.count('fWriteFailures++')==1 and raw.count('fWrites++')==1
-# Definition plus two call sites: the two transitions, and nothing else, stores.
-assert raw.count('writeRegister(')==3, raw.count('writeRegister(')
+# Definition plus five call sites: the two GDSC transitions (C5-02/C5-03) and
+# the three Trion PLL start writes (OPMODE, USER_CTL, MODE in C5-07).
+assert raw.count('writeRegister(')==6, raw.count('writeRegister(')
 assert raw.count('readReg(')==0 and raw.count('writeReg(')==0   # the engine helper is the harness's
 assert 'fWindow.base=NULL;' in raw                   # the view dies with the mapping
 # The tallies are per start, so a zero in a ring can only mean the path did not
@@ -156,11 +162,10 @@ assert 'fWindow.map=provider?provider->mapDeviceMemoryWithIndex(0):NULL;' in raw
 assert raw.count('kIOQcomCapQueryRate')==0
 assert raw.count('kIOQcomCapQueryConfig')==2   # one per descriptor, both identical
 # The state query is no longer a blanket refusal. The Unsupported answers that
-# remain are the variant mismatch, the two boundary bits C5-02 refuses, and - in
-# the same order, since C5-03 - the same two bits on the way down: in all of them
-# the answer is a refusal with a named reason, never a decode outcome.
-assert raw.count('kIOReturnUnsupported')==5, raw.count('kIOReturnUnsupported')
-assert raw.count('return kIOReturnUnsupported;')==4   # hw-control + sw-override, twice
+# remain are the variant mismatch, the two GDSC boundary bits (C5-02/C5-03),
+# and C5-07's two PLL refusals (fsm-controlled and config-mismatch).
+assert raw.count('kIOReturnUnsupported')==7, raw.count('kIOReturnUnsupported')
+assert raw.count('return kIOReturnUnsupported;')==6   # GDSC x4 + PLL fsm/config-mismatch
 assert raw.count('kIOQcomGdscHwControl) {')==2 and raw.count('kIOQcomGdscSwOverride) {')==2
 assert 'detail=parent-rate-unknown' in raw and 'detail=src-invalid' in raw
 assert 'detail=mode-unsupported' in raw and 'detail=update-pending' in raw
