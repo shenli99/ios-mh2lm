@@ -1,6 +1,6 @@
 # C5：频率控制、本地电源域与 corner 协调
 
-[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：**C5-01 已收口（本地电源域的只读资源接口，0169 实机，环上六行、零写入）**；**C5-02 落地完成、实机受阻（缺冷态样本：这个 boot 第一次看该域就已经是 on，只能观察到继承态，按本卡自己的判据不能算通过）**；**C5-03 已收口（0171 实机：塌缩被一行带名字的拒绝挡住，结论是"本板上没有合法窗口"）**；**C5-04 已收口（0172 实机：19.2 MHz↔9.6 MHz 往返一次、四笔 store、复原后 CFG 与到达值逐字节相同；这一卡证的是编码，不是频率）**；**C5-05 已收口（0173 实机：四行扫描按词表序把三个名字拒得有名字、一个源答成"已在位"，前向与复原都带 `parent=xo sel=0->0`，`writes=4 parents=4 parent-refusals=3`／`evidence=proven`；真环同时打红了审计器一处——它把成功探针行的 `div` 当成单个数字，而产物印的是一对，合成环当时照着审计器写，两边一起错。这一卡证的是父源解析与掩码所有权，不是一次 mux 移动，也不是频率）**；**C5-06 已收口（0174 实机：分数请求落在正向 store 之前、一行 `mnd-width-zero` 237 B 与交环前写下的逐字相同，账行 251 B 成为全环最长、离 254 只剩 3 B，`fractional=1 fractional-refusals=1` 而其余计数与 0173 逐字相同；本树上没有一个带分母的 RCG：每一个 RCG 的 `mnd_width` 都是 0，vendor 的频率表只有 19.2／9.6 MHz 两行，所以这一卡收在"分数请求被拒的理由是准的"上，M/N/D 一个字都没有写）**；C5-07～C5-12 未开始。
+[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：**C5-01 已收口（本地电源域的只读资源接口，0169 实机，环上六行、零写入）**；**C5-02 落地完成、实机受阻（缺冷态样本：这个 boot 第一次看该域就已经是 on，只能观察到继承态，按本卡自己的判据不能算通过）**；**C5-03 已收口（0171 实机：塌缩被一行带名字的拒绝挡住，结论是"本板上没有合法窗口"）**；**C5-04 已收口（0172 实机：19.2 MHz↔9.6 MHz 往返一次、四笔 store、复原后 CFG 与到达值逐字节相同；这一卡证的是编码，不是频率）**；**C5-05 已收口（0173 实机：四行扫描按词表序把三个名字拒得有名字、一个源答成"已在位"，前向与复原都带 `parent=xo sel=0->0`，`writes=4 parents=4 parent-refusals=3`／`evidence=proven`；真环同时打红了审计器一处——它把成功探针行的 `div` 当成单个数字，而产物印的是一对，合成环当时照着审计器写，两边一起错。这一卡证的是父源解析与掩码所有权，不是一次 mux 移动，也不是频率）**；**C5-06 已收口（0174 实机：分数请求落在正向 store 之前、一行 `mnd-width-zero` 237 B 与交环前写下的逐字相同，账行 251 B 成为全环最长、离 254 只剩 3 B，`fractional=1 fractional-refusals=1` 而其余计数与 0173 逐字相同；本树上没有一个带分母的 RCG：每一个 RCG 的 `mnd_width` 都是 0，vendor 的频率表只有 19.2／9.6 MHz 两行，所以这一卡收在"分数请求被拒的理由是准的"上，M/N/D 一个字都没有写）**；**C5-07 已收口（0175 实机：首次采回 `disp_cc_pll1` 启动到达六字 `mode=0 l=0 cal=0 a=0 op=0 usr=0x1`——未配置且在复位态，启动门在 `users-present class=SweetMDSS` 零写入干净拦截；真机三笔启动写待 C6-08 交接后重判）**；**C5-10 已收口（0176 实机：`cc1:0x5` 上两诊断消费者 `arb-a`/`arb-b` 完整走完 10 步——合法区间→`range-conflict`/`exact-conflict`/`shared-parent-denied` 三种零读零写拒绝且保持旧票与硬件配置不变→兼容重叠 `active=2`→撤回冲突方→真实降频 9.6 MHz 两写→撤回→真实复原 19.2 MHz 两写→`active=0`，`arb-done detail=arb-verified stores=4 polls=2 writes=8`、`evidence=proven`）**；C5-08／C5-09／C5-11／C5-12 未开始。
 
 ## 阶段目标与退出条件
 
@@ -617,22 +617,34 @@ C5-04 的请求只有"要多快"，父源由 owner 从到达的字段里读出�
 - **预期结果**：共享 setRate 不采用最后写入者覆盖策略。
 - **失败归属**：C5-10 constraints／arbitration／no-write-rejection。
 
-#### 实现与本地验证（0176 落地，待云端编译与实机环收口）
+#### 实现与实机收口（0176 真环通过）
 
 - **公开仲裁契约**：在 `IOQcomClock.h/.cpp` 新增 `IOQcomRateConstraintMode`（`Range`／`Exact`）、`IOQcomRateConstraint`（`minHz`／`maxHz`／`parentSource`／`allowParentChange`）、`IOQcomRateArbitration` 与 `IOQcomClockProvider::{requestRateConstraint, releaseRateConstraint, inspectRateConstraints}`，采用固定容量 `fRateEntries[8]` × `kIOQcomRateHolders=4` 表（仅在 `fLock` 下修改，不跨后端虚调用持锁；`withdrawController` 与 `stop` 同步清空对应控制器的约束表）。
 - **零写入拒绝与共享父时钟保护**：
   1. 参数与门控阶段（`stage=constraints`）：在接触硬件前校验区间合法性（`minHz>0`、`minHz<=maxHz`、Exact 必 `min==max`）、控制器与描述符、`kIOQcomCapSetRate`、`pinned`/`sharedWith`、槽位容量与令牌有效性。
   2. 冲突与共享父源阶段（`stage=no-write-rejection`）：在读取或写入硬件前求取全持有者交集，上下限不相交报 `range-conflict`（`kIOReturnBusy`），涉及精确约束报 `exact-conflict`（`kIOReturnBusy`）；同一时钟多持有者请求变更父源或上游共享父时钟存在受约束子时钟且未获全部持有者 `allowParentChange` 授权时，直接报 `shared-parent-denied`（`kIOReturnNotPermitted`），全过程零读零写且保持既有约束与硬件寄存器不变。
   3. 硬件仲裁阶段（`stage=arbitration`）：到达频率已落在交集 `[effMin, effMax]` 且父源一致时直接 `rate-satisfied`（`stores=0`）；需改频时复用已验 `setClockRateInternal(..., log=false)` 委托至 `IOQcomGCC::setClockRate`，写后复核 `toHz` 落在交集内才提交新约束，任一失败保持旧约束不变。
-- **独立诊断趟（`diagnoseRateArbitration`）**：排在 `diagnosePlls` 之后、`diag-done` 之前，不向 251/254 B 的 `rate-done` 行追加列；动态枚举首个 `kIOQcomCapSetRate` 样本（`cc1:0x5` `gcc_pdm2_clk_src`），由 `arb-a`／`arb-b` 依次演示 10 步场景（合法范围 `14.4–19.2 MHz` → 零写拒 `range-conflict` → 零写拒 `exact-conflict` → 零写拒 `shared-parent-denied` → 兼容重叠范围 `active=2` → `arb-a` 撤回 → `arb-b` 精确 `9.6 MHz` 真实两笔 store → `arb-b` 撤回 → `arb-a` 精确 `19.2 MHz` 真实两笔 store 复原 → `arb-a` 撤回 `active=0`），收尾 `phase=arb-done detail=arb-verified ... stores=4 active=0 writes=8`。全部 20 条实编产物行最长 230/254 B（含 7 B 前缀）。
+- **独立诊断趟（`diagnoseRateArbitration`）**：排在 `diagnosePlls` 之后、`diag-done` 之前，不向 251/254 B 的 `rate-done` 行追加列；动态枚举首个 `kIOQcomCapSetRate` 样本（`cc1:0x5` `gcc_pdm2_clk_src`），由 `arb-a`／`arb-b` 依次演示 10 步场景（合法范围 `14.4–19.2 MHz` → 零写拒 `range-conflict` → 零写拒 `exact-conflict` → 零写拒 `shared-parent-denied` → 兼容重叠范围 `active=2` → `arb-a` 撤回 → `arb-b` 精确 `9.6 MHz` 真实两笔 store → `arb-b` 撤回 → `arb-a` 精确 `19.2 MHz` 真实两笔 store 复原 → `arb-a` 撤回 `active=0`），收尾 `phase=arb-done detail=arb-verified ... stores=4 active=0 writes=8`。
 - **本地证据**：
   - 源码：仅改 `IOQcomClock.h/.cpp`（无新文件、无 ADT 变更、无新增 MMIO 写入口，写仍只经 `IOQcomGCC::writeRegister`）；
   - 主机夹具：`tools/tests/test-mh2lm-clock-rate-arb.py`（ASan/UBSan，真实 `IOReturn.h` 码表）覆盖无效约束/门控、`IOQcomGCC` 单/多消费者区间交集、冲突 `exact`/`min-max` 零读零写与旧票保留、撤回后真实改频与回退区间选择、同钟换源及上游共享父时钟未授权拒绝与双向授权通过、账本 `busy-holder` 拒绝、撤回控制器清理、表满/令牌回绕与 254 B 预算，全部 PASS；既有 6 套时钟测试（`clock-provider`/`dispcc-backend`/`clock-domain`/`clock-pll`/`rpmhcc-backend`/`gcc-backend`）全绿；
   - 变异检验：10 处独立变异（跳过冲突检查、合并 exact/range、跳过同钟换源检查、跳过上游父钟保护、忽略旧持有者授权、跳过撤回清理、跳过 exact 等式校验、跳过写后边界校验、跳过区间边界回退、跳过改频触发）10/10 全部由运行时断言打红；
   - ARM64 单编：以 0175 构建树真实 XNU 头文件在 `iokit/DEVELOPMENT` 下用 `clang++-19 -target arm64-apple-darwin` 编过 `IOQcomClock.cpp`／`IOQcomGCC.cpp`／`IOQcomDispCC.cpp`／`IOQcomRPMhCC.cpp`，四文件全部 `rc=0`，导出全部 9 个 C5-10 符号；
-  - 审计器与自检：`audit-clock-log.py --c5-10`（蕴含 `--c5-07`）＋`make-c5-10-ring.py`＋`selftest-c5-10-auditor.py` 全绿（7 个 `IOReturn.h` 码值核对、20/20 实编产物行与合成环逐字节一致、15 变体 1 正 14 负全过、双向范围门禁：`--c5-07` 拒 C5-10 环、`--c5-07` 仍收真 0175 环、`--c5-10` 拒真 0175 环并报 `predates C5-10`）；`selftest-c5-07-auditor.py` 与 `selftest-c5-06-auditor.py` 回归全绿；
+  - 审计器与自检：`audit-clock-log.py --c5-10`（蕴含 `--c5-07`）＋`make-c5-10-ring.py`＋`selftest-c5-10-auditor.py` 全绿（7 个 `IOReturn.h` 码值核对、20/20 实编产物行与合成环逐字节一致、15 变体 1 正 14 负全过）；`selftest-c5-07-auditor.py` 与 `selftest-c5-06-auditor.py` 回归全绿；
   - CircleCI 标记：`.github/workflows/circleci.yml` 新增 3 条 `require_marker`。
-- **实机待验（0176）**：待云端产出 `xnu-kernel-0176.gz`／`xnu-buildtree-0176.gz` 并打包启动后，以 `--c5-10` 审计真机环收口。
+- **0176 真环收口（2026-12-06）**：
+  - **产物与源码**：内核 `kernel.development.mh2lm` `18,148,152 B` / `cf90bb33…`（与包内 `SHA256SUMS` 一致），构建树全部 8 份时钟源码与仓库 `9d16c3b` 逐字节相同；打包 `out-bs/mk16k-0176.sh` 钉入 9 个 C5-10 符号与 14 条字面量（拿 0175 内核负向测试当场报缺 `__ZN19IOQcomClockProvider9rateEntryEjjyb`），19 张镜像两趟逐字节一致，主图 `boot-16k-0176-gpioirq-panel-pipeline.img` `35,545,088 B` / `981064ae…`（与 `…-dispcc.img` 同 SHA；ADT `8d69b945…` 与固件 `27e7a1d1…` 不变），FAT 抽回 `kernel.macho` 逐字节一致。
+  - **真环审计**：`logs/sweetlog-0176-0.bin`（`ccbba7c2…`，`4,198,400 B`，`total=338359` / `flush_sequence=8` / 未回卷，4,031 行），进桌面、显示与触摸正常；跑十三旗标链（含 `--c5-10`）一次 `rc=0`（报告存档 `scratch/artifact-0128/device-log-review-0176-c5-10.json`）：`clock_error=0`、`error_inventory` 空、`baseline_drift` 空、`clock_warn=15`（较 0175 净增本卡 3 条预期冲突拒绝）、`clock_lines_total=180`（净增 20 行：`decode:5`/`rate-store:4`/`arb-req:7`/`arb-rel:3`/`arb-done:1`），`arb-*` 最长 232/254 B，全环最长仍为 `rate-done` 251/254 B。
+  - **实测行（第 458～478 行）**：
+    - 第 460 行 `arb-a` 合法范围 `14400000..19200000`：`result=0 stage=arbitration detail=rate-satisfied from=19200000 to=19200000 par=xo tok=1 act=1 st=0 p=0`；
+    - 第 461～463 行 `arb-b` 连续三条零读零写拒绝：`range-conflict`（`-536870187`）、`exact-conflict`（`-536870187`）、`shared-parent-denied par=gpll0-main`（`-536870174`），期间零 `decode`、零 `rate-store`，`eff=14400000..19200000` 与 `act=1` 保持不变；
+    - 第 464～465 行实时 `decode` 确认硬件仍在 `19200000`（`raw=0x80000000,0x100000`），`arb-b` 兼容范围 `9600000..19200000` 入表 `tok=2 act=2 st=0`；
+    - 第 466 行 `arb-a` 撤回 `tok=1`（`act=1 eff=9600000..19200000`）；
+    - 第 467～470 行 `arb-b` 更新 `tok=2` 为 `exact 9600000` → 实机落两笔 `rate-store`（`write=5 value=0x100003`、`write=6 value=0x80000001`）→ `rate-applied from=19200000 to=9600000 st=2 p=1`；
+    - 第 471～476 行 `arb-b` 撤回，第 472 行实时 `decode` 回读证实硬件确在 `div=3 div2=4 hz=9600000 raw=0x80000000,0x100003`，随后 `arb-a` 复原 `exact 19200000`（`write=7 value=0x100000`、`write=8 value=0x80000001`、`st=2 p=1`）并撤回至 `act=0`；
+    - 第 477～478 行 `phase=arb-done detail=arb-verified samples=1 requests=7 refusals=3 applied=2 restored=1 releases=3 stores=4 polls=2 active=0 writes=8` 与 `phase=diag-done ... writes=8` 对账一致（`evidence=proven`/`card_evidence=true`/`unexpected=false`）。
+  - **双向不兜底实测成立**：0176 真环交 `--c5-07`（去掉 `--c5-10`）`rc=1`；0175 真环交 `--c5-10` `rc=1` 并报 `this ring predates C5-10`；`--c5-07` 仍收 0175（`rc=0`）。
+  - **本卡证不到什么**：上游共享父子时钟树的跨时钟拒绝与双向授权切换由主机夹具 `test-mh2lm-clock-rate-arb.py`（T6 Part B）＋变异检验覆盖，本板当前仅有一个可 `setRate` 的 RCG 样本（`cc1:0x5`），实机验证的是单 RCG 多消费者与同钟换源拒绝及撤回后真实改频/复原。
 
 ### C5-11 协调一次 corner 提升后的升频
 
