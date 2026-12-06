@@ -692,3 +692,19 @@ C5-04 的请求只有"要多快"，父源由 owner 从到达的字段里读出�
 - **实机检验**：记录 clock 完成早于降低票；本方低票与电源聚合结果分开，硬件实际电压无测量时不推断。
 - **预期结果**：一次降频／降票合同闭合，供电与时钟失败可分辨。
 - **失败归属**：C5-12 clock-lower／shared-requirement／corner-lower。
+
+#### 实现与本地验证（待 0179 云端编译与实机环收口）
+
+- **公开降频／降票协同契约**：在 `IOQcomClock.{h,cpp}` 扩展 `IOQcomPowerCornerStatus`（新增 `ownCorner`/`aggregateCorner`/`aggregateRetained`，将本方低票与共享聚合结果分开报告）、扩展 `IOQcomPowerCornerProvider`（`supportsLowerCorner`/`lowerCorner`/`retainSharedPeerCorner`，默认 `kIOReturnUnsupported`）、新增 `IOQcomRateScaleDownState`/`IOQcomRateScaleDownOp` 与 `IOQcomClockProvider::{beginScaledRateDown, advanceScaledRateDown, scaleRateDown, sharedDomainRequiredCorner}`：
+  1. `stage=clock-lower`（前置门控＋本地降频）：在动硬件前拒绝非法/非 downward/未跨 corner/缺电源降票能力/到达频率未知；随后先经 C5-10 `requestRateConstraintInternal` 降频至目标低频（`19.2 → 9.6 MHz`），若时钟降频失败（冲突拒绝、UPDATE 超时或 CFG 回读分歧导致状态不确定），**严禁发起任何降票调用**（`lowerCalls=0`）。
+  2. `stage=shared-requirement`（同供电域跨时钟共享检查）：在锁外检查同域其他活跃时钟约束（`sharedDomainRequiredCorner`）；若有其他时钟仍要求更高 corner，则保留聚合需求不向电源层降票（`detail=shared-clock-requires-corner`, `retained=1`）。
+  3. `stage=corner-lower`（异步无锁降票）：严格在 `scale-down-clock` 完成行之后、不持 `fLock` 调用 `lowerCorner` 并异步轮询 `copyCornerStatus`；将本方低票（`own=min-svs`）与共享聚合（`agg=low-svs level=64 retained=1` 或独立 `agg=min-svs retained=0`）分开记账且不推断物理电压；若降票提交/轮询失败、超时、不确定或电源撤回，**保持已确认的低频不回滚**并标记 `powerUncertain=true`。
+- **真实 RPMh ARC 降票与共享同侪桥接**：在 `IOQcomRPMhCC.cpp` 为 `IOQcomRPMhCornerBridge` 实现 `supportsLowerCorner`/`lowerCorner`（仅在持有已投票时经 `SweetRPMh::requestDisplayPower(fClient, SweetDisplayOff)` 退回本方投票）与 `retainSharedPeerCorner`（挂载独立第二客户端 `fPeerClient` 持有共享 `LOW_SVS` 底线，避免温接管期间把共享显示 ARC 聚合拉到 OFF，并在真机上形成 `ARC corner=0->1 stages=0` 的本方降票＋聚合保留实证）。
+- **独立诊断趟（`diagnoseRateScaleDown`）**：排在 `diagnoseRateScaleUp` 之后、`diag-done` 之前（不触碰 251/254 B 的 `rate-done`）；通过独立同侪客户端持有共享 `LOW_SVS` 底线，再调公开 `scaleRateDown` 先将 `cc1:0x5` 降至 `9.6 MHz`（`write=13/14`）、后降本方票（`token=8`, `own=min-svs agg=low-svs level=64 retained=1`），最后在共享底线保护下将 `cc1:0x5` 复原回 `19.2 MHz`（`write=15/16`），收尾 `phase=scale-down-done detail=down-verified ... stores=4 writes=16`（218/254 B）。
+- **本地证据（全部通过，尚未完成实机收口）**：
+  - 主机夹具：`tools/tests/test-mh2lm-clock-scale-down.py`（ASan/UBSan，覆盖前置门、时钟冲突/UPDATE超时/回读分歧零降票、跨时钟共享域保留、严格先钟后电与无锁可重入、独立降票与共享保留两态、提交/失败/不确定/超时/撤回保留已知低频＋电源不确定、`diagnoseRateScaleDown` 254 B 预算）PASS；`tools/tests/test-mh2lm-rpmhcc-backend.py` 新增经真实 `SweetRPMh`/`IOQcomRPMhARC` 的 C5-11→C5-12→MDSS Turbo 端到端链路 PASS；`test-mh2lm-clock-scale-up.py` 回归 PASS；
+  - 变异检验：9 处独立变异 9/9 全部由运行时断言打红；
+  - ARM64 单编：以 0178 构建树真实头文件与 `.CXXFLAGS` 交叉编译 `IOQcomClock.cpp`/`IOQcomGCC.cpp`/`IOQcomDispCC.cpp`/`IOQcomRPMhCC.cpp`，4/4 `rc=0`；
+  - 审计器与自检：`audit-clock-log.py --c5-12`（蕴含 `--c5-11`）＋`make-c5-12-ring.py`＋`selftest-c5-12-auditor.py` 全绿（12/12 实编产物行逐字节一致、16 变体 1 正 15 负全过、与真 0178 环双向范围检查通过），`c5-11`/`c5-10` 回归自检全绿；
+  - CircleCI 标记：`.github/workflows/circleci.yml` 新增 4 条 `require_marker`。
+- **实机验证状态**：待推送触发 0179 云端编译、打包 `fastboot boot` 并以 `--c5-12` 审计真环后收口（当前 C5 实机收口计数保持 **9/12**）。
