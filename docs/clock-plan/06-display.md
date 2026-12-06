@@ -276,6 +276,20 @@ rate 多半是 Unknown，而一个大多数时候只能回答 Unknown 的能力�
 - **预期结果**：一个实际消费者完成公共接口迁移，不宣称其他租约已迁。
 - **失败归属**：C6-04 bind／lease／DSI-use；底层 branch 失败记录具体 ID。
 
+#### C6-04 实现、本机验证与待 0186 实机闭环（2026-12-06）
+
+- **迁移对象与架构边界**：
+  - **统一入口门**：新增单 owner `SweetClockLeaseDoor.{h,cpp}`（接入 `iokit/conf/files.arm64`），由 `IOQcomClockProvider::start()` 零写发布、`stop()` 在持 `fLock` 之前撤回（所有留存 `IOQcomClockHandle *` 在释放 `fLock` 之后 `release()`，避免非递归 `fLock` 重入死锁）。
+  - **真实公共句柄绑定**：`IOQcomDispCC::ownsHandoffClock(uint32_t localID)` 严格只对 C6-03b 已迁移的 7 个非 voted DSI0 branch（`cc2:0x7, 0x1, 0x8, 0x9, 0xa, 0xb, 0xc`，`mask=0x7f`）返回 `true`（拒绝 `cc2:0x5` voted 及未拥有 ID，零 MMIO，全文件保持 `writeRegister(`=10、`*(volatile uint32_t *)`=1）；`IOQcomClockProvider::acquireClockHandle()` + `bindConsumerClockGroup()` 为 `SweetMDSS` 绑定 7 个真实 `IOQcomClockHandle` 实例并记录控制器 `generation`，输出 `phase=dsi-bind`；`IOQcomClockProvider::withdrawController()` 调用 `consumerLeaseForget()` 使过期代次立即失效。
+  - **不重叠 token 命名空间与零回退边界**：`kSweetClockLeaseTokenBase = 0x10000ULL`（65536），provider 签发的运行时 DSI0 租约 token 为 `65537, 65538, 65539…`，与 `SweetMDSS` 本地小号 token（`1, 2, 3…`）完全隔离且不扰动既有 `fNextToken` 计数。`SweetMDSSClock.inc` 将全部 3 路运行时 DSI0 租约——`fManagedClock`（`dsi0-managed`）、`fPanelDSIClock`（`client==1`，`dsi0-panel`/`dsi0-dormant`）、`fDsiTransferClock`（`dsi0-xfer`）——独家改走 `SweetClockLeaseDoor` → `IOQcomClockProvider`，**零本地 token 回退**；`stopLocalClocks()` 退出时 `unbind` 释放全部 7 个句柄。
+  - **未迁范围（诚实隔离）**：早于 `IOQcomClockProvider::start()` 的 `fClockBootToken`（`token=1`）暖接管、`SweetClockCore`（`token=2`，`mask=0x381`）、MDP 扫描租约 `fMdpClock`（`client==2`，本地小号 token `< 65536`，留待 C6-05）、display RSC 租约 `fNoCClockToken`（留待 C6-06）以及 PHY PLL／电源权限均保持不动。
+- **本机验证（已通过，待 0186 实机闭环）**：
+  - **端到端宿主测试（ASan/UBSan）**：`tools/tests/test-mh2lm-dispcc-dsi-lease-binding.py`（真实 `IOQcomClockProvider`＋`IOQcomDispCC`＋全部 5 扇真实门＋`SweetMDSS` 同编，零夹具门）：验证 0186 同形自然启动＋`setBrightness`/panel OFF・ON DCS 路径（`prov->fHandles==7`、`fManagedClock==65537`、`fPanelDSIClock==65538`、`fMdpClock==3` 本地隔离、`fDsiTransferClock==65539`、`registerWrites==25` 零多余 MMIO 写、`stop()` 后 `prov->fHandles==0` 零泄漏）、OFF/ON 释放重取＋取消/暂停（`fDsiPinned`）＋12 轮静默限流、无 provider / 无 DISPCC 全 3 路零回退拒绝且不改 `fClockNextToken`、运行中撤回 DISPCC 后 `generation-stale` 立即拒访、部分绑定失败零句柄泄漏回滚、单 owner 门互斥与 ≤254 B 日志预算；全部 20 套时钟／DISPCC／MDSS 宿主回归套件（含 `clock-provider`、`gcc`/`rpmhcc`/`dispcc`、`clock-domain`/`pll`/`rate-arb`/`scale-up`/`scale-down`、5 套 `dispcc-*-handoff`、`display-clocks`/`noc`/`core`/`dsi-link`/`rsc-clock-votes`/`display-service`）20/20 全绿。
+  - **变异检验**：10/10 独立变异全杀（100%，含放行 voted 分支、跳过 `ownsHandoffClock`、跳过 `validateConsumerLease` 代次校验、跳过 `mask` 校验、部分绑定泄漏句柄、跳过 `consumerLeaseForget`、单 owner 门覆写、`retainDSITransferClock` 偷增本地 token、跳过 `stopLocalClocks` 解绑、跳过 `dsiTransferClockReady` 校验）。
+  - **ARM64 交叉编译**：基于 `artifact-0185/buildtree` 真 XNU `.CFLAGS`＋`.CXXFLAGS` 环境编译 8 份内核源文件（`SweetClockLeaseDoor.cpp` 18,208 B / 28 符号、`SweetDispBranchDoor.cpp` 10,936 B / 23 符号、`SweetDispPllDoor.cpp` 13,024 B / 24 符号、`SweetDispRcgDoor.cpp` 13,224 B / 24 符号、`SweetDispDomainDoor.cpp` 12,904 B / 24 符号、`IOQcomDispCC.cpp` 336,064 B / 573 符号、`SweetMDSS.cpp` 1,101,928 B / 1,586 符号、`IOQcomClock.cpp` 660,184 B / 965 符号）全部 `rc=0`。
+  - **审计器自检**：`audit-clock-log.py --c6-04`（隐含 `--c6-03b`）＋`make-c6-04-ring.py`＋`selftest-c6-04-auditor.py`（18/18 实编 C++ 产物行逐字节一致、18 合成变体 1 正 17 负、与真 `0185` 环双向范围检查）全部 PASS。
+- **待 0186 云端编译与真机收口**：待 `0186` 真机 `fastboot boot` 取环并经二十一旗标链（含 `--c6-04`）通过后，再将 C6 进度由 6/14 推进至 7/14。
+
 ### C6-05 将 MDP 租约调用绑定到公共 clock 句柄
 
 - **目标**：扫描使用的 MDP 租约经统一入口持有已迁移资源。
