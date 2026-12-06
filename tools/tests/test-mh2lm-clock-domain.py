@@ -35,6 +35,8 @@ disp_pll_door_header = re.sub(r'^#include.*\n', '', (arm/'SweetDispPllDoor.h').r
 disp_pll_door_source = re.sub(r'^#include.*\n', '', (arm/'SweetDispPllDoor.cpp').read_text(), flags=re.M)
 disp_rcg_door_header = re.sub(r'^#include.*\n', '', (arm/'SweetDispRcgDoor.h').read_text(), flags=re.M)
 disp_rcg_door_source = re.sub(r'^#include.*\n', '', (arm/'SweetDispRcgDoor.cpp').read_text(), flags=re.M)
+disp_domain_door_header = re.sub(r'^#include.*\n', '', (arm/'SweetDispDomainDoor.h').read_text(), flags=re.M)
+disp_domain_door_source = re.sub(r'^#include.*\n', '', (arm/'SweetDispDomainDoor.cpp').read_text(), flags=re.M)
 disp_header = (arm/'IOQcomDispCC.h').read_text()
 disp_original = (arm/'IOQcomDispCC.cpp').read_text()
 
@@ -1142,7 +1144,7 @@ int main(){
 
 with tempfile.TemporaryDirectory(prefix='mh2lm-c5-domain-') as temp:
     cpp = Path(temp)/'test.cpp'
-    cpp.write_text(prelude+extra+clock_header+disp_door_header+disp_pll_door_header+disp_rcg_door_header+clock_source+disp_door_source+disp_pll_door_source+disp_rcg_door_source+disp_header+disp_source+tests)
+    cpp.write_text(prelude+extra+clock_header+disp_door_header+disp_pll_door_header+disp_rcg_door_header+disp_domain_door_header+clock_source+disp_door_source+disp_pll_door_source+disp_rcg_door_source+disp_domain_door_source+disp_header+disp_source+tests)
     if os.environ.get('MH2LM_KEEP_CPP'):
         Path('/tmp/mh2lm-c5-domain-kept.cpp').write_text(cpp.read_text())
     binary = Path(temp)/'test'

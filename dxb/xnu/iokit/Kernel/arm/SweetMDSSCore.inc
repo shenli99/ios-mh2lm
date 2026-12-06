@@ -78,7 +78,10 @@ bool SweetMDSS::corePLLAdmissible(unsigned pll)
 bool SweetMDSS::corePreflight(void)
 {
  if (fCoreProfile!=2 || !coreConfigAccessible() || clockBusy() || noCBusy() || dsiBusy()) return false;
- if (dp_rd(dp_dispcc,0x3000)&6u) return false; /* No forced HW_CONTROL/OVERRIDE takeover. */
+ /* C6-07: MDSS core GDSC (0x3000) is owned by IOQcomDispCC via SweetDispDomainDoor. */
+ SweetDispDomainQuery dq={};
+ if (sweet_disp_domain_door_query(kSweetDispDomainMdssCoreGdsc,&dq)!=kIOReturnSuccess ||
+     !dq.readable || dq.hwControl || dq.swOverride) return false;
  for (unsigned pll=0;pll<2;++pll) if (!corePLLAdmissible(pll)) return false;
  SweetDispRcgQuery rq={};
  if (sweet_disp_rcg_door_query(kSweetDispRcgAhb,&rq)!=kIOReturnSuccess || !rq.readable || rq.updatePending) return false;
@@ -87,8 +90,10 @@ bool SweetMDSS::corePreflight(void)
 }
 bool SweetMDSS::coreReady(void)
 {
+ SweetDispDomainQuery dq={};
  if (fCorePhase!=CoreReady || !coreConfigAccessible() ||
-     (dp_rd(dp_dispcc,0x3000)&0x80000007u)!=0x80000000u ||
+     sweet_disp_domain_door_query(kSweetDispDomainMdssCoreGdsc,&dq)!=kIOReturnSuccess ||
+     !dq.readable || !dq.poweredOn ||
      !corePLLReady(0) || !corePLLReady(1)) return false;
  {
   SweetDispRcgQuery rq={};
@@ -125,7 +130,9 @@ IOReturn SweetMDSS::beginCoreResources(SweetCoreStart kind)
       fDsiPinned || fDsiPrepared || dsiBusy() || fIrqPhase || fHardwarePool) return kIOReturnBusy;
  } else {
   if (!corePreflight()) return kIOReturnNotReady;
-  if ((dp_rd(dp_dispcc,0x3000)&0x80000007u)!=0x80000000u || !clockCanGate()) return kIOReturnBusy;
+  SweetDispDomainQuery dq={};
+  if (sweet_disp_domain_door_query(kSweetDispDomainMdssCoreGdsc,&dq)!=kIOReturnSuccess ||
+      !dq.readable || !dq.poweredOn || !clockCanGate()) return kIOReturnBusy;
  }
  /* Warm admission already checked GCC access, domain and idle. Read only
   * the DISPCC local context before this operation changes core resources.
@@ -137,6 +144,7 @@ IOReturn SweetMDSS::beginCoreResources(SweetCoreStart kind)
  fCoreWait=0; fCorePLL=fCoreCursor=fCoreRoot=0;
  fCorePllDirectWrites[0]=fCorePllDirectWrites[1]=0;
  fCoreRootDirectWrites[0]=fCoreRootDirectWrites[1]=0;
+ fCoreDomainDirectWrites=0; fCoreDomainBefore=fCoreDomainWant=0;
  fClockTimer->setTimeoutUS(1);
  setProperty("SweetDisplayCoreState",(unsigned long long)fCorePhase,32);
  return kIOReturnSuccess;
@@ -168,8 +176,15 @@ void SweetMDSS::advanceCoreResources(void)
   if (v.state!=SweetRPMhComplete) { fClockTimer->setTimeoutUS(100); return; }
   if (v.bytesPerSecond<300000000ULL) { finishCoreResources(kIOReturnNotReady); return; }
   /* Cold GDSC/PLL accesses start only AFTER both actual upstream ACKs. */
-  if (!corePreflight() || (fCoreCold && (dp_rd(dp_dispcc,0x3000)&0x80000000u))) {
+  if (!corePreflight()) {
    finishCoreResources(kIOReturnNotReady); return;
+  }
+  if (fCoreCold) {
+   SweetDispDomainQuery dq={};
+   if (sweet_disp_domain_door_query(kSweetDispDomainMdssCoreGdsc,&dq)!=kIOReturnSuccess ||
+       !dq.readable || dq.powerOn) {
+    finishCoreResources(kIOReturnNotReady); return;
+   }
   }
   fCorePhase=CoreDomain;
  } else {
@@ -181,25 +196,52 @@ void SweetMDSS::advanceCoreResources(void)
       v.state!=SweetRPMhComplete || v.bytesPerSecond<300000000ULL) {
    finishCoreResources(kIOReturnNotReady); return;
   }
-  uint32_t gdsc=dp_rd(dp_dispcc,0x3000);
-  if ((gdsc&6u) || (!fCoreCold && !(gdsc&0x80000000u))) {
-   finishCoreResources(kIOReturnNotReady); return;
+  SweetDispDomainQuery dq={};
+  IOReturn qrc=sweet_disp_domain_door_query(kSweetDispDomainMdssCoreGdsc,&dq);
+  if (qrc!=kIOReturnSuccess || !dq.readable ||
+      dq.hwControl || dq.swOverride || (!fCoreCold && !dq.powerOn)) {
+   if (fCorePhase==CoreDomain || fCorePhase==CoreDomainWait) {
+    SWEET_LOG_ERROR("SWEET MDSS CORE: gdsc-handoff domain=%u result=%d stage=%s detail=%s owner=%s direct-writes=%u owner-writes=%llu\n",
+        (unsigned)kSweetDispDomainMdssCoreGdsc,(int)(qrc!=kIOReturnSuccess ? qrc : kIOReturnNotReady),
+        fCorePhase==CoreDomain ? "hold" : "wait",
+        dq.detail?dq.detail:"query-refused",dq.owner?dq.owner:"none",
+        fCoreDomainDirectWrites,(unsigned long long)dq.ownerWrites);
+   }
+   finishCoreResources(qrc!=kIOReturnSuccess ? qrc : kIOReturnNotReady); return;
   }
-  if (fCorePhase>=CoreStable && (gdsc&0x80000007u)!=0x80000000u) {
+  if (fCorePhase>=CoreStable && !dq.poweredOn) {
    finishCoreResources(kIOReturnNotReady); return;
   }
   uint32_t b=fCorePLL*0x1000u;
   switch (fCorePhase) {
-   case CoreDomain:
+   case CoreDomain: {
+    /* C6-07: MDSS core GDSC (0x3000) writes execute solely through IOQcomDispCC
+     * via SweetDispDomainDoor. Any refusal fails core bring-up with zero direct
+     * MDSS fallback write. */
+    SweetDispDomainOp op={};
+    IOReturn drc=sweet_disp_domain_door_hold(kSweetDispDomainMdssCoreGdsc,fCoreCold,&op);
+    if (drc!=kIOReturnSuccess || op.stores!=1u) {
+     SWEET_LOG_ERROR("SWEET MDSS CORE: gdsc-handoff domain=%u result=%d stage=%s detail=%s owner=%s direct-writes=%u owner-writes=%llu\n",
+         (unsigned)kSweetDispDomainMdssCoreGdsc,(int)drc,op.stage?op.stage:"hold",
+         op.detail?op.detail:"refused",op.owner?op.owner:"none",
+         fCoreDomainDirectWrites,(unsigned long long)op.ownerWrites);
+     finishCoreResources(drc!=kIOReturnSuccess ? drc : kIOReturnIOError); return;
+    }
+    fCoreDomainBefore=op.before;
+    fCoreDomainWant=op.want;
     fClockTouched=true;
-    dp_wr(dp_dispcc,0x3000,gdsc&~1u); /* Only the HLOS SW_COLLAPSE vote. */
     fCorePhase=CoreDomainWait; fCoreStepDeadline=now+100000ULL;
     fCoreWait=now+1000ULL; break; /* >=8 XO cycles before first PWR_ON poll. */
+   }
    case CoreDomainWait:
-    if ((gdsc&0x80000007u)!=0x80000000u) {
+    if (!dq.poweredOn) {
      if (now>=fCoreStepDeadline) { finishCoreResources(kIOReturnTimeout); return; }
      break;
     }
+    SWEET_LOG_INFO("SWEET MDSS CORE: gdsc-handoff domain=%u owner=%s cold=%u before=%#x want=%#x after=%#x direct-writes=%u owner-writes=%llu\n",
+        (unsigned)kSweetDispDomainMdssCoreGdsc,dq.owner?dq.owner:"unknown",
+        fCoreCold?1u:0u,fCoreDomainBefore,fCoreDomainWant,dq.gdscr,
+        fCoreDomainDirectWrites,(unsigned long long)dq.ownerWrites);
     fCorePhase=CoreStable; fCoreWait=now+2000ULL; break;
    case CoreStable:
     fCorePhase=CorePLL; break;

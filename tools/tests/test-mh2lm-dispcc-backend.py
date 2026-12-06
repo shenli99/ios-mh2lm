@@ -89,6 +89,8 @@ disp_pll_door_header = re.sub(r'^#include.*\n', '', (arm/'SweetDispPllDoor.h').r
 disp_pll_door_source = re.sub(r'^#include.*\n', '', (arm/'SweetDispPllDoor.cpp').read_text(), flags=re.M)
 disp_rcg_door_header = re.sub(r'^#include.*\n', '', (arm/'SweetDispRcgDoor.h').read_text(), flags=re.M)
 disp_rcg_door_source = re.sub(r'^#include.*\n', '', (arm/'SweetDispRcgDoor.cpp').read_text(), flags=re.M)
+disp_domain_door_header = re.sub(r'^#include.*\n', '', (arm/'SweetDispDomainDoor.h').read_text(), flags=re.M)
+disp_domain_door_source = re.sub(r'^#include.*\n', '', (arm/'SweetDispDomainDoor.cpp').read_text(), flags=re.M)
 disp_header = re.sub(r'^#include.*\n', '', (arm/'IOQcomDispCC.h').read_text(), flags=re.M)
 disp_header = disp_header.replace('class IOQcomDispCC : public IOQcomClockController {',
                                   'struct IOQcomDispCC : public IOQcomClockController {')
@@ -143,11 +145,11 @@ assert raw.count('=*(const volatile uint32_t *)(base+offset/sizeof(uint32_t));')
 assert raw.count('*(volatile uint32_t *)')==1, raw.count('*(volatile uint32_t *)')
 assert raw.count('*(volatile uint32_t *)((uintptr_t)base+offset)=value;')==1
 assert raw.count('fWriteFailures++')==1 and raw.count('fWrites++')==1
-# Definition plus eight call sites: the two GDSC transitions (C5-02/C5-03),
+# Definition plus nine call sites: the two GDSC transitions (C5-02/C5-03),
 # the three Trion PLL start writes (OPMODE, USER_CTL, MODE in C5-07), the
-# C6-03 migrated branch write (0x4004), the C6-08 PLL1 handoff store, and the
-# C6-09 AHB RCG handoff store.
-assert raw.count('writeRegister(')==9, raw.count('writeRegister(')
+# C6-03 migrated branch write (0x4004), the C6-08 PLL1 handoff store, the
+# C6-09 AHB RCG handoff store, and the C6-07 MDSS core GDSC hold store.
+assert raw.count('writeRegister(')==10, raw.count('writeRegister(')
 assert raw.count('readReg(')==0 and raw.count('writeReg(')==0   # the engine helper is the harness's
 assert 'fWindow.base=NULL;' in raw                   # the view dies with the mapping
 # The tallies are per start, so a zero in a ring can only mean the path did not
@@ -607,7 +609,7 @@ int main(){
 
 with tempfile.TemporaryDirectory(prefix='mh2lm-dispcc-') as temp:
     cpp = Path(temp)/'test.cpp'
-    cpp.write_text(prelude+extra+header+disp_door_header+disp_pll_door_header+disp_rcg_door_header+disp_header+provider+disp_door_source+disp_pll_door_source+disp_rcg_door_source+disp_source+tests)
+    cpp.write_text(prelude+extra+header+disp_door_header+disp_pll_door_header+disp_rcg_door_header+disp_domain_door_header+disp_header+provider+disp_door_source+disp_pll_door_source+disp_rcg_door_source+disp_domain_door_source+disp_source+tests)
     if os.environ.get('MH2LM_KEEP_CPP'):
         Path('/tmp/mh2lm-dispcc-kept.cpp').write_text(cpp.read_text())
     binary = Path(temp)/'test'

@@ -49,6 +49,43 @@ struct Harness {
  SweetDispRcgDoor rcgDoor{};
  uint64_t rcgDoorWrites=0;
  bool rcgDoorActive=false;
+ SweetDispDomainDoor domainDoor{};
+ uint64_t domainDoorWrites=0;
+ bool domainDoorActive=false;
+ static IOReturn fixtureDomainQuery(void*ctx,uint32_t domain,SweetDispDomainQuery*out){
+  auto*w=(uint64_t*)ctx;
+  if(!out)return kIOReturnBadArgument;
+  memset(out,0,sizeof *out);
+  out->domain=domain;out->owner="IOQcomDispCC-fixture";out->ownerWrites=w?*w:0;
+  if(domain!=kSweetDispDomainMdssCoreGdsc){out->detail="domain-not-owned";return kIOReturnNotFound;}
+  uint32_t g=readReg(bases[1],kSweetDispDomainGdscrOffset);
+  out->gdscr=g;out->readable=true;
+  out->powerOn=(g&kSweetDispGdscPowerOn)!=0;
+  out->hwControl=(g&kSweetDispGdscHwControl)!=0;
+  out->swOverride=(g&kSweetDispGdscSwOverride)!=0;
+  out->swCollapse=(g&kSweetDispGdscSwCollapse)!=0;
+  out->poweredOn=(g&kSweetDispGdscOnMask)==kSweetDispGdscPowerOn;
+  out->detail=out->poweredOn?"powered-on":(out->hwControl?"hw-control":(out->swOverride?"sw-override":"powered-off"));
+  return kIOReturnSuccess;
+ }
+ static IOReturn fixtureDomainHold(void*ctx,uint32_t domain,bool allowCold,SweetDispDomainOp*op){
+  auto*w=(uint64_t*)ctx;
+  if(!op)return kIOReturnBadArgument;
+  memset(op,0,sizeof *op);
+  op->domain=domain;op->allowCold=allowCold;op->owner="IOQcomDispCC-fixture";op->ownerWrites=w?*w:0;
+  if(domain!=kSweetDispDomainMdssCoreGdsc){op->stage="handoff";op->detail="domain-not-owned";return kIOReturnNotFound;}
+  uint32_t before=readReg(bases[1],kSweetDispDomainGdscrOffset);
+  op->offset=kSweetDispDomainGdscrOffset;op->before=before;
+  if(before&kSweetDispGdscHwControl){op->stage="hold";op->detail="hw-control";return kIOReturnBusy;}
+  if(before&kSweetDispGdscSwOverride){op->stage="hold";op->detail="sw-override";return kIOReturnBusy;}
+  if(!allowCold&&!(before&kSweetDispGdscPowerOn)){op->stage="hold";op->detail="not-powered-on";return kIOReturnNotReady;}
+  uint32_t want=before&~kSweetDispGdscSwCollapse;
+  writeReg(bases[1],kSweetDispDomainGdscrOffset,want);
+  if(w)(*w)++;
+  op->want=want;op->stores=1u;op->ownerWrites=w?*w:0;op->stage="hold";op->detail=allowCold?"cold-hold":"warm-hold";
+  return kIOReturnSuccess;
+ }
+ static uint64_t fixtureDomainWrites(void*ctx){return ctx?*(uint64_t*)ctx:0;}
  static IOReturn fixtureRcgQuery(void*ctx,uint32_t root,SweetDispRcgQuery*out){
   auto*w=(uint64_t*)ctx;
   if(!out)return kIOReturnBadArgument;
@@ -169,6 +206,9 @@ struct Harness {
   rcgDoor.name="IOQcomDispCC-fixture";rcgDoor.context=&rcgDoorWrites;
   rcgDoor.queryRcg=Harness::fixtureRcgQuery;rcgDoor.stepRcg=Harness::fixtureRcgStep;rcgDoor.writes=Harness::fixtureRcgWrites;
   rcgDoorActive=sweet_disp_rcg_door_publish(&rcgDoor);assert(rcgDoorActive);
+  domainDoor.name="IOQcomDispCC-fixture";domainDoor.context=&domainDoorWrites;
+  domainDoor.queryDomain=Harness::fixtureDomainQuery;domainDoor.holdDomain=Harness::fixtureDomainHold;domainDoor.writes=Harness::fixtureDomainWrites;
+  domainDoorActive=sweet_disp_domain_door_publish(&domainDoor);assert(domainDoorActive);
   warmFixture();n=nub();r=make(n);d=displayNub();m=displayMake(d,r);
   assert(m->fManagedEnabled&&m->fManagedState==SweetMDSS::ManagedIdle&&!writes());
   irqTimer(m);assert(m->fIrqState==SweetMDSS::IrqProbe);assert(sweet_mdss_irq(115));fakeTicks+=50000000;irqTimer(m);
@@ -187,6 +227,7 @@ struct Harness {
  }
  ~Harness(){
   m->stop(d);auto before=trace.size();scan();assert(trace.size()==before);
+  if(domainDoorActive){sweet_disp_domain_door_withdraw(&domainDoor);domainDoorActive=false;}
   if(rcgDoorActive){sweet_disp_rcg_door_withdraw(&rcgDoor);rcgDoorActive=false;}
   if(pllDoorActive){sweet_disp_pll_door_withdraw(&pllDoor);pllDoorActive=false;}
   if(dispDoorActive){sweet_disp_branch_door_withdraw(&dispDoor);dispDoorActive=false;}

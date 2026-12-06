@@ -75,6 +75,7 @@
 #include "SweetDispBranchDoor.h"
 #include "SweetDispPllDoor.h"
 #include "SweetDispRcgDoor.h"
+#include "SweetDispDomainDoor.h"
 #include <IOKit/IOMemoryDescriptor.h>
 
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
@@ -306,6 +307,10 @@ class IOQcomDispCC : public IOQcomClockController {
 	 * (root=0, CMD 0x22bc / CFG 0x22c0). Withdrawn before unmapWindow. */
 	SweetDispRcgDoor fRcgDoor;
 	bool fRcgDoorPublished;
+	/* C6-07: single-writer handoff door published for MDSS core GDSC (domain=0,
+	 * GDSCR 0x3000, cc2:0x3). Withdrawn before unmapWindow. */
+	SweetDispDomainDoor fDomainDoor;
+	bool fDomainDoorPublished;
 	bool validateProperties(IOService *provider);
 	bool mapWindow(IOService *provider);
 	void unmapWindow(void);
@@ -351,6 +356,14 @@ class IOQcomDispCC : public IOQcomClockController {
 	static IOReturn handoffRcgStepThunk(void *context,uint32_t root,uint32_t step,
 	 uint32_t parentSel,uint64_t targetHz,SweetDispRcgOp *op);
 	static uint64_t handoffRcgWritesThunk(void *context);
+	/* C6-07: publish/withdraw single-writer MDSS core GDSC handoff door (zero stores). */
+	bool publishDomainHandoff(void);
+	void withdrawDomainHandoff(void);
+	static IOReturn handoffDomainQueryThunk(void *context,uint32_t domain,
+	 SweetDispDomainQuery *out);
+	static IOReturn handoffDomainHoldThunk(void *context,uint32_t domain,
+	 bool allowCold,SweetDispDomainOp *op);
+	static uint64_t handoffDomainWritesThunk(void *context);
 public:
 	uint32_t clockControllerID(void) const APPLE_KEXT_OVERRIDE;
 	IOReturn copyClockInfo(uint32_t localID,IOQcomClockInfo *info) APPLE_KEXT_OVERRIDE;
@@ -387,6 +400,11 @@ public:
 	IOReturn queryHandoffRcg(uint32_t root,SweetDispRcgQuery *out);
 	IOReturn stepHandoffRcg(uint32_t root,uint32_t step,uint32_t parentSel,
 	 uint64_t targetHz,SweetDispRcgOp *op);
+	/* C6-07: read-only GDSCR query and single-writer HLOS non-collapse hold
+	 * for the MDSS core GDSC (domain=0, GDSCR 0x3000, cc2:0x3). */
+	IOReturn queryHandoffDomain(uint32_t domain,SweetDispDomainQuery *out);
+	IOReturn holdHandoffDomain(uint32_t domain,bool allowCold,
+	 SweetDispDomainOp *op);
 	/* The decode's own tally, so a ring reader can tell "no clock was read"
 	 * from "a clock was read and reported Unknown". */
 	unsigned registerReads(void) const { return fReads; }

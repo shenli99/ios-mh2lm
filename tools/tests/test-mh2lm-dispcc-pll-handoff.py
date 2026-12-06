@@ -48,7 +48,7 @@ for phase_marker in ('case CorePLLConfig:', 'case CorePLLRun:', 'case CorePLLOut
 # IOQcomDispCC.cpp keeps exactly one volatile store statement inside writeRegister().
 assert disp_cpp.count('*(volatile uint32_t *)') == 1
 assert disp_cpp.count('*(volatile uint32_t *)((uintptr_t)base+offset)=value;') == 1
-assert disp_cpp.count('writeRegister(') == 9
+assert disp_cpp.count('writeRegister(') == 10
 assert 'kSweetDispPll1BaseOffset = 0x1000u' in pll_door_h
 assert 'sweet_disp_pll_door_publish' in pll_door_cpp
 # SM8150-v2: dispPll1Config must never write v1 TEST_CTL_HI (0x24..0x2c).
@@ -123,7 +123,10 @@ helpers = helpers.replace(
 helpers = helpers.replace(
     '  rcgDoorActive=sweet_disp_rcg_door_publish(&rcgDoor);assert(rcgDoorActive);',
     '  rcgDoorActive=false; /* C6-08 test uses real IOQcomDispCC */')
-assert helpers.count('C6-08 test uses real IOQcomDispCC') == 3
+helpers = helpers.replace(
+    '  domainDoorActive=sweet_disp_domain_door_publish(&domainDoor);assert(domainDoorActive);',
+    '  domainDoorActive=false; /* C6-08 test uses real IOQcomDispCC */')
+assert helpers.count('C6-08 test uses real IOQcomDispCC') == 4
 
 clock_header = re.sub(r'^#include.*\n', '', (arm / 'IOQcomClock.h').read_text(), flags=re.M)
 for cls in ('IOQcomClockHandle : public OSObject',
@@ -190,6 +193,7 @@ struct RealDispCC {
   if(!started)return;
   disp->stop(dn);
   /* All doors must be withdrawn by stop() itself before unmap/release. */
+  assert(sweet_disp_domain_door()==nullptr);
   assert(sweet_disp_rcg_door()==nullptr);
   assert(sweet_disp_pll_door()==nullptr);
   assert(sweet_disp_branch_door()==nullptr);
@@ -237,23 +241,23 @@ int main(){
    for(unsigned j=0;j<4000&&!h.m->coreReady()&&h.m->fManagedState!=SweetMDSS::ManagedFault;++j)h.step();
    assert(h.m->coreReady());
    assert(h.m->fCoreInheritedPLL==1u); /* PLL0 inherited, PLL1 programmed */
-   assert(cc.disp->registerWrites()==17u); /* 15 PLL1 + 2 AHB RCG */
+   assert(cc.disp->registerWrites()==18u); /* 1 GDSC + 15 PLL1 + 2 AHB RCG */
    assert(pll1TraceWrites()==15u);
    assert(pll1V1TestWrites()==0u);
    assert(h.m->fCorePllDirectWrites[1]==0u&&h.m->fCorePllDirectWrites[0]==0u);
    assert(regs[bases[1]+0x1004]==0x1fu&&regs[bases[1]+0x1008]==0x44u&&regs[bases[1]+0x1040]==0x4000u);
    assert(regs[bases[1]+0x1038]==1u&&(regs[bases[1]+0x100c]&7u)==7u&&(regs[bases[1]+0x1000]&0x80000005u)==0x80000005u);
-   /* Continue through branch=7 (18th write on IOQcomDispCC) and active scanout */
+   /* Continue through branch=7 (19th write on IOQcomDispCC) and active scanout */
    h.finish();
    assert(h.m->fScanoutState==SweetScanoutActive&&sourceWritten());
-   assert(cc.disp->registerWrites()==18u);
+   assert(cc.disp->registerWrites()==19u);
    assert(h.m->fClockDirectWrites[7]==0u&&h.m->fCorePllDirectWrites[1]==0u);
-   assert(logged("SWEET CLOCK: planID=C6 resource=cc2:0x4 consumer=SweetMDSS phase=pll-config result=0 pll=1 steps=12 l=0x1f cal=0x44 alpha=0x4000 writes=12"));
-   assert(logged("SWEET CLOCK: planID=C6 resource=cc2:0x4 consumer=SweetMDSS phase=pll-run result=0 pll=1 opmode=0x1 stores=1 writes=13"));
-   assert(logged("SWEET CLOCK: planID=C6 resource=cc2:0x4 consumer=SweetMDSS phase=pll-enable result=0 pll=1 mode=0x84800005 user=0x7 opmode=0x1 stores=2 writes=15"));
-   assert(logged("SWEET MDSS CORE: pll-handoff pll=1 owner=IOQcomDispCC inherited=0 steps=15 direct-writes=0 owner-writes=15 mode=0x84800005"));
-   assert(logged("SWEET CLOCK: planID=C6 resource=cc2:0x5 consumer=SweetMDSS phase=branch-write result=0 branch=7 cbcr=0x4004 enable=1 before=0 want=0x1 immediate=0 stores=1 writes=18"));
-   assert(logged("SWEET MDSS CLOCK: branch-handoff branch=7 owner=IOQcomDispCC enable=1 before=0 want=0x1 immediate=0 direct-writes=0 owner-writes=18"));
+   assert(logged("SWEET CLOCK: planID=C6 resource=cc2:0x4 consumer=SweetMDSS phase=pll-config result=0 pll=1 steps=12 l=0x1f cal=0x44 alpha=0x4000 writes=13"));
+   assert(logged("SWEET CLOCK: planID=C6 resource=cc2:0x4 consumer=SweetMDSS phase=pll-run result=0 pll=1 opmode=0x1 stores=1 writes=14"));
+   assert(logged("SWEET CLOCK: planID=C6 resource=cc2:0x4 consumer=SweetMDSS phase=pll-enable result=0 pll=1 mode=0x84800005 user=0x7 opmode=0x1 stores=2 writes=16"));
+   assert(logged("SWEET MDSS CORE: pll-handoff pll=1 owner=IOQcomDispCC inherited=0 steps=15 direct-writes=0 owner-writes=16 mode=0x84800005"));
+   assert(logged("SWEET CLOCK: planID=C6 resource=cc2:0x5 consumer=SweetMDSS phase=branch-write result=0 branch=7 cbcr=0x4004 enable=1 before=0 want=0x1 immediate=0 stores=1 writes=19"));
+   assert(logged("SWEET MDSS CLOCK: branch-handoff branch=7 owner=IOQcomDispCC enable=1 before=0 want=0x1 immediate=0 direct-writes=0 owner-writes=19"));
    checkLogBudget();
    if(dump){
     for(auto&m:messages){
@@ -282,8 +286,8 @@ int main(){
    for(unsigned j=0;j<4000&&!h.m->coreReady()&&h.m->fManagedState!=SweetMDSS::ManagedFault;++j)h.step();
    assert(h.m->coreReady());
    assert(h.m->fCoreInheritedPLL==3u);
-   assert(cc.disp->registerWrites()==2u&&pll1TraceWrites()==0u&&h.m->fCorePllDirectWrites[1]==0u); /* 0 PLL1 + 2 AHB RCG */
-   assert(logged("SWEET MDSS CORE: pll-handoff pll=1 owner=IOQcomDispCC inherited=1 steps=0 direct-writes=0 owner-writes=0 mode=0x80000005"));
+   assert(cc.disp->registerWrites()==3u&&pll1TraceWrites()==0u&&h.m->fCorePllDirectWrites[1]==0u); /* 1 GDSC + 0 PLL1 + 2 AHB RCG */
+   assert(logged("SWEET MDSS CORE: pll-handoff pll=1 owner=IOQcomDispCC inherited=1 steps=0 direct-writes=0 owner-writes=1 mode=0x80000005"));
    h.finish();
    assert(h.m->fScanoutState==SweetScanoutActive);
    checkLogBudget();
@@ -325,12 +329,13 @@ int main(){
    h.begin();
    untilCore(h,CorePLLConfig);
    assert(h.m->fCorePLL==1u);
-   cc.stop();
+   cc.disp->withdrawPllHandoff();
    for(unsigned j=0;j<200&&h.m->fManagedState!=SweetMDSS::ManagedFault;++j)h.step();
    assert(h.m->fCorePhase==CoreFault&&h.m->fManagedState==SweetMDSS::ManagedFault);
    assert(pll1TraceWrites()==0u&&h.m->fCorePllDirectWrites[1]==0u);
    assert(logged("SWEET MDSS CORE: pll-handoff pll=1 result="+std::to_string(kIOReturnNotReady)+" stage=handoff detail=owner-absent owner=none direct-writes=0 owner-writes=0"));
    assert(!sourceWritten());
+   cc.stop();
   }
   /* Withdrawn during CorePLLLock -> fails CoreFault with zero Out/Global writes */
   RealDispCC cc2;cc2.start();
@@ -340,11 +345,12 @@ int main(){
    physicalLock=false;
    h.begin();
    untilCore(h,CorePLLLock);
-   assert(h.m->fCorePLL==1u&&cc2.disp->registerWrites()==13u);
-   cc2.stop();
+   assert(h.m->fCorePLL==1u&&cc2.disp->registerWrites()==14u); /* 1 GDSC + 13 PLL1 */
+   cc2.disp->withdrawPllHandoff();
    for(unsigned j=0;j<200&&h.m->fManagedState!=SweetMDSS::ManagedFault;++j)h.step();
    assert(h.m->fCorePhase==CoreFault&&pll1TraceWrites()==13u&&h.m->fCorePllDirectWrites[1]==0u);
    physicalLock=true;
+   cc2.stop();
   }
   offPLLs=0;
  }
@@ -389,7 +395,7 @@ int main(){
    h.begin();
    for(unsigned j=0;j<4000&&h.m->fManagedState!=SweetMDSS::ManagedFault;++j)h.step();
    assert(h.m->fCorePhase==CoreFault&&h.m->fManagedState==SweetMDSS::ManagedFault);
-   assert(cc.disp->registerWrites()==13u&&pll1TraceWrites()==13u&&h.m->fCorePllDirectWrites[1]==0u);
+   assert(cc.disp->registerWrites()==14u&&pll1TraceWrites()==13u&&h.m->fCorePllDirectWrites[1]==0u);
    assert(!(regs[bases[1]+0x1000]&1u));
    assert(!sourceWritten());
    physicalLock=true;

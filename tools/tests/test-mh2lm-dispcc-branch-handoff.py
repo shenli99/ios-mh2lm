@@ -44,7 +44,7 @@ assert 'dp_wr(' not in clock_inc[branch7_if_idx:branch7_else_idx]
 # IOQcomDispCC.cpp keeps exactly one volatile device store statement inside writeRegister().
 assert disp_cpp.count('*(volatile uint32_t *)') == 1
 assert disp_cpp.count('*(volatile uint32_t *)((uintptr_t)base+offset)=value;') == 1
-assert disp_cpp.count('writeRegister(') == 9
+assert disp_cpp.count('writeRegister(') == 10
 assert 'kIOQcomDispNonGdscAhb=5,' in disp_h
 assert 'kSweetDispBranchNonGdscAhbOffset = 0x4004u' in door_h
 assert 'sweet_disp_branch_door_publish' in door_cpp
@@ -126,9 +126,13 @@ helpers = helpers.replace(
 helpers = helpers.replace(
     '  rcgDoorActive=sweet_disp_rcg_door_publish(&rcgDoor);assert(rcgDoorActive);',
     '  rcgDoorActive=false; /* C6-03 test uses real IOQcomDispCC for AHB RCG too */')
+helpers = helpers.replace(
+    '  domainDoorActive=sweet_disp_domain_door_publish(&domainDoor);assert(domainDoorActive);',
+    '  domainDoorActive=false; /* C6-03 test uses real IOQcomDispCC for GDSC too */')
 assert 'C6-03 test uses real IOQcomDispCC' in helpers
 assert 'C6-03 test uses real IOQcomDispCC for PLL1 too' in helpers
 assert 'C6-03 test uses real IOQcomDispCC for AHB RCG too' in helpers
+assert 'C6-03 test uses real IOQcomDispCC for GDSC too' in helpers
 
 clock_header = re.sub(r'^#include.*\n', '', (arm / 'IOQcomClock.h').read_text(), flags=re.M)
 clock_header = clock_header.replace('class IOQcomClockHandle : public OSObject {',
@@ -200,6 +204,7 @@ struct RealDispCC {
   if(!started)return;
   disp->stop(dn);
   /* Door must be withdrawn by stop() itself before unmap/release, not deferred to free(). */
+  assert(sweet_disp_domain_door()==nullptr);
   assert(sweet_disp_rcg_door()==nullptr);
   assert(sweet_disp_pll_door()==nullptr);
   assert(sweet_disp_branch_door()==nullptr);
@@ -266,11 +271,11 @@ int main(){
   regs[bases[1]+0x4008]=1;
   dropClockWrite=bases[1]+0x4004;
   configReady(h);
-  /* AHB RCG handoff runs during core bring-up (2 writes); branch=7 has 0 writes so far. */
-  assert(cc.disp->registerWrites()==2&&branch7TraceWrites()==0&&h.m->fClockDirectWrites[7]==0);
+  /* GDSC hold (1) + AHB RCG (2) = 3 writes during core bring-up; branch=7 has 0 writes so far. */
+  assert(cc.disp->registerWrites()==3&&branch7TraceWrites()==0&&h.m->fClockDirectWrites[7]==0);
   for(unsigned j=0;j<4000&&h.m->fNoCPhase!=NData&&h.m->fManagedState!=SweetMDSS::ManagedFault;++j)stepRSC(h);
   assert(h.m->fNoCPhase==NData);
-  assert(cc.disp->registerWrites()==3);
+  assert(cc.disp->registerWrites()==4);
   assert(branch7TraceWrites()==1);
   assert(h.m->fClockDirectWrites[7]==0);
   assert(h.m->fClockOwnedMask==0x80u&&h.m->fClockIssuedMask==0x80u);
@@ -278,8 +283,8 @@ int main(){
   assert(q.state==SweetClockHeld&&q.mask==0x381u&&!q.uncertain&&q.result==0);
   h.finish();
   assert(h.m->fScanoutState==SweetScanoutActive&&sourceWritten());
-  assert(logged("SWEET CLOCK: planID=C6 resource=cc2:0x5 consumer=SweetMDSS phase=branch-write result=0 branch=7 cbcr=0x4004 enable=1 before=0 want=0x1 immediate=0 stores=1 writes=3"));
-  assert(logged("SWEET MDSS CLOCK: branch-handoff branch=7 owner=IOQcomDispCC enable=1 before=0 want=0x1 immediate=0 direct-writes=0 owner-writes=3"));
+  assert(logged("SWEET CLOCK: planID=C6 resource=cc2:0x5 consumer=SweetMDSS phase=branch-write result=0 branch=7 cbcr=0x4004 enable=1 before=0 want=0x1 immediate=0 stores=1 writes=4"));
+  assert(logged("SWEET MDSS CLOCK: branch-handoff branch=7 owner=IOQcomDispCC enable=1 before=0 want=0x1 immediate=0 direct-writes=0 owner-writes=4"));
   assert(logged("SWEET MDSS CLOCK: voted branch=7 enable=1; awaiting CLK_OFF clear after issued request"));
   assert(logged("SWEET MDSS CLOCK: voted halt complete branch=7 cbcr=0 request-issued=1; enable readback diagnostic only"));
   checkLogBudget();
@@ -309,24 +314,24 @@ int main(){
   for(unsigned j=0;j<4000&&h.m->fNoCPhase!=NData&&h.m->fManagedState!=SweetMDSS::ManagedFault;++j)stepRSC(h);
   assert(h.m->fNoCPhase==NData);
   assert(regs[bases[1]+0x4004]==0x2001u);
-  assert(cc.disp->registerWrites()==3&&branch7TraceWrites()==1&&h.m->fClockDirectWrites[7]==0);
+  assert(cc.disp->registerWrites()==4&&branch7TraceWrites()==1&&h.m->fClockDirectWrites[7]==0);
   /* Second consumer shares ref: zero extra writes */
   auto tok=h.m->fNoCClockToken;h.m->fNoCPhase=NIdle;
   uint64_t extra=0;assert(h.m->retainLocalClocks(SweetClockRSC,&extra)==0);
   while(h.m->clockBusy())clockTick(h);
   assert(clockStatus(h,extra).state==SweetClockHeld&&h.m->fClockReferences[7]==2);
-  assert(cc.disp->registerWrites()==3&&h.m->fClockDirectWrites[7]==0);
+  assert(cc.disp->registerWrites()==4&&h.m->fClockDirectWrites[7]==0);
   assert(h.m->releaseLocalClocks(extra)==0);
   while(h.m->clockBusy())clockTick(h);
-  assert(h.m->fClockReferences[7]==1&&cc.disp->registerWrites()==3&&h.m->fClockDirectWrites[7]==0);
+  assert(h.m->fClockReferences[7]==1&&cc.disp->registerWrites()==4&&h.m->fClockDirectWrites[7]==0);
   /* Final release routes through IOQcomDispCC, clears bit 0 preserving 0x2000, honors 10us settle */
   h.m->fNoCPhase=NData;h.m->fNoCTarget.registerPeak=0;h.m->fNoCCursor=h.m->fNoCCount;
   assert(h.m->releaseLocalClocks(tok)==0);
   while(!(h.m->fClockCursor==7&&h.m->fClockWaiting))clockTick(h);
   assert(regs[bases[1]+0x4004]==0x2000u);
-  assert(cc.disp->registerWrites()==4&&branch7TraceWrites()==2&&h.m->fClockDirectWrites[7]==0);
-  assert(logged("phase=branch-write result=0 branch=7 cbcr=0x4004 enable=0 before=0x2001 want=0x2000 immediate=0x2000 stores=1 writes=4"));
-  assert(logged("SWEET MDSS CLOCK: branch-handoff branch=7 owner=IOQcomDispCC enable=0 before=0x2001 want=0x2000 immediate=0x2000 direct-writes=0 owner-writes=4"));
+  assert(cc.disp->registerWrites()==5&&branch7TraceWrites()==2&&h.m->fClockDirectWrites[7]==0);
+  assert(logged("phase=branch-write result=0 branch=7 cbcr=0x4004 enable=0 before=0x2001 want=0x2000 immediate=0x2000 stores=1 writes=5"));
+  assert(logged("SWEET MDSS CLOCK: branch-handoff branch=7 owner=IOQcomDispCC enable=0 before=0x2001 want=0x2000 immediate=0x2000 direct-writes=0 owner-writes=5"));
   clockTick(h,0);auto settleAt=h.m->fClockVoteSettleAt;assert(settleAt>fakeTicks);
   clockTick(h,9);assert(h.m->fClockWaiting);
   clockTick(h,1);assert(!h.m->fClockWaiting);
@@ -394,7 +399,7 @@ int main(){
   regs[bases[1]+0x4008]=1;
   configReady(h);
   for(unsigned j=0;j<4000&&h.m->fNoCPhase!=NData;++j)stepRSC(h);
-  assert(h.m->fNoCPhase==NData&&cc.disp->registerWrites()==3&&(h.m->fClockOwnedMask&0x80u));
+  assert(h.m->fNoCPhase==NData&&cc.disp->registerWrites()==4&&(h.m->fClockOwnedMask&0x80u));
   /* Withdraw branch door before release (keeping PLL1 door alive so release reaches branch=7) */
   cc.disp->withdrawBranchHandoff();
   assert(sweet_disp_branch_door()==nullptr);
@@ -436,7 +441,7 @@ int main(){
   regs[bases[1]+0x4008]=1;
   configReady(h);
   untilWrite(h,7,false,false);
-  assert(cc.disp->registerWrites()==3&&branch7TraceWrites()==1&&h.m->fClockDirectWrites[7]==0);
+  assert(cc.disp->registerWrites()==4&&branch7TraceWrites()==1&&h.m->fClockDirectWrites[7]==0);
   assert(regs[bases[1]+0x4004]==0x80002001u);
   auto tok=h.m->fNoCClockToken;
   fakeTicks=h.m->fClockWaitDeadline;

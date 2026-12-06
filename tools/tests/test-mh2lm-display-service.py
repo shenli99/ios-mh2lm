@@ -94,6 +94,8 @@ disp_pll_door_header = (arm/'SweetDispPllDoor.h').read_text() if (arm/'SweetDisp
 disp_pll_door_source = (arm/'SweetDispPllDoor.cpp').read_text() if disp_pll_door_header else ''
 disp_rcg_door_header = (arm/'SweetDispRcgDoor.h').read_text() if (arm/'SweetDispRcgDoor.h').exists() else ''
 disp_rcg_door_source = (arm/'SweetDispRcgDoor.cpp').read_text() if disp_rcg_door_header else ''
+disp_domain_door_header = (arm/'SweetDispDomainDoor.h').read_text() if (arm/'SweetDispDomainDoor.h').exists() else ''
+disp_domain_door_source = (arm/'SweetDispDomainDoor.cpp').read_text() if disp_domain_door_header else ''
 apps_line_header = (arm/'SweetAppsLine.h').read_text() if (arm/'SweetAppsLine.h').exists() else ''
 apps_line_source = (arm/'SweetAppsLine.cpp').read_text() if apps_line_header else ''
 # C3-05: the bounded submission queue, also a separate translation unit.
@@ -140,9 +142,9 @@ if 'class SweetBCMInfo {' in rpmh_header:
 apps_line_source = re.sub(r'__asm__ volatile\("(dmb|dsb)[^"]*" ::: "memory"\);', '(void)0;', apps_line_source)
 source = re.sub(r'^#include.*\n', '', '\n'.join([
                 apps_door_header, apps_line_header, apps_queue_header,
-                disp_branch_door_header, disp_pll_door_header, disp_rcg_door_header,
+                disp_branch_door_header, disp_pll_door_header, disp_rcg_door_header, disp_domain_door_header,
                 apps_line_source, apps_door_source, apps_queue_source,
-                disp_branch_door_source, disp_pll_door_source, disp_rcg_door_source,
+                disp_branch_door_source, disp_pll_door_source, disp_rcg_door_source, disp_domain_door_source,
                 rpmh_executor_header, rpmh_header, vrm_header, arc_header, bcm_header,
                 rpmh_source, vrm_source, arc_source, bcm_source, rpmh_executor_source]),
                 flags=re.M)+'\n'+source

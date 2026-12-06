@@ -34,6 +34,8 @@ disp_pll_door_header = re.sub(r'^#include.*\n', '', (arm / 'SweetDispPllDoor.h')
 disp_pll_door_source = re.sub(r'^#include.*\n', '', (arm / 'SweetDispPllDoor.cpp').read_text(), flags=re.M)
 disp_rcg_door_header = re.sub(r'^#include.*\n', '', (arm / 'SweetDispRcgDoor.h').read_text(), flags=re.M)
 disp_rcg_door_source = re.sub(r'^#include.*\n', '', (arm / 'SweetDispRcgDoor.cpp').read_text(), flags=re.M)
+disp_domain_door_header = re.sub(r'^#include.*\n', '', (arm / 'SweetDispDomainDoor.h').read_text(), flags=re.M)
+disp_domain_door_source = re.sub(r'^#include.*\n', '', (arm / 'SweetDispDomainDoor.cpp').read_text(), flags=re.M)
 disp_header = (arm / 'IOQcomDispCC.h').read_text()
 disp_original = (arm / 'IOQcomDispCC.cpp').read_text()
 
@@ -535,8 +537,8 @@ int main(){
 with tempfile.TemporaryDirectory(prefix='mh2lm-c5-pll-') as tmp:
     cpp = Path(tmp) / 'test.cpp'
     binary = Path(tmp) / 'test'
-    cpp.write_text('\n'.join([prelude, extra, clock_header, disp_door_header, disp_pll_door_header, disp_rcg_door_header,
-                              clock_source, disp_door_source, disp_pll_door_source, disp_rcg_door_source, disp_header, disp_source, tests]))
+    cpp.write_text('\n'.join([prelude, extra, clock_header, disp_door_header, disp_pll_door_header, disp_rcg_door_header, disp_domain_door_header,
+                              clock_source, disp_door_source, disp_pll_door_source, disp_rcg_door_source, disp_domain_door_source, disp_header, disp_source, tests]))
     subprocess.run([os.environ.get('CXX', 'clang++-19'), '-std=c++17', '-g', '-pthread',
                     '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
                     str(cpp), '-o', str(binary)], check=True)

@@ -1083,6 +1083,178 @@ IOQcomDispCC::stepHandoffRcg(uint32_t root,uint32_t step,uint32_t parentSel,
 	return kIOReturnSuccess;
 }
 
+/* ------------------------------------------- C6-07 MDSS core GDSC handoff (0x3000) */
+
+IOReturn
+IOQcomDispCC::handoffDomainQueryThunk(void *context,uint32_t domain,
+ SweetDispDomainQuery *out)
+{
+	IOQcomDispCC *self=(IOQcomDispCC *)context;
+	if (!self) return kIOReturnNotReady;
+	return self->queryHandoffDomain(domain,out);
+}
+
+IOReturn
+IOQcomDispCC::handoffDomainHoldThunk(void *context,uint32_t domain,
+ bool allowCold,SweetDispDomainOp *op)
+{
+	IOQcomDispCC *self=(IOQcomDispCC *)context;
+	if (!self) return kIOReturnNotReady;
+	return self->holdHandoffDomain(domain,allowCold,op);
+}
+
+uint64_t
+IOQcomDispCC::handoffDomainWritesThunk(void *context)
+{
+	IOQcomDispCC *self=(IOQcomDispCC *)context;
+	return self?self->registerWrites():0ULL;
+}
+
+bool
+IOQcomDispCC::publishDomainHandoff(void)
+{
+	fDomainDoor.name="IOQcomDispCC";
+	fDomainDoor.context=this;
+	fDomainDoor.queryDomain=IOQcomDispCC::handoffDomainQueryThunk;
+	fDomainDoor.holdDomain=IOQcomDispCC::handoffDomainHoldThunk;
+	fDomainDoor.writes=IOQcomDispCC::handoffDomainWritesThunk;
+	if (!sweet_disp_domain_door_publish(&fDomainDoor)) {
+		memset(&fDomainDoor,0,sizeof fDomainDoor);
+		fDomainDoorPublished=false;
+		return false;
+	}
+	fDomainDoorPublished=true;
+	char resource[kIOQcomLogBuf];
+	dispResource(resource,sizeof resource,kIOQcomDispMdssCoreGdsc);
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s owner=dispcc phase=gdsc-handoff result=0 domain=%u gdscr=%#x mode=warm-hold writes=%llu\n",
+	 resource,(unsigned)kSweetDispDomainMdssCoreGdsc,
+	 (unsigned)kIOQcomDispGdscrOffset,(unsigned long long)fWrites);
+	return true;
+}
+
+void
+IOQcomDispCC::withdrawDomainHandoff(void)
+{
+	if (!fDomainDoorPublished) return;
+	sweet_disp_domain_door_withdraw(&fDomainDoor);
+	fDomainDoorPublished=false;
+	memset(&fDomainDoor,0,sizeof fDomainDoor);
+}
+
+IOReturn
+IOQcomDispCC::queryHandoffDomain(uint32_t domain,SweetDispDomainQuery *out)
+{
+	if (!out) return kIOReturnBadArgument;
+	memset(out,0,sizeof *out);
+	out->domain=domain;
+	out->owner="IOQcomDispCC";
+	out->ownerWrites=fWrites;
+	if (domain!=kSweetDispDomainMdssCoreGdsc) {
+		out->detail="domain-not-owned";
+		return kIOReturnNotFound;
+	}
+	if (!fRegistered||!fMapped||!fWindow.base) {
+		out->detail="window-absent";
+		return kIOReturnNotReady;
+	}
+	uint32_t gdscr=0;
+	if (!readRegister(kIOQcomDispGdscrOffset,&gdscr)) {
+		out->detail="read-refused";
+		return kIOReturnNotReady;
+	}
+	out->gdscr=gdscr;
+	out->readable=true;
+	out->powerOn=(gdscr&kSweetDispGdscPowerOn)!=0;
+	out->hwControl=(gdscr&kSweetDispGdscHwControl)!=0;
+	out->swOverride=(gdscr&kSweetDispGdscSwOverride)!=0;
+	out->swCollapse=(gdscr&kSweetDispGdscSwCollapse)!=0;
+	out->poweredOn=(gdscr&kSweetDispGdscOnMask)==kSweetDispGdscPowerOn;
+	if (out->hwControl) out->detail="hw-control";
+	else if (out->swOverride) out->detail="sw-override";
+	else if (out->poweredOn) out->detail="powered-on";
+	else if (out->powerOn) out->detail="collapse-pending";
+	else out->detail="powered-off";
+	return kIOReturnSuccess;
+}
+
+/* C6-07 single-writer execution for the MDSS core GDSC (domain=0, GDSCR 0x3000,
+ * cc2:0x3). Transfers SweetMDSSCore.inc's existing HLOS non-collapse vote
+ * (before & ~SW_COLLAPSE) onto IOQcomDispCC's single bounded store helper while
+ * refusing HW_CONTROL, SW_OVERRIDE, unowned domains, unmapped windows and
+ * (in warm-only production mode) powered-off states with zero stores. */
+IOReturn
+IOQcomDispCC::holdHandoffDomain(uint32_t domain,bool allowCold,
+ SweetDispDomainOp *op)
+{
+	if (!op) return kIOReturnBadArgument;
+	memset(op,0,sizeof *op);
+	op->domain=domain;
+	op->allowCold=allowCold;
+	op->owner="IOQcomDispCC";
+	op->ownerWrites=fWrites;
+	char resource[kIOQcomLogBuf];
+	dispResource(resource,sizeof resource,kIOQcomDispMdssCoreGdsc);
+	if (domain!=kSweetDispDomainMdssCoreGdsc) {
+		op->stage="handoff";
+		op->detail="domain-not-owned";
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=gdsc-handoff-op result=%d stage=handoff detail=domain-not-owned domain=%u writes=%llu\n",
+		 resource,kIOReturnNotFound,domain,(unsigned long long)fWrites);
+		return kIOReturnNotFound;
+	}
+	op->offset=kIOQcomDispGdscrOffset;
+	if (!fRegistered||!fMapped||!fWindow.base) {
+		op->stage="handoff";
+		op->detail="window-absent";
+		SWEET_LOG_ERROR("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=gdsc-handoff-op result=%d stage=handoff detail=window-absent domain=%u writes=%llu\n",
+		 resource,kIOReturnNotReady,domain,(unsigned long long)fWrites);
+		return kIOReturnNotReady;
+	}
+	uint32_t before=0;
+	if (!readRegister(kIOQcomDispGdscrOffset,&before)) {
+		op->stage="hold";
+		op->detail="read-refused";
+		return kIOReturnNotReady;
+	}
+	op->before=before;
+	if (before&kSweetDispGdscHwControl) {
+		op->stage="hold";
+		op->detail="hw-control";
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=gdsc-handoff-op result=%d stage=hold detail=hw-control domain=%u gdscr=%#x writes=%llu\n",
+		 resource,kIOReturnBusy,domain,before,(unsigned long long)fWrites);
+		return kIOReturnBusy;
+	}
+	if (before&kSweetDispGdscSwOverride) {
+		op->stage="hold";
+		op->detail="sw-override";
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=gdsc-handoff-op result=%d stage=hold detail=sw-override domain=%u gdscr=%#x writes=%llu\n",
+		 resource,kIOReturnBusy,domain,before,(unsigned long long)fWrites);
+		return kIOReturnBusy;
+	}
+	if (!allowCold&&!(before&kSweetDispGdscPowerOn)) {
+		op->stage="hold";
+		op->detail="not-powered-on";
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=gdsc-handoff-op result=%d stage=hold detail=not-powered-on domain=%u gdscr=%#x writes=%llu\n",
+		 resource,kIOReturnNotReady,domain,before,(unsigned long long)fWrites);
+		return kIOReturnNotReady;
+	}
+	const uint32_t want=before&~kSweetDispGdscSwCollapse;
+	op->want=want;
+	op->stage="hold";
+	if (!writeRegister(kIOQcomDispGdscrOffset,want)) {
+		op->detail="write-refused";
+		SWEET_LOG_ERROR("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=gdsc-handoff-op result=%d stage=hold detail=write-refused domain=%u writes=%llu\n",
+		 resource,kIOReturnNotReady,domain,(unsigned long long)fWrites);
+		return kIOReturnNotReady;
+	}
+	op->stores=1u;
+	op->ownerWrites=fWrites;
+	op->detail=allowCold?"cold-hold":"warm-hold";
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=gdsc-hold result=0 domain=%u gdscr=%#x cold=%u before=%#x want=%#x stores=1 writes=%llu\n",
+	 resource,domain,(unsigned)kIOQcomDispGdscrOffset,allowCold?1u:0u,
+	 before,want,(unsigned long long)fWrites);
+	return kIOReturnSuccess;
+}
+
 unsigned
 IOQcomDispCC::copyDomainIDs(uint32_t *ids,unsigned max)
 {
@@ -1608,6 +1780,8 @@ IOQcomDispCC::start(IOService *provider)
 	memset(&fPllDoor,0,sizeof fPllDoor);
 	fRcgDoorPublished=false;
 	memset(&fRcgDoor,0,sizeof fRcgDoor);
+	fDomainDoorPublished=false;
+	memset(&fDomainDoor,0,sizeof fDomainDoor);
 	if (!validateProperties(provider)) return false;
 	if (!mapWindow(provider)) {
 		unmapWindow();
@@ -1661,6 +1835,15 @@ IOQcomDispCC::start(IOService *provider)
 		unmapWindow();
 		return false;
 	}
+	if (!publishDomainHandoff()) {
+		withdrawRcgHandoff();
+		withdrawPllHandoff();
+		withdrawBranchHandoff();
+		entry->withdrawController(this);
+		fRegistered=false;
+		unmapWindow();
+		return false;
+	}
 	/* One aggregate row, and the number it prints is the provider's own sum over
 	 * every registered backend, not this driver's opinion of itself. */
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=dispcc phase=register result=0 controller=cc%u:0x0 clocks=%u writes=%llu\n",
@@ -1674,6 +1857,7 @@ IOQcomDispCC::stop(IOService *provider)
 {
 	unsigned released=fMapped?1:0;
 	unsigned withdrawn=0;
+	withdrawDomainHandoff();
 	withdrawRcgHandoff();
 	withdrawPllHandoff();
 	withdrawBranchHandoff();
@@ -1691,6 +1875,7 @@ IOQcomDispCC::stop(IOService *provider)
 void
 IOQcomDispCC::free(void)
 {
+	withdrawDomainHandoff();
 	withdrawRcgHandoff();
 	withdrawPllHandoff();
 	withdrawBranchHandoff();

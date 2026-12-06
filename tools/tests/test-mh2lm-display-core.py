@@ -78,6 +78,9 @@ struct Cold {
  SweetDispRcgDoor rcgDoor{};
  uint64_t rcgDoorWrites=0;
  bool rcgDoorActive=false;
+ SweetDispDomainDoor domainDoor{};
+ uint64_t domainDoorWrites=0;
+ bool domainDoorActive=false;
  Cold(){
   pllDoor.name="IOQcomDispCC-fixture";pllDoor.context=&pllDoorWrites;
   pllDoor.queryPll=Harness::fixturePllQuery;pllDoor.stepPll=Harness::fixturePllStep;pllDoor.writes=Harness::fixturePllWrites;
@@ -85,6 +88,9 @@ struct Cold {
   rcgDoor.name="IOQcomDispCC-fixture";rcgDoor.context=&rcgDoorWrites;
   rcgDoor.queryRcg=Harness::fixtureRcgQuery;rcgDoor.stepRcg=Harness::fixtureRcgStep;rcgDoor.writes=Harness::fixtureRcgWrites;
   rcgDoorActive=sweet_disp_rcg_door_publish(&rcgDoor);assert(rcgDoorActive);
+  domainDoor.name="IOQcomDispCC-fixture";domainDoor.context=&domainDoorWrites;
+  domainDoor.queryDomain=Harness::fixtureDomainQuery;domainDoor.holdDomain=Harness::fixtureDomainHold;domainDoor.writes=Harness::fixtureDomainWrites;
+  domainDoorActive=sweet_disp_domain_door_publish(&domainDoor);assert(domainDoorActive);
   warmFixture();coreFixture();n=nub();r=make(n);m=new SweetMDSS();
   m->fLoop=IOWorkLoop::workLoop();m->fGate=IOCommandGate::commandGate(m);
   assert(m->fLoop->addEventSource(m->fGate)==0);m->fGateAdded=true;
@@ -106,6 +112,7 @@ struct Cold {
  void step(){::step(m,r);physical(m);}
  void finish(){for(unsigned i=0;i<4000&&m->coreBusy();++i)step();assert(m->fCorePhase==CoreReady&&m->coreReady());}
  ~Cold(){m->stop(n);auto before=trace.size();SweetMDSS::clockTimerAction(m,m->fClockTimer);assert(before==trace.size());
+  if(domainDoorActive){sweet_disp_domain_door_withdraw(&domainDoor);domainDoorActive=false;}
   if(rcgDoorActive){sweet_disp_rcg_door_withdraw(&rcgDoor);rcgDoorActive=false;}
   if(pllDoorActive){sweet_disp_pll_door_withdraw(&pllDoor);pllDoorActive=false;}
   m->release();queued.clear();destroy(r,n);dropNub(n);assert(!live&&!liveMaps&&!rawBlocks&&subscriptions.empty());rpmhOwner=0;}
