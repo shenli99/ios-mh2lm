@@ -617,6 +617,23 @@ C5-04 的请求只有"要多快"，父源由 owner 从到达的字段里读出�
 - **预期结果**：共享 setRate 不采用最后写入者覆盖策略。
 - **失败归属**：C5-10 constraints／arbitration／no-write-rejection。
 
+#### 实现与本地验证（0176 落地，待云端编译与实机环收口）
+
+- **公开仲裁契约**：在 `IOQcomClock.h/.cpp` 新增 `IOQcomRateConstraintMode`（`Range`／`Exact`）、`IOQcomRateConstraint`（`minHz`／`maxHz`／`parentSource`／`allowParentChange`）、`IOQcomRateArbitration` 与 `IOQcomClockProvider::{requestRateConstraint, releaseRateConstraint, inspectRateConstraints}`，采用固定容量 `fRateEntries[8]` × `kIOQcomRateHolders=4` 表（仅在 `fLock` 下修改，不跨后端虚调用持锁；`withdrawController` 与 `stop` 同步清空对应控制器的约束表）。
+- **零写入拒绝与共享父时钟保护**：
+  1. 参数与门控阶段（`stage=constraints`）：在接触硬件前校验区间合法性（`minHz>0`、`minHz<=maxHz`、Exact 必 `min==max`）、控制器与描述符、`kIOQcomCapSetRate`、`pinned`/`sharedWith`、槽位容量与令牌有效性。
+  2. 冲突与共享父源阶段（`stage=no-write-rejection`）：在读取或写入硬件前求取全持有者交集，上下限不相交报 `range-conflict`（`kIOReturnBusy`），涉及精确约束报 `exact-conflict`（`kIOReturnBusy`）；同一时钟多持有者请求变更父源或上游共享父时钟存在受约束子时钟且未获全部持有者 `allowParentChange` 授权时，直接报 `shared-parent-denied`（`kIOReturnNotPermitted`），全过程零读零写且保持既有约束与硬件寄存器不变。
+  3. 硬件仲裁阶段（`stage=arbitration`）：到达频率已落在交集 `[effMin, effMax]` 且父源一致时直接 `rate-satisfied`（`stores=0`）；需改频时复用已验 `setClockRateInternal(..., log=false)` 委托至 `IOQcomGCC::setClockRate`，写后复核 `toHz` 落在交集内才提交新约束，任一失败保持旧约束不变。
+- **独立诊断趟（`diagnoseRateArbitration`）**：排在 `diagnosePlls` 之后、`diag-done` 之前，不向 251/254 B 的 `rate-done` 行追加列；动态枚举首个 `kIOQcomCapSetRate` 样本（`cc1:0x5` `gcc_pdm2_clk_src`），由 `arb-a`／`arb-b` 依次演示 10 步场景（合法范围 `14.4–19.2 MHz` → 零写拒 `range-conflict` → 零写拒 `exact-conflict` → 零写拒 `shared-parent-denied` → 兼容重叠范围 `active=2` → `arb-a` 撤回 → `arb-b` 精确 `9.6 MHz` 真实两笔 store → `arb-b` 撤回 → `arb-a` 精确 `19.2 MHz` 真实两笔 store 复原 → `arb-a` 撤回 `active=0`），收尾 `phase=arb-done detail=arb-verified ... stores=4 active=0 writes=8`。全部 20 条实编产物行最长 230/254 B（含 7 B 前缀）。
+- **本地证据**：
+  - 源码：仅改 `IOQcomClock.h/.cpp`（无新文件、无 ADT 变更、无新增 MMIO 写入口，写仍只经 `IOQcomGCC::writeRegister`）；
+  - 主机夹具：`tools/tests/test-mh2lm-clock-rate-arb.py`（ASan/UBSan，真实 `IOReturn.h` 码表）覆盖无效约束/门控、`IOQcomGCC` 单/多消费者区间交集、冲突 `exact`/`min-max` 零读零写与旧票保留、撤回后真实改频与回退区间选择、同钟换源及上游共享父时钟未授权拒绝与双向授权通过、账本 `busy-holder` 拒绝、撤回控制器清理、表满/令牌回绕与 254 B 预算，全部 PASS；既有 6 套时钟测试（`clock-provider`/`dispcc-backend`/`clock-domain`/`clock-pll`/`rpmhcc-backend`/`gcc-backend`）全绿；
+  - 变异检验：10 处独立变异（跳过冲突检查、合并 exact/range、跳过同钟换源检查、跳过上游父钟保护、忽略旧持有者授权、跳过撤回清理、跳过 exact 等式校验、跳过写后边界校验、跳过区间边界回退、跳过改频触发）10/10 全部由运行时断言打红；
+  - ARM64 单编：以 0175 构建树真实 XNU 头文件在 `iokit/DEVELOPMENT` 下用 `clang++-19 -target arm64-apple-darwin` 编过 `IOQcomClock.cpp`／`IOQcomGCC.cpp`／`IOQcomDispCC.cpp`／`IOQcomRPMhCC.cpp`，四文件全部 `rc=0`，导出全部 9 个 C5-10 符号；
+  - 审计器与自检：`audit-clock-log.py --c5-10`（蕴含 `--c5-07`）＋`make-c5-10-ring.py`＋`selftest-c5-10-auditor.py` 全绿（7 个 `IOReturn.h` 码值核对、20/20 实编产物行与合成环逐字节一致、15 变体 1 正 14 负全过、双向范围门禁：`--c5-07` 拒 C5-10 环、`--c5-07` 仍收真 0175 环、`--c5-10` 拒真 0175 环并报 `predates C5-10`）；`selftest-c5-07-auditor.py` 与 `selftest-c5-06-auditor.py` 回归全绿；
+  - CircleCI 标记：`.github/workflows/circleci.yml` 新增 3 条 `require_marker`。
+- **实机待验（0176）**：待云端产出 `xnu-kernel-0176.gz`／`xnu-buildtree-0176.gz` 并打包启动后，以 `--c5-10` 审计真机环收口。
+
 ### C5-11 协调一次 corner 提升后的升频
 
 - **目标**：一个已验频点转换必须等真实供电／corner 提升完成后才执行升频。
