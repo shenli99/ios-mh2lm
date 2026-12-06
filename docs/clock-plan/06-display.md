@@ -266,16 +266,21 @@ rate 多半是 Unknown，而一个大多数时候只能回答 Unknown 的能力�
   - **双向不兜底实测成立**：真 `0185` 交 `--c6-07` 拒（报含 C6-03b 行），真 `0184` 交 `--c6-03b` 报 `predates C6-03b`，`--c6-07` 仍收真 `0184`。
   - **边界诚实说明**：`0185` 自然暖启动中 `branch=4/5/6`（`byte0`/`byte0_intf`/`pclk0`）完成 6 笔真实关/开写交接（`branches_written_on_boot=[4,5,6]`）；`branch=0/1/2/3`（`ahb`/`mdp`/`vsync`/`esc0`）在暖启动到达即由 ABL 开启（`branches_inherited_only=[0,1,2,3]`，随后 `0186` 真机息屏/亮屏实测 `branch=3` 写入 2 笔），其旧直写路径均已彻底移除并经宿主 ASan/UBSan + 10/10 变异覆盖；C6-04（DSI0）与 C6-05（MDP）所需的全部底层 branch 单写者前置至此已全部实机闭环。
 
-#### C6-03c 剩余 2 支显示 RSC branch（`branch=8` `0x400c` / `branch=9` `0x4008`，完成 10/10 全显示 branch 归口，待 0188 实机闭环，2026-12-06）
+#### C6-03c 剩余 2 支显示 RSC branch（`branch=8` `0x400c` / `branch=9` `0x4008`，完成 10/10 全显示 branch 归口，0188 实机收口，2026-12-06）
 
 - **为何先做 C6-03c 再做 C6-06**：C6-06 显式要求「前置：对应 RSC branch 已逐项完成 C6-03」。`SweetClockRSC`（`mask=0x381`）涵盖 `branch 0/7/8/9`，此前 `0/7` 已迁入 `IOQcomDispCC`，仅剩 `branch=8`（`disp_cc_mdss_rscc_ahb_clk`, `0x400c`, `cc2:0xd`, `BRANCH_HALT`）与 `branch=9`（`disp_cc_mdss_rscc_vsync_clk`, `0x4008`, `cc2:0xe`, `BRANCH_HALT`）两支。
 - **迁移对象与单写者边界**：扩展 `SweetDispBranchDoor.h`（`kSweetDispBranchRsccAhb=8u` / `kSweetDispBranchRsccVsync=9u` / `kSweetDispBranchAllCount=10u`）与 `IOQcomDispCC.{h,cpp}`（新增 `cc2:0xd`/`cc2:0xe` 并保持 `kIOQcomDispClockCount=2`、`writeRegister(`=10、`*(volatile uint32_t *)`=1 不变），零写发布 `phase=rsc-branch-handoff mask=0x300 branches=2 mode=halt writes=0`（位于 `dsi-branch-handoff` 与 `dispcc phase=register` 之间），写路径输出 `phase=rsc-branch-write`；彻底删除 `SweetMDSSClock.inc` 中最后一条 `dp_wr(dp_dispcc, b.cbcr, want)` 路径，至此 `SweetMDSS` 对全部 10 支显示 branch（`0..9`, `mask=0x3ff`）实现 **零直接 CBCR 写**。
-- **本机验证（已通过，待 0188 实机闭环）**：
+- **本机验证（已通过）**：
   - `tools/tests/test-mh2lm-dispcc-rsc-branch-handoff.py`（ASan/UBSan）覆盖发布序、`ownsHandoffClock(13,14)`、冷启 `branch=7/8/9` 开启与末位释放全走 `IOQcomDispCC::writeRegister()` 且保留非 bit0 位、撤门零回退拒绝、越界 `10/11/99` 与无窗口拒绝；全部 15 套 DISPCC／MDSS 宿主回归套件 15/15 全绿。
   - **变异检验**：8/8 独立变异全杀（100%）。
   - **ARM64 交叉编译**：基于 `artifact-0187/buildtree` 八文件交叉编译全 `rc=0`。
   - **审计器自检**：`audit-clock-log.py --c6-03c`（隐含 `--c6-05`）＋`make-c6-03c-ring.py`＋`selftest-c6-03c-auditor.py`（1/1 实编产物行逐字节一致、10 变体、与真 `0187` 环双向范围检查）全部 PASS。
-- **诚实预期**：暖启动时 `0x400c`/`0x4008` 由 ABL 继承开启（`owned=0x80`），`0188` 实机环验证零写发布与全 10 支零直写内核形态（`branches_inherited_only=[8,9]`），冷启/末位关写已由宿主 ASan/UBSan ＋ 8/8 变异覆盖；C6 进度保持 **8/14**，待 `0188` 闭环后直接推进 **C6-06**。
+- **0188 实机收口证据（2026-12-06）**：
+  - 内核 `kernel.development.mh2lm`（`18,242,568 B`，SHA256 `6ca82dc8…`，`SHA256SUMS: OK`，构建树全部 88 份 `IOQcom*`/`Sweet*` 源码与 `0da9b85` 逐字节一致）；打包脚本 `out-bs/mk16k-0188.sh`（新增 C6-03c 门禁 `phase=rsc-branch-handoff`／`rsc-branch-write`；拿 `0187` 内核负向门禁拒收；两趟 19 张镜像逐字节一致）；主图 `boot-16k-0188-gpioirq-panel-pipeline.img`（`35,545,088 B`，SHA256 `ade644e2…`，内嵌 FAT ramdisk 抽回 `kernel.macho` `6ca82dc8…` 与 ADT `8d69b945…` 逐字节核对通过）；`fastboot boot` 一次顺利亮屏进桌面，实测亮度调节与完整息屏/亮屏恢复全程无异常。
+  - 真环 `logs/sweetlog-0188-0.bin`（SHA256 `230c6aa9…`，`4,198,400 B`，`total=521470` / `flush_sequence=17` / 未回卷，5,883 行）经全链（含 `--c6-03c`）审计一次 `rc=0`（报告 `scratch/artifact-0128/device-log-review-0188-c6-03c.json`）：`clock_error=0`、`error_inventory` 空、`clock_warn=15`（零新增）、`clock_lines_total=261`、`console_rows.longest=251/254`。
+  - **关键实机行序**：第 187～193 行 `IOQcomDispCC` 依次零写发布 `branch-handoff (branch=7)` → `dsi-branch-handoff (mask=0x7f, branches=7)` → **`rsc-branch-handoff (resource=cc2:0xd, mask=0x300, branches=2, mode=halt, writes=0)`** → `pll-handoff` → `rcg-handoff` → `gdsc-handoff` → `dispcc phase=register (clocks=2, writes=0)`；第 2420～2426 行自然暖启动 `branch=7` 命中 `IOQcomDispCC`（`direct-writes=0`, `owner-writes=19`）并落地 `token=2 state=2 mask=0x381 owned=0x80`（`branch=8/9` 到达即由 ABL 继承开启，零写）；随后 DSI0（`binding=1`）与 MDP（`binding=2`, `mdp-scanout=65539` → OFF `holders=0` → ON `65578`）及 `branch=3..6` 息屏/亮屏全部走 `IOQcomDispCC` 零直写收束至第 5017 行 `operation=3 parked=0 data-restored=1 link-rebuilt=1`，`verdict.disp_rsc_branch_handoff.evidence=proven` / `card_evidence=true` / `unexpected=false`。
+  - **双向不兜底实测成立**：真 `0188` 交 `--c6-05` 拒（报含 C6-03c 行），真 `0187` 交 `--c6-03c` 报 `predates C6-03c`，`--c6-05` 仍收真 `0187`。
+  - **诚实边界与推进**：`0188` 自然暖启动 `branch=8/9` 由 ABL 继承开启（`branches_written_on_boot=[]`, `branches_inherited_only=[8,9]`），冷启开/末位关写已由宿主 ASan/UBSan ＋ 8/8 变异证明，且内核镜像中 `SweetMDSS` 对全部 10 支显示 branch 已零直写；C6 14 卡主进度保持 **8/14**（C6-03c 为子卡），C6-06 的全部底层 RSC branch 单写者前置至此已完全满足。
 
 ### C6-04 将 DSI0 租约调用绑定到公共 clock 句柄
 
