@@ -165,6 +165,16 @@ static const char *pllVerdictName(uint32_t verdict)
 	}
 }
 
+/* C5-10: constraint mode names for ring auditability. */
+static const char *rateModeName(uint32_t mode)
+{
+	switch (mode) {
+	case kIOQcomRateConstraintRange: return "range";
+	case kIOQcomRateConstraintExact: return "exact";
+	default: return "unknown";
+	}
+}
+
 /* Structural validation of one descriptor. Identity, kind, halt semantics,
  * parent shape and the capability vocabulary are the whole contract a
  * controller may publish in this candidate. */
@@ -685,6 +695,8 @@ bool IOQcomClockProvider::start(IOService *provider)
 	fHandles=0;
 	fNextLedgerToken=1;
 	memset(fLedger,0,sizeof fLedger);
+	fNextRateToken=1;
+	memset(fRateEntries,0,sizeof fRateEntries);
 	fStopping=false;
 	fDiagCall=thread_call_allocate(diagnose,this);
 	if (!fDiagCall) {
@@ -738,6 +750,7 @@ void IOQcomClockProvider::stop(IOService *provider)
 		}
 		/* Every registration is gone, so every demand entry is void. */
 		memset(fLedger,0,sizeof fLedger);
+		memset(fRateEntries,0,sizeof fRateEntries);
 		IOLockUnlock(fLock);
 	}
 	__atomic_store_n(&gPublishedProvider,NULL,__ATOMIC_RELEASE);
@@ -845,9 +858,10 @@ IOReturn IOQcomClockProvider::withdrawController(IOQcomClockController *controll
 		 kIOReturnNotFound);
 		return kIOReturnNotFound;
 	}
-	/* A withdrawn registration owes no demand: its ledger entries are dropped
-	 * before anyone can mistake them for the replacement's state. */
+	/* A withdrawn registration owes no demand: its ledger and rate-constraint
+	 * entries are dropped before anyone can mistake them for a replacement's state. */
 	ledgerForget(victim->clockControllerID());
+	rateConstraintForget(victim->clockControllerID());
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C1 resource=cc%u consumer=provider phase=withdraw result=0\n",
 	 victim->clockControllerID());
 	victim->release();
@@ -2456,6 +2470,876 @@ unsigned IOQcomClockProvider::diagnosePlls(IOService *consumer,uint64_t *totalSt
 	return started;
 }
 
+/* ------------------------------------------- rate arbitration, C5-10 */
+
+IOQcomClockProvider::RateConstraintEntry *
+IOQcomClockProvider::rateEntry(uint32_t controller,uint32_t localID,
+ uint64_t generation,bool create)
+{
+	for (unsigned i=0;i<kIOQcomRateEntries;i++) {
+		if (fRateEntries[i].active&&fRateEntries[i].controller==controller&&
+		 fRateEntries[i].localID==localID)
+			return &fRateEntries[i];
+	}
+	if (!create) return NULL;
+	for (unsigned i=0;i<kIOQcomRateEntries;i++) {
+		if (fRateEntries[i].active) continue;
+		memset(&fRateEntries[i],0,sizeof fRateEntries[i]);
+		fRateEntries[i].controller=controller;
+		fRateEntries[i].localID=localID;
+		fRateEntries[i].generation=generation;
+		fRateEntries[i].active=true;
+		return &fRateEntries[i];
+	}
+	return NULL;
+}
+
+IOQcomClockProvider::RateConstraintEntry *
+IOQcomClockProvider::rateToken(uint32_t token,unsigned *index)
+{
+	if (!token) {
+		if (index) *index=kIOQcomRateHolders;
+		return NULL;
+	}
+	for (unsigned i=0;i<kIOQcomRateEntries;i++) {
+		if (!fRateEntries[i].active) continue;
+		for (unsigned slot=0;slot<kIOQcomRateHolders;slot++) {
+			if (fRateEntries[i].slots[slot].token!=token) continue;
+			if (index) *index=slot;
+			return &fRateEntries[i];
+		}
+	}
+	if (index) *index=kIOQcomRateHolders;
+	return NULL;
+}
+
+void IOQcomClockProvider::rateConstraintForget(uint32_t controller)
+{
+	if (!fLock) return;
+	IOLockLock(fLock);
+	for (unsigned i=0;i<kIOQcomRateEntries;i++) {
+		if (!fRateEntries[i].active||fRateEntries[i].controller!=controller) continue;
+		memset(&fRateEntries[i],0,sizeof fRateEntries[i]);
+	}
+	IOLockUnlock(fLock);
+}
+
+void
+IOQcomClockProvider::rateEntryBounds(const RateConstraintEntry *entry,
+ uint64_t *effMin,uint64_t *effMax)
+{
+	uint64_t lo=0, hi=0;
+	bool first=true;
+	if (entry&&entry->active&&entry->holders) {
+		for (unsigned s=0;s<kIOQcomRateHolders;s++) {
+			if (!entry->slots[s].token) continue;
+			if (first) {
+				lo=entry->slots[s].minHz;
+				hi=entry->slots[s].maxHz;
+				first=false;
+			} else {
+				if (entry->slots[s].minHz>lo) lo=entry->slots[s].minHz;
+				if (entry->slots[s].maxHz<hi) hi=entry->slots[s].maxHz;
+			}
+		}
+	}
+	if (effMin) *effMin=lo;
+	if (effMax) *effMax=hi;
+}
+
+static bool
+rateConstraintValid(const IOQcomRateConstraint *c)
+{
+	if (!c) return false;
+	if (c->mode!=kIOQcomRateConstraintRange&&c->mode!=kIOQcomRateConstraintExact)
+		return false;
+	if (!c->minHz||!c->maxHz||c->minHz>c->maxHz) return false;
+	if (c->mode==kIOQcomRateConstraintExact&&c->minHz!=c->maxHz) return false;
+	return true;
+}
+
+/* C5-10: arbitrate min/max/exact constraints from multiple consumers on a clock.
+ * Every incompatibility - disjoint bounds, conflicting exact rate, or an
+ * unauthorized shared-parent rate/mux change - is rejected before any hardware
+ * store, leaving prior constraints and hardware configuration untouched. */
+IOReturn IOQcomClockProvider::requestRateConstraintInternal(uint32_t controllerID,
+ uint32_t localID,const char *consumer,uint32_t *token,
+ const IOQcomRateConstraint *constraint,IOQcomRateArbitration *arb,bool log)
+{
+	if (arb) {
+		memset(arb,0,sizeof *arb);
+		arb->stage="constraints";
+		arb->detail="invalid-constraint";
+	}
+	if (!consumer||!consumer[0]) consumer="unknown";
+	if (!token||!constraint||!arb||controllerID==0||controllerID>=kIOQcomCCMax||localID==0)
+		return kIOReturnBadArgument;
+	char resource[kIOQcomLogBuf];
+	clockResource(resource,sizeof resource,controllerID,localID);
+	const uint32_t reqToken=*token;
+	if (!rateConstraintValid(constraint)) {
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=arb-req result=%d stage=constraints detail=invalid-constraint m=%s req=%llu..%llu eff=0..0 par=%s tok=%u act=0 st=0\n",
+		 resource,consumer,kIOReturnBadArgument,rateModeName(constraint->mode),
+		 (unsigned long long)constraint->minHz,(unsigned long long)constraint->maxHz,
+		 clockSourceName(constraint->parentSource),reqToken);
+		return kIOReturnBadArgument;
+	}
+	if (!fLock) {
+		arb->detail="controller-absent";
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=arb-req result=%d stage=constraints detail=controller-absent m=%s req=%llu..%llu eff=0..0 par=%s tok=%u act=0 st=0\n",
+		 resource,consumer,kIOReturnNotReady,rateModeName(constraint->mode),
+		 (unsigned long long)constraint->minHz,(unsigned long long)constraint->maxHz,
+		 clockSourceName(constraint->parentSource),reqToken);
+		return kIOReturnNotReady;
+	}
+	IOQcomClockController *controller=NULL;
+	uint64_t generation=0;
+	IOReturn result=retainController(controllerID,0,&controller,&generation);
+	if (result!=kIOReturnSuccess) {
+		arb->detail="controller-absent";
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=arb-req result=%d stage=constraints detail=controller-absent m=%s req=%llu..%llu eff=0..0 par=%s tok=%u act=0 st=0\n",
+		 resource,consumer,kIOReturnNotReady,rateModeName(constraint->mode),
+		 (unsigned long long)constraint->minHz,(unsigned long long)constraint->maxHz,
+		 clockSourceName(constraint->parentSource),reqToken);
+		return kIOReturnNotReady;
+	}
+	IOQcomClockInfo info;
+	memset(&info,0,sizeof info);
+	result=controller->copyClockInfo(localID,&info);
+	const char *gateDetail=NULL;
+	IOReturn gateResult=kIOReturnSuccess;
+	if (result!=kIOReturnSuccess) {
+		gateResult=kIOReturnNotReady;
+		gateDetail="descriptor-absent";
+	} else if (!clockDescriptorValid(&info)||
+	 info.controller!=controller->clockControllerID()||info.localID!=localID) {
+		gateResult=kIOReturnBadArgument;
+		gateDetail="descriptor-malformed";
+	} else if (!(info.capabilities&kIOQcomCapSetRate)) {
+		gateResult=kIOReturnUnsupported;
+		gateDetail="capability-absent";
+	} else if (info.pinned) {
+		gateResult=kIOReturnNotPermitted;
+		gateDetail="pinned-clock";
+	} else if (info.sharedWith) {
+		gateResult=kIOReturnNotPermitted;
+		gateDetail="shared-clock";
+	}
+	if (gateResult!=kIOReturnSuccess) {
+		controller->release();
+		arb->stage="constraints";
+		arb->detail=gateDetail;
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=arb-req result=%d stage=constraints detail=%s m=%s req=%llu..%llu eff=0..0 par=%s tok=%u act=0 st=0\n",
+		 resource,consumer,gateResult,gateDetail,rateModeName(constraint->mode),
+		 (unsigned long long)constraint->minHz,(unsigned long long)constraint->maxHz,
+		 clockSourceName(constraint->parentSource),reqToken);
+		return gateResult;
+	}
+	/* Phase 1: pure in-memory intersection and shared-parent authorization check
+	 * under fLock, strictly BEFORE touching hardware. */
+	uint32_t oldHolders=0, oldParent=kIOQcomSourceNone;
+	uint64_t oldEffMin=0, oldEffMax=0, oldHz=0;
+	uint64_t candMin=constraint->minHz, candMax=constraint->maxHz;
+	uint32_t wantedParent=constraint->parentSource;
+	uint32_t otherHolders=0;
+	bool allOthersAllowParent=true;
+	bool childProtected=false;
+	const char *preStage=NULL, *preDetail=NULL;
+	IOReturn preResult=kIOReturnSuccess;
+	IOLockLock(fLock);
+	if (!fReady||fStopping||!fSlots[controllerID].active||
+	 fSlots[controllerID].generation!=generation) {
+		preResult=kIOReturnNotReady;
+		preStage="constraints";
+		preDetail="controller-absent";
+	} else {
+		RateConstraintEntry *existing=rateEntry(controllerID,localID,generation,false);
+		if (existing&&existing->generation!=generation) {
+			memset(existing,0,sizeof *existing);
+			existing=NULL;
+		}
+		unsigned existingSlot=kIOQcomRateHolders;
+		if (reqToken) {
+			if (existing) {
+				for (unsigned s=0;s<kIOQcomRateHolders;s++) {
+					if (existing->slots[s].token==reqToken) { existingSlot=s; break; }
+				}
+			}
+			if (existingSlot>=kIOQcomRateHolders) {
+				preResult=kIOReturnNotFound;
+				preStage="constraints";
+				preDetail="unknown-token";
+			}
+		} else {
+			if (existing) {
+				if (existing->holders>=kIOQcomRateHolders) {
+					preResult=kIOReturnNoResources;
+					preStage="constraints";
+					preDetail="holders-full";
+				}
+			} else {
+				bool hasFree=false;
+				for (unsigned i=0;i<kIOQcomRateEntries;i++) {
+					if (!fRateEntries[i].active) { hasFree=true; break; }
+				}
+				if (!hasFree) {
+					preResult=kIOReturnNoResources;
+					preStage="constraints";
+					preDetail="table-full";
+				}
+			}
+		}
+		if (existing) {
+			oldHolders=existing->holders;
+			oldParent=existing->activeParent;
+			oldHz=existing->currentHz;
+			rateEntryBounds(existing,&oldEffMin,&oldEffMax);
+		}
+		if (preResult==kIOReturnSuccess) {
+			bool anyExact=(constraint->mode==kIOQcomRateConstraintExact);
+			bool parentConflict=false;
+			uint32_t explicitParent=constraint->parentSource;
+			if (existing) {
+				for (unsigned s=0;s<kIOQcomRateHolders;s++) {
+					if (!existing->slots[s].token||s==existingSlot) continue;
+					const RateConstraintHolder &h=existing->slots[s];
+					otherHolders++;
+					if (h.minHz>candMin) candMin=h.minHz;
+					if (h.maxHz<candMax) candMax=h.maxHz;
+					if (h.mode==kIOQcomRateConstraintExact) anyExact=true;
+					if (!h.allowParentChange) allOthersAllowParent=false;
+					if (h.parentSource!=kIOQcomSourceNone) {
+						if (explicitParent!=kIOQcomSourceNone&&explicitParent!=h.parentSource)
+							parentConflict=true;
+						else if (explicitParent==kIOQcomSourceNone)
+							explicitParent=h.parentSource;
+					}
+				}
+			}
+			if (wantedParent==kIOQcomSourceNone) {
+				if (explicitParent!=kIOQcomSourceNone) wantedParent=explicitParent;
+				else if (existing&&existing->activeParent!=kIOQcomSourceNone)
+					wantedParent=existing->activeParent;
+			}
+			/* Check 1: shared clock mux/parent authorization before any HW access. */
+			if (otherHolders>0) {
+				if (parentConflict) {
+					preResult=kIOReturnNotPermitted;
+					preStage="no-write-rejection";
+					preDetail="shared-parent-denied";
+				} else if (existing&&existing->activeParent!=kIOQcomSourceNone&&
+				 wantedParent!=kIOQcomSourceNone&&wantedParent!=existing->activeParent&&
+				 !(constraint->allowParentChange&&allOthersAllowParent)) {
+					preResult=kIOReturnNotPermitted;
+					preStage="no-write-rejection";
+					preDetail="shared-parent-denied";
+				}
+			}
+			/* Check 2: rate bound intersection before any HW access. */
+			if (preResult==kIOReturnSuccess&&candMin>candMax) {
+				preResult=kIOReturnBusy;
+				preStage="no-write-rejection";
+				preDetail=anyExact?"exact-conflict":"range-conflict";
+			}
+			/* Check 3: is this clock a declared local parent of any active constrained
+			 * child clock? If so, modifying its rate/parent requires explicit
+			 * allowParentChange authorization across requester and every child holder. */
+			if (preResult==kIOReturnSuccess) {
+				for (unsigned i=0;i<kIOQcomRateEntries&&!childProtected;i++) {
+					const RateConstraintEntry &e=fRateEntries[i];
+					if (!e.active||!e.holders) continue;
+					if (e.controller==controllerID&&e.localID==localID) continue;
+					bool isParent=false;
+					for (unsigned p=0;p<e.parentCount;p++) {
+						if (e.parentController[p]==controllerID&&e.parentLocalID[p]==localID) {
+							isParent=true;
+							break;
+						}
+					}
+					if (!isParent) continue;
+					bool childAllows=constraint->allowParentChange;
+					for (unsigned s=0;s<kIOQcomRateHolders&&childAllows;s++) {
+						if (e.slots[s].token&&!e.slots[s].allowParentChange)
+							childAllows=false;
+					}
+					if (!childAllows) childProtected=true;
+				}
+			}
+		}
+	}
+	IOLockUnlock(fLock);
+	if (preResult!=kIOReturnSuccess) {
+		controller->release();
+		arb->token=reqToken;
+		arb->activeHolders=oldHolders;
+		arb->effectiveMinHz=oldEffMin;
+		arb->effectiveMaxHz=oldEffMax;
+		arb->arrivedHz=oldHz;
+		arb->resolvedHz=oldHz;
+		arb->parentSource=oldParent;
+		arb->stores=0;
+		arb->polls=0;
+		arb->changed=false;
+		arb->applied=false;
+		arb->stage=preStage;
+		arb->detail=preDetail;
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=arb-req result=%d stage=%s detail=%s m=%s req=%llu..%llu eff=%llu..%llu par=%s tok=%u act=%u st=0\n",
+		 resource,consumer,preResult,preStage,preDetail,rateModeName(constraint->mode),
+		 (unsigned long long)constraint->minHz,(unsigned long long)constraint->maxHz,
+		 (unsigned long long)oldEffMin,(unsigned long long)oldEffMax,
+		 clockSourceName(constraint->parentSource),reqToken,oldHolders);
+		return preResult;
+	}
+	/* Phase 2: live hardware state query. Never relies on cached HW rate. */
+	IOQcomClockState state;
+	memset(&state,0,sizeof state);
+	IOReturn queried=controller->copyClockState(localID,&state);
+	controller->release();
+	if (queried!=kIOReturnSuccess||!state.rateKnown||!state.configuredHz) {
+		arb->token=reqToken;
+		arb->activeHolders=oldHolders;
+		arb->effectiveMinHz=oldEffMin;
+		arb->effectiveMaxHz=oldEffMax;
+		arb->arrivedHz=0;
+		arb->resolvedHz=0;
+		arb->parentSource=oldParent;
+		arb->stores=0;
+		arb->polls=0;
+		arb->stage="no-write-rejection";
+		arb->detail="origin-rate-unknown";
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=arb-req result=%d stage=no-write-rejection detail=origin-rate-unknown m=%s req=%llu..%llu eff=%llu..%llu par=%s tok=%u act=%u st=0\n",
+		 resource,consumer,kIOReturnUnsupported,rateModeName(constraint->mode),
+		 (unsigned long long)constraint->minHz,(unsigned long long)constraint->maxHz,
+		 (unsigned long long)oldEffMin,(unsigned long long)oldEffMax,
+		 clockSourceName(constraint->parentSource),reqToken,oldHolders);
+		return kIOReturnUnsupported;
+	}
+	const uint64_t arrivedHz=state.configuredHz;
+	const uint32_t arrivedParent=state.selected.source;
+	const uint32_t targetParent=(wantedParent!=kIOQcomSourceNone)?wantedParent:arrivedParent;
+	const bool needParentMove=(targetParent!=arrivedParent);
+	const bool needRateMove=(arrivedHz<candMin||arrivedHz>candMax);
+	const bool needHwChange=needParentMove||needRateMove;
+	if (needParentMove&&otherHolders>0&&!(constraint->allowParentChange&&allOthersAllowParent)) {
+		arb->token=reqToken;
+		arb->activeHolders=oldHolders;
+		arb->effectiveMinHz=oldEffMin;
+		arb->effectiveMaxHz=oldEffMax;
+		arb->arrivedHz=arrivedHz;
+		arb->resolvedHz=arrivedHz;
+		arb->parentSource=arrivedParent;
+		arb->stage="no-write-rejection";
+		arb->detail="shared-parent-denied";
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=arb-req result=%d stage=no-write-rejection detail=shared-parent-denied m=%s req=%llu..%llu eff=%llu..%llu par=%s tok=%u act=%u st=0\n",
+		 resource,consumer,kIOReturnNotPermitted,rateModeName(constraint->mode),
+		 (unsigned long long)constraint->minHz,(unsigned long long)constraint->maxHz,
+		 (unsigned long long)oldEffMin,(unsigned long long)oldEffMax,
+		 clockSourceName(targetParent),reqToken,oldHolders);
+		return kIOReturnNotPermitted;
+	}
+	if (needHwChange&&childProtected) {
+		arb->token=reqToken;
+		arb->activeHolders=oldHolders;
+		arb->effectiveMinHz=oldEffMin;
+		arb->effectiveMaxHz=oldEffMax;
+		arb->arrivedHz=arrivedHz;
+		arb->resolvedHz=arrivedHz;
+		arb->parentSource=arrivedParent;
+		arb->stage="no-write-rejection";
+		arb->detail="shared-parent-denied";
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=arb-req result=%d stage=no-write-rejection detail=shared-parent-denied m=%s req=%llu..%llu eff=%llu..%llu par=%s tok=%u act=%u st=0\n",
+		 resource,consumer,kIOReturnNotPermitted,rateModeName(constraint->mode),
+		 (unsigned long long)constraint->minHz,(unsigned long long)constraint->maxHz,
+		 (unsigned long long)oldEffMin,(unsigned long long)oldEffMax,
+		 clockSourceName(targetParent),reqToken,oldHolders);
+		return kIOReturnNotPermitted;
+	}
+	/* Phase 3: delegate hardware change (when required) to verified setRate. */
+	uint64_t resolvedHz=arrivedHz;
+	uint32_t resolvedParent=arrivedParent;
+	uint32_t stores=0, polls=0;
+	bool changed=false;
+	const char *okDetail="rate-satisfied";
+	if (needHwChange) {
+		uint64_t targets[2]={0,0};
+		unsigned nTargets=0;
+		if (!needRateMove) {
+			targets[0]=arrivedHz;
+			nTargets=1;
+		} else if (candMin==candMax) {
+			targets[0]=candMin;
+			nTargets=1;
+		} else if (arrivedHz<candMin) {
+			targets[0]=candMin;
+			targets[1]=candMax;
+			nTargets=2;
+		} else {
+			targets[0]=candMax;
+			targets[1]=candMin;
+			nTargets=2;
+		}
+		IOQcomClockRate rate;
+		memset(&rate,0,sizeof rate);
+		IOReturn hwResult=kIOReturnUnsupported;
+		for (unsigned t=0;t<nTargets;t++) {
+			memset(&rate,0,sizeof rate);
+			rate.parentSource=targetParent;
+			hwResult=setClockRateInternal(controllerID,localID,generation,consumer,
+			 "arb-set",targets[t],&rate,false);
+			stores+=rate.stores;
+			polls+=rate.polls;
+			if (hwResult==kIOReturnSuccess) break;
+			if (hwResult!=kIOReturnUnsupported||rate.stores!=0) break;
+		}
+		if (hwResult!=kIOReturnSuccess) {
+			const char *failStage=(stores==0)?"no-write-rejection":"arbitration";
+			const char *failDetail=rate.detail?rate.detail:"rate-failed";
+			arb->token=reqToken;
+			arb->activeHolders=oldHolders;
+			arb->effectiveMinHz=oldEffMin;
+			arb->effectiveMaxHz=oldEffMax;
+			arb->arrivedHz=arrivedHz;
+			arb->resolvedHz=rate.toHz?rate.toHz:arrivedHz;
+			arb->parentSource=arrivedParent;
+			arb->stores=stores;
+			arb->polls=polls;
+			arb->changed=false;
+			arb->applied=false;
+			arb->stage=failStage;
+			arb->detail=failDetail;
+			if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=arb-req result=%d stage=%s detail=%s m=%s req=%llu..%llu eff=%llu..%llu par=%s tok=%u act=%u st=%u\n",
+			 resource,consumer,hwResult,failStage,failDetail,rateModeName(constraint->mode),
+			 (unsigned long long)constraint->minHz,(unsigned long long)constraint->maxHz,
+			 (unsigned long long)oldEffMin,(unsigned long long)oldEffMax,
+			 clockSourceName(targetParent),reqToken,oldHolders,stores);
+			return hwResult;
+		}
+		if (rate.toHz<candMin||rate.toHz>candMax) {
+			arb->token=reqToken;
+			arb->activeHolders=oldHolders;
+			arb->effectiveMinHz=oldEffMin;
+			arb->effectiveMaxHz=oldEffMax;
+			arb->arrivedHz=arrivedHz;
+			arb->resolvedHz=rate.toHz;
+			arb->parentSource=rate.parentSource;
+			arb->stores=stores;
+			arb->polls=polls;
+			arb->stage="arbitration";
+			arb->detail="rate-out-of-bounds";
+			if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=arb-req result=%d stage=arbitration detail=rate-out-of-bounds m=%s req=%llu..%llu eff=%llu..%llu par=%s tok=%u act=%u st=%u\n",
+			 resource,consumer,kIOReturnIOError,rateModeName(constraint->mode),
+			 (unsigned long long)constraint->minHz,(unsigned long long)constraint->maxHz,
+			 (unsigned long long)oldEffMin,(unsigned long long)oldEffMax,
+			 clockSourceName(rate.parentSource),reqToken,oldHolders,stores);
+			return kIOReturnIOError;
+		}
+		resolvedHz=rate.toHz;
+		resolvedParent=rate.parentSource;
+		changed=rate.changed;
+		okDetail=changed?"rate-applied":"rate-satisfied";
+	}
+	/* Phase 4: commit constraint under fLock after re-verifying generation. */
+	uint32_t issued=reqToken;
+	uint32_t activeHolders=0;
+	uint64_t effMin=0, effMax=0;
+	IOReturn commitResult=kIOReturnSuccess;
+	const char *commitStage="arbitration", *commitDetail=okDetail;
+	IOLockLock(fLock);
+	if (!fReady||fStopping||!fSlots[controllerID].active||
+	 fSlots[controllerID].generation!=generation) {
+		commitResult=kIOReturnNotReady;
+		commitStage="constraints";
+		commitDetail="controller-absent";
+	} else {
+		RateConstraintEntry *entry=rateEntry(controllerID,localID,generation,true);
+		if (!entry) {
+			commitResult=kIOReturnNoResources;
+			commitStage="constraints";
+			commitDetail="table-full";
+		} else {
+			if (entry->generation!=generation) {
+				memset(entry,0,sizeof *entry);
+				entry->controller=controllerID;
+				entry->localID=localID;
+				entry->generation=generation;
+				entry->active=true;
+			}
+			unsigned slot=kIOQcomRateHolders;
+			if (reqToken) {
+				for (unsigned s=0;s<kIOQcomRateHolders;s++) {
+					if (entry->slots[s].token==reqToken) { slot=s; break; }
+				}
+				if (slot>=kIOQcomRateHolders) {
+					commitResult=kIOReturnNotFound;
+					commitStage="constraints";
+					commitDetail="unknown-token";
+				}
+			} else {
+				for (unsigned s=0;s<kIOQcomRateHolders;s++) {
+					if (!entry->slots[s].token) { slot=s; break; }
+				}
+				if (slot>=kIOQcomRateHolders) {
+					commitResult=kIOReturnNoResources;
+					commitStage="constraints";
+					commitDetail="holders-full";
+				} else {
+					issued=fNextRateToken++;
+					if (fNextRateToken==0) fNextRateToken=1;
+					while (issued==0||rateToken(issued,NULL)) {
+						issued=fNextRateToken++;
+						if (fNextRateToken==0) fNextRateToken=1;
+					}
+					entry->holders++;
+				}
+			}
+			if (commitResult==kIOReturnSuccess) {
+				entry->slots[slot].token=issued;
+				entry->slots[slot].mode=constraint->mode;
+				entry->slots[slot].minHz=constraint->minHz;
+				entry->slots[slot].maxHz=constraint->maxHz;
+				entry->slots[slot].parentSource=constraint->parentSource;
+				entry->slots[slot].allowParentChange=constraint->allowParentChange;
+				entry->activeParent=resolvedParent;
+				entry->currentHz=resolvedHz;
+				entry->parentCount=0;
+				for (unsigned p=0;p<info.possibleCount&&p<kIOQcomMaxParents;p++) {
+					if (info.possible[p].source!=kIOQcomSourceLocal) continue;
+					entry->parentController[entry->parentCount]=info.possible[p].controller;
+					entry->parentLocalID[entry->parentCount]=info.possible[p].localID;
+					entry->parentCount++;
+				}
+				activeHolders=entry->holders;
+				rateEntryBounds(entry,&effMin,&effMax);
+			}
+		}
+	}
+	IOLockUnlock(fLock);
+	if (commitResult!=kIOReturnSuccess) {
+		arb->token=reqToken;
+		arb->activeHolders=oldHolders;
+		arb->effectiveMinHz=oldEffMin;
+		arb->effectiveMaxHz=oldEffMax;
+		arb->arrivedHz=arrivedHz;
+		arb->resolvedHz=resolvedHz;
+		arb->parentSource=resolvedParent;
+		arb->stores=stores;
+		arb->polls=polls;
+		arb->stage=commitStage;
+		arb->detail=commitDetail;
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=arb-req result=%d stage=%s detail=%s m=%s req=%llu..%llu eff=%llu..%llu par=%s tok=%u act=%u st=%u\n",
+		 resource,consumer,commitResult,commitStage,commitDetail,rateModeName(constraint->mode),
+		 (unsigned long long)constraint->minHz,(unsigned long long)constraint->maxHz,
+		 (unsigned long long)oldEffMin,(unsigned long long)oldEffMax,
+		 clockSourceName(resolvedParent),reqToken,oldHolders,stores);
+		return commitResult;
+	}
+	*token=issued;
+	arb->token=issued;
+	arb->activeHolders=activeHolders;
+	arb->effectiveMinHz=effMin;
+	arb->effectiveMaxHz=effMax;
+	arb->arrivedHz=arrivedHz;
+	arb->resolvedHz=resolvedHz;
+	arb->parentSource=resolvedParent;
+	arb->stores=stores;
+	arb->polls=polls;
+	arb->changed=changed;
+	arb->applied=true;
+	arb->stage="arbitration";
+	arb->detail=okDetail;
+	if (log) SWEET_LOG_INFO("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=arb-req result=0 stage=arbitration detail=%s m=%s req=%llu..%llu eff=%llu..%llu from=%llu to=%llu par=%s tok=%u act=%u st=%u p=%u\n",
+	 resource,consumer,okDetail,rateModeName(constraint->mode),
+	 (unsigned long long)constraint->minHz,(unsigned long long)constraint->maxHz,
+	 (unsigned long long)effMin,(unsigned long long)effMax,
+	 (unsigned long long)arrivedHz,(unsigned long long)resolvedHz,
+	 clockSourceName(resolvedParent),issued,activeHolders,stores,polls);
+	return kIOReturnSuccess;
+}
+
+IOReturn IOQcomClockProvider::releaseRateConstraintInternal(uint32_t token,
+ const char *consumer,IOQcomRateArbitration *arb,bool log)
+{
+	if (arb) {
+		memset(arb,0,sizeof *arb);
+		arb->stage="constraints";
+		arb->detail="unknown-token";
+	}
+	if (!consumer||!consumer[0]) consumer="unknown";
+	if (!token||!arb) return kIOReturnBadArgument;
+	if (!fLock) {
+		arb->detail="controller-absent";
+		return kIOReturnNotReady;
+	}
+	uint32_t controllerID=0, localID=0, activeHolders=0, activeParent=kIOQcomSourceNone;
+	uint64_t effMin=0, effMax=0, currentHz=0;
+	bool found=false;
+	unsigned slot=kIOQcomRateHolders;
+	IOLockLock(fLock);
+	RateConstraintEntry *entry=rateToken(token,&slot);
+	if (entry&&slot<kIOQcomRateHolders) {
+		controllerID=entry->controller;
+		localID=entry->localID;
+		memset(&entry->slots[slot],0,sizeof entry->slots[slot]);
+		if (entry->holders) entry->holders--;
+		activeHolders=entry->holders;
+		activeParent=entry->activeParent;
+		currentHz=entry->currentHz;
+		if (entry->holders) {
+			rateEntryBounds(entry,&effMin,&effMax);
+		} else {
+			memset(entry,0,sizeof *entry);
+			activeParent=kIOQcomSourceNone;
+		}
+		found=true;
+	}
+	IOLockUnlock(fLock);
+	if (!found) {
+		if (log) SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=cc0:0x0 consumer=%s phase=arb-rel result=%d stage=constraints detail=unknown-token tok=%u act=0 st=0\n",
+		 consumer,kIOReturnNotFound,token);
+		return kIOReturnNotFound;
+	}
+	char resource[kIOQcomLogBuf];
+	clockResource(resource,sizeof resource,controllerID,localID);
+	arb->token=0;
+	arb->activeHolders=activeHolders;
+	arb->effectiveMinHz=effMin;
+	arb->effectiveMaxHz=effMax;
+	arb->arrivedHz=currentHz;
+	arb->resolvedHz=currentHz;
+	arb->parentSource=activeParent;
+	arb->stores=0;
+	arb->polls=0;
+	arb->changed=false;
+	arb->applied=true;
+	arb->stage="arbitration";
+	arb->detail="constraint-released";
+	if (log) SWEET_LOG_INFO("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=arb-rel result=0 stage=arbitration detail=constraint-released tok=%u act=%u eff=%llu..%llu st=0\n",
+	 resource,consumer,token,activeHolders,(unsigned long long)effMin,
+	 (unsigned long long)effMax);
+	return kIOReturnSuccess;
+}
+
+IOReturn IOQcomClockProvider::requestRateConstraint(uint32_t controller,
+ uint32_t localID,const char *consumer,uint32_t *token,
+ const IOQcomRateConstraint *constraint,IOQcomRateArbitration *arb)
+{
+	return requestRateConstraintInternal(controller,localID,consumer,token,
+	 constraint,arb,true);
+}
+
+IOReturn IOQcomClockProvider::releaseRateConstraint(uint32_t token,
+ const char *consumer,IOQcomRateArbitration *arb)
+{
+	return releaseRateConstraintInternal(token,consumer,arb,true);
+}
+
+IOReturn IOQcomClockProvider::inspectRateConstraints(uint32_t controllerID,
+ uint32_t localID,IOQcomRateArbitration *arb)
+{
+	if (!arb||controllerID==0||controllerID>=kIOQcomCCMax||localID==0)
+		return kIOReturnBadArgument;
+	memset(arb,0,sizeof *arb);
+	if (!fLock) return kIOReturnNotReady;
+	IOLockLock(fLock);
+	RateConstraintEntry *entry=rateEntry(controllerID,localID,0,false);
+	if (entry&&entry->holders) {
+		arb->activeHolders=entry->holders;
+		rateEntryBounds(entry,&arb->effectiveMinHz,&arb->effectiveMaxHz);
+		arb->arrivedHz=entry->currentHz;
+		arb->resolvedHz=entry->currentHz;
+		arb->parentSource=entry->activeParent;
+		arb->applied=true;
+		arb->stage="arbitration";
+		arb->detail="active";
+	} else {
+		arb->stage="arbitration";
+		arb->detail="empty";
+	}
+	IOLockUnlock(fLock);
+	return kIOReturnSuccess;
+}
+
+/* C5-10 diagnostics. Discovers the first verified setRate clock across
+ * registered non-diagnostic controllers (no hardwired ID), then runs two
+ * diagnostic consumers (arb-a, arb-b) through:
+ *   1) satisfiable range by arb-a (zero stores)
+ *   2) disjoint min/max range by arb-b -> zero-write range-conflict
+ *   3) conflicting exact rate by arb-b -> zero-write exact-conflict
+ *   4) unauthorized alternate parent by arb-b -> zero-write shared-parent-denied
+ *   5) compatible overlapping range by arb-b -> accepted, active=2, zero stores
+ *   6) arb-a withdraws -> remaining range widens
+ *   7) arb-b updates to exact halfHz -> real HW divider move (2 stores)
+ *   8) arb-b withdraws -> active=0
+ *   9) arb-a restores exact baseHz -> real HW restore (2 stores)
+ *  10) arb-a withdraws -> active=0 */
+unsigned IOQcomClockProvider::diagnoseRateArbitration(IOService *consumer,
+ uint64_t *totalStores)
+{
+	if (totalStores) *totalStores=0;
+	if (!consumer) return 0;
+	uint32_t sampleCC=0, sampleID=0;
+	for (uint32_t id=1;id<kIOQcomCCMax&&!sampleCC;id++) {
+		if (id==kIOQcomCCDiagnostic) continue;
+		for (uint32_t localID=1;localID<=kIOQcomProbeLocalMax;localID++) {
+			IOQcomClockController *owner=NULL;
+			if (retainController(id,0,&owner,NULL)!=kIOReturnSuccess) break;
+			IOQcomClockInfo info;
+			memset(&info,0,sizeof info);
+			bool ok=owner->copyClockInfo(localID,&info)==kIOReturnSuccess&&
+			 (info.capabilities&kIOQcomCapSetRate)&&!info.pinned&&!info.sharedWith;
+			owner->release();
+			if (ok) { sampleCC=id; sampleID=localID; break; }
+		}
+	}
+	const char *consumerName=clockConsumerName(consumer);
+	unsigned samples=sampleCC?1:0;
+	unsigned requests=0, refusals=0, applied=0, restored=0, releases=0, active=0;
+	uint64_t stores=0, polls=0;
+	if (sampleCC) {
+		IOQcomClockState state;
+		memset(&state,0,sizeof state);
+		IOQcomClockController *owner=NULL;
+		IOReturn queried=kIOReturnNotReady;
+		if (retainController(sampleCC,0,&owner,NULL)==kIOReturnSuccess) {
+			queried=owner->copyClockState(sampleID,&state);
+			owner->release();
+		}
+		if (queried==kIOReturnSuccess&&state.rateKnown&&state.configuredHz>=4) {
+			const uint64_t baseHz=state.configuredHz;
+			const uint64_t halfHz=baseHz/2;
+			const uint64_t quarterHz=baseHz/4;
+			const uint64_t threeQuarterHz=(baseHz*3)/4;
+			const uint32_t baseParent=state.selected.source;
+			const uint32_t altParent=(baseParent==kIOQcomSourceGPLL0Main)
+			 ?kIOQcomSourceXO:kIOQcomSourceGPLL0Main;
+			uint32_t tokA=0, tokB=0;
+			IOQcomRateConstraint c;
+			IOQcomRateArbitration arb;
+			/* 1. arb-a holds [3/4, 1] of baseHz (satisfied at baseHz, 0 stores) */
+			memset(&c,0,sizeof c);
+			c.mode=kIOQcomRateConstraintRange;
+			c.minHz=threeQuarterHz;
+			c.maxHz=baseHz;
+			c.parentSource=baseParent;
+			c.allowParentChange=false;
+			requests++;
+			if (requestRateConstraintInternal(sampleCC,sampleID,"arb-a",&tokA,&c,&arb,true)!=kIOReturnSuccess)
+				refusals++;
+			stores+=arb.stores; polls+=arb.polls;
+			/* 2. arb-b submits disjoint range [1/4, 1/2] -> range-conflict, 0 stores */
+			memset(&c,0,sizeof c);
+			c.mode=kIOQcomRateConstraintRange;
+			c.minHz=quarterHz;
+			c.maxHz=halfHz;
+			c.parentSource=baseParent;
+			c.allowParentChange=false;
+			requests++;
+			if (requestRateConstraintInternal(sampleCC,sampleID,"arb-b",&tokB,&c,&arb,true)!=kIOReturnSuccess)
+				refusals++;
+			stores+=arb.stores; polls+=arb.polls;
+			/* 3. arb-b submits conflicting exact halfHz -> exact-conflict, 0 stores */
+			memset(&c,0,sizeof c);
+			c.mode=kIOQcomRateConstraintExact;
+			c.minHz=halfHz;
+			c.maxHz=halfHz;
+			c.parentSource=baseParent;
+			c.allowParentChange=false;
+			requests++;
+			if (requestRateConstraintInternal(sampleCC,sampleID,"arb-b",&tokB,&c,&arb,true)!=kIOReturnSuccess)
+				refusals++;
+			stores+=arb.stores; polls+=arb.polls;
+			/* 4. arb-b asks unauthorized alternate parent -> shared-parent-denied, 0 stores */
+			memset(&c,0,sizeof c);
+			c.mode=kIOQcomRateConstraintRange;
+			c.minHz=halfHz;
+			c.maxHz=baseHz;
+			c.parentSource=altParent;
+			c.allowParentChange=false;
+			requests++;
+			if (requestRateConstraintInternal(sampleCC,sampleID,"arb-b",&tokB,&c,&arb,true)!=kIOReturnSuccess)
+				refusals++;
+			stores+=arb.stores; polls+=arb.polls;
+			/* 5. arb-b submits compatible overlapping range [1/2, 1] -> active=2, 0 stores */
+			memset(&c,0,sizeof c);
+			c.mode=kIOQcomRateConstraintRange;
+			c.minHz=halfHz;
+			c.maxHz=baseHz;
+			c.parentSource=baseParent;
+			c.allowParentChange=false;
+			requests++;
+			if (requestRateConstraintInternal(sampleCC,sampleID,"arb-b",&tokB,&c,&arb,true)!=kIOReturnSuccess)
+				refusals++;
+			stores+=arb.stores; polls+=arb.polls;
+			/* 6. arb-a withdraws its conflicting upper bound */
+			if (tokA) {
+				if (releaseRateConstraintInternal(tokA,"arb-a",&arb,true)==kIOReturnSuccess) {
+					releases++;
+					tokA=0;
+				}
+			}
+			/* 7. arb-b updates to exact halfHz -> now satisfiable, moves HW divider */
+			memset(&c,0,sizeof c);
+			c.mode=kIOQcomRateConstraintExact;
+			c.minHz=halfHz;
+			c.maxHz=halfHz;
+			c.parentSource=baseParent;
+			c.allowParentChange=false;
+			requests++;
+			IOReturn moved=requestRateConstraintInternal(sampleCC,sampleID,"arb-b",&tokB,&c,&arb,true);
+			if (moved!=kIOReturnSuccess) refusals++;
+			else if (arb.changed) applied++;
+			stores+=arb.stores; polls+=arb.polls;
+			/* 8. arb-b withdraws before restoring arrival rate */
+			if (tokB) {
+				if (releaseRateConstraintInternal(tokB,"arb-b",&arb,true)==kIOReturnSuccess) {
+					releases++;
+					tokB=0;
+				}
+			}
+			/* 9. arb-a restores exact baseHz -> moves HW divider back */
+			memset(&c,0,sizeof c);
+			c.mode=kIOQcomRateConstraintExact;
+			c.minHz=baseHz;
+			c.maxHz=baseHz;
+			c.parentSource=baseParent;
+			c.allowParentChange=false;
+			requests++;
+			IOReturn back=requestRateConstraintInternal(sampleCC,sampleID,"arb-a",&tokA,&c,&arb,true);
+			if (back!=kIOReturnSuccess) refusals++;
+			else if (arb.changed) { applied++; restored++; }
+			stores+=arb.stores; polls+=arb.polls;
+			/* 10. arb-a withdraws, leaving zero active constraints */
+			if (tokA) {
+				if (releaseRateConstraintInternal(tokA,"arb-a",&arb,true)==kIOReturnSuccess) {
+					releases++;
+					tokA=0;
+				}
+			}
+			if (tokB) {
+				if (releaseRateConstraintInternal(tokB,"arb-b",&arb,true)==kIOReturnSuccess) {
+					releases++;
+					tokB=0;
+				}
+			}
+			IOQcomRateArbitration view;
+			if (inspectRateConstraints(sampleCC,sampleID,&view)==kIOReturnSuccess)
+				active=view.activeHolders;
+		}
+	}
+	const char *detail;
+	if (!samples) detail="no-sample";
+	else if (refusals==3&&applied==2&&restored==1&&active==0) detail="arb-verified";
+	else if (applied&&!restored) detail="restore-incomplete";
+	else if (refusals&&!applied) detail="refusals-only";
+	else detail="arb-incomplete";
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C5 consumer=%s phase=arb-done result=0 detail=%s samples=%u requests=%u refusals=%u applied=%u restored=%u releases=%u stores=%llu polls=%llu active=%u writes=%llu\n",
+	 consumerName,detail,samples,requests,refusals,applied,restored,releases,
+	 (unsigned long long)stores,(unsigned long long)polls,active,
+	 (unsigned long long)registeredWrites());
+	if (totalStores) *totalStores=stores;
+	return applied;
+}
+
 IOReturn IOQcomClockProvider::admitWalk(uint32_t controller,uint32_t localID,
  unsigned depth,Walk *walk,const char *consumer,uint32_t *reason,bool log)
 {
@@ -2931,11 +3815,13 @@ void IOQcomClockProvider::runDiagnostics(void)
 	unsigned rates=diagnoseRate(consumer,&rateStores);
 	uint64_t pllStores=0;
 	(void)diagnosePlls(consumer,&pllStores);
+	uint64_t arbStores=0;
+	(void)diagnoseRateArbitration(consumer,&arbStores);
 	consumer->release();
-	/* Four outcomes: a rate or PLL pass that stored is never called write-free. */
+	/* Outcomes: any rate, arbitration or PLL store keeps the row off zero-writes. */
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C1 consumer=sweetclock-diag phase=diag-done result=0 detail=%s votes=%u writes=%llu withdrawals=%u controllers=%u probes=%u repeats=%u invalidations=%u reattempts=%u rates=%u\n",
 	 votes?"votes-applied":(rates?"rate-applied":(rateStores?"rate-incomplete":
-	 (pllStores?"pll-applied":"zero-writes"))),votes,
+	 (arbStores?"arb-applied":(pllStores?"pll-applied":"zero-writes")))),votes,
 	 (unsigned long long)registeredWrites(),withdrawals,registeredControllers(),
 	 count,repeats,invalidations,reattempts,rates);
 }

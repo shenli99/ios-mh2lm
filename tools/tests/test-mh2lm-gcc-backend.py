@@ -1220,23 +1220,25 @@ int main(){
   messages.clear();
   fireDelayed();
   assert(p->registeredControllers()==2);	/* the listing registers cc7 itself */
-  if(getenv("MH2LM_GCC_DUMP")){for(auto&m:messages)if(m.find("phase=diag")!=std::string::npos||m.find("phase=rate")!=std::string::npos)fprintf(stderr,"%s",m.c_str());}
+  if(getenv("MH2LM_GCC_DUMP")){for(auto&m:messages)if(m.find("phase=diag")!=std::string::npos||m.find("phase=rate")!=std::string::npos||m.find("phase=arb")!=std::string::npos)fprintf(stderr,"%s",m.c_str());}
   assert(logged("detail=backend-registered"));
   assert(logged("consumer=gcc_disp_ahb_clk"));
   assert(logged("consumer=gcc_pdm2_clk_src"));
   assert(logged("resource=cc1:0x5"));
-  /* C5-04 made the diagnostic a writing pass: the divider it moved is the one
-   * sample the card covers, so the terminal row names the rate pass rather than
-   * calling the whole diagnostic write-free. Four stores: CFG+CMD forward and
-   * CFG+CMD back. */
-  assert(logged("diag-done result=0 detail=rate-applied votes=0 writes=4 "
+  /* C5-04 made the diagnostic a writing pass (4 stores: CFG+CMD forward and
+   * back), and C5-10 adds its two-consumer arbitration pass after pll-done
+   * (4 stores: CFG+CMD after withdrawal and CFG+CMD restore, zero stores on
+   * every conflict). */
+  assert(logged("diag-done result=0 detail=rate-applied votes=0 writes=8 "
    "withdrawals=0 controllers=2 probes=11"));
   assert(logged("phase=rate-done result=0 detail=rate-changed samples=1 attempts=2 "
    "refusals=0 changed=1 restored=1 skipped=0 stores=4 polls=4 writes=4 "
    "parents=4 parent-refusals=3 fractional=1 fractional-refusals=1"));
+  assert(logged("phase=arb-done result=0 detail=arb-verified samples=1 requests=7 "
+   "refusals=3 applied=2 restored=1 releases=3 stores=4 polls=4 active=0 writes=8"));
   /* every listed resource was bound and queried through the provider */
   assert(counted("phase=diag result=0 info=0 state=0")>=6);	/* every GCC clock */
-  assert(writes()==4);	/* the rate pass: CFG+CMD out, CFG+CMD back */
+  assert(writes()==8);	/* 4 from C5-04 + 4 from C5-10 */
   /* the same log line the device will carry: caps and domain come from the
    * descriptor, deps from the provider, enable is the refusal this card has */
   /* caps picks up C5-04's rate capability on this row and nowhere else */
@@ -1246,9 +1248,9 @@ int main(){
   g->stop(gn);g->release();gn->release();
   p->stop(pn);p->release();pn->release();
   assert(!live&&!liveMaps);
-  /* the four divider stores stand after the backend is gone: stopping it does
+  /* the divider stores stand after the backend is gone: stopping it does
    * not undo a write the diagnostic made, and nothing here claims it does */
-  assert(writes()==4);
+  assert(writes()==8);
  }
  /* ---- a fresh backend starts clean: no stale window or counter survives ---- */
  {

@@ -109,6 +109,38 @@ struct IOQcomClockRate {
 	const char *detail;
 };
 
+/* C5-10: shared rate constraint arbitration (min/max/exact) and deterministic
+ * zero-write conflict rejection. Multiple consumers may hold active bounds on
+ * one clock; the provider intersects all active constraints and verifies shared-
+ * parent authorization before touching hardware. Any conflict leaves prior
+ * constraints and hardware encoding untouched (`stores=0`, `polls=0`). */
+enum IOQcomRateConstraintMode : uint32_t {
+ kIOQcomRateConstraintRange=1,
+ kIOQcomRateConstraintExact=2
+};
+enum : unsigned { kIOQcomRateEntries=8, kIOQcomRateHolders=4 };
+struct IOQcomRateConstraint {
+ uint32_t mode;              /* kIOQcomRateConstraintRange or Exact */
+ uint64_t minHz;             /* inclusive lower bound (>0) */
+ uint64_t maxHz;             /* inclusive upper bound (>=minHz; ==minHz for Exact) */
+ uint32_t parentSource;      /* kIOQcomSourceNone = keep arrived/active parent */
+ bool allowParentChange;     /* explicit opt-in for shared parent/mux change */
+};
+struct IOQcomRateArbitration {
+ uint32_t token;             /* assigned/updated token; 0 when new request refused */
+ uint32_t activeHolders;     /* active constraint holders on this clock after call */
+ uint64_t effectiveMinHz;    /* intersected lower bound across active holders */
+ uint64_t effectiveMaxHz;    /* intersected upper bound across active holders */
+ uint64_t arrivedHz;         /* hardware rate before arbitration (0 on pre-read refusal) */
+ uint64_t resolvedHz;        /* hardware rate after arbitration (unchanged on refusal) */
+ uint32_t parentSource;      /* active/resolved parent source */
+ uint32_t stores, polls;     /* hardware writes & polls performed (always 0 on refusal) */
+ bool changed;               /* true iff hardware encoding moved */
+ bool applied;               /* true iff constraint committed and hardware satisfied */
+ const char *stage;          /* "constraints", "arbitration", or "no-write-rejection" */
+ const char *detail;         /* static reason word */
+};
+
 /* C5-01 power domain: a resource a later power layer can name, described and
  * queried through the clock provider because the CC that owns the register is
  * already the only writer of that page. What this card publishes is the
@@ -518,6 +550,42 @@ class IOQcomClockProvider : public IOService {
 	LedgerEntry *ledgerEntry(uint32_t controller, uint32_t localID, uint64_t generation, bool create);
 	LedgerEntry *ledgerToken(uint32_t token, unsigned *index);
 	void ledgerForget(uint32_t controller);
+	/* C5-10 rate constraint table. Fixed size, touched only under fLock; cleared
+	 * on controller withdrawal and provider stop so stale tokens never outlive
+	 * their registration generation. */
+	struct RateConstraintHolder {
+		uint32_t token;                 /* 0 = free slot */
+		uint32_t mode;
+		uint64_t minHz, maxHz;
+		uint32_t parentSource;          /* explicit wanted parent, or None */
+		bool allowParentChange;
+	};
+	struct RateConstraintEntry {
+		uint32_t controller, localID;
+		uint64_t generation;
+		uint32_t holders;
+		uint32_t activeParent;          /* hardware parent observed/applied while active */
+		uint64_t currentHz;             /* last hardware rate observed/applied while active */
+		uint32_t parentController[kIOQcomMaxParents];
+		uint32_t parentLocalID[kIOQcomMaxParents];
+		unsigned parentCount;
+		RateConstraintHolder slots[kIOQcomRateHolders];
+		bool active;
+	};
+	RateConstraintEntry fRateEntries[kIOQcomRateEntries];
+	uint32_t fNextRateToken;
+	RateConstraintEntry *rateEntry(uint32_t controller, uint32_t localID,
+	 uint64_t generation, bool create);
+	RateConstraintEntry *rateToken(uint32_t token, unsigned *index);
+	static void rateEntryBounds(const RateConstraintEntry *entry,
+	 uint64_t *effMin, uint64_t *effMax);
+	void rateConstraintForget(uint32_t controller);
+	IOReturn requestRateConstraintInternal(uint32_t controller, uint32_t localID,
+	 const char *consumer, uint32_t *token, const IOQcomRateConstraint *constraint,
+	 IOQcomRateArbitration *arb, bool log);
+	IOReturn releaseRateConstraintInternal(uint32_t token, const char *consumer,
+	 IOQcomRateArbitration *arb, bool log);
+	unsigned diagnoseRateArbitration(IOService *consumer, uint64_t *totalStores);
  static void diagnose(thread_call_param_t,thread_call_param_t);
  void runDiagnostics(void);
 public:
@@ -571,6 +639,17 @@ public:
  IOReturn ledgerRelease(uint32_t token,bool stopped,bool *lastHolder);
  IOReturn ledgerInspect(uint32_t controller,uint32_t localID,uint32_t token,
   IOQcomClockLedgerState *state);
+ /* C5-10 public rate constraint arbitration contract. Multiple consumers submit
+  * min/max/exact bounds on a clock; incompatible bounds or unauthorized shared-
+  * parent rate/mux changes are deterministically refused before any hardware
+  * write, preserving prior constraints and hardware configuration. */
+ IOReturn requestRateConstraint(uint32_t controller,uint32_t localID,
+  const char *consumer,uint32_t *token,const IOQcomRateConstraint *constraint,
+  IOQcomRateArbitration *arb);
+ IOReturn releaseRateConstraint(uint32_t token,const char *consumer,
+  IOQcomRateArbitration *arb);
+ IOReturn inspectRateConstraints(uint32_t controller,uint32_t localID,
+  IOQcomRateArbitration *arb);
 };
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */
