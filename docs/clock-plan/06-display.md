@@ -1,6 +1,6 @@
 # C6：DISPCC 与现有显示资源逐项迁移
 
-[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：C6-01 与 C6-02 已在设备上**验收通过**（0156 抓只读 DISPCC 后端的成窗、登记、十三个探针与四条依赖拒绝，初始化写计数为零；0157 在同一只环里既复验了诊断清单的期限修正（清单从 0156-1 的第 4126 行挪到 0157-0 的第 314 行，补丁 `0261` 并入基线），又读出了 MDSS 自己读过的两处寄存器原值——`0x200c=0x221`、`0x20c8=0`／`0x20cc=0x100107`，`sel=1 div=7` 如实回 `hz=0 known=0`，补丁 `0262`）。C6 入口条件（b）（MDSS 时钟账本接口冻结）已于 2026-12-06 在基线 `424256c` 正式登记；**C6-03（`branch=7`, `0x4004`, `disp_cc_mdss_non_gdsc_ahb_clk`）已完成代码与本机全套验证，待 0180 云端编译与实机环收口**。
+[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：C6-01 与 C6-02 已在设备上**验收通过**（0156 抓只读 DISPCC 后端的成窗、登记、十三个探针与四条依赖拒绝，初始化写计数为零；0157 在同一只环里既复验了诊断清单的期限修正（清单从 0156-1 的第 4126 行挪到 0157-0 的第 314 行，补丁 `0261` 并入基线），又读出了 MDSS 自己读过的两处寄存器原值——`0x200c=0x221`、`0x20c8=0`／`0x20cc=0x100107`，`sel=1 div=7` 如实回 `hz=0 known=0`，补丁 `0262`）。C6 入口条件（b）（MDSS 时钟账本接口冻结）已于 2026-12-06 在基线 `424256c` 正式登记；**C6-03（`branch=7`, `0x4004`, `disp_cc_mdss_non_gdsc_ahb_clk`）已于 0180 实机收口**（自然启动中 `branch=7` 写入独家命中新 owner `IOQcomDispCC`，`direct-writes=0`、`owner-writes=1`，显示与触摸正常；C6 实机收口 3/14）。
 
 ## 阶段目标与退出条件
 
@@ -218,19 +218,24 @@ rate 多半是 Unknown，而一个大多数时候只能回答 Unknown 的能力�
 - **预期结果**：一个 branch 的单写者迁移通过；其余 branch 仍按所有权表管理。
 - **失败归属**：C6-03/<branch-ID> handoff／write／completion。
 
-#### C6-03 迁移对象与本机验证记录（`branch=7` / `0x4004`，待 0180 实机环）
+#### C6-03 迁移对象、本机验证与 0180 实机收口（`branch=7` / `0x4004`，2026-12-06）
 
 - **迁移对象与交接单**：
   - **资源**：`branch=7`（`disp_cc_mdss_non_gdsc_ahb_clk`，CBCR `0x4004`，`BRANCH_VOTED`，`IOQcomDispCC` 侧资源 ID `cc2:0x5`）——0179 实机环（第 2385～2389 行）已证其余 9 个显示 branch 均由 ABL 继承开启，唯有 `branch=7` 在每次自然启动中执行真实硬件寄存器写入（`owned=0x80`），因此作为首张单 writer 迁移卡可在首次真机启动直接验证自然路径写交接。
   - **旧方 → 新方**：`SweetMDSSClock.inc`（旧直接 `dp_wr(dp_dispcc, 0x4004, ...)`）→ `IOQcomDispCC::voteHandoffBranch()`（经 `IOQcomDispCC::writeRegister()` 唯一写辅助执行，通过单 owner `SweetDispBranchDoor` 发布）。
   - **在途条件与不可逆边界**：`IOQcomDispCC::start()` 验证并映射 `0x0af00000/0x20000` 后在 `phase=register` 前发布 `SweetDispBranchDoor`（零写，`phase=branch-handoff ... writes=0`），`stop()` 在解除窗口映射前先持门锁撤回；第二 owner 抢占按 `ExclusiveAccess` 拒绝。`SweetMDSSClock.inc` 中 `i==kSweetDispBranchNonGdscAhb` 分支彻底消除 `dp_wr`，若新 owner 缺席或已停止，直接失败且零直接回退写入（`fClockDirectWrites[7]==0`）；释放失败时保留 `fClockOwnedMask` 不假称已释放；写后 `CLK_OFF` 超时保留 `fClockOwnedMask`/`fClockIssuedMask` 与回读诊断证据；`enable`/`voted`/10 µs `settle` 规则与既有租约账本完全保留。
-- **本机验证（已通过，尚未实机收口）**：
+- **本机验证（已通过）**：
   - **源码与单 writer 静态断言＋端到端宿主测试**：`tools/tests/test-mh2lm-dispcc-branch-handoff.py`（真实 `IOQcomClockProvider`＋`IOQcomDispCC`＋`SweetDispBranchDoor`＋`SweetMDSS`/`SweetMDSSClock.inc` 同编，ASan/UBSan PASS）：覆盖 0179 同形零回读自然接管（`registerWrites==1`, `fClockDirectWrites[7]==0`, `SweetScanoutActive`）、保留非 bit0 位（`0x2000`）＋共享引用＋末位释放 10 µs `settle`、单 owner 门互斥与伪造撤门拒绝、acquire/release 两端缺 owner 零回退拒绝与所有权保留、未发布 branch/未映射窗口拒绝、写后超时保留与 ≤254 B 日志预算。
   - **回归测试**：`test-mh2lm-dispcc-backend.py`、`test-mh2lm-clock-domain.py`、`test-mh2lm-clock-pll.py`、`test-mh2lm-clock-provider.py`、`test-mh2lm-gcc-backend.py`、`test-mh2lm-rpmhcc-backend.py`、`test-mh2lm-clock-rate-arb.py`、`test-mh2lm-clock-scale-up.py`、`test-mh2lm-clock-scale-down.py`、`test-mh2lm-rsc-clock-votes.py`、`test-mh2lm-voted-halt-completion.py`、`test-mh2lm-clock-write-readback.py`、`test-mh2lm-clock-timeout-diagnostics.py`、`test-mh2lm-rsc-local-reset-evidence.py`、`test-mh2lm-display-clocks.py`、`test-mh2lm-display-noc.py`、`test-mh2lm-display-core.py`（共 18/18 PASS）。
   - **变异检验**：9/9 独立变异全杀（100%，含 `M1` 回退直接 `dp_wr`、`M2` 绕过 handoff、`M3` 破坏无关 CBCR 位、`M4/M5` 门互斥/伪造撤门、`M6` 跳过 `stop()` 撤门、`M7/M8` 跳过 ID/窗口门、`M9` 零写拒绝误标 `owned`）。
   - **ARM64 交叉编译**：基于 `artifact-0179/buildtree` 真 XNU 宏/头环境编译 `SweetDispBranchDoor.cpp`（3,080 B / 24 符号）、`IOQcomDispCC.cpp`（54,240 B / 492 符号）、`SweetMDSS.cpp`（310,128 B / 1,571 符号）、`IOQcomClock.cpp`（199,704 B / 991 符号）全部 `rc=0`。
   - **审计器自检**：`audit-clock-log.py --c6-03` ＋ `make-c6-03-ring.py` ＋ `selftest-c6-03-auditor.py`（3/3 实编 C++ 产物行逐字节一致、14 合成环变体 1 正 13 负、与真 0179 环双向范围检查）全部 PASS。
-- **待实机验证（0180）**：待 0180 云端编译产包、`fastboot boot` 真机开机并提取环后，用 `--c6-03` 审计真机自然 `branch=7` 写命中 `IOQcomDispCC`（`writes=1`, `direct-writes=0`）且亮屏/触摸与显示生命周期保持正常后再收口本卡。
+- **0180 实机收口证据（2026-12-06）**：
+  - 内核 `kernel.development.mh2lm`（`18,204,088 B`，SHA256 `663c3b6c…`，`SHA256SUMS: OK`，构建树全部 13 份源码与 `0f53f65` 逐字节一致）；打包脚本 `out-bs/mk16k-0180.sh`（新增 9 条 C6-03 符号门＋12 条字面量门；拿 `0179` 内核负向门禁报缺 `__Z22sweet_disp_branch_doorv`；两趟 19 张镜像逐字节一致）；主图 `boot-16k-0180-gpioirq-panel-pipeline.img`（`35,545,088 B`，SHA256 `8ad12d65…`，FAT 抽回 `kernel.macho`/`kernel.macho.adt` 逐字节核对通过）；`fastboot boot` 一次进桌面，显示、触摸正常。
+  - 真环 `logs/sweetlog-0180-0.bin`（SHA256 `ae6a189b…`，`4,198,400 B`，`total=705954` / `flush_sequence=10` / 未回卷，7,836 行）经十六旗标链（含 `--c6-03`）审计一次 `rc=0`（报告 `scratch/artifact-0128/device-log-review-0180-c6-03.json`）：`clock_error=0`、`error_inventory` 空、`clock_warn=15`（零新增）、`clock_lines_total=206`（较 0179 净增本卡 2 行）、`console_rows.longest=251/254`。
+  - **关键实机行序**：第 202 行 `IOQcomDispCC` 零写发布单写者门 `planID=C6 resource=cc2:0x5 owner=dispcc phase=branch-handoff result=0 branch=7 cbcr=0x4004 mode=voted writes=0`（位于第 201 行 `pll-publish` 与第 203 行 `dispcc phase=register clocks=2 writes=0` 之间）；第 536 行 `diag-done writes=16` 不变；第 2428 行自然显示接管命中新 owner `planID=C6 resource=cc2:0x5 consumer=SweetMDSS phase=branch-write result=0 branch=7 cbcr=0x4004 enable=1 before=0 want=0x1 immediate=0 stores=1 writes=1`；第 2429 行 `SWEET MDSS CLOCK: branch-handoff branch=7 owner=IOQcomDispCC enable=1 before=0 want=0x1 immediate=0 direct-writes=0 owner-writes=1`（证清旧 writer 计数保持 0）；随后第 2430／2432／2434 行 `voted branch=7 enable=1` → `voted halt complete branch=7 cbcr=0 request-issued=1` → `token=2 state=2 mask=0x381 owned=0x80` 完整收束，`verdict.disp_branch_handoff.evidence=proven` / `card_evidence=true` / `unexpected=false`。
+  - **双向不兜底实测成立**：真 `0180` 交 `--c5-12` 拒（报含 C6-03 行），真 `0179` 交 `--c6-03` 报 `predates C6-03`，`--c5-12` 仍收真 `0179`。
+  - **边界诚实说明**：`0180` 自然启动仅执行 `branch=7` 的 `enable=1` 路径；末位 `enable=0` 释放及 10 µs settle、缺 owner 零回退拒绝与超时保留已在宿主 ASan/UBSan 真实双端测试与 9/9 变异中覆盖，待后续实际显示停用／休眠路径再补实机释放样本；其余显示 branch（0..6, 8..9）仍按既有所有权表由 `SweetMDSS` 持有。
 
 ### C6-04 将 DSI0 租约调用绑定到公共 clock 句柄
 
