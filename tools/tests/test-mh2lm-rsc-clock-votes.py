@@ -95,9 +95,30 @@ int main(){
   auto use=leaf>=7 ? SweetClockRSC : SweetClockDSI0;
   assert(h.m->retainLocalClocks(use,&token)==kIOReturnNotReady&&!token&&!writes());
  }
+ // Shared-ARC regression (0177 / C5-11): another consumer already held LowSVS
+ // (CX/MX/MMCX owned), so MDSS Turbo only moves MX+MMCX (acknowledged=6, known=7).
+ // clockEnableParentReady must accept confirmed aggregate state, not require a
+ // redundant CX write in MDSS's own flight.
+ {Harness h;offLeaves();
+  uint64_t otherId=0, otherTok=0;
+  assert(h.r->attachConsumer(&otherId)==kIOReturnSuccess);
+  assert(h.r->requestDisplayPower(otherId,SweetDisplayLowSVS,&otherTok)==kIOReturnSuccess);
+  for(unsigned j=0;j<4000;++j){
+   SweetDisplayPowerStatus q={};
+   assert(h.r->copyDisplayPowerStatus(otherId,otherTok,&q)==kIOReturnSuccess);
+   if(q.state==SweetRPMhComplete)break;
+   h.step();
+  }
+  configReady(h);
+  SweetDisplayPowerStatus mdssPwr={};
+  assert(h.r->copyDisplayPowerStatus(h.m->fRPMhConsumer,h.m->fManagedARC,&mdssPwr)==kIOReturnSuccess);
+  assert(mdssPwr.acknowledged==6u&&mdssPwr.known==7u);
+  heldRSC(h);assert(leafWrites()==3);
+  h.finish();assert(h.m->fScanoutState==SweetScanoutActive&&sourceWritten());
+ }
  // All prerequisite failures occur before any new leaf write or display TCS
  // payload, even when the remaining registers appear ready.
- for(unsigned bad=0;bad<16;++bad){if(bad==14)continue;Harness h;offLeaves();configReady(h);trace.clear();
+ for(unsigned bad=0;bad<17;++bad){if(bad==14)continue;Harness h;offLeaves();configReady(h);trace.clear();
   if(bad==0)h.m->fCorePhase=CoreIdle;
   if(bad==1)h.m->fCoreProfile=0;
   if(bad==2)h.m->fManagedARC=0;
@@ -106,13 +127,14 @@ int main(){
   if(bad==5)regs[bases[1]+0x1000]&=~0x80000000u;
   if(bad==6)h.r->fClients[0].displayStatus.uncertain=true;
   if(bad==7)h.r->fClients[0].displayStatus.state=SweetRPMhFailed;
-  if(bad==8)h.r->fClients[0].displayStatus.acknowledged=3;
+  if(bad==8)h.r->fClients[0].displayStatus.known=3;
   if(bad==9)h.r->fClients[0].registerStatus.bytesPerSecond=76800000;
   if(bad==10)h.r->fClients[0].registerStatus.uncertain=true;
   if(bad==11)h.r->fClients[0].registerStatus.state=SweetRPMhPending;
   if(bad==12)h.m->fNoCRegisterToken=~0ULL;
   if(bad==13)regs[bases[4]+0x2b4]=1;
   if(bad==15)h.m->fManagedARC=~0ULL;
+  if(bad==16)h.r->fClients[0].displayStatus.appliedLevels[SweetDisplayMMCX]=64;
   fault(h);assert(!leafWrites());
  }
  {Harness h;offLeaves();regs[bases[1]+0x400c]=0x4000;h.begin();trace.clear();

@@ -123,13 +123,20 @@ bool SweetMDSS::clockEnableParentReady(unsigned i,const uint32_t parent[6])
  if (mdssClockBranches[i].link) return false; /* No inherited PHY acquisition. */
  if (!parent[5]) return true; /* Existing exact-XO policy. */
  /* Only the two RSC AHB leaves may use the controlled PLL1 AHB parent.
-  * A live inherited PLL or a requested corner is not an ownership proof. */
+  * A live inherited PLL or a requested corner is not an ownership proof.
+  * Check power.known (all three ARC rails confirmed owned) and appliedLevels
+  * rather than per-flight power.acknowledged: when another consumer already
+  * held CX at the target floor (e.g. C5-11 LOW_SVS), Turbo only moves MX and
+  * MMCX (acknowledged=0x6) while all three rails are confirmed at target. */
  if (!mdssClockBranches[i].managedAHB || parent[5]!=4 ||
      fCoreProfile!=2 || !fRPMh || !fRPMhConsumer || !fManagedARC || !fNoCRegisterToken || !coreReady()) return false;
  SweetDisplayPowerStatus power={}; SweetRegisterBandwidthStatus config={};
  return fRPMh->copyDisplayPowerStatus(fRPMhConsumer,fManagedARC,&power)==kIOReturnSuccess &&
      power.state==SweetRPMhComplete && power.result==kIOReturnSuccess && !power.uncertain &&
-     power.enabled && power.corner==SweetDisplayTurbo && power.acknowledged==7u &&
+     power.enabled && power.corner==SweetDisplayTurbo && power.known==7u &&
+     power.levels[SweetDisplayCX]>0 && power.appliedLevels[SweetDisplayCX]>=power.levels[SweetDisplayCX] &&
+     power.levels[SweetDisplayMX]>0 && power.appliedLevels[SweetDisplayMX]>=power.levels[SweetDisplayMX] &&
+     power.levels[SweetDisplayMMCX]>0 && power.appliedLevels[SweetDisplayMMCX]>=power.levels[SweetDisplayMMCX] &&
      fRPMh->copyRegisterBandwidthStatus(fRPMhConsumer,fNoCRegisterToken,&config)==kIOReturnSuccess &&
      config.state==SweetRPMhComplete && config.result==kIOReturnSuccess && !config.uncertain &&
      config.bytesPerSecond>=300000000ULL;
