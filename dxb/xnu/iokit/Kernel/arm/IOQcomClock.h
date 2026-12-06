@@ -163,10 +163,13 @@ struct IOQcomPowerCornerStatus {
  uint64_t token;
  uint32_t domain;            /* kIOQcomDomainCX */
  uint32_t corner;            /* IOQcomCornerLevel */
+ uint32_t ownCorner;         /* C5-12: corner this consumer itself asked for */
+ uint32_t aggregateCorner;   /* C5-12: shared aggregate corner across all consumers */
  uint32_t state;             /* IOQcomPowerCornerState */
  IOReturn result;
  uint32_t appliedLevel;      /* raw DB level confirmed for domain */
  bool confirmed, uncertain;
+ bool aggregateRetained;     /* C5-12: true if another consumer kept aggregate > ownCorner */
 };
 /* Abstract asynchronous power-corner provider registered with IOQcomClockProvider.
  * Never invoked under IOQcomClockProvider::fLock (no cross-provider lock wait). */
@@ -177,6 +180,10 @@ public:
  virtual bool supportsCorner(uint32_t corner) const=0;
  virtual IOReturn requestCorner(uint32_t corner,uint64_t *token)=0;
  virtual IOReturn copyCornerStatus(uint64_t token,IOQcomPowerCornerStatus *status)=0;
+ /* C5-12: downward corner-lowering and optional shared peer vote retention. */
+ virtual bool supportsLowerCorner(uint32_t corner) const;
+ virtual IOReturn lowerCorner(uint32_t corner,uint64_t *token);
+ virtual IOReturn retainSharedPeerCorner(uint32_t corner,uint64_t *token);
 };
 enum IOQcomRateScaleState : uint32_t {
  kIOQcomScaleIdle=0,
@@ -195,6 +202,31 @@ struct IOQcomRateScaleOp {
  uint32_t stores, polls, powerPolls;
  bool powerRequested, powerConfirmed, powerUncertain, powerHeld, clockApplied;
  const char *stage;          /* "power-request", "power-wait", or "clock-apply" */
+ const char *detail;         /* static reason word */
+};
+/* C5-12: downward clock-lower -> shared-requirement -> corner-lower contract.
+ * Clock completion must be proven before any corner vote is lowered; uncertain
+ * clock state forbids lowering power, and failed corner lowering keeps the
+ * confirmed lower clock rate while marking power state uncertain. */
+enum IOQcomRateScaleDownState : uint32_t {
+ kIOQcomScaleDownIdle=0,
+ kIOQcomScaleDownWaitingPower=1,
+ kIOQcomScaleDownComplete=2,
+ kIOQcomScaleDownFailed=3
+};
+struct IOQcomRateScaleDownOp {
+ uint32_t controller, localID, domain, parentSource;
+ uint64_t fromHz, toHz, resolvedHz;
+ uint32_t fromCorner, toCorner;
+ uint32_t ownCorner, aggregateCorner;
+ uint32_t appliedLevel;
+ uint32_t state;             /* IOQcomRateScaleDownState */
+ uint64_t powerToken;
+ uint32_t rateToken;
+ uint32_t stores, polls, powerPolls;
+ bool clockLowered, clockUncertain;
+ bool sharedBlocked, powerRequested, powerLowered, aggregateRetained, powerUncertain;
+ const char *stage;          /* "clock-lower", "shared-requirement", or "corner-lower" */
  const char *detail;         /* static reason word */
 };
 
@@ -648,7 +680,10 @@ class IOQcomClockProvider : public IOService {
 	IOQcomPowerCornerProvider *fPowerProvider;
 	IOReturn retainPowerProvider(IOQcomPowerCornerProvider **out);
 	static uint32_t requiredCornerForRate(const IOQcomClockInfo *info, uint64_t hz);
+	uint32_t sharedDomainRequiredCorner(uint32_t domain, uint32_t excludeController,
+	 uint32_t excludeLocalID, uint32_t excludeRateToken);
 	unsigned diagnoseRateScaleUp(IOService *consumer, uint64_t *totalStores);
+	unsigned diagnoseRateScaleDown(IOService *consumer, uint64_t *totalStores);
  static void diagnose(thread_call_param_t,thread_call_param_t);
  void runDiagnostics(void);
 public:
@@ -723,6 +758,16 @@ public:
  IOReturn advanceScaledRateUp(const char *consumer,IOQcomRateScaleOp *op);
  IOReturn scaleRateUp(uint32_t controller,uint32_t localID,const char *consumer,
   uint64_t targetHz,uint32_t parentSource,unsigned maxWaitMs,IOQcomRateScaleOp *op);
+ /* C5-12: coordinate one downward clock-lower -> shared-requirement -> corner-lower
+  * sequence without holding fLock across providers. Clock failure or uncertainty
+  * forbids lowering power; shared domain consumers retain the higher corner;
+  * corner-lower failure keeps the confirmed lower frequency and marks power
+  * uncertain. */
+ IOReturn beginScaledRateDown(uint32_t controller,uint32_t localID,const char *consumer,
+  uint64_t targetHz,uint32_t parentSource,IOQcomRateScaleDownOp *op);
+ IOReturn advanceScaledRateDown(const char *consumer,IOQcomRateScaleDownOp *op);
+ IOReturn scaleRateDown(uint32_t controller,uint32_t localID,const char *consumer,
+  uint64_t targetHz,uint32_t parentSource,unsigned maxWaitMs,IOQcomRateScaleDownOp *op);
 };
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

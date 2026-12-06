@@ -1113,7 +1113,32 @@ int main(){
   assert(iArcAck>0&&iArcAck<iScaleAck&&iScaleAck<iApply);
   IOQcomRateArbitration rel{};
   assert(provider->releaseRateConstraint(op.rateToken,"scale-up",&rel)==kIOReturnSuccess);
-  /* A second consumer (MDSS-like) raising to Turbo succeeds over our held LowSVS vote */
+  /* C5-12 end-to-end over real SweetRPMh + IOQcomRPMhARC:
+   *  - Hold a real second SweetRPMh peer at LowSVS (client slot 1)
+   *  - scaleRateDown lowers clock FIRST (19.2 -> 9.6 MHz), then lowers bridge
+   *    client's own vote to SweetDisplayOff -> ARC corner=0->1 stages=0 ->
+   *    own=min-svs agg=low-svs level=64 retained=1! */
+  uint64_t peerId=0, peerTok=0;
+  assert(owner->attachConsumer(&peerId)==kIOReturnSuccess);
+  assert(owner->requestDisplayPower(peerId,SweetDisplayLowSVS,&peerTok)==kIOReturnSuccess&&peerTok);
+  IOQcomRateScaleDownOp dop{};
+  assert(provider->scaleRateDown(4,1,"scale-down",9600000ULL,kIOQcomSourceXO,40,&dop)==kIOReturnSuccess);
+  assert(dop.state==kIOQcomScaleDownComplete&&dop.clockLowered&&dop.powerLowered&&dop.aggregateRetained);
+  assert(dop.ownCorner==kIOQcomCornerMinSVS&&dop.aggregateCorner==kIOQcomCornerLowSVS&&dop.appliedLevel==64);
+  assert(rcg->hz==9600000ULL&&rcg->setCalls==2);
+  assert(logged("phase=scale-down-clock result=0 stage=clock-lower detail=clock-lowered"));
+  assert(logged("corner=0->1 stages=0 guards=0"));
+  assert(logged("phase=scale-down-power-ack result=0 stage=corner-lower domain=cx own=min-svs agg=low-svs level=64 retained=1"));
+  /* Order check: scale-down-clock < ARC corner=0->1 < scale-down-power-ack */
+  size_t iDnClk=0, iDnArc=0, iDnAck=0;
+  for(size_t i=0;i<messages.size();i++){
+   if(messages[i].find("phase=scale-down-clock")!=std::string::npos)iDnClk=i+1;
+   if(messages[i].find("corner=0->1 stages=0")!=std::string::npos)iDnArc=i+1;
+   if(messages[i].find("phase=scale-down-power-ack")!=std::string::npos)iDnAck=i+1;
+  }
+  assert(iDnClk>0&&iDnClk<iDnArc&&iDnArc<iDnAck);
+  assert(provider->releaseRateConstraint(dop.rateToken,"scale-down",&rel)==kIOReturnSuccess);
+  /* A second consumer (MDSS-like) raising to Turbo succeeds over the held peer LowSVS vote */
   uint64_t mdssId=0, mdssTok=0;
   assert(owner->attachConsumer(&mdssId)==kIOReturnSuccess);
   assert(owner->requestDisplayPower(mdssId,SweetDisplayTurbo,&mdssTok)==kIOReturnSuccess);

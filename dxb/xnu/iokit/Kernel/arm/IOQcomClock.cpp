@@ -3366,6 +3366,18 @@ unsigned IOQcomClockProvider::diagnoseRateArbitration(IOService *consumer,
 
 /* --------------------------------- corner-coordinated scale-up, C5-11 */
 
+bool IOQcomPowerCornerProvider::supportsLowerCorner(uint32_t) const { return false; }
+IOReturn IOQcomPowerCornerProvider::lowerCorner(uint32_t,uint64_t *token)
+{
+	if (token) *token=0;
+	return kIOReturnUnsupported;
+}
+IOReturn IOQcomPowerCornerProvider::retainSharedPeerCorner(uint32_t,uint64_t *token)
+{
+	if (token) *token=0;
+	return kIOReturnUnsupported;
+}
+
 IOReturn IOQcomClockProvider::registerPowerProvider(IOQcomPowerCornerProvider *power)
 {
 	if (!power||!power->powerDomainID()) return kIOReturnBadArgument;
@@ -3823,6 +3835,509 @@ unsigned IOQcomClockProvider::diagnoseRateScaleUp(IOService *consumer,
 	 (unsigned long long)registeredWrites());
 	if (totalStores) *totalStores=stores;
 	return scaled;
+}
+
+/* -------------------------------- corner-coordinated scale-down, C5-12 */
+
+/* Check whether any OTHER active clock rate constraint in the same power domain
+ * still requires a corner above the caller's target. Snapshots under fLock and
+ * queries controller descriptors strictly OUTSIDE fLock (no cross-provider lock). */
+uint32_t IOQcomClockProvider::sharedDomainRequiredCorner(uint32_t domain,
+ uint32_t excludeController,uint32_t excludeLocalID,uint32_t excludeRateToken)
+{
+	if (!domain||!fLock) return kIOQcomCornerOff;
+	struct PeerSnap { uint32_t controller, localID; uint64_t hz; };
+	PeerSnap snaps[kIOQcomRateEntries];
+	unsigned count=0;
+	IOLockLock(fLock);
+	for (unsigned i=0;i<kIOQcomRateEntries;i++) {
+		const RateConstraintEntry &e=fRateEntries[i];
+		if (!e.active||!e.holders) continue;
+		if (e.controller==excludeController&&e.localID==excludeLocalID) {
+			/* Any OTHER holder on the same clock whose minHz requires a higher corner */
+			uint64_t otherReq=0;
+			for (unsigned s=0;s<kIOQcomRateHolders;s++) {
+				if (!e.slots[s].token||e.slots[s].token==excludeRateToken) continue;
+				if (e.slots[s].minHz>otherReq) otherReq=e.slots[s].minHz;
+			}
+			if (otherReq) {
+				snaps[count].controller=e.controller;
+				snaps[count].localID=e.localID;
+				snaps[count].hz=otherReq;
+				count++;
+			}
+			continue;
+		}
+		uint64_t effMin=0, effMax=0;
+		rateEntryBounds(&e,&effMin,&effMax);
+		uint64_t reqHz=e.currentHz>effMin?e.currentHz:effMin;
+		if (reqHz) {
+			snaps[count].controller=e.controller;
+			snaps[count].localID=e.localID;
+			snaps[count].hz=reqHz;
+			count++;
+		}
+	}
+	IOLockUnlock(fLock);
+	uint32_t highest=kIOQcomCornerOff;
+	for (unsigned i=0;i<count;i++) {
+		IOQcomClockController *owner=NULL;
+		if (retainController(snaps[i].controller,0,&owner,NULL)!=kIOReturnSuccess)
+			continue;
+		IOQcomClockInfo info;
+		memset(&info,0,sizeof info);
+		IOReturn rc=owner->copyClockInfo(snaps[i].localID,&info);
+		owner->release();
+		if (rc!=kIOReturnSuccess||info.domain!=domain) continue;
+		uint32_t c=requiredCornerForRate(&info,snaps[i].hz);
+		if (c>highest) highest=c;
+	}
+	return highest;
+}
+
+/* C5-12 phase 1 & 2 (clock-lower -> shared-requirement -> corner-lower request):
+ * Strictly lowers the clock FIRST; if clock lowering fails or becomes uncertain,
+ * NEVER lowers power. Only after confirmed clock completion does it check shared
+ * clock-domain requirements and, if unblocked, submit the consumer's own lower
+ * corner vote without holding fLock. */
+IOReturn IOQcomClockProvider::beginScaledRateDown(uint32_t controllerID,
+ uint32_t localID,const char *consumer,uint64_t targetHz,uint32_t parentSource,
+ IOQcomRateScaleDownOp *op)
+{
+	if (!op) return kIOReturnBadArgument;
+	memset(op,0,sizeof *op);
+	op->controller=controllerID;
+	op->localID=localID;
+	op->parentSource=parentSource;
+	op->toHz=targetHz;
+	op->state=kIOQcomScaleDownFailed;
+	op->stage="clock-lower";
+	op->detail="invalid-target";
+	if (!consumer||!consumer[0]) consumer="unknown";
+	char resource[kIOQcomLogBuf];
+	clockResource(resource,sizeof resource,controllerID,localID);
+	if (!targetHz) {
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=scale-down-clock result=%d stage=clock-lower detail=invalid-target from=0 to=0 unc=0 st=0\n",
+		 resource,consumer,kIOReturnBadArgument);
+		return kIOReturnBadArgument;
+	}
+	IOQcomClockController *owner=NULL;
+	if (retainController(controllerID,0,&owner,NULL)!=kIOReturnSuccess) {
+		op->detail="controller-absent";
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=scale-down-clock result=%d stage=clock-lower detail=controller-absent from=0 to=%llu unc=0 st=0\n",
+		 resource,consumer,kIOReturnNotReady,(unsigned long long)targetHz);
+		return kIOReturnNotReady;
+	}
+	IOQcomClockInfo info;
+	memset(&info,0,sizeof info);
+	IOReturn described=owner->copyClockInfo(localID,&info);
+	if (described!=kIOReturnSuccess) {
+		owner->release();
+		op->detail="descriptor-absent";
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=scale-down-clock result=%d stage=clock-lower detail=descriptor-absent from=0 to=%llu unc=0 st=0\n",
+		 resource,consumer,described,(unsigned long long)targetHz);
+		return described;
+	}
+	op->domain=info.domain;
+	if (!(info.capabilities&kIOQcomCapSetRate)||!info.domain||!info.cornerMaxHz[0]) {
+		owner->release();
+		op->detail=(!(info.capabilities&kIOQcomCapSetRate))?"capability-absent":
+		 (!info.domain?"domain-absent":"corner-table-absent");
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=scale-down-clock result=%d stage=clock-lower detail=%s from=0 to=%llu unc=0 st=0\n",
+		 resource,consumer,kIOReturnUnsupported,op->detail,(unsigned long long)targetHz);
+		return kIOReturnUnsupported;
+	}
+	IOQcomClockState cur;
+	memset(&cur,0,sizeof cur);
+	IOReturn queried=owner->copyClockState(localID,&cur);
+	owner->release();
+	if (queried!=kIOReturnSuccess||!cur.rateKnown||!cur.configuredHz) {
+		op->detail="origin-rate-unknown";
+		op->clockUncertain=true;
+		IOReturn rc=(queried!=kIOReturnSuccess)?queried:kIOReturnNotReady;
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=scale-down-clock result=%d stage=clock-lower detail=origin-rate-unknown from=0 to=%llu unc=1 st=0\n",
+		 resource,consumer,rc,(unsigned long long)targetHz);
+		return rc;
+	}
+	op->fromHz=cur.configuredHz;
+	op->resolvedHz=cur.configuredHz;
+	if (targetHz>=cur.configuredHz) {
+		op->detail="not-downward";
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=scale-down-clock result=%d stage=clock-lower detail=not-downward from=%llu to=%llu unc=0 st=0\n",
+		 resource,consumer,kIOReturnBadArgument,(unsigned long long)op->fromHz,
+		 (unsigned long long)targetHz);
+		return kIOReturnBadArgument;
+	}
+	uint32_t fromCorner=requiredCornerForRate(&info,cur.configuredHz);
+	uint32_t toCorner=requiredCornerForRate(&info,targetHz);
+	op->fromCorner=fromCorner;
+	op->toCorner=toCorner;
+	if (!fromCorner||!toCorner) {
+		op->detail="rate-above-table";
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=scale-down-clock result=%d stage=clock-lower detail=rate-above-table from=%llu to=%llu unc=0 st=0\n",
+		 resource,consumer,kIOReturnUnsupported,(unsigned long long)op->fromHz,
+		 (unsigned long long)targetHz);
+		return kIOReturnUnsupported;
+	}
+	if (toCorner>=fromCorner) {
+		op->detail="no-corner-lower";
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=scale-down-clock result=%d stage=clock-lower detail=no-corner-lower from=%llu to=%llu unc=0 st=0\n",
+		 resource,consumer,kIOReturnBadArgument,(unsigned long long)op->fromHz,
+		 (unsigned long long)targetHz);
+		return kIOReturnBadArgument;
+	}
+	/* Pre-check power capability before moving the clock (zero clock writes if
+	 * no power provider or lower capability is present). */
+	IOQcomPowerCornerProvider *power=NULL;
+	if (retainPowerProvider(&power)!=kIOReturnSuccess||!power||
+	 power->powerDomainID()!=info.domain) {
+		OSSafeReleaseNULL(power);
+		op->stage="corner-lower";
+		op->detail="power-provider-absent";
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=scale-down-clock result=%d stage=corner-lower detail=power-provider-absent from=%llu to=%llu unc=0 st=0\n",
+		 resource,consumer,kIOReturnUnsupported,(unsigned long long)op->fromHz,
+		 (unsigned long long)targetHz);
+		return kIOReturnUnsupported;
+	}
+	if (!power->supportsLowerCorner(toCorner)) {
+		power->release();
+		op->stage="corner-lower";
+		op->detail="corner-lower-unsupported";
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=scale-down-clock result=%d stage=corner-lower detail=corner-lower-unsupported from=%llu to=%llu unc=0 st=0\n",
+		 resource,consumer,kIOReturnUnsupported,(unsigned long long)op->fromHz,
+		 (unsigned long long)targetHz);
+		return kIOReturnUnsupported;
+	}
+	power->release();
+	/* Phase 1 (clock-lower): lower clock rate via C5-10 arbitration contract
+	 * strictly BEFORE any power lowering. */
+	IOQcomRateConstraint exact;
+	memset(&exact,0,sizeof exact);
+	exact.mode=kIOQcomRateConstraintExact;
+	exact.minHz=targetHz;
+	exact.maxHz=targetHz;
+	exact.parentSource=parentSource;
+	exact.allowParentChange=false;
+	IOQcomRateArbitration arb;
+	memset(&arb,0,sizeof arb);
+	uint32_t rtok=0;
+	IOReturn applied=requestRateConstraintInternal(controllerID,localID,consumer,
+	 &rtok,&exact,&arb,false);
+	op->stores=arb.stores;
+	op->polls=arb.polls;
+	op->resolvedHz=arb.resolvedHz?arb.resolvedHz:op->fromHz;
+	if (applied!=kIOReturnSuccess||!arb.applied||arb.resolvedHz!=targetHz) {
+		/* C5-12 invariant: clock lowering failed or left hardware state uncertain.
+		 * FORBID any corner lowering; power remains untouched. */
+		op->state=kIOQcomScaleDownFailed;
+		op->stage="clock-lower";
+		op->detail=arb.detail?arb.detail:"clock-lower-failed";
+		op->clockLowered=false;
+		op->clockUncertain=(arb.stores>0)||(!arb.resolvedHz);
+		IOReturn rc=(applied!=kIOReturnSuccess)?applied:kIOReturnIOError;
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=scale-down-clock result=%d stage=clock-lower detail=%s from=%llu to=%llu unc=%u st=%u\n",
+		 resource,consumer,rc,op->detail,(unsigned long long)op->fromHz,
+		 (unsigned long long)targetHz,op->clockUncertain?1u:0u,op->stores);
+		return rc;
+	}
+	op->clockLowered=true;
+	op->rateToken=rtok;
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=scale-down-clock result=0 stage=clock-lower detail=clock-lowered rtok=%u from=%llu to=%llu st=%u p=%u\n",
+	 resource,consumer,op->rateToken,(unsigned long long)op->fromHz,
+	 (unsigned long long)op->resolvedHz,op->stores,op->polls);
+	/* Phase 2 (shared-requirement): check whether any other active clock
+	 * consumer in the same power domain still requires a higher corner. */
+	uint32_t sharedCorner=sharedDomainRequiredCorner(info.domain,controllerID,localID,rtok);
+	if (sharedCorner>toCorner) {
+		op->sharedBlocked=true;
+		op->aggregateRetained=true;
+		op->ownCorner=toCorner;
+		op->aggregateCorner=sharedCorner;
+		op->state=kIOQcomScaleDownComplete;
+		op->stage="shared-requirement";
+		op->detail="shared-clock-requires-corner";
+		SWEET_LOG_INFO("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=scale-down-power-ack result=0 stage=shared-requirement detail=shared-clock-requires-corner domain=%s own=%s agg=%s retained=1 ptok=0\n",
+		 resource,consumer,domainSupplyName(info.domain),
+		 cornerLevelName(toCorner),cornerLevelName(sharedCorner));
+		return kIOReturnSuccess;
+	}
+	/* Phase 3 (corner-lower): clock is confirmed lowered and no clock-domain
+	 * peer blocks lowering. Submit this consumer's own lower corner vote
+	 * WITHOUT holding fLock. */
+	if (retainPowerProvider(&power)!=kIOReturnSuccess||!power||
+	 power->powerDomainID()!=info.domain) {
+		OSSafeReleaseNULL(power);
+		op->state=kIOQcomScaleDownFailed;
+		op->stage="corner-lower";
+		op->detail="power-provider-withdrawn";
+		op->powerUncertain=true;
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=scale-down-power-req result=%d stage=corner-lower detail=power-provider-withdrawn domain=%s corner=%s->%s unc=1\n",
+		 resource,consumer,kIOReturnNotReady,domainSupplyName(info.domain),
+		 cornerLevelName(fromCorner),cornerLevelName(toCorner));
+		return kIOReturnNotReady;
+	}
+	uint64_t ptok=0;
+	IOReturn submitted=power->lowerCorner(toCorner,&ptok);
+	power->release();
+	if (submitted!=kIOReturnSuccess||!ptok) {
+		/* C5-12 invariant: corner-lower failed -> keep known lowered clock rate
+		 * and report uncertain power vote state. */
+		op->state=kIOQcomScaleDownFailed;
+		op->stage="corner-lower";
+		op->detail="power-lower-failed";
+		op->powerUncertain=true;
+		IOReturn rc=(submitted!=kIOReturnSuccess)?submitted:kIOReturnIOError;
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=scale-down-power-req result=%d stage=corner-lower detail=power-lower-failed domain=%s corner=%s->%s unc=1\n",
+		 resource,consumer,rc,domainSupplyName(info.domain),
+		 cornerLevelName(fromCorner),cornerLevelName(toCorner));
+		return rc;
+	}
+	op->powerToken=ptok;
+	op->powerRequested=true;
+	op->state=kIOQcomScaleDownWaitingPower;
+	op->stage="corner-lower";
+	op->detail="power-lower-pending";
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=scale-down-power-req result=0 stage=corner-lower domain=%s corner=%s->%s ptok=%llu\n",
+	 resource,consumer,domainSupplyName(info.domain),cornerLevelName(fromCorner),
+	 cornerLevelName(toCorner),(unsigned long long)ptok);
+	return kIOReturnSuccess;
+}
+
+/* C5-12 phase 3 completion poll: polls power-lowering token without holding
+ * fLock. Separately records this consumer's own lower corner and the shared
+ * power aggregate result; on failure/uncertainty keeps the confirmed lower
+ * clock frequency and marks power state uncertain. */
+IOReturn IOQcomClockProvider::advanceScaledRateDown(const char *consumer,
+ IOQcomRateScaleDownOp *op)
+{
+	if (!op||op->state!=kIOQcomScaleDownWaitingPower||!op->powerToken||!op->clockLowered)
+		return kIOReturnBadArgument;
+	if (!consumer||!consumer[0]) consumer="unknown";
+	char resource[kIOQcomLogBuf];
+	clockResource(resource,sizeof resource,op->controller,op->localID);
+	IOQcomPowerCornerProvider *power=NULL;
+	if (retainPowerProvider(&power)!=kIOReturnSuccess||!power) {
+		op->state=kIOQcomScaleDownFailed;
+		op->stage="corner-lower";
+		op->detail="power-provider-withdrawn";
+		op->powerUncertain=true;
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=scale-down-power-ack result=%d stage=corner-lower detail=power-provider-withdrawn domain=%s ptok=%llu unc=1\n",
+		 resource,consumer,kIOReturnNotReady,domainSupplyName(op->domain),
+		 (unsigned long long)op->powerToken);
+		return kIOReturnNotReady;
+	}
+	IOQcomPowerCornerStatus pst;
+	memset(&pst,0,sizeof pst);
+	op->powerPolls++;
+	IOReturn polled=power->copyCornerStatus(op->powerToken,&pst);
+	power->release();
+	if (polled!=kIOReturnSuccess) {
+		op->state=kIOQcomScaleDownFailed;
+		op->stage="corner-lower";
+		op->detail="power-status-failed";
+		op->powerUncertain=true;
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=scale-down-power-ack result=%d stage=corner-lower detail=power-status-failed domain=%s ptok=%llu unc=1\n",
+		 resource,consumer,polled,domainSupplyName(op->domain),
+		 (unsigned long long)op->powerToken);
+		return polled;
+	}
+	if (pst.state==kIOQcomPowerPending&&!pst.uncertain) {
+		op->stage="corner-lower";
+		op->detail="power-lower-pending";
+		return kIOReturnNotReady;
+	}
+	if (pst.uncertain||pst.state==kIOQcomPowerUncertain) {
+		op->state=kIOQcomScaleDownFailed;
+		op->stage="corner-lower";
+		op->detail="power-lower-uncertain";
+		op->powerUncertain=true;
+		IOReturn rc=(pst.result!=kIOReturnSuccess)?pst.result:kIOReturnIOError;
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=scale-down-power-ack result=%d stage=corner-lower detail=power-lower-uncertain domain=%s ptok=%llu unc=1\n",
+		 resource,consumer,rc,domainSupplyName(op->domain),
+		 (unsigned long long)op->powerToken);
+		return rc;
+	}
+	if (pst.state!=kIOQcomPowerComplete||!pst.confirmed||pst.result!=kIOReturnSuccess) {
+		op->state=kIOQcomScaleDownFailed;
+		op->stage="corner-lower";
+		op->detail="power-lower-failed";
+		op->powerUncertain=true;
+		IOReturn rc=(pst.result!=kIOReturnSuccess)?pst.result:kIOReturnIOError;
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=scale-down-power-ack result=%d stage=corner-lower detail=power-lower-failed domain=%s ptok=%llu unc=1\n",
+		 resource,consumer,rc,domainSupplyName(op->domain),
+		 (unsigned long long)op->powerToken);
+		return rc;
+	}
+	op->powerLowered=true;
+	op->ownCorner=pst.ownCorner?pst.ownCorner:op->toCorner;
+	op->aggregateCorner=pst.aggregateCorner;
+	op->appliedLevel=pst.appliedLevel;
+	op->aggregateRetained=pst.aggregateRetained;
+	op->state=kIOQcomScaleDownComplete;
+	op->stage="corner-lower";
+	op->detail=pst.aggregateRetained?"corner-lowered-agg-retained":"corner-lowered";
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=scale-down-power-ack result=0 stage=corner-lower domain=%s own=%s agg=%s level=%u retained=%u ptok=%llu polls=%u\n",
+	 resource,consumer,domainSupplyName(op->domain),
+	 cornerLevelName(op->ownCorner),cornerLevelName(op->aggregateCorner),
+	 op->appliedLevel,op->aggregateRetained?1u:0u,
+	 (unsigned long long)op->powerToken,op->powerPolls);
+	return kIOReturnSuccess;
+}
+
+IOReturn IOQcomClockProvider::scaleRateDown(uint32_t controllerID,
+ uint32_t localID,const char *consumer,uint64_t targetHz,uint32_t parentSource,
+ unsigned maxWaitMs,IOQcomRateScaleDownOp *op)
+{
+	IOReturn rc=beginScaledRateDown(controllerID,localID,consumer,targetHz,parentSource,op);
+	if (rc!=kIOReturnSuccess||!op) return rc;
+	if (op->state==kIOQcomScaleDownComplete) return kIOReturnSuccess;
+	unsigned tries=maxWaitMs?maxWaitMs:1u;
+	for (unsigned i=0;i<tries;i++) {
+		rc=advanceScaledRateDown(consumer,op);
+		if (rc==kIOReturnSuccess||op->state!=kIOQcomScaleDownWaitingPower)
+			return rc;
+		if (i+1<tries) IOSleep(1);
+	}
+	if (op->state==kIOQcomScaleDownWaitingPower) {
+		op->state=kIOQcomScaleDownFailed;
+		op->stage="corner-lower";
+		op->detail="power-lower-timeout";
+		op->powerUncertain=true;
+		char resource[kIOQcomLogBuf];
+		clockResource(resource,sizeof resource,op->controller,op->localID);
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=%s phase=scale-down-power-ack result=%d stage=corner-lower detail=power-lower-timeout domain=%s ptok=%llu unc=1\n",
+		 resource,consumer&&consumer[0]?consumer:"unknown",kIOReturnTimeout,
+		 domainSupplyName(op->domain),(unsigned long long)op->powerToken);
+		return kIOReturnTimeout;
+	}
+	return rc;
+}
+
+/* C5-12 diagnostic pass: runs after diagnoseRateScaleUp (with cc1:0x5 at 19.2 MHz
+ * and C5-11's own LOW_SVS vote held). Retains a shared peer LOW_SVS floor (so
+ * warm display ARC rails never collapse to OFF), lowers cc1:0x5 19.2->9.6 MHz
+ * FIRST, then lowers our consumer's own vote while recording own=min-svs vs
+ * agg=low-svs retained=1 separately, and finally restores cc1:0x5 to arrival
+ * 19.2 MHz. */
+unsigned IOQcomClockProvider::diagnoseRateScaleDown(IOService *consumer,
+ uint64_t *totalStores)
+{
+	if (totalStores) *totalStores=0;
+	const char *consumerName=consumer&&consumer->getName()?consumer->getName():"sweetclock-diag";
+	uint32_t sampleCC=0, sampleID=0;
+	IOQcomClockInfo sampleInfo;
+	memset(&sampleInfo,0,sizeof sampleInfo);
+	for (uint32_t id=1;id<kIOQcomCCMax&&!sampleCC;id++) {
+		if (id==kIOQcomCCDiagnostic) continue;
+		for (uint32_t localID=1;localID<=kIOQcomProbeLocalMax;localID++) {
+			IOQcomClockController *owner=NULL;
+			if (retainController(id,0,&owner,NULL)!=kIOReturnSuccess) break;
+			IOQcomClockInfo info;
+			memset(&info,0,sizeof info);
+			bool ok=owner->copyClockInfo(localID,&info)==kIOReturnSuccess&&
+			 (info.capabilities&kIOQcomCapSetRate)&&info.domain&&
+			 info.cornerMaxHz[0]&&info.cornerMaxHz[1]&&
+			 info.cornerMaxHz[1]>info.cornerMaxHz[0];
+			owner->release();
+			if (ok) {
+				sampleCC=id;
+				sampleID=localID;
+				sampleInfo=info;
+				break;
+			}
+		}
+	}
+	unsigned samples=sampleCC?1:0;
+	uint64_t stores=0, polls=0, ptok=0, fromHz=0, toHz=0;
+	uint32_t ownCorner=kIOQcomCornerOff, aggCorner=kIOQcomCornerOff, level=0;
+	bool retained=false;
+	unsigned lowered=0;
+	const char *detail=samples?"down-failed":"no-sample";
+	if (sampleCC) {
+		IOQcomPowerCornerProvider *power=NULL;
+		if (retainPowerProvider(&power)!=kIOReturnSuccess||!power||
+		 power->powerDomainID()!=sampleInfo.domain) {
+			OSSafeReleaseNULL(power);
+			detail="power-provider-absent";
+		} else {
+			/* Hold a real shared peer LOW_SVS floor before lowering our consumer's
+			 * own vote: keeps shared display ARC rails safe during warm scanout AND
+			 * proves shared-requirement aggregate retention on real silicon. */
+			uint64_t peerTok=0;
+			IOReturn peerRc=power->retainSharedPeerCorner(kIOQcomCornerLowSVS,&peerTok);
+			power->release();
+			if (peerRc!=kIOReturnSuccess||!peerTok) {
+				detail="peer-floor-failed";
+			} else {
+				IOQcomClockState state;
+				memset(&state,0,sizeof state);
+				IOQcomClockController *owner=NULL;
+				IOReturn queried=kIOReturnNotReady;
+				if (retainController(sampleCC,0,&owner,NULL)==kIOReturnSuccess) {
+					queried=owner->copyClockState(sampleID,&state);
+					owner->release();
+				}
+				if (queried==kIOReturnSuccess&&state.rateKnown&&state.configuredHz) {
+					const uint64_t lowHz=sampleInfo.cornerMaxHz[0];
+					const uint64_t highHz=sampleInfo.cornerMaxHz[1];
+					const uint32_t baseParent=state.selected.source;
+					if (state.configuredHz==highHz) {
+						IOQcomRateScaleDownOp op;
+						IOReturn rc=scaleRateDown(sampleCC,sampleID,"scale-down",lowHz,
+						 baseParent,500,&op);
+						stores+=op.stores;
+						polls+=op.polls;
+						ptok=op.powerToken;
+						ownCorner=op.ownCorner;
+						aggCorner=op.aggregateCorner;
+						level=op.appliedLevel;
+						fromHz=op.fromHz;
+						toHz=op.resolvedHz;
+						retained=op.aggregateRetained;
+						if (op.rateToken) {
+							IOQcomRateArbitration relArb;
+							(void)releaseRateConstraintInternal(op.rateToken,"scale-down",&relArb,false);
+						}
+						/* Restore cc1:0x5 back to boot-arrival 19.2 MHz while shared peer
+						 * holds LOW_SVS (cx=64). */
+						bool restored=false;
+						if (op.clockLowered) {
+							IOQcomRateConstraint back;
+							memset(&back,0,sizeof back);
+							back.mode=kIOQcomRateConstraintExact;
+							back.minHz=highHz;
+							back.maxHz=highHz;
+							back.parentSource=baseParent;
+							back.allowParentChange=false;
+							IOQcomRateArbitration backArb, relArb;
+							uint32_t backTok=0;
+							if (requestRateConstraintInternal(sampleCC,sampleID,"scale-down-restore",
+							 &backTok,&back,&backArb,false)==kIOReturnSuccess) {
+								stores+=backArb.stores;
+								polls+=backArb.polls;
+								restored=(backArb.resolvedHz==highHz);
+								if (backTok) (void)releaseRateConstraintInternal(backTok,"scale-down-restore",&relArb,false);
+							}
+						}
+						if (rc==kIOReturnSuccess&&op.clockLowered&&op.powerLowered&&restored) {
+							lowered=1;
+							detail="down-verified";
+						} else {
+							detail=op.detail?op.detail:"down-failed";
+						}
+					}
+				}
+			}
+		}
+	}
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C5 consumer=%s phase=scale-down-done result=0 detail=%s samples=%u ptok=%llu own=%s agg=%s level=%u retained=%u from=%llu to=%llu stores=%llu polls=%llu writes=%llu\n",
+	 consumerName,detail,samples,(unsigned long long)ptok,
+	 cornerLevelName(ownCorner),cornerLevelName(aggCorner),level,
+	 retained?1u:0u,(unsigned long long)fromHz,(unsigned long long)toHz,
+	 (unsigned long long)stores,(unsigned long long)polls,
+	 (unsigned long long)registeredWrites());
+	if (totalStores) *totalStores=stores;
+	return lowered;
 }
 
 IOReturn IOQcomClockProvider::admitWalk(uint32_t controller,uint32_t localID,
@@ -4304,11 +4819,13 @@ void IOQcomClockProvider::runDiagnostics(void)
 	(void)diagnoseRateArbitration(consumer,&arbStores);
 	uint64_t scaleStores=0;
 	(void)diagnoseRateScaleUp(consumer,&scaleStores);
+	uint64_t scaleDownStores=0;
+	(void)diagnoseRateScaleDown(consumer,&scaleDownStores);
 	consumer->release();
 	/* Outcomes: any rate, arbitration, scale or PLL store keeps the row off zero-writes. */
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C1 consumer=sweetclock-diag phase=diag-done result=0 detail=%s votes=%u writes=%llu withdrawals=%u controllers=%u probes=%u repeats=%u invalidations=%u reattempts=%u rates=%u\n",
 	 votes?"votes-applied":(rates?"rate-applied":(rateStores?"rate-incomplete":
-	 (arbStores?"arb-applied":(scaleStores?"scale-applied":(pllStores?"pll-applied":"zero-writes"))))),votes,
+	 (arbStores?"arb-applied":((scaleStores||scaleDownStores)?"scale-applied":(pllStores?"pll-applied":"zero-writes"))))),votes,
 	 (unsigned long long)registeredWrites(),withdrawals,registeredControllers(),
 	 count,repeats,invalidations,reattempts,rates);
 }

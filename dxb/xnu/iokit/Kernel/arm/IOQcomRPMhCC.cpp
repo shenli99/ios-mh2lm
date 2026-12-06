@@ -365,6 +365,11 @@ class IOQcomRPMhCornerBridge : public IOQcomPowerCornerProvider {
 	SweetRPMh *fBackend;
 	uint64_t fClient;
 	bool fVoted;
+	uint64_t fPeerClient;
+	bool fPeerVoted;
+	uint64_t fLastToken;
+	uint32_t fLastOwnCorner;
+	bool fLastIsLower;
 	/* The display ARC graph pins CX at its minimum floor (on SM8150 cmd-DB,
 	 * selector 2 = 64 = LOW_SVS) and never raises CX to SVS/Nominal/Turbo.
 	 * Advertise only LOW_SVS here, and still verify appliedLevels[CX] >= 64
@@ -373,6 +378,15 @@ class IOQcomRPMhCornerBridge : public IOQcomPowerCornerProvider {
 		if (corner!=kIOQcomCornerLowSVS) return false;
 		*out=SweetDisplayLowSVS;
 		return true;
+	}
+	static uint32_t mapFromDisplayCorner(SweetDisplayCorner sc) {
+		switch (sc) {
+		case SweetDisplayLowSVS: return kIOQcomCornerLowSVS;
+		case SweetDisplaySVS: return kIOQcomCornerSVS;
+		case SweetDisplayNominal: return kIOQcomCornerNominal;
+		case SweetDisplayTurbo: return kIOQcomCornerTurbo;
+		default: return kIOQcomCornerOff;
+		}
 	}
 public:
 	static IOQcomRPMhCornerBridge *withBackend(SweetRPMh *backend) {
@@ -383,11 +397,18 @@ public:
 		backend->retain();
 		b->fClient=0;
 		b->fVoted=false;
+		b->fPeerClient=0;
+		b->fPeerVoted=false;
+		b->fLastToken=0;
+		b->fLastOwnCorner=kIOQcomCornerOff;
+		b->fLastIsLower=false;
 		return b;
 	}
 	void detachBackend(void) {
 		if (fClient&&fBackend&&!fVoted) (void)fBackend->detachConsumer(fClient);
+		if (fPeerClient&&fBackend&&!fPeerVoted) (void)fBackend->detachConsumer(fPeerClient);
 		fClient=0;
+		fPeerClient=0;
 		OSSafeReleaseNULL(fBackend);
 	}
 	void free(void) APPLE_KEXT_OVERRIDE {
@@ -415,7 +436,44 @@ public:
 			fClient=id;
 		}
 		IOReturn rc=fBackend->requestDisplayPower(fClient,sc,token);
-		if (rc==kIOReturnSuccess) fVoted=true;
+		if (rc==kIOReturnSuccess) {
+			fVoted=true;
+			fLastToken=*token;
+			fLastOwnCorner=corner;
+			fLastIsLower=false;
+		}
+		return rc;
+	}
+	bool supportsLowerCorner(uint32_t corner) const APPLE_KEXT_OVERRIDE {
+		return fBackend&&fVoted&&(corner==kIOQcomCornerMinSVS||corner==kIOQcomCornerOff);
+	}
+	IOReturn lowerCorner(uint32_t corner,uint64_t *token) APPLE_KEXT_OVERRIDE {
+		if (token) *token=0;
+		if (!token||(corner!=kIOQcomCornerMinSVS&&corner!=kIOQcomCornerOff))
+			return kIOReturnBadArgument;
+		if (!fBackend) return kIOReturnNotReady;
+		if (!fClient||!fVoted) return kIOReturnNotFound;
+		IOReturn rc=fBackend->requestDisplayPower(fClient,SweetDisplayOff,token);
+		if (rc==kIOReturnSuccess) {
+			fLastToken=*token;
+			fLastOwnCorner=corner;
+			fLastIsLower=true;
+		}
+		return rc;
+	}
+	IOReturn retainSharedPeerCorner(uint32_t corner,uint64_t *token) APPLE_KEXT_OVERRIDE {
+		if (token) *token=0;
+		SweetDisplayCorner sc=SweetDisplayOff;
+		if (!token||!mapCorner(corner,&sc)) return kIOReturnBadArgument;
+		if (!fBackend) return kIOReturnNotReady;
+		if (!fPeerClient) {
+			uint64_t id=0;
+			IOReturn rc=fBackend->attachConsumer(&id);
+			if (rc!=kIOReturnSuccess) return rc;
+			fPeerClient=id;
+		}
+		IOReturn rc=fBackend->requestDisplayPower(fPeerClient,sc,token);
+		if (rc==kIOReturnSuccess) fPeerVoted=true;
 		return rc;
 	}
 	IOReturn copyCornerStatus(uint64_t token,IOQcomPowerCornerStatus *status) APPLE_KEXT_OVERRIDE {
@@ -431,6 +489,11 @@ public:
 		status->result=dst.result;
 		status->appliedLevel=dst.appliedLevels[SweetDisplayCX];
 		status->uncertain=dst.uncertain;
+		status->ownCorner=(token==fLastToken)?fLastOwnCorner:kIOQcomCornerOff;
+		status->aggregateCorner=mapFromDisplayCorner(dst.corner);
+		status->corner=status->aggregateCorner;
+		status->aggregateRetained=(status->aggregateCorner>status->ownCorner);
+		const bool isLower=(token==fLastToken&&fLastIsLower);
 		if (dst.uncertain) {
 			status->state=kIOQcomPowerUncertain;
 			status->confirmed=false;
@@ -438,9 +501,10 @@ public:
 			status->state=kIOQcomPowerPending;
 			status->confirmed=false;
 		} else if (dst.state==SweetRPMhComplete&&dst.result==kIOReturnSuccess&&
-		 (dst.known&(1u<<SweetDisplayCX))&&dst.appliedLevels[SweetDisplayCX]>=64u) {
+		 (isLower||((dst.known&(1u<<SweetDisplayCX))&&dst.appliedLevels[SweetDisplayCX]>=64u))) {
 			status->state=kIOQcomPowerComplete;
 			status->confirmed=true;
+			if (isLower) fVoted=false;
 		} else {
 			status->state=kIOQcomPowerFailed;
 			status->confirmed=false;
