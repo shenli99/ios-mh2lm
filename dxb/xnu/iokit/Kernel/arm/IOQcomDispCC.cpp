@@ -377,10 +377,10 @@ struct DispHandoffBranch {
 	bool voted;
 };
 
-/* Migrated display clock branches exclusively owned by IOQcomDispCC:
+/* Migrated display clock branches exclusively owned by IOQcomDispCC (all 10, 0..9):
  *  - C6-03b (branches 0..6, mask=0x7f): all 7 DSI0 branches (BRANCH_HALT)
  *  - C6-03  (branch 7): disp_cc_mdss_non_gdsc_ahb_clk (0x4004, BRANCH_VOTED)
- * Unmigrated RSC branches 8..9 (0x400c, 0x4008) stay refused with NotFound. */
+ *  - C6-03c (branches 8..9, mask=0x300): disp_cc_mdss_rscc_{ahb,vsync}_clk (BRANCH_HALT) */
 static const DispHandoffBranch dispHandoffBranches[] = {
 	{ kSweetDispBranchAhb,        kIOQcomDispAhb,        kSweetDispBranchAhbOffset,        false },
 	{ kSweetDispBranchMdp,        kIOQcomDispMdp,        kSweetDispBranchMdpOffset,        false },
@@ -390,6 +390,8 @@ static const DispHandoffBranch dispHandoffBranches[] = {
 	{ kSweetDispBranchByte0Intf,  kIOQcomDispByte0Intf,  kSweetDispBranchByte0IntfOffset,  false },
 	{ kSweetDispBranchPclk0,      kIOQcomDispPclk0,      kSweetDispBranchPclk0Offset,      false },
 	{ kSweetDispBranchNonGdscAhb, kIOQcomDispNonGdscAhb, kSweetDispBranchNonGdscAhbOffset, true  },
+	{ kSweetDispBranchRsccAhb,    kIOQcomDispRsccAhb,    kSweetDispBranchRsccAhbOffset,    false },
+	{ kSweetDispBranchRsccVsync,  kIOQcomDispRsccVsync,  kSweetDispBranchRsccVsyncOffset,  false },
 };
 
 static const DispHandoffBranch *
@@ -439,6 +441,10 @@ IOQcomDispCC::publishBranchHandoff(void)
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s owner=dispcc phase=dsi-branch-handoff result=0 mask=%#x branches=%u mode=halt writes=%llu\n",
 	 resource,(unsigned)kSweetDispBranchDsiMask,
 	 (unsigned)kSweetDispBranchDsiCount,(unsigned long long)fWrites);
+	dispResource(resource,sizeof resource,kIOQcomDispRsccAhb);
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s owner=dispcc phase=rsc-branch-handoff result=0 mask=%#x branches=%u mode=halt writes=%llu\n",
+	 resource,(unsigned)kSweetDispBranchRscMask,
+	 (unsigned)kSweetDispBranchRscCount,(unsigned long long)fWrites);
 	return true;
 }
 
@@ -476,6 +482,7 @@ IOQcomDispCC::voteHandoffBranch(uint32_t branch,bool enable,SweetDispBranchOp *o
 	}
 	dispResource(resource,sizeof resource,entry->localID);
 	const char *phase=entry->voted?"branch-write":"dsi-branch-write";
+	if (entry->branch>=kSweetDispBranchRsccAhb) phase="rsc-branch-write";
 	op->offset=entry->offset;
 	if (!fRegistered||!fMapped||!fWindow.base) {
 		op->stage="handoff";

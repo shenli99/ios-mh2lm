@@ -129,6 +129,10 @@ enum : uint32_t {
 	kIOQcomDispByte0=10,     /* branch 4: disp_cc_mdss_byte0_clk, CBCR 0x2028 */
 	kIOQcomDispByte0Intf=11, /* branch 5: disp_cc_mdss_byte0_intf_clk, CBCR 0x202c */
 	kIOQcomDispPclk0=12,     /* branch 6: disp_cc_mdss_pclk0_clk, CBCR 0x2004 */
+	/* C6-03c: remaining display RSC branch handoff IDs (branches 8..9), completing
+	 * single-writer ownership of all 10 display branches (0..9, mask 0x3ff). */
+	kIOQcomDispRsccAhb=13,   /* branch 8: disp_cc_mdss_rscc_ahb_clk, CBCR 0x400c */
+	kIOQcomDispRsccVsync=14, /* branch 9: disp_cc_mdss_rscc_vsync_clk, CBCR 0x4008 */
 };
 
 /* The vendor register numbers these two identities name, kept here so the

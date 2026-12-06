@@ -28,8 +28,14 @@ enum : uint32_t {
 	kSweetDispBranchByte0Intf       = 5u,
 	kSweetDispBranchPclk0           = 6u,
 	kSweetDispBranchNonGdscAhb      = 7u,
+	kSweetDispBranchRsccAhb         = 8u,
+	kSweetDispBranchRsccVsync       = 9u,
 	kSweetDispBranchDsiMask         = 0x7fu,
 	kSweetDispBranchDsiCount        = 7u,
+	kSweetDispBranchRscMask         = 0x300u,
+	kSweetDispBranchRscCount        = 2u,
+	kSweetDispBranchAllMask         = 0x3ffu,
+	kSweetDispBranchAllCount        = 10u,
 	kSweetDispBranchAhbOffset       = 0x2080u,
 	kSweetDispBranchMdpOffset       = 0x200cu,
 	kSweetDispBranchVsyncOffset     = 0x2024u,
@@ -38,12 +44,14 @@ enum : uint32_t {
 	kSweetDispBranchByte0IntfOffset = 0x202cu,
 	kSweetDispBranchPclk0Offset     = 0x2004u,
 	kSweetDispBranchNonGdscAhbOffset = 0x4004u,
+	kSweetDispBranchRsccAhbOffset   = 0x400cu,
+	kSweetDispBranchRsccVsyncOffset = 0x4008u,
 };
 
 static inline bool
 sweet_disp_branch_is_handoff(uint32_t branch)
 {
-	return branch <= kSweetDispBranchNonGdscAhb;
+	return branch <= kSweetDispBranchRsccVsync;
 }
 
 static inline uint32_t
@@ -58,6 +66,8 @@ sweet_disp_branch_handoff_offset(uint32_t branch)
 	case kSweetDispBranchByte0Intf:  return kSweetDispBranchByte0IntfOffset;
 	case kSweetDispBranchPclk0:      return kSweetDispBranchPclk0Offset;
 	case kSweetDispBranchNonGdscAhb: return kSweetDispBranchNonGdscAhbOffset;
+	case kSweetDispBranchRsccAhb:    return kSweetDispBranchRsccAhbOffset;
+	case kSweetDispBranchRsccVsync:  return kSweetDispBranchRsccVsyncOffset;
 	default:                         return 0u;
 	}
 }

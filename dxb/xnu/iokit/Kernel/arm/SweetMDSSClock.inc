@@ -599,11 +599,11 @@ void SweetMDSS::advanceLocalClocks(void)
    if (!fClockReleasing && i==kSweetDispBranchNonGdscAhb && noCClockDiagnostics()) captureClockLocal(fClockTrace.writeLocal);
    uint32_t want=fClockReleasing ? v&~1u : v|1u;
    if (sweet_disp_branch_is_handoff(i)) {
-    /* C6-03 / C6-03b: single-writer handoff for migrated display branches
-     * (0..6 DSI0 branches and 7 non_gdsc_ahb). SweetMDSS never writes their
-     * CBCRs directly; IOQcomDispCC owns the store via SweetDispBranchDoor.
-     * A refusal before store fails the lease with zero direct fallback writes
-     * and leaves hardware untouched. */
+    /* C6-03 / C6-03b / C6-03c: single-writer handoff for all 10 display branches
+     * (0..6 DSI0, 7 non_gdsc_ahb, 8..9 rscc_ahb/rscc_vsync). SweetMDSS never
+     * writes any display CBCR directly; IOQcomDispCC owns every store via
+     * SweetDispBranchDoor. Refusal before store fails the lease with zero
+     * direct fallback writes and leaves hardware untouched. */
     SweetDispBranchOp op={};
     IOReturn hrc=sweet_disp_branch_door_vote(i,!fClockReleasing,&op);
     if (hrc!=kIOReturnSuccess || op.stores!=1u) {
@@ -632,18 +632,7 @@ void SweetMDSS::advanceLocalClocks(void)
         i,op.owner?op.owner:"unknown",(unsigned)!fClockReleasing,op.before,op.want,
         op.immediate,fClockDirectWrites[i],(unsigned long long)op.ownerWrites);
    } else {
-    fClockTouched=true; lease.uncertain=true;
-    if (!fClockReleasing) fClockOwnedMask|=bit; /* retain even if posted write fails */
-    dp_wr(dp_dispcc,b.cbcr,want);
-    ++fClockDirectWrites[i];
-    if (!fClockReleasing) fClockIssuedMask|=bit;
-    fClockTrace.writeValid=true; fClockTrace.writeBranch=i;
-    fClockTrace.writeBefore=v; fClockTrace.writeWant=want;
-    fClockTrace.writeEntryNS=now; fClockTrace.writeIssuedNS=scanout_now();
-    fClockTrace.immediateValid=false; fClockTrace.immediateCBCR=0;
-    fClockTrace.immediateNS=fClockTrace.physicalAddress=0;
-    fClockTrace.waitSamples=0; fClockTrace.firstWaitCBCR=fClockTrace.observedBits=0;
-    fClockTrace.firstWaitNS=fClockTrace.lastEnabledNS=0;
+    finishLocalClocks(kIOReturnNotFound); return;
    }
    fClockWaiting=true; fClockWaitDeadline=now+10000000ULL;
    fClockVoteSettleAt=0;

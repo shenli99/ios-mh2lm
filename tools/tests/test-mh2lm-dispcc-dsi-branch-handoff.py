@@ -51,13 +51,12 @@ for sym in (
 ):
     assert sym in disp_h, f'missing {sym} in IOQcomDispCC.h'
 
-# 3. SweetMDSSClock.inc routes 0..7 exclusively to SweetDispBranchDoor.
+# 3. SweetMDSSClock.inc routes all 10 branches (0..9) exclusively to SweetDispBranchDoor
+#    with ZERO direct dp_wr(dp_dispcc,b.cbcr,want) anywhere!
 assert 'if (sweet_disp_branch_is_handoff(i))' in clock_inc
-assert clock_inc.count('dp_wr(dp_dispcc,b.cbcr,want);') == 1
+assert clock_inc.count('dp_wr(dp_dispcc,b.cbcr,want);') == 0
 if_idx = clock_inc.index('if (sweet_disp_branch_is_handoff(i))')
 else_idx = clock_inc.index('} else {', if_idx)
-wr_idx = clock_inc.index('dp_wr(dp_dispcc,b.cbcr,want);')
-assert if_idx < else_idx < wr_idx
 assert 'dp_wr(' not in clock_inc[if_idx:else_idx]
 
 # 4. SweetMDSSCore.inc CoreBranches has ZERO direct dp_wr to 0x2080/0x200c.
@@ -532,7 +531,7 @@ int main(){
   messages.clear();trace.clear();
   RealDispCC cc;cc.start();
   SweetDispBranchOp op={};
-  for(uint32_t bad:{8u,9u,10u,99u}){
+  for(uint32_t bad:{10u,11u,99u}){
    assert(cc.disp->voteHandoffBranch(bad,true,&op)==kIOReturnNotFound);
    assert(op.stores==0u&&cc.disp->registerWrites()==0u&&
           strcmp(op.stage,"handoff")==0&&strcmp(op.detail,"branch-not-owned")==0);

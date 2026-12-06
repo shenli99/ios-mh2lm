@@ -338,6 +338,14 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/SweetMDSSClock.inc 'IOReturn SweetMDSS::ensureMdpClockBinding(void)'
             require_marker xnu/iokit/Kernel/arm/SweetMDSSClock.inc 'IOReturn SweetMDSS::ensureMdpCoreBinding(void)'
             require_marker xnu/iokit/Kernel/arm/SweetMDSSClock.inc 'sweet_clock_lease_door_acquire(fMdpClockBinding,"mdp-scanout",mask,false,&lop)'
+            # C6-03c: single-writer handoff of final 2 display RSC branches (8=0x400c, 9=0x4008), completing 10/10 display branches.
+            require_marker xnu/iokit/Kernel/arm/SweetDispBranchDoor.h 'kSweetDispBranchRsccAhb         = 8u'
+            require_marker xnu/iokit/Kernel/arm/SweetDispBranchDoor.h 'kSweetDispBranchRsccVsync       = 9u'
+            require_marker xnu/iokit/Kernel/arm/SweetDispBranchDoor.h 'kSweetDispBranchAllCount        = 10u'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.h 'kIOQcomDispRsccAhb=13,'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.h 'kIOQcomDispRsccVsync=14,'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'phase=rsc-branch-handoff result=0 mask=%#x branches=%u mode=halt writes=%llu'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'if (entry->branch>=kSweetDispBranchRsccAhb) phase="rsc-branch-write";'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

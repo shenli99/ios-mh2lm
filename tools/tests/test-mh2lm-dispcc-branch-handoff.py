@@ -28,17 +28,14 @@ disp_h = (arm / 'IOQcomDispCC.h').read_text()
 door_h = (arm / 'SweetDispBranchDoor.h').read_text()
 door_cpp = (arm / 'SweetDispBranchDoor.cpp').read_text()
 
-# SweetMDSSClock.inc must route migrated branches (0..7) exclusively through
-# SweetDispBranchDoor and must have no direct dp_wr path reachable for 0..7.
+# SweetMDSSClock.inc must route all 10 display branches (0..9) exclusively through
+# SweetDispBranchDoor and must have ZERO direct dp_wr(dp_dispcc,b.cbcr,want) paths!
 assert 'if (sweet_disp_branch_is_handoff(i))' in clock_inc
 assert 'sweet_disp_branch_door_vote(i,!fClockReleasing,&op)' in clock_inc
-assert clock_inc.count('dp_wr(dp_dispcc,b.cbcr,want);') == 1
+assert clock_inc.count('dp_wr(dp_dispcc,b.cbcr,want);') == 0
 assert 'dp_wr(dp_dispcc,0x4004' not in clock_inc
 branch7_if_idx = clock_inc.index('if (sweet_disp_branch_is_handoff(i))')
 branch7_else_idx = clock_inc.index('} else {', branch7_if_idx)
-dp_wr_idx = clock_inc.index('dp_wr(dp_dispcc,b.cbcr,want);')
-assert branch7_if_idx < branch7_else_idx < dp_wr_idx, (
-    'dp_wr must live strictly in the else branch away from migrated branches 0..7')
 assert 'dp_wr(' not in clock_inc[branch7_if_idx:branch7_else_idx]
 
 # IOQcomDispCC.cpp keeps exactly one volatile device store statement inside writeRegister().
@@ -317,24 +314,26 @@ int main(){
   for(unsigned j=0;j<4000&&h.m->fNoCPhase!=NData&&h.m->fManagedState!=SweetMDSS::ManagedFault;++j)stepRSC(h);
   assert(h.m->fNoCPhase==NData);
   assert(regs[bases[1]+0x4004]==0x2001u);
-  assert(cc.disp->registerWrites()==4&&branch7TraceWrites()==1&&h.m->fClockDirectWrites[7]==0);
+  /* C6-03c: branch=7, branch=8 (0x400c), and branch=9 (0x4008) all route through IOQcomDispCC! */
+  assert(cc.disp->registerWrites()==6&&branch7TraceWrites()==1&&h.m->fClockDirectWrites[7]==0);
   /* Second consumer shares ref: zero extra writes */
   auto tok=h.m->fNoCClockToken;h.m->fNoCPhase=NIdle;
   uint64_t extra=0;assert(h.m->retainLocalClocks(SweetClockRSC,&extra)==0);
   while(h.m->clockBusy())clockTick(h);
   assert(clockStatus(h,extra).state==SweetClockHeld&&h.m->fClockReferences[7]==2);
-  assert(cc.disp->registerWrites()==4&&h.m->fClockDirectWrites[7]==0);
+  assert(cc.disp->registerWrites()==6&&h.m->fClockDirectWrites[7]==0);
   assert(h.m->releaseLocalClocks(extra)==0);
   while(h.m->clockBusy())clockTick(h);
-  assert(h.m->fClockReferences[7]==1&&cc.disp->registerWrites()==4&&h.m->fClockDirectWrites[7]==0);
-  /* Final release routes through IOQcomDispCC, clears bit 0 preserving 0x2000, honors 10us settle */
+  assert(h.m->fClockReferences[7]==1&&cc.disp->registerWrites()==6&&h.m->fClockDirectWrites[7]==0);
+  /* Final release routes through IOQcomDispCC (branch=9 write 7, branch=8 write 8, branch=7 write 9),
+   * clears bit 0 preserving 0x2000, honors 10us settle */
   h.m->fNoCPhase=NData;h.m->fNoCTarget.registerPeak=0;h.m->fNoCCursor=h.m->fNoCCount;
   assert(h.m->releaseLocalClocks(tok)==0);
   while(!(h.m->fClockCursor==7&&h.m->fClockWaiting))clockTick(h);
   assert(regs[bases[1]+0x4004]==0x2000u);
-  assert(cc.disp->registerWrites()==5&&branch7TraceWrites()==2&&h.m->fClockDirectWrites[7]==0);
-  assert(logged("phase=branch-write result=0 branch=7 cbcr=0x4004 enable=0 before=0x2001 want=0x2000 immediate=0x2000 stores=1 writes=5"));
-  assert(logged("SWEET MDSS CLOCK: branch-handoff branch=7 owner=IOQcomDispCC enable=0 before=0x2001 want=0x2000 immediate=0x2000 direct-writes=0 owner-writes=5"));
+  assert(cc.disp->registerWrites()==9&&branch7TraceWrites()==2&&h.m->fClockDirectWrites[7]==0);
+  assert(logged("phase=branch-write result=0 branch=7 cbcr=0x4004 enable=0 before=0x2001 want=0x2000 immediate=0x2000 stores=1 writes=9"));
+  assert(logged("SWEET MDSS CLOCK: branch-handoff branch=7 owner=IOQcomDispCC enable=0 before=0x2001 want=0x2000 immediate=0x2000 direct-writes=0 owner-writes=9"));
   clockTick(h,0);auto settleAt=h.m->fClockVoteSettleAt;assert(settleAt>fakeTicks);
   clockTick(h,9);assert(h.m->fClockWaiting);
   clockTick(h,1);assert(!h.m->fClockWaiting);
@@ -426,10 +425,10 @@ int main(){
   messages.clear();trace.clear();
   RealDispCC cc;cc.start();
   SweetDispBranchOp op={};
-  /* Unpublished branch IDs (8, 9, out-of-range) are refused with zero stores */
-  assert(cc.disp->voteHandoffBranch(8,true,&op)==kIOReturnNotFound);
+  /* Unpublished out-of-range branch IDs (10, 99) are refused with zero stores */
+  assert(cc.disp->voteHandoffBranch(10,true,&op)==kIOReturnNotFound);
   assert(op.stores==0&&cc.disp->registerWrites()==0&&strcmp(op.stage,"handoff")==0&&strcmp(op.detail,"branch-not-owned")==0);
-  assert(cc.disp->voteHandoffBranch(9,true,&op)==kIOReturnNotFound);
+  assert(cc.disp->voteHandoffBranch(99,true,&op)==kIOReturnNotFound);
   assert(op.stores==0&&cc.disp->registerWrites()==0);
   /* Unmapped window is refused with zero stores */
   auto savedBase=cc.disp->fWindow.base;

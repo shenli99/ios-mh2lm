@@ -227,6 +227,26 @@ int main(){
  }
  // RSC CBCR enable readback is not clock-on proof. No RSC access until an
  // independent CLK_OFF transition; reverse release also awaits physical OFF.
+ struct NocDispBranchGuard {
+  uint64_t writes=0;
+  SweetDispBranchDoor door{};
+  static IOReturn vote(void*ctx,uint32_t branch,bool enable,SweetDispBranchOp*op){
+   auto*w=(uint64_t*)ctx;memset(op,0,sizeof *op);op->branch=branch;op->enable=enable;op->owner="IOQcomDispCC-fixture";
+   uint32_t off=sweet_disp_branch_handoff_offset(branch);
+   if(!sweet_disp_branch_is_handoff(branch)||!off){op->stage="handoff";op->detail="branch-not-owned";return kIOReturnNotFound;}
+   op->offset=off;uint32_t before=readReg(bases[1],off);uint32_t want=enable?(before|1u):(before&~1u);
+   writeReg(bases[1],off,want);if(w)(*w)++;
+   op->before=before;op->want=want;op->stores=1u;op->ownerWrites=w?*w:0;op->physicalAddress=bases[1]+off;
+   op->immediate=readReg(bases[1],off);op->immediateValid=true;op->stage="completion";op->detail="branch-op";
+   return kIOReturnSuccess;
+  }
+  static uint64_t writesFn(void*ctx){return ctx?*(uint64_t*)ctx:0;}
+  NocDispBranchGuard(){
+   door={"IOQcomDispCC-fixture",&writes,vote,writesFn};
+   assert(sweet_disp_branch_door_publish(&door));
+  }
+  ~NocDispBranchGuard(){ sweet_disp_branch_door_withdraw(&door); }
+ } nocDispBranchGuard;
  nocFixtures();regs[bases[1]+0x4008]=0x80000000;n=nub();r=make(n);d=displayNub();m=displayMake(d,r);
  token=retain(m);unsigned turns=0;
  while(!m->fClockWaiting&&turns++<64)step(m,r);assert(m->fClockWaiting);
