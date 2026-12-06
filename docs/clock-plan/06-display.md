@@ -1,6 +1,6 @@
 # C6：DISPCC 与现有显示资源逐项迁移
 
-[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：C6-01 与 C6-02 已在设备上**验收通过**（0156 抓只读 DISPCC 后端的成窗、登记、十三个探针与四条依赖拒绝，初始化写计数为零；0157 在同一只环里既复验了诊断清单的期限修正（清单从 0156-1 的第 4126 行挪到 0157-0 的第 314 行，补丁 `0261` 并入基线），又读出了 MDSS 自己读过的两处寄存器原值——`0x200c=0x221`、`0x20c8=0`／`0x20cc=0x100107`，`sel=1 div=7` 如实回 `hz=0 known=0`，补丁 `0262`）。C6 入口条件（b）（MDSS 时钟账本接口冻结）已于 2026-12-06 在基线 `424256c` 正式登记；**C6-03（`branch=7`, `0x4004`, `disp_cc_mdss_non_gdsc_ahb_clk`）已于 0180 实机收口**（自然启动中 `branch=7` 写入独家命中新 owner `IOQcomDispCC`，`direct-writes=0`、`owner-writes=1`，显示与触摸正常；C6 实机收口 3/14）。
+[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：C6-01 与 C6-02 已在设备上**验收通过**（0156 抓只读 DISPCC 后端的成窗、登记、十三个探针与四条依赖拒绝，初始化写计数为零；0157 在同一只环里既复验了诊断清单的期限修正（清单从 0156-1 的第 4126 行挪到 0157-0 的第 314 行，补丁 `0261` 并入基线），又读出了 MDSS 自己读过的两处寄存器原值——`0x200c=0x221`、`0x20c8=0`／`0x20cc=0x100107`，`sel=1 div=7` 如实回 `hz=0 known=0`，补丁 `0262`）。C6 入口条件（b）（MDSS 时钟账本接口冻结）已于 2026-12-06 在基线 `424256c` 正式登记；**C6-03（`branch=7`, `0x4004`, `disp_cc_mdss_non_gdsc_ahb_clk`）已于 0180 实机收口**（自然启动中 `branch=7` 写入独家命中新 owner `IOQcomDispCC`，`direct-writes=0`、`owner-writes=1`）；**C6-08（`disp_cc_pll1`, `pll=1`, `0x1000`, `cc2:0x4`）已于 0181 实机收口**（自然启动 15 笔配置／启动／输出写全走 `IOQcomDispCC::writeRegister()`，实测 `mode=0xd0800005`/`user=0x7`/`opmode=0x1`/`direct-writes=0`，随后 C6-03 `branch=7` 第 16 写接续，显示与触摸正常；C6 实机收口 4/14）。
 
 ## 阶段目标与退出条件
 
@@ -287,18 +287,23 @@ rate 多半是 Unknown，而一个大多数时候只能回答 Unknown 的能力�
 - **预期结果**：有实际操作证据时登记该 PLL 的写交接通过；只有查询时保留写未验，不能判整卡实机完成。live retune 仍未授权。
 - **失败归属**：C6-08/<PLL-ID> handoff／PLL-phase。
 
-#### C6-08 迁移对象与本机验证记录（`disp_cc_pll1` / `0x1000`，待 0181 实机环）
+#### C6-08 迁移对象、本机验证与 0181 实机收口（`disp_cc_pll1` / `0x1000`，2026-12-06）
 
 - **迁移对象与交接单**：
   - **资源**：`disp_cc_pll1`（`pll=1`，基址 `0x1000`，`IOQcomDispCC` 侧资源 ID `cc2:0x4`，SM8150-v2 Trion PLL 600 MHz：`L=0x1f`, `CAL_L=0x44`, `ALPHA=0x4000`）。0180 实机环第 2423 行已证 `inherited-mask=0x1`（仅 `PLL0` 继承自 ABL，每次自然开机都由显示侧真实执行 `PLL1` 的全部 15 笔配置／启动／输出写入），因此迁往 `IOQcomDispCC` 可在首次真机启动直接验证自然路径写交接；`PLL0`（`0x0000`）保持不动留待后续 `C6-08b`，不涉及 DSI PHY PLL，不新增频点。
   - **旧方 → 新方**：`SweetMDSSCore.inc`（`CorePLLConfig`/`CorePLLRun`/`CorePLLLock`/`CorePLLOut`/`CorePLLGlobal` 及 `corePLLReady(1)`/`corePLLAdmissible(1)`）→ `IOQcomDispCC::queryHandoffPll()` / `IOQcomDispCC::stepHandoffPll()`（经单 owner `SweetDispPllDoor` 发布，所有 15 笔写统一通过 `IOQcomDispCC::writeRegister()` 唯一写辅助执行，不写 v1 `TEST_CTL_HI`）。
   - **在途条件与不可逆边界**：`IOQcomDispCC::start()` 在 `branch-handoff` 之后、`dispcc phase=register` 之前零写发布 `phase=pll-handoff ... pll=1 base=0x1000 target-hz=600000000 writes=0`，`stop()` 解映射前持门锁撤回；`IOQcomDispCC` 自身在 `config cursor=0` 拦截运行态（`already-running`）、FSM 控制（`fsm-controlled`）与半启动态（`partial-state`），在 `out`/`global` 拦截未锁定（`not-locked`），绝不对 live PLL 做 retune；`SweetMDSSCore.inc` 中 `fCorePLL==kSweetDispPll1` 彻底消除 `dp_wr`，缺 owner 或中途撤门零回退直接失败（`fCorePllDirectWrites[1]==0`）。
-- **本机验证（已通过，尚未实机收口）**：
+- **本机验证（已通过）**：
   - **端到端宿主测试（ASan/UBSan）**：`tools/tests/test-mh2lm-dispcc-pll-handoff.py`（真实 `IOQcomClockProvider`＋`IOQcomDispCC`＋`SweetDispBranchDoor`＋`SweetDispPllDoor`＋`SweetMDSS`/`SweetMDSSCore.inc` 同编）：验证 0180/0181 同形自然启动 15 笔 `PLL1` 写＋第 16 笔 `branch=7` 写全走 `IOQcomDispCC::writeRegister()`（`fCorePllDirectWrites[1]==0`、`fClockDirectWrites[7]==0`、`SweetScanoutActive`、零 v1 `TEST_CTL_HI` 写）、warm 继承零写查询、单 owner 互斥与 `stop()` 先于 `free()` 撤门、启动前缺 owner 与中途撤门零回退、live/FSM/partial/not-locked/未发布 `PLL0`/未映射拒绝、锁定超时及 ≤254 B 日志预算；既有 8 套 DISPCC/MDSS 回归套件（含 C6-03、C5-07、display-core）共 9/9 全绿。
   - **变异检验**：9/9 独立变异全杀（100%）。
   - **ARM64 交叉编译**：基于 `artifact-0180/buildtree` 真 XNU 环境编译 `SweetDispPllDoor.cpp`（3,584 B / 25 符号）、`SweetDispBranchDoor.cpp`（3,080 B / 24 符号）、`IOQcomDispCC.cpp`（62,360 B / 528 符号）、`SweetMDSS.cpp`（312,912 B / 1,581 符号）、`IOQcomClock.cpp`（199,704 B / 991 符号）全部 `rc=0`。
   - **审计器自检**：`audit-clock-log.py --c6-08` ＋ `make-c6-08-ring.py` ＋ `selftest-c6-08-auditor.py`（5/5 实编 C++ 产物行逐字节一致、16 合成环变体 1 正 15 负、与真 0180 环双向范围检查，并跨卡对账 C6-03 `branch=7` 累计 `writes=16`）全绿。
-- **待实机验证（0181）**：待 0181 云端编译、`fastboot boot` 真机开机并提取环后，用 `--c6-08` 核验 `disp_cc_pll1` 自然启动 15 笔写与 `branch=7` 第 16 笔写均命中 `IOQcomDispCC`、`direct-writes=0` 且亮屏与显示生命周期保持正常后再收口本卡。
+- **0181 实机收口证据（2026-12-06）**：
+  - 内核 `kernel.development.mh2lm`（`18,221,512 B`，SHA256 `f13b437b…`，`SHA256SUMS: OK`，构建树全部 16 份源码与 `b7e5e1a` 逐字节一致）；打包脚本 `out-bs/mk16k-0181.sh`（新增 12 条 C6-08 符号门＋14 条字面量门；拿 `0180` 内核负向门禁报缺 `__Z19sweet_disp_pll_doorv`；两趟 19 张镜像逐字节一致）；主图 `boot-16k-0181-gpioirq-panel-pipeline.img`（`35,545,088 B`，SHA256 `73260884…`，FAT 抽回 `kernel.macho`/`kernel.macho.adt` 逐字节核对通过）；`fastboot boot` 一次进桌面，显示、触摸正常。
+  - 真环 `logs/sweetlog-0181-0.bin`（SHA256 `43643ab2…`，`4,198,400 B`，`total=356901` / `flush_sequence=9` / 未回卷，4,253 行）经十七旗标链（含 `--c6-08`）审计一次 `rc=0`（报告 `scratch/artifact-0128/device-log-review-0181-c6-08.json`）：`clock_error=0`、`error_inventory` 空、`clock_warn=15`（零新增）、`clock_lines_total=210`（较 0180 净增本卡 4 行）、`console_rows.longest=251/254`。
+  - **关键实机行序**：第 198 行 `IOQcomDispCC` 零写发布单写者门 `planID=C6 resource=cc2:0x4 owner=dispcc phase=pll-handoff result=0 pll=1 base=0x1000 target-hz=600000000 writes=0`（位于第 197 行 `branch-handoff` 与第 199 行 `dispcc phase=register clocks=2 writes=0` 之间）；第 537 行 `diag-done writes=16` 不变；第 2405／2407／2409 行自然显示 core 初始化依次命中 `IOQcomDispCC`：`phase=pll-config steps=12 l=0x1f cal=0x44 alpha=0x4000 writes=12` → `phase=pll-run opmode=0x1 stores=1 writes=13` → `phase=pll-enable mode=0xd0800005 user=0x7 opmode=0x1 stores=2 writes=15`；第 2410 行 `SWEET MDSS CORE: pll-handoff pll=1 owner=IOQcomDispCC inherited=0 steps=15 direct-writes=0 owner-writes=15 mode=0xd0800005`（旧 writer 计数为 `0`）；第 2413 行 `SWEET MDSS CORE: profile2 GDSC held, PLL0=1380MHz PLL1=600MHz inherited-mask=0x1 AHB=75MHz MDP=460MHz cold=0`；随后第 2418～2419 行 C6-03 `branch=7` 接续同一 `IOQcomDispCC::fWrites` 从 15→16（`writes=16`, `direct-writes=0`, `owner-writes=16`），`disp_pll_handoff` 与 `disp_branch_handoff` 均获 `evidence=proven` / `card_evidence=true` / `unexpected=false`。
+  - **双向不兜底实测成立**：真 `0181` 交 `--c6-03` 拒（报含 C6-08 行），真 `0180` 交 `--c6-08` 报 `predates C6-08`，`--c6-03` 仍收真 `0180`。
+  - **边界诚实说明**：本卡仅迁移 `disp_cc_pll1`（`pll=1`）；`PLL0`（`0x0000`）仍由 `SweetMDSSCore.inc` 保留待 `C6-08b`，不涉及 DSI PHY PLL，live retune 仍未授权；warm 继承零写查询、缺 owner 零回退与 live/FSM/partial/not-locked 拒绝均已在宿主 ASan/UBSan 双端测试与 9/9 变异中覆盖。
 
 ### C6-09 转交一个显示 RCG 的既有操作
 
