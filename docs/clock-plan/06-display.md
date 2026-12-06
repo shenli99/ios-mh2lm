@@ -315,6 +315,19 @@ rate 多半是 Unknown，而一个大多数时候只能回答 Unknown 的能力�
 - **预期结果**：该 root 的实际写入与 update 证据成立才登记写交接通过；只有查询时仍保留写未验。
 - **失败归属**：C6-09/<root-ID> handoff／program／update。
 
+#### C6-09 迁移对象、代码实现与本机验证（`disp_cc_mdss_ahb_clk_src` / `0x22bc`・`0x22c0`，待 0182 云端编译与实机环，2026-12-06）
+
+- **迁移对象与交接单**：
+  - **资源**：`disp_cc_mdss_ahb_clk_src`（`root=0`，`CMD_RCGR=0x22bc`、`CFG_RCGR=0x22c0`，`IOQcomDispCC` 侧资源 ID `cc2:0x6`）。紧随 C6-08 已收口的 `disp_cc_pll1`（600 MHz），每次自然开机都在 `CoreRoot`/`CoreRootUpdate`/`CoreRootWait` 真实写入 `CFG=(before & ~0x10371f) | 0x40f`（`sel=4` `PLL1_OUT_MAIN`, `div=15` ⇒ `75 MHz`）与 `CMD|=1`（共 2 笔写），因此首次真机启动即可验证自然路径写交接；`MDP RCG`（`root=1`，`0x20c8`/`0x20cc`）保留在 `SweetMDSSCore.inc` 待后续 `C6-09b`，不新增 M/N/D 或新 parent。
+  - **旧方 → 新方**：`SweetMDSSCore.inc`（`corePLLAdmissible`/`corePreflight`/`coreReady`/`CoreRoot`/`CoreRootUpdate`/`CoreRootWait`/`CoreBranches` 对 `0x22bc`/`0x22c0` 的全部读写）→ `IOQcomDispCC::queryHandoffRcg()` / `IOQcomDispCC::stepHandoffRcg()`（经单 owner `SweetDispRcgDoor` 发布，两笔写统一通过 `IOQcomDispCC::writeRegister()` 唯一写辅助执行）。
+  - **在途条件与不可逆边界**：`IOQcomDispCC::start()` 在 `pll-handoff` 之后、`dispcc phase=register` 之前零写发布 `phase=rcg-handoff ... root=0 cmd=0x22bc cfg=0x22c0 target-hz=75000000 writes=0`，`stop()` 解映射前持门锁撤回；`IOQcomDispCC` 仅接受已核实父源（`sel=0` XO 19.2 MHz、`sel=4` PLL1_MAIN 75 MHz），拒绝越界父源（`parent-not-allowed`）、未支持频点（`rate-unsupported`）、未就绪 `PLL1`（`parent-not-ready`）、在途更新（`update-pending`）、未拥有 `root=1`（`root-not-owned`）与未映射窗口（`window-absent`），均零写入；`SweetMDSSCore.inc` 对 `fCoreRoot==kSweetDispRcgAhb` 彻底移除 `dp_wr` 与回退写（`fCoreRootDirectWrites[0]==0`）。
+- **本机验证（已通过，尚未实机收口）**：
+  - **端到端宿主测试（ASan/UBSan）**：`tools/tests/test-mh2lm-dispcc-rcg-handoff.py`（真实 `IOQcomClockProvider`＋`IOQcomDispCC`＋三道单写者门＋`SweetMDSS`/`SweetMDSSCore.inc` 同编）：验证 0182 同形自然启动 `PLL1`（15 写）→ `AHB RCG`（`rcg-program` 第 16 写、`rcg-update` 第 17 写，`direct-writes=0`、`owner-writes=17`）→ `branch=7`（第 18 写）→ `SweetScanoutActive`，`~0x10371f` 保留位不破坏、`75 MHz`/`19.2 MHz` 解码与写入、单 owner 互斥与 `stop()` 先于 `free()` 撤门、启动前缺 owner 及 `CoreRoot`/`CoreRootUpdate`/`CoreRootWait` 中途撤门零回退、全部拒绝矩阵（零写入）、更新超时与 ≤254 B 日志预算；既有 DISPCC/MDSS 套件（含 C6-08、C6-03、C5-07、display-core、display-clocks、display-service）共 9/9 全绿。
+  - **变异检验**：9/9 独立变异全杀（100%）。
+  - **ARM64 交叉编译**：基于 `artifact-0181/buildtree` 真 XNU 环境编译 `SweetDispRcgDoor.cpp`（13,224 B / 24 符号 / 0 告警）、`SweetDispPllDoor.cpp`、`SweetDispBranchDoor.cpp`、`IOQcomDispCC.cpp`、`SweetMDSS.cpp`、`IOQcomClock.cpp` 全部 `rc=0`。
+  - **审计器自检**：`audit-clock-log.py --c6-09` ＋ `make-c6-09-ring.py` ＋ `selftest-c6-09-auditor.py`（4/4 实编 C++ 产物行逐字节一致、18 合成环变体 1 正 17 负、与真 0181 环双向范围检查，并跨卡对账 C6-08 `15` → C6-09 `16/17` → C6-03 `18`）及 `selftest-c6-08`/`c6-03`/`c5-12`/`c5-07` 全部回归通过。
+- **待实机环（0182）**：已加 5 条 CI 源码门，待推送触发 0182 云端构建、打包实机刷入并经 `--c6-09` 审计闭合后方更新 C6 实机计数（当前仍为 **4/14**）。
+
 ### C6-10 将现有 core 资源协调改用公共句柄
 
 - **目标**：原 MDSS core 流程只通过已迁移的 clock／domain 接口操作资源。
