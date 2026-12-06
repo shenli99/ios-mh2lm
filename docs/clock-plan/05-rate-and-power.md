@@ -656,6 +656,23 @@ C5-04 的请求只有"要多快"，父源由 owner 从到达的字段里读出�
 - **预期结果**：一次升频的时序得到证明；不声称已完成自动 DVFS 策略。
 - **失败归属**：C5-11 power-request／power-wait／clock-apply。
 
+#### 实现与本地验证（待 0177 云端编译与实机环收口）
+
+- **真实 SM8150 rate-to-corner 表**：逐字转录自 `ref/android_kernel_lge_sm8150/drivers/clk/qcom/gcc-sm8150.c:585-590`，为 `IOQcomGCC` 的 `gcc_pdm2_clk_src`（`cc1:0x5`，归属 `vdd_cx`）填入 `cornerMaxHz[3] = {9600000ULL, 19200000ULL, 60000000ULL}`（`VDD_MIN`／`VDD_LOWER`／`VDD_LOW`），其余 6 条 GCC 时钟保持 `{0,0,0}`；`9.6 MHz → 19.2 MHz` 真实跨越 `MIN_SVS (48) → LOW_SVS (64)`。
+- **抽象电源 corner 契约与异步升频引擎**：在 `IOQcomClock.h/.cpp` 新增 `IOQcomCornerLevel`、`IOQcomPowerCornerStatus`、抽象基类 `IOQcomPowerCornerProvider`、`IOQcomRateScaleOp` 与 `IOQcomClockProvider::{registerPowerProvider, withdrawPowerProvider, beginScaledRateUp, advanceScaledRateUp, scaleRateUp}`：
+  1. `stage=power-request`（`beginScaledRateUp`）：在写任何时钟前检查已登记电源接口、表上限、必须为向上跃迁（`targetHz > fromHz` 且 `toCorner > fromCorner`）、`supportsCorner(toCorner)`，不持 `fLock` 发起异步 `requestCorner(toCorner, &ptok)` 并输出 `phase=scale-power-req`；缺电源接口／不支持 corner／未升频／超表均零写拒绝。
+  2. `stage=power-wait`（`advanceScaledRateUp`／`scaleRateUp`）：不持 `fLock` 轮询 `copyCornerStatus(ptok)`，`Pending` 时绝不触碰时钟，`Failed`/`Uncertain`/`Timeout`/电源撤回时零时钟写退出；仅在真实 `kIOQcomPowerComplete`＋`confirmed=true` 后才落 `phase=scale-power-ack` 并进入时钟升频。
+  3. `stage=clock-apply`：委托 C5-10 `requestRateConstraintInternal(..., Exact targetHz)` 经已验 `IOQcomGCC::setClockRate` 升频，输出 `phase=scale-apply ... power-held=1`；若时钟升频失败（约束冲突或 UPDATE 超时），**保持 `powerHeld=true` 且绝不自动降票**。
+- **真实 RPMh ARC 电源桥接**：在 `IOQcomRPMhCC.{h,cpp}` 新增 `IOQcomRPMhCornerBridge : public IOQcomPowerCornerProvider`（在 `IOQcomRPMhCC::start` 注册、`stop` 撤回），仅向 `IOQcomClockProvider` 暴露 `kIOQcomDomainCX` 的 `kIOQcomCornerLowSVS`（映射到 `SweetDisplayLowSVS`，不虚报显示 ARC 链未覆盖的 `SVS`/`Nominal`/`Turbo`）；完成判据核验 `dst.state==SweetRPMhComplete && !dst.uncertain && (dst.known&(1<<SweetDisplayCX)) && dst.appliedLevels[SweetDisplayCX]>=64`（绝不把 `48` `MIN_SVS` 误认作 `64` `LOW_SVS`）。
+- **独立诊断趟（`diagnoseRateScaleUp`）**：排在 `diagnoseRateArbitration` 之后、`diag-done` 之前，不触碰 251/254 B 的 `rate-done`；将 `cc1:0x5` 预置到 `9.6 MHz`（`MIN_SVS`），随后调用公开 `scaleRateUp(..., 19200000)` 走真实 `SweetRPMh`＋`IOQcomRPMhARC` 5 阶段链完成 `LOW_SVS (cx=64)` 后再写 `cc1:0x5` 回到 `19.2 MHz`，收尾 `phase=scale-done detail=scale-verified ... stores=4 power-held=1 writes=12`（最长行 218/254 B）。
+- **本地证据（全部通过，尚未完成实机收口）**：
+  - 主机夹具：`tools/tests/test-mh2lm-clock-scale-up.py`（ASan/UBSan，核对真实 `IOReturn.h` 码值、跨 provider 无锁可重入、`Pending`/`Failed`/`Uncertain`/`Timeout`/撤回零时钟写、时钟失败保留电源不降票、254 B 预算）PASS；`tools/tests/test-mh2lm-rpmhcc-backend.py` 新增端到端用例（验证合成 `cx=48` 被拒零写、`SVS` 被拒零写、SM8150 `cx=64` 经真实 `SweetRPMh`＋`IOQcomRPMhARC` 完成 `ARC ACTIVE ACK corner=1 cx=64` → `scale-power-ack` → `scale-apply` 严格序，且第二消费者 `SweetDisplayTurbo` 可叠加成功）PASS；其余 6 套既有主机测试全绿；
+  - 变异检验：9 处独立变异全部由运行时断言打红（9/9 killed）；
+  - ARM64 单编：以 0176 构建树真实 XNU 头文件与 `.CXXFLAGS` 用 `clang++-19 -target arm64-apple-darwin` 编过 `IOQcomClock.cpp`／`IOQcomGCC.cpp`／`IOQcomDispCC.cpp`／`IOQcomRPMhCC.cpp`，四文件全部 `rc=0`；
+  - 审计器与自检：`audit-clock-log.py --c5-11`（蕴含 `--c5-10`）＋`make-c5-11-ring.py`＋`selftest-c5-11-auditor.py` 全绿（12/12 实编产物行与合成环逐字节一致、15 变体 1 正 14 负全过、与真 0176 环双向范围检查通过）；`selftest-c5-10`/`c5-07`/`c5-06` 回归全绿；
+  - CircleCI 标记：`.github/workflows/circleci.yml` 新增 5 条 `require_marker`。
+- **实机验证状态**：待推送触发 0177 云端编译、打包 `fastboot boot` 并以 `--c5-11` 审计真环后收口（当前 C5 实机收口计数保持 **8/12**）。
+
 ### C5-12 协调一次降频后的 corner 降低
 
 - **目标**：只有本地降频及依赖要求确认后才降低该消费者的 corner 票。
