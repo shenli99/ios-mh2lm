@@ -178,6 +178,7 @@ bool SweetMDSS::setupLocalClocks(void)
  fCoreProfile=(unsigned)profile;
  setProperty("SweetDisplayCoreSelectedProfile",(unsigned long long)fCoreProfile,32);
  fClockClaimed=true; fClockEnabled=true;
+ for (unsigned i=0;i<SweetClockCount;++i) fClockDirectWrites[i]=0;
  fClockTimer=IOTimerEventSource::timerEventSource(this,clockTimerAction);
  if (!fClockTimer || fLoop->addEventSource(fClockTimer)!=kIOReturnSuccess) return false;
  fClockTimerAdded=true;
@@ -446,25 +447,53 @@ void SweetMDSS::advanceLocalClocks(void)
         i,v,(unsigned)fClockReleasing,(unsigned)idle,(unsigned)parentReady,(unsigned)halted);
     finishLocalClocks(kIOReturnBusy); return;
    }
-   fClockTouched=true; lease.uncertain=true;
-   if (!fClockReleasing) fClockOwnedMask|=bit; /* retain even if posted write fails */
-   if (!fClockReleasing && i==7 && noCClockDiagnostics()) captureClockLocal(fClockTrace.writeLocal);
-   dp_wr(dp_dispcc,b.cbcr,fClockReleasing ? v&~1u : v|1u);
-   if (!fClockReleasing) fClockIssuedMask|=bit;
-   fClockTrace.writeValid=true; fClockTrace.writeBranch=i;
-   fClockTrace.writeBefore=v; fClockTrace.writeWant=fClockReleasing ? v&~1u : v|1u;
-   fClockTrace.writeEntryNS=now; fClockTrace.writeIssuedNS=scanout_now();
-   fClockTrace.immediateValid=false; fClockTrace.immediateCBCR=0;
-   fClockTrace.immediateNS=fClockTrace.physicalAddress=0;
-   fClockTrace.waitSamples=0; fClockTrace.firstWaitCBCR=fClockTrace.observedBits=0;
-   fClockTrace.firstWaitNS=fClockTrace.lastEnabledNS=0;
-   if (b.voted && b.managedAHB) {
-    /* One read of the same known CBCR after dp_wr's DSB; no retry or control
-     * decision. Translation reports the CPU's mapping, not device ownership. */
-    fClockTrace.immediateCBCR=dp_rd(dp_dispcc,b.cbcr);
+   if (!fClockReleasing && i==kSweetDispBranchNonGdscAhb && noCClockDiagnostics()) captureClockLocal(fClockTrace.writeLocal);
+   uint32_t want=fClockReleasing ? v&~1u : v|1u;
+   if (i==kSweetDispBranchNonGdscAhb) {
+    /* C6-03: single-writer handoff for disp_cc_mdss_non_gdsc_ahb_clk (0x4004).
+     * SweetMDSS never writes 0x4004 directly; IOQcomDispCC owns the store via
+     * SweetDispBranchDoor. A refusal before store fails the lease with zero
+     * direct fallback writes and leaves hardware untouched. */
+    SweetDispBranchOp op={};
+    IOReturn hrc=sweet_disp_branch_door_vote(i,!fClockReleasing,&op);
+    if (hrc!=kIOReturnSuccess || op.stores!=1u) {
+     SWEET_LOG_ERROR("SWEET MDSS CLOCK: branch-handoff branch=%u result=%d stage=%s detail=%s owner=%s direct-writes=%u owner-writes=%llu\n",
+         i,(int)hrc,op.stage?op.stage:"handoff",op.detail?op.detail:"refused",
+         op.owner?op.owner:"none",fClockDirectWrites[i],
+         (unsigned long long)op.ownerWrites);
+     if (op.stores) {
+      fClockTouched=true; lease.uncertain=true;
+      if (!fClockReleasing) { fClockOwnedMask|=bit; fClockIssuedMask|=bit; }
+     }
+     finishLocalClocks(hrc!=kIOReturnSuccess ? hrc : kIOReturnIOError); return;
+    }
+    fClockTouched=true; lease.uncertain=true;
+    if (!fClockReleasing) { fClockOwnedMask|=bit; fClockIssuedMask|=bit; }
+    fClockTrace.writeValid=true; fClockTrace.writeBranch=i;
+    fClockTrace.writeBefore=op.before; fClockTrace.writeWant=op.want;
+    fClockTrace.writeEntryNS=now; fClockTrace.writeIssuedNS=scanout_now();
+    fClockTrace.immediateValid=op.immediateValid;
+    fClockTrace.immediateCBCR=op.immediate;
     fClockTrace.immediateNS=scanout_now();
     fClockTrace.physicalAddress=(uint64_t)ml_vtophys(dp_dispcc+b.cbcr);
-    fClockTrace.immediateValid=true;
+    fClockTrace.waitSamples=0; fClockTrace.firstWaitCBCR=fClockTrace.observedBits=0;
+    fClockTrace.firstWaitNS=fClockTrace.lastEnabledNS=0;
+    SWEET_LOG_INFO("SWEET MDSS CLOCK: branch-handoff branch=%u owner=%s enable=%u before=%#x want=%#x immediate=%#x direct-writes=%u owner-writes=%llu\n",
+        i,op.owner?op.owner:"unknown",(unsigned)!fClockReleasing,op.before,op.want,
+        op.immediate,fClockDirectWrites[i],(unsigned long long)op.ownerWrites);
+   } else {
+    fClockTouched=true; lease.uncertain=true;
+    if (!fClockReleasing) fClockOwnedMask|=bit; /* retain even if posted write fails */
+    dp_wr(dp_dispcc,b.cbcr,want);
+    ++fClockDirectWrites[i];
+    if (!fClockReleasing) fClockIssuedMask|=bit;
+    fClockTrace.writeValid=true; fClockTrace.writeBranch=i;
+    fClockTrace.writeBefore=v; fClockTrace.writeWant=want;
+    fClockTrace.writeEntryNS=now; fClockTrace.writeIssuedNS=scanout_now();
+    fClockTrace.immediateValid=false; fClockTrace.immediateCBCR=0;
+    fClockTrace.immediateNS=fClockTrace.physicalAddress=0;
+    fClockTrace.waitSamples=0; fClockTrace.firstWaitCBCR=fClockTrace.observedBits=0;
+    fClockTrace.firstWaitNS=fClockTrace.lastEnabledNS=0;
    }
    fClockWaiting=true; fClockWaitDeadline=now+10000000ULL;
    fClockVoteSettleAt=0;

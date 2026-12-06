@@ -29,6 +29,8 @@ extra = ns['extra']
 arm = Path(sys.argv[1]).resolve()/'iokit/Kernel/arm'
 clock_header = (arm/'IOQcomClock.h').read_text()
 clock_source = (arm/'IOQcomClock.cpp').read_text()
+disp_door_header = re.sub(r'^#include.*\n', '', (arm/'SweetDispBranchDoor.h').read_text(), flags=re.M)
+disp_door_source = re.sub(r'^#include.*\n', '', (arm/'SweetDispBranchDoor.cpp').read_text(), flags=re.M)
 disp_header = (arm/'IOQcomDispCC.h').read_text()
 disp_original = (arm/'IOQcomDispCC.cpp').read_text()
 
@@ -1136,7 +1138,7 @@ int main(){
 
 with tempfile.TemporaryDirectory(prefix='mh2lm-c5-domain-') as temp:
     cpp = Path(temp)/'test.cpp'
-    cpp.write_text(prelude+extra+clock_header+clock_source+disp_header+disp_source+tests)
+    cpp.write_text(prelude+extra+clock_header+disp_door_header+clock_source+disp_door_source+disp_header+disp_source+tests)
     if os.environ.get('MH2LM_KEEP_CPP'):
         Path('/tmp/mh2lm-c5-domain-kept.cpp').write_text(cpp.read_text())
     binary = Path(temp)/'test'

@@ -72,6 +72,7 @@
 #define IOQCOM_DISPCC_H
 
 #include "IOQcomClock.h"
+#include "SweetDispBranchDoor.h"
 #include <IOKit/IOMemoryDescriptor.h>
 
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
@@ -107,6 +108,10 @@ enum : uint32_t {
 	 * identity space so clock/domain listings stay unchanged. */
 	kIOQcomDispPll1=4,
 	kIOQcomDispPllCount=1,
+	/* C6-03: disp_cc_mdss_non_gdsc_ahb_clk (BRANCH_VOTED CBCR 0x4004). Lives
+	 * in its own handoff identity space so C6-01/C6-02's two-clock listing
+	 * stays unchanged while IOQcomDispCC takes single-writer ownership. */
+	kIOQcomDispNonGdscAhb=5,
 };
 
 /* The vendor register numbers these two identities name, kept here so the
@@ -120,6 +125,8 @@ enum : uint32_t {
 	kIOQcomDispGdscrOffset=0x3000,
 	/* C5-07: disp_cc_pll1 base offset inside DISPCC (dispcc-sm8150.c:301). */
 	kIOQcomDispPll1Offset=0x1000,
+	/* C6-03: disp_cc_mdss_non_gdsc_ahb_clk CBCR offset (BRANCH_VOTED). */
+	kIOQcomDispNonGdscAhbOffset=kSweetDispBranchNonGdscAhbOffset,
 };
 
 /* C6-02: the field layout of the two registers above, transcribed from the
@@ -278,6 +285,10 @@ class IOQcomDispCC : public IOQcomClockController {
 	bool fPllPartial;
 	bool fMapped;
 	bool fRegistered;
+	/* C6-03: single-writer handoff door published for migrated MDSS branch=7
+	 * (disp_cc_mdss_non_gdsc_ahb_clk, 0x4004). Withdrawn before unmapWindow. */
+	SweetDispBranchDoor fBranchDoor;
+	bool fBranchDoorPublished;
 	bool validateProperties(IOService *provider);
 	bool mapWindow(IOService *provider);
 	void unmapWindow(void);
@@ -301,6 +312,12 @@ class IOQcomDispCC : public IOQcomClockController {
 	void publishDomains(void);
 	/* C5-07: publish the one Trion PLL descriptor at start (zero stores). */
 	void publishPlls(void);
+	/* C6-03: publish/withdraw single-writer branch handoff door (zero stores). */
+	bool publishBranchHandoff(void);
+	void withdrawBranchHandoff(void);
+	static IOReturn handoffBranchVoteThunk(void *context,uint32_t branch,bool enable,
+	 SweetDispBranchOp *op);
+	static uint64_t handoffBranchWritesThunk(void *context);
 public:
 	uint32_t clockControllerID(void) const APPLE_KEXT_OVERRIDE;
 	IOReturn copyClockInfo(uint32_t localID,IOQcomClockInfo *info) APPLE_KEXT_OVERRIDE;
@@ -324,6 +341,9 @@ public:
 	IOReturn copyPllState(uint32_t localID,IOQcomPllState *state) APPLE_KEXT_OVERRIDE;
 	IOReturn startPll(uint32_t localID,IOQcomPllStart *attempt) APPLE_KEXT_OVERRIDE;
 	bool copyPllName(uint32_t localID,char *buffer,unsigned size) APPLE_KEXT_OVERRIDE;
+	/* C6-03: execute one voted branch write (branch=7, CBCR 0x4004) through
+	 * this controller's single counted writeRegister() helper. */
+	IOReturn voteHandoffBranch(uint32_t branch,bool enable,SweetDispBranchOp *op);
 	/* The decode's own tally, so a ring reader can tell "no clock was read"
 	 * from "a clock was read and reported Unknown". */
 	unsigned registerReads(void) const { return fReads; }

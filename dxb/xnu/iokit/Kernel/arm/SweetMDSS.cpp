@@ -12,6 +12,7 @@
 #include "SweetPanelPins.h"
 #include "SweetTouchPanel.h"
 #include "SweetDisplayClock.h"
+#include "SweetDispBranchDoor.h"
 #include "SweetDSILink.h"
 #include "SweetPanelProfile.h"
 #include "SweetPanelSDRColor.h"
@@ -360,7 +361,7 @@ class SweetMDSS : public SweetDisplayBackend {
  bool unprepareDisplayClients(void);
  void publishDisplayClients(const char *);
 
- unsigned fClockReferences[SweetClockCount], fClockOwnedMask, fClockKnownMask, fClockIssuedMask;
+ unsigned fClockReferences[SweetClockCount], fClockDirectWrites[SweetClockCount], fClockOwnedMask, fClockKnownMask, fClockIssuedMask;
  uint32_t fClockParents[SweetClockCount][6];
  unsigned fClockOperation, fClockCursor, fClockReleaseMask;
  bool fClockReleasing, fClockWaiting;

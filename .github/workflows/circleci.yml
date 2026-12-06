@@ -286,6 +286,12 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomClock.cpp 'IOQcomClockProvider::beginScaledRateDown('
             require_marker xnu/iokit/Kernel/arm/IOQcomClock.cpp 'phase=scale-down-done result=0 detail=%s samples=%u'
             require_marker xnu/iokit/Kernel/arm/IOQcomRPMhCC.cpp 'IOReturn lowerCorner(uint32_t corner,uint64_t *token) APPLE_KEXT_OVERRIDE'
+            # C6-03: single-writer display branch=7 (0x4004) handoff from SweetMDSS to IOQcomDispCC.
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/SweetDispBranchDoor.cpp'
+            require_marker xnu/iokit/Kernel/arm/SweetDispBranchDoor.h 'kSweetDispBranchNonGdscAhbOffset = 0x4004u'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'IOQcomDispCC::voteHandoffBranch(uint32_t branch,bool enable,SweetDispBranchOp *op)'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'phase=branch-handoff result=0 branch=%u cbcr=%#x mode=voted writes=%llu'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSClock.inc 'sweet_disp_branch_door_vote(i,!fClockReleasing,&op)'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

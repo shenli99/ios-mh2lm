@@ -40,7 +40,31 @@ static void realFrame(SweetMDSS*m){fakeTicks+=16666667;regs[0x0ae6e804]|=4;regs[
 struct Harness {
  IOService *n,*d;SweetRPMh*r;SweetMDSS*m;SweetScanoutPool*pool;
  IOWorkLoop*wl;IOInterruptEventSource*event;SweetVsyncChannel*channel;
+ SweetDispBranchDoor dispDoor{};
+ uint64_t dispDoorWrites=0;
+ bool dispDoorActive=false;
+ static IOReturn fixtureDispVote(void*ctx,uint32_t branch,bool enable,SweetDispBranchOp*op){
+  auto*self=(Harness*)ctx;
+  if(!op)return kIOReturnBadArgument;
+  memset(op,0,sizeof *op);
+  op->branch=branch;op->offset=kSweetDispBranchNonGdscAhbOffset;op->enable=enable;
+  op->owner="IOQcomDispCC-fixture";op->ownerWrites=self->dispDoorWrites;
+  if(branch!=kSweetDispBranchNonGdscAhb){op->stage="handoff";op->detail="branch-not-owned";return kIOReturnNotFound;}
+  uint32_t before=readReg(bases[1],kSweetDispBranchNonGdscAhbOffset);
+  uint32_t want=enable?(before|1u):(before&~1u);
+  writeReg(bases[1],kSweetDispBranchNonGdscAhbOffset,want);
+  self->dispDoorWrites++;
+  op->before=before;op->want=want;op->stores=1u;op->ownerWrites=self->dispDoorWrites;
+  op->physicalAddress=bases[1]+kSweetDispBranchNonGdscAhbOffset;
+  op->immediate=readReg(bases[1],kSweetDispBranchNonGdscAhbOffset);
+  op->immediateValid=true;op->stage="completion";op->detail=enable?"voted-enable":"voted-disable";
+  return kIOReturnSuccess;
+ }
+ static uint64_t fixtureDispWrites(void*ctx){return ((Harness*)ctx)->dispDoorWrites;}
  Harness(){
+  dispDoor.name="IOQcomDispCC-fixture";dispDoor.context=this;
+  dispDoor.voteBranch=Harness::fixtureDispVote;dispDoor.writes=Harness::fixtureDispWrites;
+  dispDoorActive=sweet_disp_branch_door_publish(&dispDoor);assert(dispDoorActive);
   warmFixture();n=nub();r=make(n);d=displayNub();m=displayMake(d,r);
   assert(m->fManagedEnabled&&m->fManagedState==SweetMDSS::ManagedIdle&&!writes());
   irqTimer(m);assert(m->fIrqState==SweetMDSS::IrqProbe);assert(sweet_mdss_irq(115));fakeTicks+=50000000;irqTimer(m);
@@ -59,6 +83,7 @@ struct Harness {
  }
  ~Harness(){
   m->stop(d);auto before=trace.size();scan();assert(trace.size()==before);
+  if(dispDoorActive){sweet_disp_branch_door_withdraw(&dispDoor);dispDoorActive=false;}
   m->detachVsync(channel);channel->close();channel->release();wl->removeEventSource(event);event->release();wl->release();
   bool pinned=pool->pinned;m->release();queued.clear();pool->release();if(pinned)pool->release(); // simulated reboot
   dropNub(d);destroy(r,n);dropNub(n);
