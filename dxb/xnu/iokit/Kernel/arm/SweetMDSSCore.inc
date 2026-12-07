@@ -179,6 +179,44 @@ bool SweetMDSS::coreReadyParked(void)
  }
  return true;
 }
+/* L1-2: strict quiescent-core invariant while CN0=0, SweetMDSS-RSC released,
+ * MDP & AHB RCGs parked on XO 19.2 MHz, disp_cc_pll1 in configured STANDBY,
+ * and branches {0,1,2,8,9} halted (CBCR_OFF) + branch 7 vote cleared.
+ * DISPCC-only reads via single-writer doors: ZERO reads to 0xae00000 (MDSS/DSI). */
+bool SweetMDSS::coreReadyQuiescent(void)
+{
+ SweetDispDomainQuery dq={};
+ if (fCoreProfile!=2 || fCorePhase!=CoreReady || !fCoreQuiescentParked || !fCorePll1Parked ||
+     !coreCoordLeaseValid() || !coreConfigAccessible() ||
+     fManagedState!=ManagedParked || fManagedConfigBandwidth || fNoCClockToken ||
+     fManagedClock || fManagedBandwidth || fManagedToken ||
+     sweet_disp_domain_door_query(kSweetDispDomainMdssCoreGdsc,&dq)!=kIOReturnSuccess ||
+     !dq.readable || !dq.poweredOn || !corePLLReady(0)) return false;
+ SweetDispPllQuery pq={};
+ if (sweet_disp_pll_door_query(kSweetDispPll1,&pq)!=kIOReturnSuccess || !pq.readable ||
+     pq.locked || (pq.mode&0x80700081u) || !(pq.mode&0x4u) ||
+     pq.opmode!=0u || (pq.userCtl&0x7u)!=0u ||
+     pq.lVal!=0x1fu || pq.calVal!=0x44u || (pq.alphaVal&0xffffu)!=0x4000u) return false;
+ SweetDispRcgQuery rq={};
+ /* When all child branches of AHB/MDP RCG are OFF, hardware may assert ROOT_OFF
+  * (bit 31); verify no dirty/update bits (0xf1) and XO 19.2 MHz selected. */
+ if (sweet_disp_rcg_door_query(kSweetDispRcgAhb,&rq)!=kIOReturnSuccess || !rq.readable ||
+     (rq.cmd&0xf1u) || rq.sel!=kSweetDispRcgSelXo ||
+     !rq.rateKnown || rq.decodedHz!=19200000ULL) return false;
+ if (sweet_disp_rcg_door_query(kSweetDispRcgMdp,&rq)!=kIOReturnSuccess || !rq.readable ||
+     (rq.cmd&0xf1u) || rq.sel!=kSweetDispRcgSelXo ||
+     !rq.rateKnown || rq.decodedHz!=19200000ULL) return false;
+ static const uint32_t kQuiescentOffBranches[5]={0u,1u,2u,8u,9u};
+ for (unsigned i=0;i<5;++i) {
+  SweetDispBranchQuery bq={};
+  if (sweet_disp_branch_door_query(kQuiescentOffBranches[i],&bq)!=kIOReturnSuccess ||
+      !bq.readable || !bq.clockOff || (bq.cbcr&1u)) return false;
+ }
+ SweetDispBranchQuery vq={};
+ if (sweet_disp_branch_door_query(kSweetDispBranchNonGdscAhb,&vq)!=kIOReturnSuccess ||
+     !vq.readable || (vq.cbcr&1u)) return false;
+ return true;
+}
 IOReturn SweetMDSS::switchAhbRcgSync(uint32_t parentSel,uint64_t targetHz,SweetDispRcgQuery *postOut)
 {
  if (postOut) *postOut={};
@@ -199,6 +237,57 @@ IOReturn SweetMDSS::switchAhbRcgSync(uint32_t parentSel,uint64_t targetHz,SweetD
  if (!done || (rq.cmd&0x800000f1u) || rq.sel!=parentSel || !rq.rateKnown || rq.decodedHz!=targetHz)
   return done ? kIOReturnIOError : kIOReturnTimeout;
  if (postOut) *postOut=rq;
+ return kIOReturnSuccess;
+}
+IOReturn SweetMDSS::switchMdpRcgSync(uint32_t parentSel,uint64_t targetHz,SweetDispRcgQuery *postOut)
+{
+ if (postOut) *postOut={};
+ SweetDispRcgOp op={};
+ IOReturn rc=sweet_disp_rcg_door_step(kSweetDispRcgMdp,kSweetDispRcgStepProgram,parentSel,targetHz,&op);
+ if (rc!=kIOReturnSuccess) return rc;
+ op={};
+ rc=sweet_disp_rcg_door_step(kSweetDispRcgMdp,kSweetDispRcgStepUpdate,parentSel,targetHz,&op);
+ if (rc!=kIOReturnSuccess) return rc;
+ SweetDispRcgQuery rq={};
+ bool done=false;
+ for (unsigned i=1;i<=512u;++i) {
+  if (i>1u) delay(1);
+  if (sweet_disp_rcg_door_query(kSweetDispRcgMdp,&rq)!=kIOReturnSuccess || !rq.readable)
+   return kIOReturnNotReady;
+  if (!rq.updatePending && !(rq.cmd&0xf1u)) { done=true; break; }
+ }
+ if (!done || (rq.cmd&0x800000f1u) || rq.sel!=parentSel || !rq.rateKnown || rq.decodedHz!=targetHz)
+  return done ? kIOReturnIOError : kIOReturnTimeout;
+ if (postOut) *postOut=rq;
+ return kIOReturnSuccess;
+}
+IOReturn SweetMDSS::setCoreBranchSync(uint32_t branch,bool enable,SweetDispBranchQuery *postOut)
+{
+ if (postOut) *postOut={};
+ SweetDispBranchOp op={};
+ IOReturn rc=sweet_disp_branch_door_vote(branch,enable,&op);
+ if (rc!=kIOReturnSuccess || op.stores!=1u) {
+  SWEET_LOG_ERROR("SWEET MDSS CORE: core-branch-park branch=%u enable=%u result=%d stage=%s detail=%s owner=%s direct-writes=0 owner-writes=%llu\n",
+      branch,enable?1u:0u,(int)rc,op.stage?op.stage:"handoff",op.detail?op.detail:"refused",
+      op.owner?op.owner:"none",(unsigned long long)op.ownerWrites);
+  return rc!=kIOReturnSuccess ? rc : kIOReturnIOError;
+ }
+ SweetDispBranchQuery bq={};
+ bool done=false;
+ for (unsigned i=1;i<=512u;++i) {
+  if (i>1u) delay(1);
+  if (sweet_disp_branch_door_query(branch,&bq)!=kIOReturnSuccess || !bq.readable)
+   return kIOReturnNotReady;
+  if (enable ? (!bq.clockOff && (bq.cbcr&1u)) : (bq.clockOff && !(bq.cbcr&1u))) { done=true; break; }
+ }
+ if (!done) {
+  SWEET_LOG_ERROR("SWEET MDSS CORE: core-branch-park branch=%u enable=%u result=%d detail=halt-timeout after=%#x direct-writes=0 owner-writes=%llu\n",
+      branch,enable?1u:0u,(int)kIOReturnTimeout,bq.cbcr,(unsigned long long)op.ownerWrites);
+  return kIOReturnTimeout;
+ }
+ SWEET_LOG_INFO("SWEET MDSS CORE: core-branch-park branch=%u enable=%u before=%#x want=%#x after=%#x direct-writes=0 owner-writes=%llu\n",
+     branch,enable?1u:0u,op.before,op.want,bq.cbcr,(unsigned long long)op.ownerWrites);
+ if (postOut) *postOut=bq;
  return kIOReturnSuccess;
 }
 IOReturn SweetMDSS::parkCorePll1(void)
@@ -260,6 +349,111 @@ IOReturn SweetMDSS::unparkCorePll1(void)
      fCorePllDirectWrites[1],(unsigned long long)ahb.ownerWrites);
  return kIOReturnSuccess;
 }
+/* L1-2: after CN0=0 and SweetMDSS-RSC (branch=7) are released during
+ * SweetPanelCorePark, park MDP RCG -> XO, AHB RCG -> XO, stop disp_cc_pll1
+ * into configured STANDBY, and gate OFF branches {9,8,2,1,0} strictly through
+ * IOQcomDispCC single-writer doors. ZERO 0xae00000 (MDSS/DSI) reads here. */
+IOReturn SweetMDSS::parkCoreQuiescentClocks(void)
+{
+ if (fCoreProfile!=2 || fCorePhase!=CoreReady || fCoreQuiescentParked || fCorePll1Parked || !coreReady() ||
+     fManagedState!=ManagedParked || fManagedConfigBandwidth || fNoCClockToken ||
+     fManagedClock || fManagedBandwidth || fManagedToken ||
+     !fLifecycle.resourcesParked || !fLifecycle.linkPoweredDown ||
+     !fLifecycle.panelVotesParked || !fLifecycle.resetHeldLow ||
+     clockBusy() || noCBusy() || coreBusy()) return kIOReturnNotReady;
+ SweetDispRcgQuery mdp={};
+ IOReturn rc=switchMdpRcgSync(kSweetDispRcgSelXo,19200000ULL,&mdp);
+ if (rc!=kIOReturnSuccess) {
+  SWEET_LOG_ERROR("SWEET MDSS CORE: quiescent-park op=mdp-xo result=%d\n",(int)rc);
+  return rc;
+ }
+ SweetDispRcgQuery ahb={};
+ rc=switchAhbRcgSync(kSweetDispRcgSelXo,19200000ULL,&ahb);
+ if (rc!=kIOReturnSuccess) {
+  SWEET_LOG_ERROR("SWEET MDSS CORE: quiescent-park op=ahb-xo result=%d\n",(int)rc);
+  return rc;
+ }
+ SweetDispPllStopOp sop={};
+ rc=sweet_disp_pll_door_stop(kSweetDispPll1,&sop);
+ if (rc!=kIOReturnSuccess || !sop.stopped) {
+  SWEET_LOG_ERROR("SWEET MDSS CORE: pll1-park op=stop result=%d stage=%s detail=%s stores=%u polls=%u unc=%u\n",
+      (int)rc,sop.stage?sop.stage:"unknown",sop.detail?sop.detail:"unnamed",
+      sop.stores,sop.polls,sop.uncertain?1u:0u);
+  return rc!=kIOReturnSuccess ? rc : kIOReturnIOError;
+ }
+ SWEET_LOG_INFO("SWEET MDSS CORE: pll1-park op=stop ahb-sel=%u ahb-hz=%llu mode=%#x->%#x opmode=%#x usr=%#x stores=%u polls=%u direct-writes=%u owner-writes=%llu\n",
+     ahb.sel,(unsigned long long)ahb.decodedHz,sop.beforeMode,sop.afterMode,
+     sop.afterOpmode,sop.afterUser,sop.stores,sop.polls,
+     fCorePllDirectWrites[1],(unsigned long long)sop.ownerWrites);
+ static const uint32_t kParkBranches[5]={9u,8u,2u,1u,0u};
+ SweetDispBranchQuery lastBq={};
+ for (unsigned i=0;i<5;++i) {
+  rc=setCoreBranchSync(kParkBranches[i],false,&lastBq);
+  if (rc!=kIOReturnSuccess) return rc;
+ }
+ fCorePll1Parked=true;
+ fCoreQuiescentParked=true;
+ fCoreQuiescentSuspendedMask=0x387u;
+ setProperty("SweetDisplayCorePll1Parked",true);
+ setProperty("SweetDisplayCoreQuiescentParked",true);
+ if (!coreReadyQuiescent()) {
+  SWEET_LOG_ERROR("SWEET MDSS CORE: quiescent-park op=park result=%d detail=quiescent-verify-failed\n",(int)kIOReturnIOError);
+  return kIOReturnIOError;
+ }
+ SWEET_LOG_INFO("SWEET MDSS CORE: quiescent-park op=park mdp-sel=%u mdp-hz=%llu ahb-sel=%u ahb-hz=%llu branches-off=%#x pll1-mode=%#x direct-writes=0 owner-writes=%llu\n",
+     mdp.sel,(unsigned long long)mdp.decodedHz,ahb.sel,(unsigned long long)ahb.decodedHz,
+     fCoreQuiescentSuspendedMask,sop.afterMode,(unsigned long long)lastBq.ownerWrites);
+ return kIOReturnSuccess;
+}
+/* L1-2 wake step 1 (DISPCC-only, ZERO 0xae00000 reads): re-enable branches
+ * {0,1,2,8,9} on XO, restart disp_cc_pll1 from STANDBY via C5-07 3-store,
+ * switch AHB RCG -> PLL1 75 MHz and MDP RCG -> PLL0 460 MHz.
+ * CN0 and SweetMDSS-RSC (branch=7) restore immediately afterward in
+ * SweetPanelCoreUnpark before any MDSS/DSI register access. */
+IOReturn SweetMDSS::unparkCoreQuiescentClocks(void)
+{
+ if (!coreReadyQuiescent()) return kIOReturnNotReady;
+ static const uint32_t kUnparkBranches[5]={0u,1u,2u,8u,9u};
+ for (unsigned i=0;i<5;++i) {
+  IOReturn brc=setCoreBranchSync(kUnparkBranches[i],true,NULL);
+  if (brc!=kIOReturnSuccess) return brc;
+ }
+ SweetDispPllRestartOp rop={};
+ IOReturn rc=sweet_disp_pll_door_start(kSweetDispPll1,&rop);
+ if (rc!=kIOReturnSuccess || !rop.locked || !rop.outputEnabled) {
+  SWEET_LOG_ERROR("SWEET MDSS CORE: pll1-park op=restart result=%d stage=%s detail=%s stores=%u polls=%u part=%u\n",
+      (int)rc,rop.stage?rop.stage:"unknown",rop.detail?rop.detail:"unnamed",
+      rop.stores,rop.polls,rop.partial?1u:0u);
+  return rc!=kIOReturnSuccess ? rc : kIOReturnIOError;
+ }
+ SweetDispRcgQuery ahb={};
+ rc=switchAhbRcgSync(kSweetDispRcgSelPll1Main,75000000ULL,&ahb);
+ if (rc!=kIOReturnSuccess) {
+  SWEET_LOG_ERROR("SWEET MDSS CORE: pll1-park op=ahb-pll1 result=%d\n",(int)rc);
+  return rc;
+ }
+ SWEET_LOG_INFO("SWEET MDSS CORE: pll1-park op=restart ahb-sel=%u ahb-hz=%llu mode=%#x->%#x opmode=%#x usr=%#x stores=%u polls=%u direct-writes=%u owner-writes=%llu\n",
+     ahb.sel,(unsigned long long)ahb.decodedHz,rop.beforeMode,rop.afterMode,
+     rop.afterOpmode,rop.afterUser,rop.stores,rop.polls,
+     fCorePllDirectWrites[1],(unsigned long long)ahb.ownerWrites);
+ SweetDispRcgQuery mdp={};
+ rc=switchMdpRcgSync(kSweetDispRcgSelPll0Main,460000000ULL,&mdp);
+ if (rc!=kIOReturnSuccess) {
+  SWEET_LOG_ERROR("SWEET MDSS CORE: quiescent-park op=mdp-pll0 result=%d\n",(int)rc);
+  return rc;
+ }
+ fCorePll1Parked=false;
+ fCoreQuiescentSuspendedMask=0x80u; /* branch=7 remains off until SweetPanelCoreUnpark */
+ setProperty("SweetDisplayCorePll1Parked",false);
+ if (!coreReady()) {
+  SWEET_LOG_ERROR("SWEET MDSS CORE: quiescent-park op=unpark-clocks result=%d detail=core-not-ready\n",(int)kIOReturnIOError);
+  return kIOReturnIOError;
+ }
+ SWEET_LOG_INFO("SWEET MDSS CORE: quiescent-park op=unpark-clocks mdp-sel=%u mdp-hz=%llu ahb-sel=%u ahb-hz=%llu branches-on=0x307 pll1-mode=%#x direct-writes=0 owner-writes=%llu\n",
+     mdp.sel,(unsigned long long)mdp.decodedHz,ahb.sel,(unsigned long long)ahb.decodedHz,
+     rop.afterMode,(unsigned long long)mdp.ownerWrites);
+ return kIOReturnSuccess;
+}
 IOReturn SweetMDSS::beginCoreResources(SweetCoreStart kind)
 {
  /* Internal typed lifecycle entry; all callers run on the MDSS gate. Cold
@@ -308,6 +502,7 @@ IOReturn SweetMDSS::beginCoreResources(SweetCoreStart kind)
  fClockWarmLocal={};
  if (!cold) captureClockLocal(fClockWarmLocal);
  fCoreCold=cold; fCorePll1Parked=false; fCorePll1StopCapable=sweet_disp_pll_door_can_stop();
+ fCoreQuiescentParked=false; fCoreParkConfigToken=0; fCoreQuiescentSuspendedMask=0;
  fCorePhase=CoreConfigVote;
  fCoreDeadline=scanout_now()+500000000ULL; fCoreResult=kIOReturnSuccess;
  fCoreWait=0; fCorePLL=fCoreCursor=fCoreRoot=0;
@@ -741,6 +936,7 @@ void SweetMDSS::finishCoreResources(IOReturn rc)
 void SweetMDSS::stopCoreResources(void)
 {
  fCorePll1Parked=false; fCorePll1StopCapable=false;
+ fCoreQuiescentParked=false; fCoreParkConfigToken=0; fCoreQuiescentSuspendedMask=0;
  if (fCorePhase!=CoreIdle && fCorePhase!=CoreFault && fCorePhase!=CoreStopped) {
   fCorePhase=CoreStopped; fCoreResult=kIOReturnAborted;
   setProperty("SweetDisplayCoreState",(unsigned long long)fCorePhase,32);

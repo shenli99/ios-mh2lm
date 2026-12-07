@@ -335,6 +335,7 @@ class SweetMDSS : public SweetDisplayBackend {
  IOReturn beginManagedParking(bool);
  void advanceManagedParking(void);
  IOReturn lifecycleDataBandwidth(bool);
+ IOReturn lifecycleConfigBandwidth(bool);
  IOReturn fManagedResult;
  bool setupManagedResources(void);
  IOReturn managedPreflight(void);
@@ -416,7 +417,9 @@ class SweetMDSS : public SweetDisplayBackend {
  uint64_t fCoreCoordGeneration, fCoreCoordToken, fCoreCoordFirstHandle;
  uint64_t fCoreCN0, fCoreDeadline, fCoreStepDeadline, fCoreWait;
  uint32_t fCoreRootCFG;
- bool fCoreCold, fCorePll1Parked, fCorePll1StopCapable;
+ bool fCoreCold, fCorePll1Parked, fCorePll1StopCapable, fCoreQuiescentParked;
+ uint64_t fCoreParkConfigToken;
+ uint32_t fCoreQuiescentSuspendedMask;
  IOReturn fCoreResult;
  IOReturn ensureCoreCoordBinding(void);
  bool coreCoordLeaseValid(void) const;
@@ -428,9 +431,14 @@ class SweetMDSS : public SweetDisplayBackend {
  bool corePreflight(void);
  bool coreReady(void);
  bool coreReadyParked(void);
+ bool coreReadyQuiescent(void);
  IOReturn switchAhbRcgSync(uint32_t parentSel,uint64_t targetHz,SweetDispRcgQuery *postOut);
+ IOReturn switchMdpRcgSync(uint32_t parentSel,uint64_t targetHz,SweetDispRcgQuery *postOut);
+ IOReturn setCoreBranchSync(uint32_t branch,bool enable,SweetDispBranchQuery *postOut);
  IOReturn parkCorePll1(void);
  IOReturn unparkCorePll1(void);
+ IOReturn parkCoreQuiescentClocks(void);
+ IOReturn unparkCoreQuiescentClocks(void);
  IOReturn beginCoreResources(SweetCoreStart);
  void advanceCoreResources(void);
  void finishCoreResources(IOReturn);
@@ -534,7 +542,7 @@ class SweetMDSS : public SweetDisplayBackend {
  IOReturn retainBandwidth(const SweetDisplayBandwidth &,uint64_t *);
  IOReturn releaseBandwidth(uint64_t);
  IOReturn bandwidthStatus(uint64_t,SweetNoCStatus *);
- IOReturn beginBandwidth(unsigned,const SweetDisplayBandwidth &,bool);
+ IOReturn beginBandwidth(unsigned,const SweetDisplayBandwidth &,bool,bool = false);
  bool noCPlan(const SweetDisplayBandwidth &);
  IOReturn noCQueueGroup(void);
  void noCAdd(uint32_t,uint32_t,bool = false);

@@ -27,7 +27,7 @@ enum SweetPanelPhase { SweetPanelIdle, SweetPanelTouchPause, SweetPanelDrain,
  SweetPanelLinkPowerDown, SweetPanelLinkRebuild,
  SweetPanelPinParkActivate, SweetPanelPinParkWait, SweetPanelPinPark,
  SweetPanelSupplyActivate, SweetPanelSupplyPark, SweetPanelSupplyRestore, SweetPanelPipelineRestore,
- SweetPanelBrightnessDrain, SweetPanelColorRestore };
+ SweetPanelBrightnessDrain, SweetPanelColorRestore, SweetPanelCorePark, SweetPanelCoreUnpark };
 struct SweetPanelLifecycleStatus {
  uint64_t token, touchToken, commandToken, pinToken;
  unsigned operation, phase, rails, profile;

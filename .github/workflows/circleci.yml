@@ -457,10 +457,22 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/SweetMDSSCore.inc 'IOReturn SweetMDSS::unparkCorePll1(void)'
             require_marker xnu/iokit/Kernel/arm/SweetMDSSCore.inc 'SWEET MDSS CORE: pll1-park op=stop ahb-sel=%u ahb-hz=%llu'
             require_marker xnu/iokit/Kernel/arm/SweetMDSSCore.inc 'SWEET MDSS CORE: pll1-park op=restart ahb-sel=%u ahb-hz=%llu'
-            require_marker xnu/iokit/Kernel/arm/SweetMDSSPanelSupply.inc 'IOReturn prc=parkCorePll1();'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSPanelSupply.inc 'fLifecycle.phase=SweetPanelCorePark;'
             require_marker xnu/iokit/Kernel/arm/SweetMDSSLifecycle.inc 'IOReturn prc=unparkCorePll1();'
             require_marker xnu/iokit/Kernel/arm/SweetMDSSClock.inc 'bool SweetMDSS::clockPrerequisites(ClockDiagnostics diagnose,bool allowPll1Parked)'
             require_marker xnu/iokit/Kernel/arm/SweetMDSSResources.inc '!clockPrerequisites(ClockSilent,pll1Parked)'
+            # L1-2: display core quiescent park on screen-off (CN0->0, SweetMDSS-RSC/branch=7 OFF, MDP/AHB RCG->XO, PLL1 STANDBY, branches {9,8,2,1,0} OFF) and full reverse restore on screen-on.
+            require_marker xnu/iokit/Kernel/arm/SweetDisplayBackend.h 'SweetPanelCorePark, SweetPanelCoreUnpark'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSCore.inc 'bool SweetMDSS::coreReadyQuiescent(void)'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSCore.inc 'IOReturn SweetMDSS::parkCoreQuiescentClocks(void)'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSCore.inc 'IOReturn SweetMDSS::unparkCoreQuiescentClocks(void)'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSCore.inc 'SWEET MDSS CORE: core-branch-park branch=%u enable=%u'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSCore.inc 'SWEET MDSS CORE: quiescent-park op=park mdp-sel=%u mdp-hz=%llu'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSCore.inc 'SWEET MDSS CORE: quiescent-park op=unpark-clocks mdp-sel=%u mdp-hz=%llu'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSResources.inc 'IOReturn SweetMDSS::lifecycleConfigBandwidth(bool release)'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSNoC.inc 'if (lifecycleConfig && !release) {'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSLifecycle.inc 'bool quiescentWake=poweredDown && parked && fLifecycleSupplyCycle && fCoreQuiescentParked;'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSLifecycle.inc 'SWEET MDSS CORE: quiescent-park op=unpark-complete config-token=%llu rsc-token=%llu'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

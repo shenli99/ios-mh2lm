@@ -350,11 +350,13 @@ IOReturn SweetMDSS::clockRetainAction(OSObject *owner,void *arg,void *output,voi
      (unsigned)s->fClockFault,(unsigned)s->fLinkPhase,(unsigned)s->fHostPhase,
      (unsigned)s->fCorePhase,s->fLinkSuspendedMask);
  if (use>=SweetClockUseCount) return kIOReturnBadArgument;
- if (s->fLinkSuspendedMask) return kIOReturnNotReady;
+ bool allowRscUnpark=(use==SweetClockRSC && s->noCClockDiagnostics() &&
+     s->fLifecycle.phase==SweetPanelCoreUnpark && s->fManagedState==ManagedParked &&
+     s->fLinkPhase==LinkDormant && s->fHostPhase==HostDormant);
  if (!s->fClockEnabled) return kIOReturnUnsupported;
  if (!s->fAccepting || s->isInactive() || s->fClockFault || s->fLinkPhase==LinkFault || s->fLinkPhase==LinkStopped ||
      (s->fHostTouched && (s->fHostPhase==HostFault || s->fHostPhase==HostStopped))) return kIOReturnNotReady;
- if (s->fLinkSuspendedMask) return kIOReturnNotReady;
+ if (s->fLinkSuspendedMask && !allowRscUnpark) return kIOReturnNotReady;
  if (s->clockBusy() || s->coreBusy() || s->linkBusy() || s->hostBusy()) return kIOReturnBusy;
  unsigned slot=ClockLeaseSlots;
  for (unsigned n=0;n<ClockLeaseSlots;++n)
@@ -479,7 +481,10 @@ IOReturn SweetMDSS::clockReleaseAction(OSObject *owner,void *arg,void *,void *,v
  SweetMDSS *s=(SweetMDSS *)owner; uint64_t token=*(uint64_t *)arg;
  if (!s->fAccepting || s->isInactive() || s->fClockFault || s->fLinkPhase==LinkFault || s->fLinkPhase==LinkStopped ||
      (s->fHostTouched && (s->fHostPhase==HostFault || s->fHostPhase==HostStopped))) return kIOReturnNotReady;
- if (s->fLinkSuspendedMask) return kIOReturnNotReady;
+ bool allowRscPark=(token==s->fNoCClockToken && s->noCCanReleaseClock() &&
+     s->fLifecycle.phase==SweetPanelCorePark && s->fManagedState==ManagedParked &&
+     s->fLinkPhase==LinkDormant && s->fHostPhase==HostDormant);
+ if (s->fLinkSuspendedMask && !allowRscPark) return kIOReturnNotReady;
  if (s->clockBusy() || s->coreBusy() || s->linkBusy() || s->hostBusy()) return kIOReturnBusy;
  unsigned slot=ClockLeaseSlots;
  for (unsigned n=0;n<ClockLeaseSlots;++n) if (token && s->fClockLeases[n].token==token) { slot=n; break; }

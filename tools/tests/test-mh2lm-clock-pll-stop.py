@@ -51,7 +51,7 @@ for root_off in ('0x22bcu', '0x22a4u', '0x20c8u', '0x20e0u'):
 for sym in ('sweet_disp_pll_door_can_stop', 'sweet_disp_pll_door_stop',
             'sweet_disp_pll_door_start'):
     assert sym in pll_h and sym in pll_cpp, f'missing {sym}'
-assert 'parkCorePll1()' in supply_inc and 'parkCorePll1(' in core_code
+assert ('parkCorePll1()' in supply_inc or 'SweetPanelCorePark' in supply_inc) and 'parkCorePll1(' in core_code
 assert 'unparkCorePll1()' in life_inc and 'unparkCorePll1(' in core_code
 assert 'coreReadyParked()' in core_code
 

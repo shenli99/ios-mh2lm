@@ -76,7 +76,8 @@ bool SweetMDSS::lifecycleBusy(void) const
  case SweetPanelLinkPowerDown:case SweetPanelLinkRebuild:
  case SweetPanelPinParkActivate:case SweetPanelPinParkWait:case SweetPanelPinPark:
  case SweetPanelSupplyActivate:case SweetPanelSupplyPark:case SweetPanelSupplyRestore:
- case SweetPanelPipelineRestore:case SweetPanelBrightnessDrain:case SweetPanelColorRestore: return true;
+ case SweetPanelPipelineRestore:case SweetPanelBrightnessDrain:case SweetPanelColorRestore:
+ case SweetPanelCorePark:case SweetPanelCoreUnpark: return true;
  default: return false;
  }
 }
@@ -235,7 +236,15 @@ IOReturn SweetMDSS::beginLifecycle(unsigned op,SweetScanoutPool *pool,uint64_t *
   if (fLifecycleLinkCycle && op==SweetPanelDisplayOff && !lifecycleLinkResourcesHeld()) return kIOReturnNotReady;
   bool poweredDown=fLifecycleLinkCycle && op==SweetPanelDisplayOn;
   bool parked=fLifecycleDataParking && op==SweetPanelDisplayOn;
-  if (fScanoutState!=SweetScanoutActive || !scanoutConfiguration(false) ||
+  bool quiescentWake=poweredDown && parked && fLifecycleSupplyCycle && fCoreQuiescentParked;
+  if (quiescentWake) {
+   /* L1-2 wake admission: branch=0 (AHB) is OFF and CN0=0, so verify DISPCC-only
+    * coreReadyQuiescent() and software state with ZERO 0xae00000 (MDSS/DSI) reads. */
+   if (fScanoutState!=SweetScanoutActive || fManagedState!=ManagedParked ||
+       fManagedClock || fManagedBandwidth || fManagedConfigBandwidth || fNoCClockToken || fManagedToken ||
+       fLinkPhase!=LinkDormant || fHostPhase!=HostDormant || fLinkSuspendedMask!=linkParkedMask() ||
+       !displayClientsValid() || !lifecyclePanelRailsValid() || !coreReadyQuiescent()) return kIOReturnNotReady;
+  } else if (fScanoutState!=SweetScanoutActive || !scanoutConfiguration(false) ||
       (poweredDown ? ((parked ? (fManagedState!=ManagedParked || !managedConfigHeld() || !managedRetainedResources()) : !lifecycleLinkResourcesHeld()) || !linkDormantConfiguration()) :
        (parked ? (fManagedState!=ManagedParked || !managedConfigHeld() || !managedRetainedResources()) : !lifecycleResourcesHeld()))) return kIOReturnNotReady;
   if ((op==SweetPanelDisplayOff && (fPanelState!=PanelOn || fLifecycleParked)) ||
@@ -282,20 +291,37 @@ IOReturn SweetMDSS::beginLifecycle(unsigned op,SweetScanoutPool *pool,uint64_t *
  }
  if (fLifecycleSupplyCycle && op==SweetPanelDisplayOn) {
   fLifecycle.displayDrained=true;fLifecycle.retainedPower=false;
-  if (fCorePll1Parked) {
-   IOReturn prc=unparkCorePll1();
-   if (prc!=kIOReturnSuccess) {
-    finishLifecycle(prc,"core PLL1 wake restart failed");*token=fLifecycle.token;return kIOReturnSuccess;
+  if (fCoreQuiescentParked) {
+   /* L1-2 wake: restore DISPCC branches {0,1,2,8,9}, PLL1, AHB/MDP RCG first
+    * (DISPCC-only, ZERO 0xae00000 reads), then asynchronously restore CN0 (300 MB/s)
+    * and SweetMDSS-RSC (branch=7) in SweetPanelCoreUnpark before touching MDSS/DSI. */
+   IOReturn qrc=unparkCoreQuiescentClocks();
+   if (qrc!=kIOReturnSuccess) {
+    finishLifecycle(qrc,"core quiescent clock wake restore failed");*token=fLifecycle.token;return kIOReturnSuccess;
    }
+   fLifecycle.phase=SweetPanelCoreUnpark;
+   fLifecycle.configHeld=false;
+   fLifecycleStepDeadline=scanout_now()+2000000000ULL;
+   IOReturn crc=lifecycleConfigBandwidth(false);
+   if (crc!=kIOReturnSuccess) {
+    finishLifecycle(crc,"core unpark CN0/RSC restore admission failed");*token=fLifecycle.token;return kIOReturnSuccess;
+   }
+  } else {
+   if (fCorePll1Parked) {
+    IOReturn prc=unparkCorePll1();
+    if (prc!=kIOReturnSuccess) {
+     finishLifecycle(prc,"core PLL1 wake restart failed");*token=fLifecycle.token;return kIOReturnSuccess;
+    }
+   }
+   /* Enter the existing parked-rail admission phase before taking DSI's
+    * suspended reference. No pin or supply request has been issued yet. */
+   fLifecycle.phase=SweetPanelSupplyActivate;
+   if (!prepareDisplayClients(true)) {
+    finishLifecycle(kIOReturnNotReady,"DSI prepare suspended resource admission");*token=fLifecycle.token;return kIOReturnSuccess;
+   }
+   lifecycleStartSupplyRestore();
+   if (!lifecycleBusy()) {*token=fLifecycle.token;return kIOReturnSuccess;}
   }
-  /* Enter the existing parked-rail admission phase before taking DSI's
-   * suspended reference. No pin or supply request has been issued yet. */
-  fLifecycle.phase=SweetPanelSupplyActivate;
-  if (!prepareDisplayClients(true)) {
-   finishLifecycle(kIOReturnNotReady,"DSI prepare suspended resource admission");*token=fLifecycle.token;return kIOReturnSuccess;
-  }
-  lifecycleStartSupplyRestore();
-  if (!lifecycleBusy()) {*token=fLifecycle.token;return kIOReturnSuccess;}
  } else if (fLifecycle.linkPoweredDown && !fLifecycle.resourcesParked) {
   fLifecycle.phase=SweetPanelLinkRebuild;fLifecycle.displayDrained=true;
   fLifecycleStepDeadline=scanout_now()+1000000000ULL;
@@ -465,6 +491,53 @@ void SweetMDSS::advanceLifecycle(void)
   finishLifecycle(kIOReturnTimeout,touchStart ? "touch worker startup deadline" : "lifecycle deadline");return;
  }
  if (lifecycleSupplyPhase()) {advanceLifecycleSupply();return;}
+ if (fLifecycle.phase==SweetPanelCorePark) {
+  SweetNoCStatus n={};
+  IOReturn rc=bandwidthStatus(fCoreParkConfigToken,&n);
+  if (rc!=kIOReturnSuccess || n.uncertain || n.state==SweetNoCFailed ||
+      (n.state!=SweetNoCReleasing && n.state!=SweetNoCReleased)) {
+   finishLifecycle(rc ? rc : kIOReturnIOError,"core park CN0/RSC release failed");return;
+  }
+  if (n.state!=SweetNoCReleased) return;
+  if (n.result!=kIOReturnSuccess || fNoCClockToken) {
+   finishLifecycle(kIOReturnIOError,"core park CN0/RSC release proof absent");return;
+  }
+  fManagedConfigBandwidth=0;fCoreParkConfigToken=0;fLifecycle.configHeld=false;
+  IOReturn prc=parkCoreQuiescentClocks();
+  if (prc!=kIOReturnSuccess) {
+   finishLifecycle(prc,"core quiescent clock park failed");publishLifecycle();return;
+  }
+  finishLifecycle(kIOReturnSuccess,"core clocks/PLL1/RSC/CN0 parked; GDSC/ARC held");
+  publishLifecycle();return;
+ }
+ if (fLifecycle.phase==SweetPanelCoreUnpark) {
+  SweetNoCStatus n={};
+  IOReturn rc=bandwidthStatus(fManagedConfigBandwidth,&n);
+  if (rc!=kIOReturnSuccess || n.uncertain || n.state==SweetNoCFailed ||
+      (n.state!=SweetNoCPending && n.state!=SweetNoCHeld)) {
+   finishLifecycle(rc ? rc : kIOReturnIOError,"core unpark CN0/RSC restore failed");return;
+  }
+  if (n.state!=SweetNoCHeld) return;
+  if (n.result!=kIOReturnSuccess || !managedConfigHeld() || !fNoCClockToken) {
+   finishLifecycle(kIOReturnIOError,"core unpark CN0/RSC restore proof absent");return;
+  }
+  fCoreQuiescentParked=false;fCoreQuiescentSuspendedMask=0;fLifecycle.configHeld=true;
+  setProperty("SweetDisplayCoreQuiescentParked",false);
+  SweetDispDomainQuery dq={};
+  (void)sweet_disp_domain_door_query(kSweetDispDomainMdssCoreGdsc,&dq);
+  SWEET_LOG_INFO("SWEET MDSS CORE: quiescent-park op=unpark-complete config-token=%llu rsc-token=%llu direct-writes=0 owner-writes=%llu\n",
+      (unsigned long long)fManagedConfigBandwidth,(unsigned long long)fNoCClockToken,
+      (unsigned long long)dq.ownerWrites);
+  if (!scanoutConfiguration(false) || !managedRetainedResources() || !linkDormantConfiguration()) {
+   finishLifecycle(kIOReturnNotReady,"core unpark post-restore verification failed");return;
+  }
+  fLifecycle.phase=SweetPanelSupplyActivate;
+  if (!prepareDisplayClients(true)) {
+   finishLifecycle(kIOReturnNotReady,"DSI prepare suspended resource admission");return;
+  }
+  lifecycleStartSupplyRestore();
+  publishLifecycle();return;
+ }
  if (fLifecycle.phase==SweetPanelTouchPause || fLifecycle.phase==SweetPanelTouchResume) {
   if (!fLifecycle.touchToken) {
    if (fLifecycle.operation!=SweetPanelTakeover) {finishLifecycle(kIOReturnIOError,"touch token absent");return;}

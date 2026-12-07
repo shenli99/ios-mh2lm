@@ -16,11 +16,14 @@ bool SweetMDSS::lifecyclePanelRailsValid(void)
  if (!fLifecycle.panelReleasedMask) return true;
  /* Reduced rails are legal only AFTER DATA/link parking, before restore.
   * Do not weaken normal resource/link admission or the one-time takeover. */
+ bool coreQuiescentPhase=fLifecycle.phase==SweetPanelCorePark || fLifecycle.phase==SweetPanelCoreUnpark ||
+     (fCoreQuiescentParked && fLifecycle.phase==SweetPanelComplete && fLifecycleParked && fLifecycle.operation==SweetPanelDisplayOff);
  bool phase=fLifecycle.phase==SweetPanelSupplyPark || fLifecycle.phase==SweetPanelSupplyRestore ||
-     fLifecycle.phase==SweetPanelSupplyActivate ||
+     fLifecycle.phase==SweetPanelSupplyActivate || coreQuiescentPhase ||
      (fLifecycle.phase==SweetPanelComplete && fLifecycleParked && fLifecycle.operation==SweetPanelDisplayOff);
  return phase && fManagedState==ManagedParked && !fManagedClock && !fManagedBandwidth && !fManagedToken &&
-     fLifecycle.resourcesParked && fLifecycle.linkPoweredDown && fLinkSuspendedMask==linkParkedMask() && managedConfigHeld() &&
+     fLifecycle.resourcesParked && fLifecycle.linkPoweredDown && fLinkSuspendedMask==linkParkedMask() &&
+     (coreQuiescentPhase ? true : managedConfigHeld()) &&
      fHostPhase==HostDormant && fLinkPhase==LinkDormant;
 }
 void SweetMDSS::lifecycleStartDataParking(bool restore)
@@ -155,11 +158,21 @@ void SweetMDSS::advanceLifecycleSupply(void)
   fLifecycle.panelVotesParked=!on;fLifecycle.panelVotesRestored=on;
   if (on) lifecycleStartDataParking(true);
   else {
-   if (fCoreProfile==2 && fCorePhase==CoreReady && fCorePll1StopCapable) {
-    IOReturn prc=parkCorePll1();
-    if (prc!=kIOReturnSuccess) {finishLifecycle(prc,"core PLL1 park failed");publishLifecycle();return;}
+   if (fCoreProfile==2 && fCorePhase==CoreReady && fCorePll1StopCapable && managedConfigHeld()) {
+    /* L1-2: release CN0 (300 MB/s -> 0) and SweetMDSS-RSC (branch=7) first
+     * while branch=0 (AHB) is still running, then park MDP/AHB RCG -> XO,
+     * stop disp_cc_pll1 into STANDBY, and gate OFF branches {9,8,2,1,0}. */
+    fLifecycle.phase=SweetPanelCorePark;
+    fLifecycleStepDeadline=now+2000000000ULL;
+    fCoreParkConfigToken=fManagedConfigBandwidth;
+    IOReturn crc=lifecycleConfigBandwidth(true);
+    if (crc!=kIOReturnSuccess) {
+     fCoreParkConfigToken=0;
+     finishLifecycle(crc,"core park CN0/RSC release admission failed");
+    }
+   } else {
+    finishLifecycle(kIOReturnSuccess,"panel votes withdrawn; shared power/config held");
    }
-   finishLifecycle(kIOReturnSuccess,"panel votes withdrawn; shared power/config held");
   }
   publishLifecycle();return;
  }

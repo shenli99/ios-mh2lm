@@ -8,7 +8,7 @@ enum { NStride=0x2a0, NCommandStride=0x14, NIRQEnable=0, NIRQStatus=4, NIRQClear
  NAMC=1<<16, NTrigger=1<<24, NIssued=1<<8, NComplete=1<<16 };
 struct SweetNoCRequest {
  unsigned operation; uint64_t token; const SweetDisplayBandwidth *vote;
- uint64_t *output; SweetNoCStatus *status; bool lifecycleData;
+ uint64_t *output; SweetNoCStatus *status; bool lifecycleData, lifecycleConfig;
 };
 
 /* LG G8X display RSC: DTS SPI129 -> GIC INTID161, level high.
@@ -558,21 +558,33 @@ IOReturn SweetMDSS::noCAction(OSObject *owner,void *arg,void *,void *,void *)
   if (slot==4 || s->fNoCNextToken==~0ULL) return kIOReturnNoResources;
  }
  /* A sleeping link does not grant public clients access to its vote ledger.
-  * Only the private coordinator request may change its exact DATA lease,
-  * after revalidating the config floor, boot/RSC clocks and physical fence. */
- if (s->fLinkSuspendedMask && (!r.lifecycleData || !s->fLifecycleLinkCycle || !s->fLifecycleDataParking ||
-     !s->lifecycleResourceStepAllowed() || s->fLinkPhase!=LinkDormant || s->fHostPhase!=HostDormant ||
-     !s->managedConfigHeld() || s->fManagedClock || s->fManagedToken ||
-     (r.operation ? (r.token!=s->fManagedBandwidth || s->fManagedState!=ManagedParkNoC ||
-       s->fLifecycle.phase!=SweetPanelResourcePark) :
-      (s->fManagedState!=ManagedRestoreNoC || s->fManagedBandwidth || r.output!=&s->fManagedBandwidth ||
-       s->fLifecycle.phase!=SweetPanelResourceRestore)))) return kIOReturnNotReady;
+  * Only private coordinator requests may change the exact DATA lease
+  * (SweetPanelResourcePark/Restore) or the config CN0/RSC lease during
+  * L1-2 core quiescent park/unpark (SweetPanelCorePark/Unpark). */
+ if (s->fLinkSuspendedMask) {
+  bool okData=r.lifecycleData && s->fLifecycleLinkCycle && s->fLifecycleDataParking &&
+      s->lifecycleResourceStepAllowed() && s->fLinkPhase==LinkDormant && s->fHostPhase==HostDormant &&
+      s->managedConfigHeld() && !s->fManagedClock && !s->fManagedToken &&
+      (r.operation ? (r.token==s->fManagedBandwidth && s->fManagedState==ManagedParkNoC &&
+        s->fLifecycle.phase==SweetPanelResourcePark) :
+       (s->fManagedState==ManagedRestoreNoC && !s->fManagedBandwidth && r.output==&s->fManagedBandwidth &&
+        s->fLifecycle.phase==SweetPanelResourceRestore));
+  bool okConfig=r.lifecycleConfig && s->fLifecycleLinkCycle && s->fLifecycleDataParking &&
+      s->fLifecycleSupplyCycle && s->fManagedState==ManagedParked &&
+      s->fLinkPhase==LinkDormant && s->fHostPhase==HostDormant &&
+      !s->fManagedClock && !s->fManagedBandwidth && !s->fManagedToken && s->coreReady() &&
+      (r.operation ? (r.token==s->fManagedConfigBandwidth && s->managedConfigHeld() &&
+        s->fLifecycle.phase==SweetPanelCorePark) :
+       (!s->fManagedConfigBandwidth && r.output==&s->fManagedConfigBandwidth &&
+        s->fLifecycle.phase==SweetPanelCoreUnpark));
+  if (!okData && !okConfig) return kIOReturnNotReady;
+ }
  if (!s->fNoCEnabled || !s->fAccepting || s->isInactive() || s->fNoCFault || s->fLinkPhase==LinkFault || s->fLinkPhase==LinkStopped ||
      (s->fHostTouched && (s->fHostPhase==HostFault || s->fHostPhase==HostStopped))) return kIOReturnNotReady;
  if (s->noCBusy() || s->clockBusy() || s->linkBusy() || s->hostBusy() || s->dsiBusy()) return kIOReturnBusy;
  if (r.operation && !s->fNoCLeases[slot].active) return kIOReturnBadArgument;
  SweetDisplayBandwidth empty={};
- IOReturn result=s->beginBandwidth(slot,r.operation ? empty : *r.vote,r.operation!=0);
+ IOReturn result=s->beginBandwidth(slot,r.operation ? empty : *r.vote,r.operation!=0,r.lifecycleConfig);
  if (result==kIOReturnSuccess && r.output) *r.output=s->fNoCLeases[slot].status.token;
  return result;
 }
@@ -627,10 +639,19 @@ bool SweetMDSS::noCPlan(const SweetDisplayBandwidth &v)
  return true;
 }
 
-IOReturn SweetMDSS::beginBandwidth(unsigned slot,const SweetDisplayBandwidth &proposal,bool release)
+IOReturn SweetMDSS::beginBandwidth(unsigned slot,const SweetDisplayBandwidth &proposal,bool release,bool lifecycleConfig)
 {
  if (!fRPMh || !fRPMhConsumer) return kIOReturnNotReady;
- if ((!fNoCAggregate.registerPeak || release) && !clockCanGate()) return kIOReturnBusy;
+ if (!fNoCAggregate.registerPeak || release) {
+  if (lifecycleConfig && !release) {
+   /* L1-2 wake: CN0 is still 0 until NAppsRaise completes, so verify software
+    * quiescence without reading 0xae00000 (MDSS/DSI) registers. */
+   if (fPipelinePending || linkBusy() || hostBusy() || dsiBusy() || fDsiPoisoned || fDsiPinned ||
+       fDsiTransferClock || fScanoutState==SweetScanoutQuiescing || fScanoutState==SweetScanoutSubmitted ||
+       (fIrqMode>=2 && __atomic_load_n(&fIrqState,__ATOMIC_ACQUIRE)!=IrqIdle) ||
+       fLinkPhase!=LinkDormant || fHostPhase!=HostDormant) return kIOReturnBusy;
+  } else if (!clockCanGate()) return kIOReturnBusy;
+ }
  if (!clockPrerequisites()) return kIOReturnNotReady; /* Warm only; no cold fallback. */
  if (!release) {
   /* A config-only lease keeps CN0/RSC reachable while data leases are

@@ -347,3 +347,15 @@ IOReturn SweetMDSS::lifecycleDataBandwidth(bool release)
  r.vote=&vote;r.output=release ? NULL : &fManagedBandwidth;
  return fGate ? fGate->runAction(noCAction,&r) : kIOReturnNotReady;
 }
+/* L1-2 private typed request: release/re-acquire CN0 (300 MB/s) + SweetMDSS-RSC
+ * (branch=7) strictly during SweetPanelCorePark / SweetPanelCoreUnpark. */
+IOReturn SweetMDSS::lifecycleConfigBandwidth(bool release)
+{
+ if (!fLifecycleDataParking || !fLifecycleLinkCycle || !fLifecycleSupplyCycle ||
+     fLinkSuspendedMask!=linkParkedMask()) return kIOReturnNotReady;
+ SweetDisplayBandwidth vote={};vote.registerPeak=300000000ULL;
+ SweetNoCRequest r={};
+ r.lifecycleConfig=true;r.operation=release ? 1u : 0u;r.token=fManagedConfigBandwidth;
+ r.vote=release ? NULL : &vote;r.output=release ? NULL : &fManagedConfigBandwidth;
+ return fGate ? fGate->runAction(noCAction,&r) : kIOReturnNotReady;
+}
