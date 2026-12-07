@@ -540,6 +540,23 @@ rate 多半是 Unknown，而一个大多数时候只能回答 Unknown 的能力�
 - **预期结果**：执行代码可复用，所有权未变。
 - **失败归属**：C6-12 extraction／display-sequence／completion。
 
+#### C6-12 本机实现与验证（待 0193 实机收口，C6 实机进度保持 11/14，2026-12-07）
+
+- **无状态公共模块提取（零所有权变更）**：
+  - 新增纯无状态内部公共模块 `SweetDispRscExecutor.{h,cpp}`（接入 `files.arm64`，直接复用 `SweetRPMhExecutor.h` 的 `SweetRPMhWord` / `SweetRPMhLayout` / `Ports` / `Arm` / `Step` / `Verdict` 公共类型，`SweetRPMhExecutor.cpp` 零改动，目标文件仅 4 个 `.text` 符号、零全局数据符号、零 `IOService`/`IOLock`/`mapDeviceMemory`/`IOTimerEventSource` 依赖）：
+    - `arm()`：保持 display 原读序（先 `NIRQStatus` 后 `NIRQEnable`），拒绝 `~0u`（`ArmInvalid`）或未屏蔽挂起位（`irq & enabled`，`ArmStale`）。
+    - `step()`：保持 Lineage display 写回读语义（仅 3 笔 pre-trigger `CONTROL` 写 `requireSync=true` 阻塞/超时，其余 payload/`WAIT`/`ENABLE`/`IRQEnable`/cleanup 均采集回读证据并立即推进，`w1c` 清除读 `NIRQStatus`）。
+    - `verify()`：保持 display 原读序（`NIRQStatus` → `slot+NStatus` → `cmd[0..N-1]`）及 display VCD 提交掩码（非末条命令核验 `NIssued`，末条命令核验 `NIssued|NComplete`），原样填充 `SweetDispRscSample` 与 `unacknowledged`。
+    - `stageCleanup()`：原样编排 3 笔 display ACTIVE 收尾写（`ENABLE=0`、`WAIT=0`、`IRQClear=bit` w1c），保留 `CONTROL`（`AMC+Trigger`）供下次复用。
+  - `SweetMDSS.{cpp,NoC.inc}` 保持唯一硬件与 `INTID 161` 所有者，通过 `noCPortRead`/`noCPortWrite` 端口委托 `SweetDispRscExecutor`，不移动 BCM 聚合、不与 apps 合并队列或缓存；在首次自然 display ACTIVE 完成行（`SWEET MDSS NOC IRQ: fresh ACTIVE completion`）正上方单次打印归属行 `SWEET MDSS NOC: active-exec=module tcs=%u commands=%u open=%u owner=SweetMDSS irq=161`。
+- **本机验证（已通过，待 0193 实机复核）**：
+  - **提取前后 MMIO 轨迹逐位一致**：`tools/tests/test-mh2lm-disp-rsc-executor.py`（ASan/UBSan）含独立单元套件、4 符号零数据段检查、真实全栈提取前后 **673/673 笔 display RSC/TCS/wrapper/GIC MMIO 逐位一致**（SHA256 `23233696…`）、归属行紧邻首次完成、`write-readback` 超时、`stale-before-trigger`、`incomplete-irq`、晚/伪 `INTID 161` 忽略、在途租约丢失零回退与 apps 通道独立验证。
+  - **全量回归（22/22 全绿）**：`test-mh2lm-disp-rsc-executor.py`＋`test-mh2lm-rpmh-executor.py`（apps 839/839 记录）＋`test-mh2lm-disp-rsc-channel.py`＋`test-mh2lm-rsc-channel.py`＋`test-mh2lm-rsc-database.py`＋全部 17 套 display/DISPCC/clock 回归套件全绿。
+  - **变异检验**：10/10 独立 C6-12 变异全杀（100%）。
+  - **ARM64 交叉编译**：基于 `artifact-0192/buildtree` 真 XNU 环境编译 12 个内核目标文件（含 `SweetDispRscExecutor.cpp`/`SweetRPMhExecutor.cpp`/`SweetMDSS.cpp`）全部 `rc=0`。
+  - **审计器自检**：`audit-clock-log.py --c6-12` ＋ `make-c6-12-ring.py` ＋ `selftest-c6-12-auditor.py`（2/2 实编 C++ 产物行零归一化逐字节一致、13 合成环变体 1 正 12 负、与真 `0192` 环双向范围检查）及 `selftest-c6-11-auditor.py` 回归全绿。
+- **实机验证状态**：待 CircleCI **`0193`** 构建后打包 `mk16k-0193.sh`（延续 `0192` 的 `ADT_DISPCC` 零改动）并以 `fastboot boot` 在 LG G8X 实机拉环经 `--c6-12` 收口；收口前 C6 主进度诚实保持 **11/14**。
+
 ### C6-13 将 display 执行器所有权转交 channel
 
 - **目标**：display DRV 的 TCS／IRQ／在途状态由公共 channel 唯一持有。

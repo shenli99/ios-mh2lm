@@ -341,6 +341,7 @@ bool SweetMDSS::setupNoC(IOService *provider)
  if (!setupNoCIRQ(provider)) return false;
  fNoCEnabled=true;
  fNoCDispRscObserved=false;
+ fNoCExecutorReported=false;
  setProperty("SweetDisplayNoCOwnership","MDSS display RSC; RPMh apps CN0; explicit warm requests only");
  return true; /* Mapping never reads RSC, enables clocks or sends a vote. */
 }
@@ -555,6 +556,20 @@ IOReturn SweetMDSS::beginBandwidth(unsigned slot,const SweetDisplayBandwidth &pr
  fNoCEvidence={}; fNoCEvidence.requestAt=fNoCDeadline-1500000000ULL;
  fNoCTimer->setTimeoutUS(1); return kIOReturnSuccess;
 }
+static const SweetRPMhLayout mdssNoCLayout={
+ NStatus,NIRQStatus,NIRQEnable,NIRQClear,NControl,NWait,NEnable,NCommandStatus,
+ NCommandStride,NIssued|NComplete
+};
+uint32_t SweetMDSS::noCPortRead(void *context,uint32_t offset)
+{
+ SweetMDSS *s=(SweetMDSS *)context;
+ return s->dp_rd(s->fNoCTCSBase,offset);
+}
+void SweetMDSS::noCPortWrite(void *context,uint32_t offset,uint32_t value)
+{
+ SweetMDSS *s=(SweetMDSS *)context;
+ s->dp_wr(s->fNoCTCSBase,offset,value);
+}
 void SweetMDSS::noCAdd(uint32_t offset,uint32_t value,bool clear)
 { fNoCOperations[fNoCOps++]={offset,value,clear}; }
 
@@ -734,6 +749,7 @@ void SweetMDSS::advanceNoC(void)
   finishNoC(kIOReturnTimeout,true,"group-deadline"); return;
  }
  uint32_t base=fNoCTCS*NStride, bit=1u<<fNoCTCS;
+ SweetRPMhExecutor::Ports noCPorts={this,noCPortRead,noCPortWrite};
  if (!fNoCExecuting && !fNoCOp && !fNoCWriteIssued) {
   /* Drain the previous GIC EOI before reusing its slot/generation. */
   vm_offset_t gic=fMaps[11]->getVirtualAddress();
@@ -746,7 +762,7 @@ void SweetMDSS::advanceNoC(void)
   __atomic_store_n(&fNoCIRQPosted,0u,__ATOMIC_RELEASE);
  }
  while (fNoCOp<fNoCOps) {
-  NoCOperation &op=fNoCOperations[fNoCOp];
+  SweetRPMhWord &op=fNoCOperations[fNoCOp];
   if (!fNoCWriteIssued) {
    if (fNoCOp==1 && !fNoCExecuting) {
     /* A new inherited request may have arrived after queue construction. */
@@ -766,28 +782,32 @@ void SweetMDSS::advanceNoC(void)
     if (current==~0u) { finishNoC(kIOReturnIOError,true); return; }
     op.value=fNoCOp ? current|bit : current&~bit;
    }
-   fNoCTouched=true; dp_wr(fNoCTCSBase,op.offset,op.value);
-   fNoCWriteDeadline=now+1000000ULL; fNoCWriteIssued=true;
+   fNoCTouched=true;
+   fNoCWriteDeadline=now+1000000ULL;
   }
-  uint32_t value=dp_rd(fNoCTCSBase,op.clear ? NIRQStatus : op.offset);
-  fNoCEvidence.readValid=true; fNoCEvidence.readAt=scanout_now();
-  fNoCEvidence.writeOffset=op.offset; fNoCEvidence.readOffset=op.clear ? NIRQStatus : op.offset;
-  fNoCEvidence.want=op.value; fNoCEvidence.got=value;
   /* Lineage synchronizes only the three pre-trigger CONTROL writes.
    * Payload, WAIT/ENABLE, IRQ source and ACTIVE cleanup are plain writes. */
-  bool sync=!op.clear && op.offset==base+NControl;
-  if (sync && value!=op.value) {
-   if (now>=fNoCWriteDeadline) finishNoC(kIOReturnIOError,true,"write-readback");
-   else fNoCTimer->setTimeoutUS(100);
-   return;
+  bool sync=!op.w1c && op.offset==base+NControl;
+  uint32_t value=0;
+  SweetRPMhExecutor::Step step=SweetDispRscExecutor::step(noCPorts,mdssNoCLayout,
+      op,sync,&fNoCWriteIssued,now,fNoCWriteDeadline,&value);
+  fNoCEvidence.readValid=true; fNoCEvidence.readAt=scanout_now();
+  fNoCEvidence.writeOffset=op.offset; fNoCEvidence.readOffset=op.w1c ? NIRQStatus : op.offset;
+  fNoCEvidence.want=op.value; fNoCEvidence.got=value;
+  if (step==SweetRPMhExecutor::StepExpired) {
+   finishNoC(kIOReturnIOError,true,"write-readback"); return;
   }
-  if (!sync) observeLineageValue(op.clear ? "noc-irq-clear" : "noc-write",
-      op.clear ? NIRQStatus : op.offset,op.clear ? 0u : op.value,value,op.clear ? op.value : ~0u,true);
-  ++fNoCOp; fNoCWriteIssued=false;
+  if (step==SweetRPMhExecutor::StepBlocked) {
+   fNoCTimer->setTimeoutUS(100); return;
+  }
+  if (!sync) observeLineageValue(op.w1c ? "noc-irq-clear" : "noc-write",
+      op.w1c ? NIRQStatus : op.offset,op.w1c ? 0u : op.value,value,op.w1c ? op.value : ~0u,true);
+  ++fNoCOp;
  }
  if (!fNoCExecuting) {
-  uint32_t irq=dp_rd(fNoCTCSBase,NIRQStatus), enabled=dp_rd(fNoCTCSBase,NIRQEnable);
-  if (irq==~0u || enabled==~0u || (irq&enabled)) { finishNoC(kIOReturnIOError,true,"stale-before-trigger"); return; }
+  if (SweetDispRscExecutor::arm(noCPorts,mdssNoCLayout,NULL,NULL)!=SweetRPMhExecutor::ArmReady) {
+   finishNoC(kIOReturnIOError,true,"stale-before-trigger"); return;
+  }
   fNoCIRQObserved=false; fNoCExecuting=true;
   fNoCOp=fNoCOps=0;
   __atomic_store_n(&fNoCIRQArmed,1u,__ATOMIC_RELEASE);
@@ -811,12 +831,14 @@ void SweetMDSS::advanceNoC(void)
   fNoCTimer->setTimeoutUS(1); return;
  }
  if (!fNoCIRQObserved) { waitNoCCompletion(); return; }
- uint32_t irq=dp_rd(fNoCTCSBase,NIRQStatus), idle=dp_rd(fNoCTCSBase,base+NStatus);
- bool complete=true;
+ SweetDispRscSample sample={};
+ unsigned unacknowledged=0;
+ SweetRPMhExecutor::Verdict verdict=SweetDispRscExecutor::verify(noCPorts,mdssNoCLayout,
+     base,bit,fNoCGroup,NIssued,NComplete,&sample,&unacknowledged);
+ uint32_t irq=sample.irq, idle=sample.idle;
+ bool complete=(unacknowledged==0);
  for (unsigned c=0;c<fNoCGroup;++c) {
-  uint32_t cmd=dp_rd(fNoCTCSBase,base+NCommandStatus+c*NCommandStride);
-  unsigned required=NIssued|(c+1==fNoCGroup ? NComplete : 0u);
-  complete&=cmd!=~0u && (cmd&required)==required;
+  uint32_t cmd=sample.command[c];
   if (!fNoCEvidence.polls) fNoCEvidence.commands[c].first=cmd;
   fNoCEvidence.commands[c].last=cmd;
  }
@@ -828,14 +850,22 @@ void SweetMDSS::advanceNoC(void)
  fNoCEvidence.seenBusy|=idle==0; fNoCEvidence.seenIncomplete|=!complete;
  fNoCEvidence.seenIRQ|=irq!=~0u && (irq&bit)!=0; fNoCEvidence.lastComplete=complete;
  fNoCProgress|=idle==0 || !complete;
- if (irq==~0u) { finishNoC(kIOReturnIOError,true,"invalid-status"); return; }
- if (!complete || !(irq&bit)) { finishNoC(kIOReturnIOError,true,"incomplete-irq"); return; }
+ if (verdict==SweetRPMhExecutor::VerdictInvalid) { finishNoC(kIOReturnIOError,true,"invalid-status"); return; }
+ if (verdict!=SweetRPMhExecutor::VerdictComplete) { finishNoC(kIOReturnIOError,true,"incomplete-irq"); return; }
  observeLineageValue("noc-completion-idle",base+NStatus,1,idle,~0u,false);
+ if (!fNoCExecutorReported) {
+  fNoCExecutorReported=true;
+  SWEET_LOG_INFO("SWEET MDSS NOC: active-exec=module tcs=%u commands=%u open=%u owner=SweetMDSS irq=161\n",
+      fNoCTCS,fNoCGroup,unacknowledged);
+ }
  SWEET_LOG_INFO("SWEET MDSS NOC IRQ: fresh ACTIVE completion tcs=%u commands=%u entries=%u; cleanup pending\n",
      fNoCTCS,fNoCGroup,__atomic_load_n(&fNoCIRQEntries,__ATOMIC_ACQUIRE));
  /* Lineage ACTIVE completion preserves control (AMC + trigger). The next
   * reuse clears trigger, clears AMC, then sets AMC and triggers again. */
- noCAdd(base+NEnable,0); noCAdd(base+NWait,0); noCAdd(NIRQClear,bit,true);
+ if (!SweetDispRscExecutor::stageCleanup(mdssNoCLayout,base,fNoCOperations,&fNoCOps,
+     SweetDispRscExecutor::kCapacity,bit)) {
+  finishNoC(kIOReturnIOError,true,"cleanup-stage"); return;
+ }
  fNoCTimer->setTimeoutUS(1);
 }
 
@@ -868,6 +898,7 @@ void SweetMDSS::stopNoC(void)
 {
  quietNoCIRQ();
  fNoCDispRscObserved=false;
+ fNoCExecutorReported=false;
  if (noCBusy()) finishNoC(kIOReturnAborted,fNoCTouched);
  if (fNoCTimer) fNoCTimer->cancelTimeout();
  /* No implicit CN0/BCM withdrawal or clock/domain collapse during teardown. */

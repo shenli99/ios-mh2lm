@@ -18,6 +18,7 @@
 #include "SweetDispDomainDoor.h"
 #include "SweetClockLeaseDoor.h"
 #include "SweetDispRscDoor.h"
+#include "SweetDispRscExecutor.h"
 #include "SweetDSILink.h"
 #include "SweetPanelProfile.h"
 #include "SweetPanelSDRColor.h"
@@ -468,8 +469,7 @@ class SweetMDSS : public SweetDisplayBackend {
  uint32_t fNoCValues[SweetDisplayBCMCount];
  uint32_t fNoCApplied[SweetDisplayBCMCount];
  unsigned fNoCOrder[5];
- struct NoCOperation { uint32_t offset, value; bool clear; };
- NoCOperation fNoCOperations[24];
+ SweetRPMhWord fNoCOperations[SweetDispRscExecutor::kCapacity];
  /* Evidence only: never consumed by admission, completion or cleanup. */
  struct NoCRegisterSample {
   bool valid; uint64_t at;
@@ -494,7 +494,7 @@ class SweetMDSS : public SweetDisplayBackend {
  unsigned fNoCIRQOnline, fNoCIRQArmed, fNoCIRQPosted, fNoCIRQEntries, fNoCSlotsOwned;
  uint64_t fNoCIRQDeadline, fNoCRSCDeadline, fNoCRSCRetryAt;
  unsigned fNoCRSCStage, fNoCRSCInitCursor;
- bool fNoCRSCInitialized, fNoCTCSOwned, fNoCRSCWriteIssued, fNoCDispRscObserved;
+ bool fNoCRSCInitialized, fNoCTCSOwned, fNoCRSCWriteIssued, fNoCDispRscObserved, fNoCExecutorReported;
  bool setupNoCIRQ(IOService *);
  IOReturn prepareNoCIRQ(void);
  void quietNoCIRQ(void);
@@ -522,6 +522,8 @@ class SweetMDSS : public SweetDisplayBackend {
  bool noCPlan(const SweetDisplayBandwidth &);
  IOReturn noCQueueGroup(void);
  void noCAdd(uint32_t,uint32_t,bool = false);
+ static uint32_t noCPortRead(void *,uint32_t);
+ static void noCPortWrite(void *,uint32_t,uint32_t);
  void captureNoCRegisters(NoCRegisterSample &);
  void logNoCEvidence(const char *);
  void advanceNoC(void);
