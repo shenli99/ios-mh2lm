@@ -353,7 +353,7 @@ struct IOQcomDomainQuiesce {
  * stopped or releasable. */
 enum IOQcomPllKind : uint32_t { kIOQcomPllTrion=1 };
 enum IOQcomPllCap : uint32_t { kIOQcomPllCapQueryState=1u<<0,
- kIOQcomPllCapStart=1u<<8 };
+ kIOQcomPllCapStart=1u<<8, kIOQcomPllCapStop=1u<<9 };
 enum IOQcomPllVerdict : uint32_t { kIOQcomPllUnknown=0, kIOQcomPllStopped=1,
  kIOQcomPllRunning=2, kIOQcomPllFsm=3, kIOQcomPllPartial=4,
  kIOQcomPllUnreadable=5 };
@@ -394,6 +394,24 @@ struct IOQcomPllStart {
  bool partial;                   /* true when started and a later stage failed */
  bool timedOut;                  /* true when lock wait exhausted */
  const char *stage;              /* admission / start / lock / output */
+ const char *detail;             /* static reason word */
+};
+/* C5-08: one controlled stop of an owned PLL after all downstream consumers
+ * have left it. Any active or selecting downstream root refuses at stage=children
+ * with zero writes; any failure or timeout after the first store latches partial
+ * / uncertain state and never rolls back or claims the PLL is cleanly stopped. */
+struct IOQcomPllStop {
+ uint32_t beforeMode, afterMode;
+ uint32_t beforeOpmode, afterOpmode;
+ uint32_t beforeUser, afterUser;
+ uint32_t blockingRoot, blockingSel, blockingCmd;
+ unsigned stores, polls, reads;
+ bool stopped;                   /* true once outputs off, OPMODE=STANDBY & !LOCK_DET */
+ bool outputDisabled;            /* true once OUTCTRL and USER_CTL[2:0] cleared */
+ bool alreadyStopped;            /* true when PLL arrived already cleanly stopped (stores=0) */
+ bool timedOut;                  /* true when unlock wait exhausted */
+ bool uncertain;                 /* true when a store landed and a later step failed */
+ const char *stage;              /* admission / children / disable-output / stop-wait */
  const char *detail;             /* static reason word */
 };
 
@@ -463,6 +481,7 @@ public:
  virtual IOReturn copyPllInfo(uint32_t localID,IOQcomPllInfo *info);
  virtual IOReturn copyPllState(uint32_t localID,IOQcomPllState *state);
  virtual IOReturn startPll(uint32_t localID,IOQcomPllStart *attempt);
+ virtual IOReturn stopPll(uint32_t localID,IOQcomPllStop *attempt);
  virtual bool copyPllName(uint32_t localID,char *buffer,unsigned size);
 };
 
@@ -544,6 +563,7 @@ public:
  IOReturn copyInfo(IOQcomPllInfo *info);
  IOReturn copyState(IOQcomPllState *state);
  IOReturn startPll(IOQcomPllStart *attempt);
+ IOReturn stopPll(IOQcomPllStop *attempt);
 };
 
 class IOQcomClockProvider : public IOService {
@@ -625,8 +645,12 @@ class IOQcomClockProvider : public IOService {
   const char *consumer,IOQcomPllState *state,bool log);
  IOReturn admitPllStart(uint32_t controller,uint32_t localID,uint64_t generation,
   const char *consumer,IOQcomClockController **out,IOQcomPllInfo *info,bool log);
+ IOReturn admitPllStop(uint32_t controller,uint32_t localID,uint64_t generation,
+  const char *consumer,IOQcomClockController **out,IOQcomPllInfo *info,bool log);
  IOReturn startPllInternal(uint32_t controller,uint32_t localID,uint64_t generation,
   const char *consumer,IOQcomPllStart *attempt,bool log);
+ IOReturn stopPllInternal(uint32_t controller,uint32_t localID,uint64_t generation,
+  const char *consumer,IOQcomPllStop *attempt,bool log);
  unsigned diagnosePlls(IOService *consumer,uint64_t *totalStores);
 	/* C1-05 ledger. Fixed table, touched only under fLock; acquire is refused
 	 * when the resource's controller is not live, and a token belongs to the

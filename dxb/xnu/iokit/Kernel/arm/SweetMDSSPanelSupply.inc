@@ -154,7 +154,13 @@ void SweetMDSS::advanceLifecycleSupply(void)
       (fManagedRails!=12u || fLifecycle.panelReleasedMask!=3u))) {finishLifecycle(kIOReturnIOError,"panel vote terminal ledger absent");return;}
   fLifecycle.panelVotesParked=!on;fLifecycle.panelVotesRestored=on;
   if (on) lifecycleStartDataParking(true);
-  else finishLifecycle(kIOReturnSuccess,"panel votes withdrawn; shared power/config held");
+  else {
+   if (fCoreProfile==2 && fCorePhase==CoreReady && fCorePll1StopCapable) {
+    IOReturn prc=parkCorePll1();
+    if (prc!=kIOReturnSuccess) {finishLifecycle(prc,"core PLL1 park failed");publishLifecycle();return;}
+   }
+   finishLifecycle(kIOReturnSuccess,"panel votes withdrawn; shared power/config held");
+  }
   publishLifecycle();return;
  }
  unsigned rail=fLifecycle.supplyRail;

@@ -506,7 +506,7 @@ int main(){
   uint64_t pllStores=99;
   unsigned started=p->diagnosePlls(diag,&pllStores);
   assert(started==0 && pllStores==0 && d->registerWrites()==0 && writes()==0);
-  assert(logged("phase=pll-publish result=0 kind=trion offset=0x1000 caps=0x101 supply=0x1 access=cc1:0x1 owned=1 writes=0"));
+  assert(logged("phase=pll-publish result=0 kind=trion offset=0x1000 caps=0x301 supply=0x1 access=cc1:0x1 owned=1 writes=0"));
   assert(logged("phase=pll-bind result=0 generation="));
   assert(logged("phase=pll-query result=0 verdict=stopped mode=0 l=0 cal=0 a=0 op=0 usr=0 hz=0 cfg=0 run=0 fsm=0 reads=6"));
   assert(logged("phase=pll-start result="));

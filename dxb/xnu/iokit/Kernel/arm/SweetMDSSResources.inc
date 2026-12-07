@@ -246,7 +246,8 @@ bool SweetMDSS::managedConfigHeld(void)
 bool SweetMDSS::managedRetainedResources(void)
 {
  if (!displayClientsValid() || !fRPMh || !fRPMhConsumer || !lifecyclePanelRailsValid() || !fManagedARC || fNoCFault || fClockFault ||
-     !clockPrerequisites() || (fCoreProfile && !coreReady()) ||
+     !clockPrerequisites() ||
+     (fCoreProfile && !(coreReady() || (fCorePll1Parked && fManagedState==ManagedParked && coreReadyParked()))) ||
      (fHostProfile && fHostPhase!=HostReady && !(fLifecycleLinkCycle && fHostPhase==HostDormant)) ||
      (fLinkProfile && (fLinkPhase!=LinkReady || !linkConfiguration()) &&
       !(fLifecycleLinkCycle && fLinkPhase==LinkDormant && linkDormantConfiguration()))) return false;
@@ -268,7 +269,7 @@ bool SweetMDSS::managedRetainedResources(void)
  for (unsigned n=0;n<SweetClockCount;++n) if ((boot.mask&(1u<<n)) && !(fLinkSuspendedMask&(1u<<n))) {
   uint32_t parent[6]={},v=dp_rd(dp_dispcc,mdssClockBranches[n].cbcr);
   if (!clockParent(n,parent) || !clockBranchRunning(n,v)) return false;
-  observeClockParent(n,parent,fClockParents[n]);
+  if (!(fCorePll1Parked && n==0)) observeClockParent(n,parent,fClockParents[n]);
  }
  return true;
 }

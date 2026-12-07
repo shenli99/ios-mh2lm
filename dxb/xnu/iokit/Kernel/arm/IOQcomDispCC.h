@@ -261,6 +261,13 @@ enum : uint32_t {
 	 kIOQcomTrionAckLatch|kIOQcomTrionOfflineAck|kIOQcomTrionUpdate|
 	 kIOQcomTrionFsmReset|kIOQcomTrionFsmEna|kIOQcomTrionOfflineReq|
 	 kIOQcomTrionOutCtrl,
+	/* C5-08: Trion PLL_MODE bits that prove the PLL is live, outputting,
+	 * updating or FSM-controlled. Excludes sticky Trion status bits (28..30)
+	 * observed set on SM8150 hardware (0181: mode=0xd0800005) when checking
+	 * configured STANDBY for stop/restart transitions. */
+	kIOQcomTrionStandbyLiveMask=kIOQcomTrionLockDet|kIOQcomTrionUpdate|
+	 kIOQcomTrionFsmReset|kIOQcomTrionFsmEna|kIOQcomTrionOfflineReq|
+	 kIOQcomTrionOutCtrl,
 	kIOQcomTrionOutMask=0x7u,
 	kIOQcomTrionStandby=0u,
 	kIOQcomTrionRun=1u,
@@ -364,7 +371,13 @@ class IOQcomDispCC : public IOQcomClockController {
 	 SweetDispPllQuery *out);
 	static IOReturn handoffPllStepThunk(void *context,uint32_t pll,uint32_t step,
 	 uint32_t cursor,SweetDispPllOp *op);
+	static IOReturn handoffPllStopThunk(void *context,uint32_t pll,
+	 SweetDispPllStopOp *op);
+	static IOReturn handoffPllStartThunk(void *context,uint32_t pll,
+	 SweetDispPllRestartOp *op);
 	static uint64_t handoffPllWritesThunk(void *context);
+	bool dispPll1ChildrenIdle(uint32_t *blockingRoot,uint32_t *blockingSel,
+	 uint32_t *blockingCmd,const char **detailOut);
 	/* C6-09: publish/withdraw single-writer AHB RCG handoff door (zero stores). */
 	bool publishRcgHandoff(void);
 	void withdrawRcgHandoff(void);
@@ -405,16 +418,19 @@ public:
 	IOReturn copyPllInfo(uint32_t localID,IOQcomPllInfo *info) APPLE_KEXT_OVERRIDE;
 	IOReturn copyPllState(uint32_t localID,IOQcomPllState *state) APPLE_KEXT_OVERRIDE;
 	IOReturn startPll(uint32_t localID,IOQcomPllStart *attempt) APPLE_KEXT_OVERRIDE;
+	IOReturn stopPll(uint32_t localID,IOQcomPllStop *attempt) APPLE_KEXT_OVERRIDE;
 	bool copyPllName(uint32_t localID,char *buffer,unsigned size) APPLE_KEXT_OVERRIDE;
 	/* C6-03 / C6-03b / C6-03c / C6-10: read-only CBCR query and single-writer
 	 * branch vote for migrated display branches (0..9). */
 	IOReturn queryHandoffBranch(uint32_t branch,SweetDispBranchQuery *out);
 	IOReturn voteHandoffBranch(uint32_t branch,bool enable,SweetDispBranchOp *op);
-	/* C6-08: read-only query and bounded single-step execution for disp_cc_pll1
-	 * (PLL1, base 0x1000) through this controller's single bounded helpers. */
+	/* C6-08 / C5-08: read-only query, bounded single-step execution, and
+	 * controlled stop/restart for disp_cc_pll1 (PLL1, base 0x1000). */
 	IOReturn queryHandoffPll(uint32_t pll,SweetDispPllQuery *out);
 	IOReturn stepHandoffPll(uint32_t pll,uint32_t step,uint32_t cursor,
 	 SweetDispPllOp *op);
+	IOReturn stopHandoffPll(uint32_t pll,SweetDispPllStopOp *op);
+	IOReturn startHandoffPll(uint32_t pll,SweetDispPllRestartOp *op);
 	/* C6-09: read-only query and bounded single-step execution for
 	 * disp_cc_mdss_ahb_clk_src (root=0, CMD 0x22bc / CFG 0x22c0). */
 	IOReturn queryHandoffRcg(uint32_t root,SweetDispRcgQuery *out);

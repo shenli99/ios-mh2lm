@@ -132,4 +132,74 @@ sweet_disp_pll_door_step(uint32_t pll,uint32_t step,uint32_t cursor,SweetDispPll
 	IOLockUnlock(lock);
 	return rc;
 }
+
+bool
+sweet_disp_pll_door_can_stop(void)
+{
+	IOLock *lock=disp_pll_door_lock();
+	if (!lock) return false;
+	IOLockLock(lock);
+	const SweetDispPllDoor *door=__atomic_load_n(&dispPllDoorOwner,__ATOMIC_ACQUIRE);
+	bool ok=(door && door->stopPll && door->startPll);
+	IOLockUnlock(lock);
+	return ok;
+}
+
+IOReturn
+sweet_disp_pll_door_stop(uint32_t pll,SweetDispPllStopOp *op)
+{
+	if (!op) return kIOReturnBadArgument;
+	memset(op,0,sizeof *op);
+	op->pll=pll;
+	op->owner="none";
+	op->stage="admission";
+	op->detail="owner-absent";
+	IOLock *lock=disp_pll_door_lock();
+	if (!lock) {
+		op->detail="lock-absent";
+		return kIOReturnNoMemory;
+	}
+	IOLockLock(lock);
+	const SweetDispPllDoor *door=__atomic_load_n(&dispPllDoorOwner,__ATOMIC_ACQUIRE);
+	if (!door || !door->stopPll) {
+		if (door) {
+			op->owner=door->name?door->name:"unknown";
+			op->detail="stop-unsupported";
+		}
+		IOLockUnlock(lock);
+		return door ? kIOReturnUnsupported : kIOReturnNotReady;
+	}
+	IOReturn rc=door->stopPll(door->context,pll,op);
+	IOLockUnlock(lock);
+	return rc;
+}
+
+IOReturn
+sweet_disp_pll_door_start(uint32_t pll,SweetDispPllRestartOp *op)
+{
+	if (!op) return kIOReturnBadArgument;
+	memset(op,0,sizeof *op);
+	op->pll=pll;
+	op->owner="none";
+	op->stage="admission";
+	op->detail="owner-absent";
+	IOLock *lock=disp_pll_door_lock();
+	if (!lock) {
+		op->detail="lock-absent";
+		return kIOReturnNoMemory;
+	}
+	IOLockLock(lock);
+	const SweetDispPllDoor *door=__atomic_load_n(&dispPllDoorOwner,__ATOMIC_ACQUIRE);
+	if (!door || !door->startPll) {
+		if (door) {
+			op->owner=door->name?door->name:"unknown";
+			op->detail="start-unsupported";
+		}
+		IOLockUnlock(lock);
+		return door ? kIOReturnUnsupported : kIOReturnNotReady;
+	}
+	IOReturn rc=door->startPll(door->context,pll,op);
+	IOLockUnlock(lock);
+	return rc;
+}
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

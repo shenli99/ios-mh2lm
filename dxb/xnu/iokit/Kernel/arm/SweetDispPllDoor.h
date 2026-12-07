@@ -24,10 +24,14 @@ enum : uint32_t {
 };
 
 enum SweetDispPllStep : uint32_t {
-	kSweetDispPllStepConfig = 1u, /* 12 bounded Trion v2 config writes (cursor 0..11) */
-	kSweetDispPllStepRun    = 2u, /* OPMODE = RUN (0x38 = 1) */
-	kSweetDispPllStepOut    = 3u, /* USER_CTL |= 0x7 (branch outputs) */
-	kSweetDispPllStepGlobal = 4u, /* MODE |= 0x1 (global OUTCTRL) */
+	kSweetDispPllStepConfig        = 1u, /* 12 bounded Trion v2 config writes (cursor 0..11) */
+	kSweetDispPllStepRun           = 2u, /* OPMODE = RUN (0x38 = 1) */
+	kSweetDispPllStepOut           = 3u, /* USER_CTL |= 0x7 (branch outputs) */
+	kSweetDispPllStepGlobal        = 4u, /* MODE |= 0x1 (global OUTCTRL) */
+	/* C5-08: controlled Trion stop steps (exact clk_trion_pll_disable sequence). */
+	kSweetDispPllStepDisableGlobal = 5u, /* MODE &= ~0x1 (global OUTCTRL off) */
+	kSweetDispPllStepDisableOut    = 6u, /* USER_CTL &= ~0x7 (branch outputs off) */
+	kSweetDispPllStepStandby       = 7u, /* OPMODE = STANDBY (0x38 = 0, RESET_N kept 1) */
 };
 
 struct SweetDispPllQuery {
@@ -58,6 +62,33 @@ struct SweetDispPllOp {
 	const char *detail;   /* static reason word */
 };
 
+struct SweetDispPllStopOp {
+	uint32_t pll;
+	uint32_t beforeMode, afterMode;
+	uint32_t beforeOpmode, afterOpmode;
+	uint32_t beforeUser, afterUser;
+	uint32_t blockingRoot, blockingSel, blockingCmd;
+	uint32_t stores, polls;
+	uint64_t ownerWrites;
+	bool stopped, alreadyStopped, timedOut, uncertain;
+	const char *owner;
+	const char *stage;
+	const char *detail;
+};
+
+struct SweetDispPllRestartOp {
+	uint32_t pll;
+	uint32_t beforeMode, afterMode;
+	uint32_t afterOpmode, afterUser;
+	uint64_t rateHz;
+	uint32_t stores, polls;
+	uint64_t ownerWrites;
+	bool locked, outputEnabled, timedOut, partial;
+	const char *owner;
+	const char *stage;
+	const char *detail;
+};
+
 struct SweetDispPllDoor {
 	const char *name;
 	void *context;
@@ -65,18 +96,25 @@ struct SweetDispPllDoor {
 	IOReturn (*stepPll)(void *context, uint32_t pll, uint32_t step,
 	                    uint32_t cursor, SweetDispPllOp *op);
 	uint64_t (*writes)(void *context);
+	/* C5-08 optional trailing hooks (NULL on legacy pre-C5-08 mock doors;
+	 * always populated by real IOQcomDispCC::publishPllHandoff). */
+	IOReturn (*stopPll)(void *context, uint32_t pll, SweetDispPllStopOp *op);
+	IOReturn (*startPll)(void *context, uint32_t pll, SweetDispPllRestartOp *op);
 };
 
 /* Single-owner publication: refuses a second owner with ExclusiveAccess.
  * Withdraw only retires the caller's own table and synchronizes with any
- * in-flight queryPll/stepPll call before the owner unmaps its window. */
+ * in-flight queryPll/stepPll/stopPll/startPll call before the owner unmaps. */
 bool sweet_disp_pll_door_publish(const SweetDispPllDoor *door);
 void sweet_disp_pll_door_withdraw(const SweetDispPllDoor *door);
 const SweetDispPllDoor *sweet_disp_pll_door(void);
+bool sweet_disp_pll_door_can_stop(void);
 
 IOReturn sweet_disp_pll_door_query(uint32_t pll, SweetDispPllQuery *out);
 IOReturn sweet_disp_pll_door_step(uint32_t pll, uint32_t step, uint32_t cursor,
                                   SweetDispPllOp *op);
+IOReturn sweet_disp_pll_door_stop(uint32_t pll, SweetDispPllStopOp *op);
+IOReturn sweet_disp_pll_door_start(uint32_t pll, SweetDispPllRestartOp *op);
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */
 #endif /* SWEET_DISP_PLL_DOOR_H */

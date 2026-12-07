@@ -416,7 +416,7 @@ class SweetMDSS : public SweetDisplayBackend {
  uint64_t fCoreCoordGeneration, fCoreCoordToken, fCoreCoordFirstHandle;
  uint64_t fCoreCN0, fCoreDeadline, fCoreStepDeadline, fCoreWait;
  uint32_t fCoreRootCFG;
- bool fCoreCold;
+ bool fCoreCold, fCorePll1Parked, fCorePll1StopCapable;
  IOReturn fCoreResult;
  IOReturn ensureCoreCoordBinding(void);
  bool coreCoordLeaseValid(void) const;
@@ -427,6 +427,10 @@ class SweetMDSS : public SweetDisplayBackend {
  bool corePLLAdmissible(unsigned);
  bool corePreflight(void);
  bool coreReady(void);
+ bool coreReadyParked(void);
+ IOReturn switchAhbRcgSync(uint32_t parentSel,uint64_t targetHz,SweetDispRcgQuery *postOut);
+ IOReturn parkCorePll1(void);
+ IOReturn unparkCorePll1(void);
  IOReturn beginCoreResources(SweetCoreStart);
  void advanceCoreResources(void);
  void finishCoreResources(IOReturn);

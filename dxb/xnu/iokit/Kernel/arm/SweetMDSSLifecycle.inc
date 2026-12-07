@@ -282,6 +282,12 @@ IOReturn SweetMDSS::beginLifecycle(unsigned op,SweetScanoutPool *pool,uint64_t *
  }
  if (fLifecycleSupplyCycle && op==SweetPanelDisplayOn) {
   fLifecycle.displayDrained=true;fLifecycle.retainedPower=false;
+  if (fCorePll1Parked) {
+   IOReturn prc=unparkCorePll1();
+   if (prc!=kIOReturnSuccess) {
+    finishLifecycle(prc,"core PLL1 wake restart failed");*token=fLifecycle.token;return kIOReturnSuccess;
+   }
+  }
   /* Enter the existing parked-rail admission phase before taking DSI's
    * suspended reference. No pin or supply request has been issued yet. */
   fLifecycle.phase=SweetPanelSupplyActivate;

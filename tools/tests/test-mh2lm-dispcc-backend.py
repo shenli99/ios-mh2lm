@@ -175,9 +175,11 @@ assert raw.count('kIOQcomCapQueryRate')==0
 assert raw.count('kIOQcomCapQueryConfig')==2   # one per descriptor, both identical
 # The state query is no longer a blanket refusal. The Unsupported answers that
 # remain are the variant mismatch, the two GDSC boundary bits (C5-02/C5-03),
-# and C5-07's two PLL refusals (fsm-controlled and config-mismatch).
-assert raw.count('kIOReturnUnsupported')==7, raw.count('kIOReturnUnsupported')
-assert raw.count('return kIOReturnUnsupported;')==6   # GDSC x4 + PLL fsm/config-mismatch
+# C5-07's two PLL refusals (fsm-controlled and config-mismatch), and C5-08's
+# five PLL stop refusals (3x fsm-controlled in stepHandoffPll + fsm-controlled
+# and config-mismatch in stopPll).
+assert raw.count('kIOReturnUnsupported')==12, raw.count('kIOReturnUnsupported')
+assert raw.count('return kIOReturnUnsupported;')==11  # GDSC x4 + C5-07 x2 + C5-08 x5
 assert raw.count('kIOQcomGdscHwControl) {')==2 and raw.count('kIOQcomGdscSwOverride) {')==2
 assert 'detail=parent-rate-unknown' in raw and 'detail=src-invalid' in raw
 assert 'detail=mode-unsupported' in raw and 'detail=update-pending' in raw

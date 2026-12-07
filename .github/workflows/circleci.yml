@@ -438,6 +438,27 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/SweetMDSSNoC.inc 'fDispBCM.commitGroup(status.token,fDispBCMPlan)'
             require_marker xnu/iokit/Kernel/arm/SweetMDSSNoC.inc 'fDispBCM.retireSlot(fNoCSlot,lease.vote.port,fNoCReleasing,result)'
             require_marker xnu/iokit/Kernel/arm/SweetMDSSNoC.inc 'SWEET DISP BCM: group=mm-vcd phase=bind detail=vcd-not-exclusive'
+            # C5-08: controlled stop of disp_cc_pll1 into configured STANDBY (after AHB RCG -> XO) and C5-07 restart on screen-on.
+            require_marker xnu/iokit/Kernel/arm/IOQcomClock.h 'struct IOQcomPllStop'
+            require_marker xnu/iokit/Kernel/arm/IOQcomClock.h 'kIOQcomPllCapStop'
+            require_marker xnu/iokit/Kernel/arm/IOQcomClock.cpp 'IOQcomClockProvider::stopPllInternal('
+            require_marker xnu/iokit/Kernel/arm/IOQcomClock.cpp 'IOQcomClockPllHandle::stopPll('
+            require_marker xnu/iokit/Kernel/arm/SweetDispPllDoor.h 'struct SweetDispPllStopOp'
+            require_marker xnu/iokit/Kernel/arm/SweetDispPllDoor.h 'struct SweetDispPllRestartOp'
+            require_marker xnu/iokit/Kernel/arm/SweetDispPllDoor.cpp 'sweet_disp_pll_door_stop('
+            require_marker xnu/iokit/Kernel/arm/SweetDispPllDoor.cpp 'sweet_disp_pll_door_start('
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'IOQcomDispCC::dispPll1ChildrenIdle('
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'IOQcomDispCC::stopPll(uint32_t localID,IOQcomPllStop *attempt)'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'IOQcomDispCC::stopHandoffPll(uint32_t pll,SweetDispPllStopOp *op)'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'IOQcomDispCC::startHandoffPll(uint32_t pll,SweetDispPllRestartOp *op)'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'phase=pll-stop result=0 stage=%s detail=%s'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'phase=pll-restart result=0 stage=%s detail=%s'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSCore.inc 'IOReturn SweetMDSS::parkCorePll1(void)'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSCore.inc 'IOReturn SweetMDSS::unparkCorePll1(void)'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSCore.inc 'SWEET MDSS CORE: pll1-park op=stop ahb-sel=%u ahb-hz=%llu'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSCore.inc 'SWEET MDSS CORE: pll1-park op=restart ahb-sel=%u ahb-hz=%llu'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSPanelSupply.inc 'IOReturn prc=parkCorePll1();'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSLifecycle.inc 'IOReturn prc=unparkCorePll1();'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

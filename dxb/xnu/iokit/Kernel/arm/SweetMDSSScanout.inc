@@ -16,7 +16,8 @@ SweetMDSS::scanoutInspectAction(OSObject *owner,void *arg,void *,void *,void *)
  if (!v) return kIOReturnBadArgument;
  if (!s->fAccepting || s->isInactive() ||
      (s->fLinkPhase!=LinkIdle && s->fLinkPhase!=LinkReady && !s->lifecycleLinkAccessible()) ||
-     (s->fHostPhase!=HostIdle && s->fHostPhase!=HostReady && !s->lifecycleLinkAccessible()) || (s->fCorePhase!=CoreIdle && !s->coreReady()) || !s->dp_clocks_on() ||
+     (s->fHostPhase!=HostIdle && s->fHostPhase!=HostReady && !s->lifecycleLinkAccessible()) ||
+     (s->fCorePhase!=CoreIdle && !(s->coreReady() || (s->lifecycleLinkAccessible() && s->coreReadyParked()))) || !s->dp_clocks_on() ||
      !s->dp_smmu || !s->dp_smmu_cb2 || !s->fMaps[9] || !s->fMaps[10]) return kIOReturnNotReady;
  /* Sequential observations, NOT an atomic hardware snapshot. The top half
   * may update its timestamp independently; use the last processed frame. */
