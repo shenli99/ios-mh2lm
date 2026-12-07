@@ -513,17 +513,22 @@ rate 多半是 Unknown，而一个大多数时候只能回答 Unknown 的能力�
 - **预期结果**：第二个实例可建立，尚未拥有其 IRQ／TCS。
 - **失败归属**：C6-11 identity／lease／layout。
 
-#### C6-11 本机实现与验证（待 0192 实机收口，C6 实机进度保持 10/14，2026-12-07）
+#### C6-11 实机收口（0192，C6 实机进度推进至 11/14，2026-12-07）
 
 - **第二独立只读实例架构**：
   - **ADT 与匹配入口**：`tools/mk-mh2lm-mdss-adt.py` 新增 `--display-rsc-channel`（需 `--display-noc`），派生独立节点 `arm-io/display-rsc-channel`（`compatible="sweet,display-rsc-channel"`、`reg=NOC_WINDOWS` `0x0af20000/0x1c00` + `0x0af21c00/0x3000` + `0x0af30000/0x3fd4`、无 GIC 窗口、`sweet,rsc-abi=1`、`sweet,rsc-role=1`、`sweet,rsc-drv-id=0`、`sweet,rsc-irq-abi=1`、`sweet,rsc-intid=161`）；`iokit/KernelConfigTables.cpp` 新增 `'IONameMatch' = 'sweet,display-rsc-channel'` 匹配同一公共类 `IOQcomRSCChannel`，与既有 apps 实例（`DRV2` / `INTID 37` / `SWEET RSC:`）完全独立并存。
   - **零启动 MMIO ＋ 严格租约门控 ＋ 零写入**：新增单 owner 只读观察门 `SweetDispRscDoor.{h,cpp}`（接入 `files.arm64`，无任何写/触发/IRQ 接口）；`IOQcomRSCChannel` 保持全文件 `*(volatile uint32_t *)` 仅 2 处（display 模式永不走 `tcsWrite` 且显式拒绝 `sweet,rsc-executor`/`sweet,rsc-query`），`start()` 校验角色/compatible 交叉一致、`drv=0`、`intid=161`（`described-not-armed`）及 3 扇窗口后零读零写发布 `SweetDispRscDoor` 并输出独立前缀 `SWEET DISP RSC: phase=start ... reads=0 writes=0 irq=161 lease=required submit=not-ready executor=absent`；`observeDisplayWithLease(bindingID, leaseToken, out)` 在发出任何寄存器读前直接经 `sweet_clock_lease_door_validate()` 向 `IOQcomClockProvider` 核验真实租约（缺租约／本地伪造 token `<= 0x10000`／未绑定／已释放／门撤回均零 MMIO 拒绝，零反向回调 `SweetMDSS`），通过后仅经既有只读 `readRegister()` 读取 9 个已验证寄存器（DRV `id`/`config`/`seqBusy`/`errStatus`、wrapper `ctrl`/`override`/`power`、TCS `irqEnable`/`irqStatus`，按 `tcsCount = config & 63 ∈ [4,18]`、`ncpt ∈ [1,16]`、`major ∈ {1,2}`、`power bit12 == 0` 严审布局），保持 `writes=0`；`SweetMDSSNoC.inc::takeNoCRSC()` 在 `noCAdmission(true)` 通过后、任何 display RSC 写入前单次调用 `sweet_disp_rsc_door_observe(fRscClockBinding, fNoCClockToken, &obs)` 并输出 `SWEET MDSS RSC: channel-observe ...`，原 `SweetMDSS` 唯一写者与 `INTID 161` 所有权及 `initNoCRSC()`／TCS／`NOC ACK` 流程完全不变。
-- **本机验证（已通过，待 0192 实机复核）**：
+- **本机验证（已通过）**：
   - **端到端宿主测试（ASan/UBSan）**：`tools/tests/test-mh2lm-disp-rsc-channel.py`（真实 `IOQcomRSCChannel` apps+display 双实例＋`SweetDispRscDoor`＋`IOQcomClockProvider`＋`IOQcomDispCC`＋`SweetRPMh`＋`SweetMDSS`）＋`test-mh2lm-rsc-channel.py`（含 pristine 访问控制门）＋`test-mh2lm-rsc-database.py`＋17 套既有 display/DISPCC/clock 回归套件（20/20 全绿）。
   - **变异检验**：10/10 独立 C6-11 变异全杀（100%）。
   - **ARM64 交叉编译**：基于 `artifact-0191/buildtree` 真 XNU 环境编译 11 个显示/RSC/时钟/配置表目标文件（含 `IOQcomRSC.cpp`/`SweetDispRscDoor.cpp`/`SweetMDSS.cpp`/`KernelConfigTables.cpp`）全部 `rc=0`。
   - **审计器自检**：`audit-clock-log.py --c6-11` ＋ `make-c6-11-ring.py` ＋ `selftest-c6-11-auditor.py`（8/8 实编 C++ 产物行逐字节一致、17 合成环变体 1 正 16 负、与真 `0191` 环双向范围检查）及 `selftest-c6-10-auditor.py` 回归全绿。
-- **实机验证状态**：待 CircleCI **`0192`** 构建后打包 `mk16k-0192.sh`（ADT 启用 `--display-rsc-channel`）并以 `fastboot boot` 在 LG G8X 实机拉环经 `--c6-11` 收口；收口前 C6 主进度诚实保持 **10/14**。
+- **0192 实机收口证据（2026-12-07）**：
+  - 内核 `kernel.development.mh2lm`（`18,260,376 B`，SHA256 `4f27f308…`，`SHA256SUMS: OK`，构建树全部 92/92 份核心源码与 `f347d11` 逐字节一致）；打包脚本 `out-bs/mk16k-0192.sh`（新增 8 条 C6-11 符号门＋8 条字面量门及 `ADT_DISPCC` 中 `display-rsc-channel` 节点校验 `25,064 B` / `87329097…`，拿 `0191` 内核负向门禁报缺 `__ZN16IOQcomRSCChannel18publishDisplayDoorEv`，两趟 19 张镜像逐字节一致）；主图 `boot-16k-0192-gpioirq-panel-pipeline.img`（`35,545,088 B`，SHA256 `60182173…`，内嵌 FAT ramdisk 抽回 `kernel.macho` 与 `kernel.macho.adt` 逐字节一致）；`fastboot boot` 一次亮屏进桌面，显示、触摸、亮度调节与完整息屏→亮屏恢复全部无异常。
+  - 真环 `logs/sweetlog-0192-0.bin`（SHA256 `7dc652b6…`，`4,198,400 B`，`total=711672` / `flush_sequence=11` / 未回卷，7,769 行）经 `--c6-11` 全链审计一次 `rc=0`（报告 `scratch/artifact-0128/device-log-review-0192-c6-11.json`）：`clock_error=0`、`error_inventory` 空、`clock_warn=15`（零新增）、`clock_lines_total=268`、`console_rows.longest=251/254`。
+  - **关键实机行序与真机硬件实测**：第 162 行 apps 实例独立启动（`SWEET RSC: phase=start ... id=0x10700 tcs=8 ncpt=16 irq=37 executor=channel`），第 167～176 行 display 实例独立零读零写启动（`SWEET DISP RSC: phase=irq drv=0 intid=161 described-not-armed` → 3 扇窗口 `0x1c00`/`0x3000`/`0x3fd4` → `phase=start reads=0 writes=0 irq=161 lease=required executor=absent`）；第 2441 行 `SWEET MDSS CLOCK: token=65538 state=2 mask=0x381`（`rsc-access` 租约达到 `Held`）后，第 2442～2444 行在首次写入前完成 9 读零写硬件观察（实测 SM8150 display DRV0：`id=0x10700 major=1 config=0x80000004 tcs=4 ncpt=16 ctrl=0 override=0x120 power=0 busy=0 err=0 irq-en=0 irq-st=0 reads=9 writes=0`）；随后第 2445 行 `SweetMDSS` 正常 `enter CLK` → 第 2577 行 `TCS_USE_OK returned` → 第 2578 行 `SWEET MDSS NOC: token=1 state=2 ACK mask=0x3e` 直至第 4860 行息屏 `operation=2` 与第 5639 行亮屏恢复 `operation=3`（全卡 `evidence=proven`/`card_evidence=true`/`unexpected=false`）。
+  - **双向不兜底实测成立**：真 `0192` 交 `--c6-10` 拒（报含 C6-11 行），真 `0191` 交 `--c6-11` 报 `predates C6-11`，`--c6-10` 仍收真 `0191`。
+  - **进度更新**：**C6-11 正式实机收口，C6 主进度推进至 11/14**；剩余 3 张卡为 **`C6-12 → C6-13 → C6-14`**。
 
 ### C6-12 原样提取 display ACTIVE 执行器
 
