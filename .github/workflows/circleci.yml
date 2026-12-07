@@ -209,6 +209,7 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/SweetBattery.cpp 'SWEET BATT IRQ: published input invalid; external/charging state withdrawn'
             require_marker xnu/bsd/dev/sweet_battery_runtime.h 'sb_apsd_event_fresh(const SweetBattSnapshot'
             require_marker xnu/iokit/Kernel/arm/SweetPmicPower.cpp 'next.apsdCoherent = sb_valid(next, SB_USB)'
+            require_marker xnu/iokit/Kernel/arm/SweetPmicPower.cpp 'if (field == SB_USB && ((after ^ next.raw[field]) & ~0x07u) == 0u)'
             require_marker xnu/iokit/Kernel/arm/SweetBattery.cpp 'SWEET BATT INPUT TIME: v1'
             require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/SweetAdc5Client.cpp'
             require_marker xnu/bsd/dev/sweet_spmi.c 'sp_fg_dma_command_locked(unsigned apid'

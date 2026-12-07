@@ -126,21 +126,40 @@ sweet_pmic_power_read_snapshot(SweetBattSnapshot &next, bool refreshInput,
 			next.raw[field] = rc ? 0 : value;
 			if (!rc) { next.valid |= 1ULL << field; }
 		}
+		bool usbExact = true;
 		const unsigned afterFields[] = {SB_APSD, SB_TYPEC, SB_ATTACHED, SB_MISC,
 		    SB_DEBUG_ACCESS, SB_LEGACY, SB_APSD_OPTIONS, SB_USB};
 		for (unsigned i = 0; i < sizeof(afterFields) / sizeof(afterFields[0]); ++i) {
 			unsigned field = afterFields[i];
 			uint8_t after = 0;
 			int rc = sweet_spmi_charger_read(2, addresses[field], &after);
-			if (rc || !sb_valid(next, field) || after != next.raw[field]) {
+			if (rc || !sb_valid(next, field)) {
 				next.valid &= ~(1ULL << field);
 				if (!next.errors[field]) { next.errors[field] = rc ? rc : SWEET_SPMI_VERIFY; }
+			} else if (after != next.raw[field]) {
+				if (field == SB_USB && ((after ^ next.raw[field]) & ~0x07u) == 0u) {
+					/* Transient USBIN collapse/LT-3.6V/UV bits (0x07) may pulse across
+					 * the ~29 ms input read bracket while AICL regulates a weak 5V port.
+					 * When PLUGIN (bit 4), OV (bit 3) and all upper bits agree on both
+					 * reads, keep SB_USB valid with conservative OR of transient bits so
+					 * ExternalConnected and runtime3 do not oscillate; strict APSD/CC
+					 * coherence still fails closed below via usbExact=false. */
+					next.raw[field] |= after;
+					usbExact = false;
+				} else {
+					next.valid &= ~(1ULL << field);
+					if (!next.errors[field]) { next.errors[field] = SWEET_SPMI_VERIFY; }
+				}
 			}
 		}
 		next.apsdCoherent = sb_valid(next, SB_USB) && sb_valid(next, SB_APSD) && sb_valid(next, SB_RESULT);
 		/* CC validity does not require APSD enable, DONE, or RESULT. Compare
 		 * every CC status byte and VBUS before/after; no retry or MMIO. */
 		next.ccCoherent = (next.valid & sb_cc_mask()) == sb_cc_mask();
+		if (!usbExact) {
+			next.apsdCoherent = false;
+			next.ccCoherent = false;
+		}
 		if (next.inputStartedNs) { next.inputCompletedNs = powerNow(); }
 	}
 	uint8_t present = 0;

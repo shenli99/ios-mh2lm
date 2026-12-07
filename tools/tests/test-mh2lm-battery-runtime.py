@@ -887,6 +887,43 @@ static void mode3Tests(){
  assert(b.fBasic.reasons==SCB_R_NO_INPUT && !b.properties->values["SweetBatteryBasicChargeEnabled"]);
  writes.clear();regs[0x1310]=16;timeNs+=1000;b.fRuntimeInputEvents=SWEET_BATT_IRQ_USB;b.sampleRuntime(true);b.runRuntimePolicy();
  assert(writes==order && b.fBasic.enabled && b.fBasic.enables==2);
+ // Transient AICL/UV bits (0x07: collapse/LT3.6V/UV) pulsing across the input
+ // read bracket while PLUGIN (bit 4) and OV (bit 3) agree must keep SB_USB
+ // valid (conservative OR of transient bits), keep ExternalConnected steady
+ // (no repeated iOS charging popup), and keep runtime3 enabled (no disable/
+ // re-enable loop), while strict APSD/CC coherence still fails closed.
+ for (auto pair : std::vector<std::pair<uint8_t,uint8_t>>{{0x10,0x14},{0x14,0x10},{0x10,0x11},{0x10,0x12},{0x11,0x14}}) {
+  writes.clear();
+  regs[0x1310]=pair.first;
+  mutateAtAddr=0x1310;mutateNth=2;mutateCount=0;mutateValue=pair.second;
+  timeNs+=1000;b.fRuntimeInputEvents=SWEET_BATT_IRQ_INPUT_FAULT;
+  b.sampleRuntime(true);b.runRuntimePolicy();b.publishRuntime();
+  mutateAtAddr=0;
+  assert(sb_valid(b.fSnapshot,SB_USB) && b.fSnapshot.errors[SB_USB]==0);
+  assert(b.fSnapshot.raw[SB_USB]==(pair.first|pair.second));
+  assert(!b.fSnapshot.apsdCoherent && !b.fSnapshot.ccCoherent);
+  assert(b.registry["External"] && b.registry["SweetBatteryExternalValid"]);
+  assert(b.fBasic.enabled && b.fBasic.enables==2 && b.fBasic.reasons==0 && writes.empty());
+ }
+ // Any change in OV (bit 3), PLUGIN (bit 4), or SOURCE_CHANGE (bit 5) across
+ // the bracket must STILL fail closed with SWEET_SPMI_VERIFY and disable!
+ for (uint8_t badAfter : {uint8_t(0x18), uint8_t(0x00), uint8_t(0x26), uint8_t(0x30)}) {
+  writes.clear();regs[0x1310]=0x10;
+  mutateAtAddr=0x1310;mutateNth=2;mutateCount=0;mutateValue=badAfter;
+  timer.expectMs=SCB_PERIOD_EMERGENCY_MS;
+  timeNs+=1000;b.fRuntimeInputEvents=SWEET_BATT_IRQ_INPUT_FAULT;
+  b.sampleRuntime(true);b.runRuntimePolicy();b.publishRuntime();
+  mutateAtAddr=0;
+  assert(!sb_valid(b.fSnapshot,SB_USB) && b.fSnapshot.errors[SB_USB]==SWEET_SPMI_VERIFY);
+  assert(!b.fSnapshot.apsdCoherent && !b.fSnapshot.ccCoherent);
+  assert(!b.registry["External"] && !b.fBasic.enabled && (b.fBasic.reasons&SCB_R_TELEMETRY));
+  assert(!(regs[0x1042]&1));
+  /* Restore steady 0x10 to re-enable before next subcase */
+  timer.expectMs=SCB_PERIOD_GOOD_MS;
+  regs[0x1310]=0x10;timeNs+=1000;b.fRuntimeInputEvents=SWEET_BATT_IRQ_USB;
+  b.sampleRuntime(true);b.runRuntimePolicy();b.publishRuntime();
+  assert(b.fBasic.enabled && b.registry["External"]);
+ }
  // Hot battery limit from the PMIC (hard temp status) disables.
  writes.clear();regs[0x100d]=8;timeNs+=1000;b.fRuntimeInputEvents=SWEET_BATT_IRQ_FAULT;b.sampleRuntime(true);b.runRuntimePolicy();
  assert(!(regs[0x1042]&1) && (b.fBasic.reasons&SCB_R_CHARGER));
