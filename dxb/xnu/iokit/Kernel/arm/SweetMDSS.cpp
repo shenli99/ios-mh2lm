@@ -17,6 +17,7 @@
 #include "SweetDispRcgDoor.h"
 #include "SweetDispDomainDoor.h"
 #include "SweetClockLeaseDoor.h"
+#include "SweetDispRscDoor.h"
 #include "SweetDSILink.h"
 #include "SweetPanelProfile.h"
 #include "SweetPanelSDRColor.h"
@@ -493,7 +494,7 @@ class SweetMDSS : public SweetDisplayBackend {
  unsigned fNoCIRQOnline, fNoCIRQArmed, fNoCIRQPosted, fNoCIRQEntries, fNoCSlotsOwned;
  uint64_t fNoCIRQDeadline, fNoCRSCDeadline, fNoCRSCRetryAt;
  unsigned fNoCRSCStage, fNoCRSCInitCursor;
- bool fNoCRSCInitialized, fNoCTCSOwned, fNoCRSCWriteIssued;
+ bool fNoCRSCInitialized, fNoCTCSOwned, fNoCRSCWriteIssued, fNoCDispRscObserved;
  bool setupNoCIRQ(IOService *);
  IOReturn prepareNoCIRQ(void);
  void quietNoCIRQ(void);

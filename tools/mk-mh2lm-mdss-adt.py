@@ -45,7 +45,7 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
             rsc_channel=False, rsc_query=False, rsc_executor=False,
             rpmh_queue_selftest=False, rpmh_queue_cancel=False,
             rpmh_transaction_query=False, rpmh_command_group=False,
-            rpmhcc=False):
+            rpmhcc=False, display_rsc_channel=False):
     # C6-01 names the same physical page the display node already reaches. A page
     # described as 0x3000 in one node and 0x20000 in the other would make the two
     # descriptions of one block disagree, so the wider extent is requested too -
@@ -99,6 +99,8 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
     if rpmh_command_group and not rpmh_irq:
         raise ValueError('--rpmh-command-group needs --rpmh-irq (the property is read by the display owner node)')
     display_noc = display_noc or panel_pipeline
+    if display_rsc_channel and not display_noc:
+        raise ValueError('--display-rsc-channel needs --display-noc (or --panel-pipeline)')
     display_resources = display_resources or display_noc or panel_pins or panel_touch or panel_identity or rpmh_irq
     root, end = adt.parse(blob)
     if end != len(blob) or b'lge,mh2lm\0' not in (root.prop('compatible') or b''):
@@ -259,6 +261,22 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
             # budget keeps exactly that budget and emits no query row.
             rsc.props.append(('sweet,rsc-query', 0, struct.pack('<I', 1)))
         arm.children.append(rsc)
+    if display_rsc_channel and not any(n.name == 'display-rsc-channel' for n in arm.children):
+        # C6-11: second independent IOQcomRSCChannel instance for the display
+        # RSC (MDSS RSCC, DRV0, 0x0af20000/0x0af21c00/0x0af30000, INTID 161
+        # described-not-armed). Carries no GIC range and no executor opt-in:
+        # SweetMDSS remains sole writer and INTID 161 owner, and this channel
+        # performs zero MMIO until a live IOQcomClockProvider RSC lease is held.
+        drsc = adt.Node()
+        drsc.props = [('name', 0, b'display-rsc-channel\0'),
+                      ('compatible', 0, b'sweet,display-rsc-channel\0'),
+                      ('reg', 0, encode(NOC_WINDOWS)),
+                      ('sweet,rsc-abi', 0, struct.pack('<I', 1)),
+                      ('sweet,rsc-role', 0, struct.pack('<I', 1)),
+                      ('sweet,rsc-drv-id', 0, struct.pack('<I', 0)),
+                      ('sweet,rsc-irq-abi', 0, struct.pack('<I', 1)),
+                      ('sweet,rsc-intid', 0, struct.pack('<I', 161))]
+        arm.children.append(drsc)
     if panel_pins:
         pins = adt.Node()
         pins.props = [('name', 0, b'panel-pins\0'), ('compatible', 0, b'sweet,panel-pins\0'),
@@ -415,6 +433,7 @@ if __name__ == '__main__':
     parser.add_argument('--rpmh-queue-cancel', action='store_true', help='C3-06: the same demonstration also takes two waiting requests back (sweet,rpmh-queue-cancel=1); requires --rpmh-queue-selftest')
     parser.add_argument('--rpmh-transaction-query', action='store_true', help='C3-07: the display owner demonstrates the per-transaction record once on this boot (sweet,rpmh-transaction-query=1); requires --rpmh-irq and implies neither queue demonstration')
     parser.add_argument('--rpmh-command-group', action='store_true', help='C3-08: the display owner asks the command-group gate for its boundary once on this boot (sweet,rpmh-command-group=1); requires --rpmh-irq, writes no register and implies nothing else')
+    parser.add_argument('--display-rsc-channel', action='store_true', help='C6-11: append the read-only display RSC channel (DRV0, NOC_WINDOWS, INTID 161 described-not-armed, zero MMIO before lease); requires --display-noc')
     parser.add_argument('source', type=Path)
     parser.add_argument('destination', type=Path)
     args = parser.parse_args()
@@ -427,4 +446,4 @@ if __name__ == '__main__':
                       args.rsc_query, args.rsc_executor,
                       args.rpmh_queue_selftest, args.rpmh_queue_cancel,
                       args.rpmh_transaction_query, args.rpmh_command_group,
-                      args.rpmhcc))
+                      args.rpmhcc, args.display_rsc_channel))

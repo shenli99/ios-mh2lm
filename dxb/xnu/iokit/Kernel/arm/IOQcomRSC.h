@@ -56,6 +56,7 @@
 #include <IOKit/IOWorkLoop.h>
 #include "SweetAppsDoor.h"
 #include "SweetAppsLine.h"
+#include "SweetDispRscDoor.h"
 
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 
@@ -79,8 +80,31 @@ enum : unsigned {
 	kIOQcomRscWindowDrv = 0,
 	kIOQcomRscWindowTCS = 1,
 	kIOQcomRscWindowLocator = 2,
+	kIOQcomRscWindowWrapper = 2, /* display channel index 2 (apps uses Locator) */
 	kIOQcomRscWindowDB = 3,
 	kIOQcomRscWindowGIC = 4,
+};
+
+/* C6-11: display RSC read-only channel instance parameters.
+ * Display RSC is a distinct DRV (DRV0, 0x0af20000/0x1c00, TCS 0x0af21c00/0x3000,
+ * wrapper 0x0af30000/0x3fd4, INTID 161) living inside the MDSS/DISPCC clock
+ * domain. It stays read-only throughout C6-11 (SweetMDSS remains sole writer
+ * and INTID 161 owner) and performs zero MMIO until a live IOQcomClockProvider
+ * display RSC access-clock lease is presented and validated. */
+enum : uint32_t {
+	kIOQcomRscRoleApps = 0u,
+	kIOQcomRscRoleDisplay = 1u,
+	kIOQcomRscAppsDrvId = 2u,
+	kIOQcomRscDisplayDrvId = 0u,
+	kIOQcomRscDisplayIntid = 161u,
+	kIOQcomRscDisplayTcsMinCount = 4u,
+	kIOQcomRscDisplayTcsMaxCount = 0x3000u / 0x2a0u,
+	kIOQcomRscDisplayMinNcpt = 1u,
+	kIOQcomRscDisplayMaxNcpt = 16u,
+};
+enum : unsigned {
+	kIOQcomRscDisplayRangeCount = 3u,
+	kIOQcomRscDisplayMappedWindowCount = 3u,
 };
 
 /* C3-04: the executor opt-in. The property is the whole owner switch; the
@@ -162,12 +186,19 @@ class IOQcomRSCChannel : public IOService {
 		uint32_t major, tcsCount, ncpt;
 		uint32_t dbAddress, dbBytes, dbVersion, dbFlags;
 		uint32_t irqEnable, irqStatus;
+		/* C6-11 display RSC read-only observation fields (zero on apps channel). */
+		uint32_t wrapperCtrl, wrapperOverride, wrapperPower;
+		uint32_t seqBusy, errStatus;
+		uint32_t leaseBinding;
+		uint64_t leaseToken, leaseGeneration;
 		/* C3-02 answer for the queried resource, zero when no query ran. */
 		uint32_t queryAddress, queryUnit;
 		unsigned querySlave, queryWidth, queryVcd, queryAuxBytes;
 		bool queryDone;
 		bool valid;
 	} fIdentity;
+	uint32_t fRole;
+	uint32_t fDrvId;
 	uint32_t fIntid;
 	unsigned fReads, fReadFailures, fSubmitAttempts;
 	/* Query loads are counted apart from the identity budget: one is a fixed
@@ -175,6 +206,8 @@ class IOQcomRSCChannel : public IOService {
 	unsigned fQueryReads;
 	bool fQueryEnabled;
 	bool fMapped, fRegistered, fAccepting;
+	bool fDispDoorPublished;
+	SweetDispRscDoor fDispDoor;
 	/* C3-04. fExecutor is decided once, from the tree, before the first
 	 * register access; everything below it exists only in that mode, so a
 	 * read-only boot carries no map, no event source and no door. */
@@ -243,6 +276,14 @@ class IOQcomRSCChannel : public IOService {
 	 * same DB window, its own counter. */
 	bool readDatabaseWord(uint32_t offset, uint32_t *value);
 	static bool readDatabaseThunk(void *context, uint32_t offset, uint32_t *value);
+	const char *logPrefix(void) const {
+		return fRole == kIOQcomRscRoleDisplay ? "SWEET DISP RSC:" : "SWEET RSC:";
+	}
+	bool publishDisplayDoor(void);
+	void withdrawDisplayDoor(void);
+	static IOReturn doorObserveDisplay(void *context, uint32_t bindingID,
+	 uint64_t leaseToken, SweetDispRscObservation *out);
+	static uint32_t doorDisplayWrites(void *context);
 public:
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -253,10 +294,19 @@ public:
 	 * answer" for "accepted". */
 	IOReturn submit(uint64_t client, uint32_t address, uint32_t value,
 	 uint64_t *token);
+	/* C6-11: lease-gated read-only display RSC observation. Validates the
+	 * caller's IOQcomClockProvider display RSC access-clock lease directly
+	 * before issuing any register load; zero MMIO without a live lease. */
+	IOReturn observeDisplayWithLease(uint32_t bindingID, uint64_t leaseToken,
+	 SweetDispRscObservation *out);
 	unsigned channelReads(void) const { return fReads; }
 	/* C3-04: the store count and the owner flag are read by the ring rows and by
 	 * the host fixture, never by a client. */
 	unsigned channelStores(void) const { return fStores; }
+	uint32_t channelRole(void) const { return fRole; }
+	uint32_t channelDrvId(void) const { return fDrvId; }
+	uint32_t channelIntid(void) const { return fIntid; }
+	bool channelIsDisplay(void) const { return fRole == kIOQcomRscRoleDisplay; }
 	bool channelIsExecutor(void) const { return fExecutor; }
 	bool channelSubmitAllowed(void) const { return false; }
 };

@@ -187,6 +187,10 @@ assert 'volatile uint64_t *)' not in apps_line_source
 assert apps_line_source.count('writeReg(gic,kSweetAppsGICRoute,0)')==1
 assert apps_line_source.count('readReg(base,off)')==1 and apps_line_source.count('writeReg(base,off,value)')==1
 apps_door_source = load_tu('SweetAppsDoor.cpp')
+disp_rsc_door_header = load_tu('SweetDispRscDoor.h')
+disp_rsc_door_source = load_tu('SweetDispRscDoor.cpp')
+clock_lease_door_header = load_tu('SweetClockLeaseDoor.h')
+clock_lease_door_source = load_tu('SweetClockLeaseDoor.cpp')
 # The door's lock is the router's serialisation and must not be a no-op: reuse
 # the prelude's IOSimpleLock, which asserts nothing about ordering but does hold.
 assert 'IOSimpleLock' in apps_door_source
@@ -831,9 +835,10 @@ int main(){
 
 with tempfile.TemporaryDirectory(prefix='mh2lm-rsc-') as temp:
     cpp = Path(temp)/'test.cpp'
-    cpp.write_text(prelude+extra+apps_door_header+apps_line_header+db_header+
-                   rsc_header+apps_door_source+apps_line_source+rsc_source+
-                   db_source+tests)
+    cpp.write_text(prelude+extra+apps_door_header+apps_line_header+disp_rsc_door_header+
+                   clock_lease_door_header+db_header+rsc_header+apps_door_source+
+                   apps_line_source+disp_rsc_door_source+clock_lease_door_source+
+                   rsc_source+db_source+tests)
     if os.environ.get('MH2LM_KEEP_CPP'):
         Path('/tmp/mh2lm-rsc-kept.cpp').write_text(cpp.read_text())
     binary = Path(temp)/'test'
@@ -846,8 +851,10 @@ with tempfile.TemporaryDirectory(prefix='mh2lm-rsc-') as temp:
     # syntax pass. The negative control below proves the gate can still see an
     # access violation, so passing it means something.
     pristine = Path(temp)/'pristine.cpp'
-    pristine.write_text(prelude+extra+apps_door_header+apps_line_header_raw+db_header+
-                        rsc_header_raw+apps_door_source+apps_line_source_raw+rsc_source+db_source)
+    pristine.write_text(prelude+extra+apps_door_header+apps_line_header_raw+
+                        disp_rsc_door_header+clock_lease_door_header+db_header+
+                        rsc_header_raw+apps_door_source+apps_line_source_raw+
+                        disp_rsc_door_source+clock_lease_door_source+rsc_source+db_source)
     syntax = ['-std=c++17', '-fsyntax-only']
     r = subprocess.run([os.environ.get('CXX', 'clang++-19'), *syntax, str(pristine)],
                        text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)

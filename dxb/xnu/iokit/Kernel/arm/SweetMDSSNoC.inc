@@ -244,6 +244,21 @@ IOReturn SweetMDSS::initNoCRSC(void)
 IOReturn SweetMDSS::takeNoCRSC(void)
 {
  if (!noCAdmission(true)) return kIOReturnNotPermitted;
+ if (!fNoCDispRscObserved && sweet_disp_rsc_door()) {
+  SweetDispRscObservation obs={};
+  IOReturn orc=sweet_disp_rsc_door_observe(fRscClockBinding,fNoCClockToken,&obs);
+  if (orc==kIOReturnSuccess) {
+   fNoCDispRscObserved=true;
+   SWEET_LOG_INFO("SWEET MDSS RSC: channel-observe result=0 owner=%s drv=%u irq=%u binding=%u token=%llu id=%#x major=%u tcs=%u ncpt=%u reads=%u writes=%u\n",
+       obs.owner?obs.owner:"none",obs.drvId,obs.intid,obs.bindingID,
+       (unsigned long long)obs.leaseToken,obs.id,obs.major,obs.tcsCount,obs.ncpt,
+       obs.reads,obs.writes);
+  } else {
+   SWEET_LOG_WARN("SWEET MDSS RSC: channel-observe result=%d detail=%s binding=%u token=%llu\n",
+       (int)orc,obs.detail?obs.detail:"failed",fRscClockBinding,
+       (unsigned long long)fNoCClockToken);
+  }
+ }
  uint64_t now=scanout_now();
  if (!fNoCRSCStage) {
   /* RSC init must not replace sequences used by inherited ACTIVE traffic.
@@ -325,6 +340,7 @@ bool SweetMDSS::setupNoC(IOService *provider)
  fNoCTimerAdded=true;
  if (!setupNoCIRQ(provider)) return false;
  fNoCEnabled=true;
+ fNoCDispRscObserved=false;
  setProperty("SweetDisplayNoCOwnership","MDSS display RSC; RPMh apps CN0; explicit warm requests only");
  return true; /* Mapping never reads RSC, enables clocks or sends a vote. */
 }
@@ -851,6 +867,7 @@ void SweetMDSS::finishNoC(IOReturn result,bool uncertain,const char *reason)
 void SweetMDSS::stopNoC(void)
 {
  quietNoCIRQ();
+ fNoCDispRscObserved=false;
  if (noCBusy()) finishNoC(kIOReturnAborted,fNoCTouched);
  if (fNoCTimer) fNoCTimer->cancelTimeout();
  /* No implicit CN0/BCM withdrawal or clock/domain collapse during teardown. */
