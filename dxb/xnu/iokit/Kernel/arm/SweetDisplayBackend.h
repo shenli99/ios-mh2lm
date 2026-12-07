@@ -36,7 +36,7 @@ struct SweetPanelLifecycleStatus {
  bool sleeping, resetComplete, brightnessRestored;
  /* Data parking releases only managed data/clock leases; power/config and
   * the boot clock lease stay held. Neither field implies physical rail-off. */
- bool resourcesParked, resourcesRestored, retainedPower, configHeld;
+ bool resourcesParked, resourcesRestored, retainedPower, configHeld, coreQuiescentParked;
  bool linkPoweredDown, linkRebuilt;
  uint64_t configToken, dataToken, clockToken;
  /* This consumer's ACKed withdrawals, NOT physical rail-off. Shared L3/L5

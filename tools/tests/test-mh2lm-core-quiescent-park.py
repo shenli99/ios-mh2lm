@@ -314,8 +314,10 @@ int main(){
     regs[bases[1] + 0x20c8u] |= 0x80000000u;
     h.m->fLifecycle.phase = SweetPanelComplete;
     h.m->fLifecycleParked = true;
+    h.m->publishLifecycle();
 
     /* Verify strict parked-state invariants (still with hardware trap armed!). */
+    assert(h.m->fLifecycle.coreQuiescentParked && !h.m->fLifecycle.configHeld && !h.m->fLifecycle.configToken);
     assert(!h.m->coreReady());
     assert(!h.m->coreReadyParked());
     assert(!h.m->clockPrerequisites());
@@ -372,6 +374,8 @@ int main(){
     h.m->fCoreQuiescentParked = false;
     h.m->fCoreQuiescentSuspendedMask = 0;
     h.m->fLifecycle.configHeld = true;
+    h.m->publishLifecycle();
+    assert(!h.m->fLifecycle.coreQuiescentParked && h.m->fLifecycle.configHeld && h.m->fLifecycle.configToken == h.m->fManagedConfigBandwidth && h.m->fLifecycle.configToken != 0ULL);
 
     /* Verify exact post-restore invariants & bit-for-bit ledger parity! */
     assert(h.m->managedRetainedResources());

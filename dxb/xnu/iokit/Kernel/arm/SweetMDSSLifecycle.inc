@@ -109,9 +109,11 @@ void SweetMDSS::publishLifecycle(void)
  setProperty("SweetPanelLifecyclePanelVotesParked",fLifecycle.panelVotesParked);
  setProperty("SweetPanelLifecyclePanelVotesRestored",fLifecycle.panelVotesRestored);
  fLifecycle.configToken=fManagedConfigBandwidth;fLifecycle.dataToken=fManagedBandwidth;fLifecycle.clockToken=fManagedClock;
+ fLifecycle.coreQuiescentParked=fCoreQuiescentParked;
  setProperty("SweetPanelLifecycleDataParked",fLifecycle.resourcesParked);
  setProperty("SweetPanelLifecycleRetainedPower",fLifecycle.retainedPower);
  setProperty("SweetPanelLifecycleConfigHeld",fLifecycle.configHeld);
+ setProperty("SweetPanelLifecycleCoreQuiescentParked",fLifecycle.coreQuiescentParked);
  setProperty("SweetPanelLifecycleLinkPoweredDown",fLifecycle.linkPoweredDown);
  setProperty("SweetPanelLifecycleLinkRebuilt",fLifecycle.linkRebuilt);
  setProperty("SweetPanelLifecycleDataRestored",fLifecycle.resourcesRestored);

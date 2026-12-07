@@ -366,10 +366,12 @@ void AppleCLCD::servicePanelLifecycle(void)
      (!fPanelLifecycleFull || (v.profile>=1 && v.profile<=4 &&
        (fPanelLifecycleRequestOff ? v.sleeping : (!v.sleeping && v.resetComplete && v.brightnessRestored)))) &&
      (!fPanelLifecycleSupplyCycle ||
-       (v.configHeld && v.configToken && !v.supplyToken && v.panelVoteTokens[0] && v.panelVoteTokens[1] &&
-        (fPanelLifecycleRequestOff ? (v.rails==12u && v.panelReleasedMask==3u && v.resetHeldLow && v.panelVotesParked &&
+       (!v.supplyToken && v.panelVoteTokens[0] && v.panelVoteTokens[1] &&
+        (fPanelLifecycleRequestOff ? ((v.coreQuiescentParked ? (!v.configHeld && !v.configToken) : (v.configHeld && v.configToken)) &&
+          v.rails==12u && v.panelReleasedMask==3u && v.resetHeldLow && v.panelVotesParked &&
           !v.panelVotesRestored && !v.retainedPower && v.linkPoweredDown && v.resourcesParked && !v.resourcesHeld && !v.dataToken && !v.clockToken) :
-         (v.rails==15u && !v.panelReleasedMask && !v.resetHeldLow && !v.panelVotesParked && v.panelVotesRestored &&
+         (!v.coreQuiescentParked && v.configHeld && v.configToken &&
+          v.rails==15u && !v.panelReleasedMask && !v.resetHeldLow && !v.panelVotesParked && v.panelVotesRestored &&
           v.panelAggregateEnabledMask==3u && v.retainedPower && !v.linkPoweredDown && v.linkRebuilt && !v.resourcesParked &&
           v.resourcesRestored && v.resourcesHeld && v.dataToken && v.clockToken)))) &&
      (fPanelLifecycleSupplyCycle ? true : (fPanelLifecycleLinkCycle && fPanelLifecycleDataParking ?

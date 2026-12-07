@@ -473,6 +473,9 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/SweetMDSSNoC.inc 'if (lifecycleConfig && !release) {'
             require_marker xnu/iokit/Kernel/arm/SweetMDSSLifecycle.inc 'bool quiescentWake=poweredDown && parked && fLifecycleSupplyCycle && fCoreQuiescentParked;'
             require_marker xnu/iokit/Kernel/arm/SweetMDSSLifecycle.inc 'SWEET MDSS CORE: quiescent-park op=unpark-complete config-token=%llu rsc-token=%llu'
+            require_marker xnu/iokit/Kernel/arm/SweetDisplayBackend.h 'bool resourcesParked, resourcesRestored, retainedPower, configHeld, coreQuiescentParked;'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSLifecycle.inc 'fLifecycle.coreQuiescentParked=fCoreQuiescentParked;'
+            require_marker xnu/iokit/Kernel/arm/SweetFBService.inc 'v.coreQuiescentParked ? (!v.configHeld && !v.configToken) : (v.configHeld && v.configToken)'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1
