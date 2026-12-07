@@ -437,7 +437,7 @@ class SweetMDSS : public SweetDisplayBackend {
  void stopCoreResources(void);
  bool setupLocalClocks(void);
  enum ClockDiagnostics { ClockSilent, ClockAdmission, ClockFailure };
- bool clockPrerequisites(ClockDiagnostics = ClockSilent);
+ bool clockPrerequisites(ClockDiagnostics = ClockSilent, bool allowPll1Parked = false);
  bool clockParent(unsigned,uint32_t [6],bool = true,ClockDiagnostics = ClockSilent);
  bool clockEnableParentReady(unsigned,const uint32_t [6]);
  bool clockBranchRequested(unsigned,uint32_t) const;

@@ -187,7 +187,7 @@ bool SweetMDSS::clockBusy(void) const
  return fClockOperation && (fClockLeases[fClockOperation-1].state==SweetClockPending ||
      fClockLeases[fClockOperation-1].state==SweetClockReleasing);
 }
-bool SweetMDSS::clockPrerequisites(ClockDiagnostics diagnose)
+bool SweetMDSS::clockPrerequisites(ClockDiagnostics diagnose,bool allowPll1Parked)
 {
  /* Admission logs warm boot details; Failure logs only a failed gate for NoC.
   * Both use the original sample/check order, never resample on failure. */
@@ -199,7 +199,7 @@ bool SweetMDSS::clockPrerequisites(ClockDiagnostics diagnose)
   if (diagnose) SWEET_LOG_ERROR("SWEET MDSS CLOCK: admit gate=core-state phase=%u\n",(unsigned)fCorePhase);
   return false;
  }
- if (fCorePhase==CoreReady && !coreReady()) {
+ if (fCorePhase==CoreReady && !(coreReady() || (allowPll1Parked && coreReadyParked()))) {
   if (diagnose) SWEET_LOG_ERROR("SWEET MDSS CLOCK: admit gate=core-ready\n");
   return false;
  }

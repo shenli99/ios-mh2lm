@@ -459,6 +459,8 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/SweetMDSSCore.inc 'SWEET MDSS CORE: pll1-park op=restart ahb-sel=%u ahb-hz=%llu'
             require_marker xnu/iokit/Kernel/arm/SweetMDSSPanelSupply.inc 'IOReturn prc=parkCorePll1();'
             require_marker xnu/iokit/Kernel/arm/SweetMDSSLifecycle.inc 'IOReturn prc=unparkCorePll1();'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSClock.inc 'bool SweetMDSS::clockPrerequisites(ClockDiagnostics diagnose,bool allowPll1Parked)'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSResources.inc '!clockPrerequisites(ClockSilent,pll1Parked)'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

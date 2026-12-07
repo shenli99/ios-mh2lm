@@ -245,9 +245,10 @@ bool SweetMDSS::managedConfigHeld(void)
 }
 bool SweetMDSS::managedRetainedResources(void)
 {
+ const bool pll1Parked=fCorePll1Parked && fManagedState==ManagedParked;
  if (!displayClientsValid() || !fRPMh || !fRPMhConsumer || !lifecyclePanelRailsValid() || !fManagedARC || fNoCFault || fClockFault ||
-     !clockPrerequisites() ||
-     (fCoreProfile && !(coreReady() || (fCorePll1Parked && fManagedState==ManagedParked && coreReadyParked()))) ||
+     !clockPrerequisites(ClockSilent,pll1Parked) ||
+     (fCoreProfile && !(coreReady() || (pll1Parked && coreReadyParked()))) ||
      (fHostProfile && fHostPhase!=HostReady && !(fLifecycleLinkCycle && fHostPhase==HostDormant)) ||
      (fLinkProfile && (fLinkPhase!=LinkReady || !linkConfiguration()) &&
       !(fLifecycleLinkCycle && fLinkPhase==LinkDormant && linkDormantConfiguration()))) return false;

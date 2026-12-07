@@ -409,9 +409,56 @@ int main(){
    assert(h.m->fCorePll1Parked);
    assert(cc.disp->registerWrites()==wPark0+5u);
    assert(h.m->fCorePllDirectWrites[1]==0u&&h.m->fCoreRootDirectWrites[0]==0u);
-   /* Active coreReady() MUST be false while parked, while coreReadyParked() is true! */
+   /* Active coreReady() and default clockPrerequisites() MUST be false while parked,
+    * while coreReadyParked(), explicitly parked clockPrerequisites(), and the real
+    * wake-admission gate managedRetainedResources() MUST succeed (0197 regression). */
    assert(!h.m->coreReady());
    assert(h.m->coreReadyParked());
+   assert(!h.m->clockPrerequisites());
+   assert(h.m->clockPrerequisites(SweetMDSS::ClockSilent,true));
+   /* Mirror exact post-complete-operation=2 parked state seen on wake admission. */
+   h.m->fLifecycle.phase=SweetPanelComplete;
+   h.m->fLifecycleParked=true;
+   h.m->fLifecycleLineage=true;
+   h.m->fLifecycleLinkCycle=true;
+   h.m->fLifecycleDataParking=true;
+   h.m->fLifecycleSupplyCycle=true;
+   h.m->fLinkSuspendedMask=h.m->linkParkedMask();
+   for(unsigned bi=3u;bi<=6u;++bi){
+    regs[bases[1]+mdssClockBranches[bi].cbcr]=0x80000000u; /* CBCR_OFF while dormant */
+    h.m->fClockReferences[bi]=1u;
+   }
+   regs[bases[1]+0x2098u]=0x80000000u;
+   regs[bases[1]+0x2110u]=0x80000000u;
+   regs[h.m->dp_dsi+0x110u]&=~(1u<<24);
+   /* Provide a valid held config-only NoC lease for managedConfigHeld(). */
+   h.m->fManagedConfigBandwidth=999ULL;
+   h.m->fNoCLeases[0].active=true;
+   h.m->fNoCLeases[0].status.token=999ULL;
+   h.m->fNoCLeases[0].status.state=SweetNoCHeld;
+   h.m->fNoCLeases[0].status.result=kIOReturnSuccess;
+   h.m->fNoCLeases[0].status.uncertain=false;
+   h.m->fNoCLeases[0].vote={};
+   h.m->fNoCLeases[0].vote.registerPeak=300000000ULL;
+   /* Release non-boot DSI clock leases and recompute exact fClockReferences[]. */
+   for(unsigned bi=0u;bi<SweetClockCount;++bi) h.m->fClockReferences[bi]=0u;
+   for(unsigned si=0;si<SweetMDSS::ClockLeaseSlots;++si){
+    if(h.m->fClockLeases[si].token&&h.m->fClockLeases[si].token!=h.m->fClockBootToken)
+     h.m->fClockLeases[si].state=SweetClockReleased;
+    if(h.m->fClockLeases[si].state==SweetClockHeld)
+     for(unsigned bi=0u;bi<SweetClockCount;++bi)
+      if(h.m->fClockLeases[si].mask&(1u<<bi)) h.m->fClockReferences[bi]++;
+   }
+   h.m->fPanelDSIClock=0;h.m->fMdpClock=0;
+   h.m->fDisplayClientState=SweetMDSS::ClientsOff;
+   assert(h.m->lifecycleLinkAccessible());
+   assert(h.m->displayClientsValid());
+   assert(h.m->lifecyclePanelRailsValid());
+   assert(h.m->managedConfigHeld());
+   assert(h.m->linkDormantConfiguration());
+   assert(h.m->managedRetainedResources());
+   SweetScanoutSnapshot snap={};
+   assert(SweetMDSS::scanoutInspectAction(h.m,&snap,nullptr,nullptr,nullptr)==kIOReturnSuccess);
    assert((regs[bases[1]+0x22c0u]&0x10371fu)==0x0u);
    assert((regs[bases[1]+0x1000u]&0x80000001u)==0u&&(regs[bases[1]+0x1000u]&0x4u)==0x4u);
    assert(regs[bases[1]+0x1038u]==0u&&(regs[bases[1]+0x100cu]&0x7u)==0u);
