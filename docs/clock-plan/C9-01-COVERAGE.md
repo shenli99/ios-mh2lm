@@ -133,8 +133,8 @@
 
 | 序号 | 对应卡片 | 具体动作（下电 → 亮屏恢复） | 依赖与护栏 | 本卡顺带闭环的时钟计划卡 |
 |---|---|---|---|---|
-| **L1-1** | **`C5-08`（下一张卡）** | 为 `IOQcomDispCC` 增加 `disp_cc_pll1`（`cc2:0x4`, `0x1000`）受控停机能力，并在显示息屏（`operation=2` 尾部）先将 `AHB RCG (cc2:0x6)` 切至 `XO 19.2 MHz (sel=0)` → 校验全部 4 个候选 RCG (`0x22bc/0x22a4/0x20c8/0x20e0`) 零选中 `PLL1` → 停 `PLL1`（`OPMODE=0`, 清 `OUTCTRL`/`USER_CTL`）→ 亮屏（`operation=3` 首部）由已配置停止态重启 `PLL1`（锁定 600 MHz）并切回 `AHB 75 MHz` | 零触碰 `GDSC`/`PLL0`/`CN0`/`ARC`；任何下游仍选 `PLL1` 时零写拒绝；超时保持不确定账本不强行覆盖 | **直接闭环 `C5-08`**，并顺带补齐 **`C5-07` 真机从已配置停止态启动的实机证据** |
-| **L1-2** | **显示核心静默退票（息屏 `CN0` + `RSC` + 核心 branch 排空）** | 息屏 `operation=2` 在 `L1-1` 后进一步释放 `fManagedConfigBandwidth`（`CN0 → 0`）→ 排空并释放 `fNoCClockToken`（`branch=7/8/9` 末位关写，含 `branch=7` 10 µs settle 真机实测）→ 将 `MDP RCG` 切回 `XO 19.2 MHz` 并释放核心 `branch=0/1/2`（安全挂起 `fClockBootToken` 仅在显示静默窗口生效）→ 亮屏逆序恢复 | 确认 `MDP/DSI/IRQ/DMA` 全静默、display RSC `TCS_USE_OK` 已归还、无并发访问；`GCC_DISP_AHB` 保持开启 | 补齐 `branch=0/1/2/7/8/9` 真实关/开与 `CN0` 归零的实机覆盖，为 `C5-03` 扫清全部 `users-present` 阻塞 |
+| **L1-1** | **`C5-08`（已完成：`0198` 实机闭环）** | 为 `IOQcomDispCC` 增加 `disp_cc_pll1`（`cc2:0x4`, `0x1000`）受控停机能力（`caps=0x301`），息屏（`operation=2` 尾部）切 `AHB RCG` 至 `XO 19.2 MHz` → 核查 4 候选 RCG 零选中 `PLL1` → 3-store 停 `PLL1` 进入 STANDBY（`0xd0800005->0x800004`, `polls=1`）→ 亮屏（`operation=3` 首部）3-store 重启锁相 600 MHz（`polls=2`）并切回 `AHB 75 MHz` | 零触碰 `GDSC`/`PLL0`/`CN0`/`ARC`；`0198` 实机 4/4 完整循环、`direct-writes=0`、`--c5-08` 审计 `rc=0` | **已闭环 `C5-08`**，并已补齐 **`C5-07` 真机从已配置停止态启动的实机证据** |
+| **L1-2** | **显示核心静默退票（下一张卡：息屏 `CN0` + `RSC` + 核心 branch 排空）** | 息屏 `operation=2` 在 `L1-1` 后进一步释放 `fManagedConfigBandwidth`（`CN0 → 0`）→ 排空并释放 `fNoCClockToken`（`branch=7/8/9` 末位关写，含 `branch=7` 10 µs settle 真机实测）→ 将 `MDP RCG` 切回 `XO 19.2 MHz` 并释放核心 `branch=0/1/2`（安全挂起 `fClockBootToken` 仅在显示静默窗口生效）→ 亮屏逆序恢复 | 确认 `MDP/DSI/IRQ/DMA` 全静默、display RSC `TCS_USE_OK` 已归还、无并发访问；`GCC_DISP_AHB` 保持开启 | 补齐 `branch=0/1/2/7/8/9` 真实关/开与 `CN0` 归零的实机覆盖，为 `C5-03` 扫清全部 `users-present` 阻塞 |
 | **L1-3** | **`C5-03` 真塌缩 + `C5-02` 真冷上电 + display ARC 降票 + `C8-07` 冷重建** | 在 `L1-2` 全部域内使用者静默且 `stopped=0xf` 后，经 `IOQcomDispCC::powerDomainOff(cc2:0x3)` 真塌缩 `MDSS Core GDSC (0x3000)`，确认塌缩后撤销/降低 `fManagedARC`（`cx/mx/mmcx` 脱离 Turbo）；亮屏时逆序：重抬 display ARC → `IOQcomDispCC::powerDomainOn(cc2:0x3)` 真冷上电 → 冷重启 `PLL1`/RCG/核心 branch → 重初始化 display RSC（含丢状态读回证据）→ 复用已有 `mode=7` `SweetPanelPipelineRebuild` 重建 MDSS 流水线与 DSI/面板 | 塌缩后严禁任何域内 MDSS/DSI/display-RSC MMIO 访问；`ldoc3`/`ldoa5` 维持 `0xc` 不动；亮屏重建先取得真实丢状态证据再按 desired 重建 | **同时闭环 `C5-03`（真塌缩）、解锁 `C5-02`（真冷上电）并交付 `C8-07`（显示本地资源丢状态冷重建实机证据）** |
 | **L1-4** | **`C9-04` + `C9-05`** | 确认第一层冷重建稳定无回退需求后，删除已退役的旧直写/兼容路径并发布本轮时钟系统正式交付边界 | 仅删除不可达旧路径，不扩大默认行为 | **完成 `C9` 收口**，随后可无缝转入低功耗第二层（USB/触控/UFS/后台止血）或 `C8-01/02/04` |
 
@@ -144,5 +144,5 @@
 
 1. **当前时钟能力缺口一眼可查**：
    - `GCC`（C2 8/8）、`apps RSC`（C3 8/8）、`RPMhCC/VRM/ARC/CN0`（C4 9/9）、`DISPCC + display RSC + [MM1,MM0]`（C6 14/14）全部已单写者归口并实机闭环。
-   - 当前直接阻塞“真实息屏下电”的唯一硬件能力缺口在 **`C5-08`（停 `disp_cc_pll1`）→ 核心息屏退票 → `C5-03`/`C5-02`/`C8-07`（`MDSS Core GDSC 0x3000` 真下电与冷重建）**。
-2. **下一张具体代码卡**：**`C5-08`（停止已拥有的受控 PLL `disp_cc_pll1` / `cc2:0x4`）**，从最安全、不塌缩 GDSC、单一下游（`AHB RCG`）的环节切入第一层。
+   - 当前直接阻塞“真实息屏下电”的剩余硬件能力缺口在 **`L1-2`（核心息屏退票：`CN0` + `RSC` + `MDP RCG → XO` + `branch=0/1/2`）→ `L1-3`（`C5-03`/`C5-02`/`C8-07` `MDSS Core GDSC 0x3000` 真下电与冷重建）**（`L1-1 / C5-08` 与 `C5-07` 已配置停止态重启已于 `0198` 实机收口）。
+2. **下一张具体代码卡**：**`L1-2`（显示核心静默退票：息屏释放 `CN0`、`SweetMDSS-RSC`、`MDP RCG → XO` 与核心 `branch=0/1/2`，亮屏逆序恢复）**。
