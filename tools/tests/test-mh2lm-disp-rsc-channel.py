@@ -55,7 +55,6 @@ for sym in (
     '0x0af21c00ULL',
     '0x0af30000ULL',
     'sweet_clock_lease_door_validate(bindingID,leaseToken,&leaseGen)',
-    'detail=display-executor-unsupported',
     'detail=display-query-unsupported',
     'detail=bad-layout',
     'SWEET DISP RSC: phase=start result=0 channel=display',
@@ -349,9 +348,11 @@ int main() {
   }, "detail=bad-rsc-drv-id");
   /* Bad ABI */
   expectRefuse([](RscTestNub *n){ setU32(n,"sweet,rsc-abi",2); }, "detail=bad-rsc-abi");
-  /* Executor opt-in refused on display channel in C6-11 */
-  expectRefuse([](RscTestNub *n){ setU32(n,"sweet,rsc-executor",1); }, "detail=display-executor-unsupported");
-  /* Query opt-in refused on display channel in C6-11 */
+  /* Bad executor value refused on display channel */
+  expectRefuse([](RscTestNub *n){ setU32(n,"sweet,rsc-executor",2); }, "detail=bad-rsc-executor");
+  /* Executor opt-in without 4th GIC range refused on display channel */
+  expectRefuse([](RscTestNub *n){ setU32(n,"sweet,rsc-executor",1); }, "detail=window-absent");
+  /* Query opt-in refused on display channel */
   expectRefuse([](RscTestNub *n){ setU32(n,"sweet,rsc-query",1); }, "detail=display-query-unsupported");
   /* Wrong INTID (apps 37 or 160) */
   expectRefuse([](RscTestNub *n){ setU32(n,"sweet,rsc-intid",37); }, "detail=bad-rsc-intid");

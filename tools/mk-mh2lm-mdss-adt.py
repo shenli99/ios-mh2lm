@@ -45,7 +45,8 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
             rsc_channel=False, rsc_query=False, rsc_executor=False,
             rpmh_queue_selftest=False, rpmh_queue_cancel=False,
             rpmh_transaction_query=False, rpmh_command_group=False,
-            rpmhcc=False, display_rsc_channel=False):
+            rpmhcc=False, display_rsc_channel=False,
+            display_rsc_executor=False):
     # C6-01 names the same physical page the display node already reaches. A page
     # described as 0x3000 in one node and 0x20000 in the other would make the two
     # descriptions of one block disagree, so the wider extent is requested too -
@@ -101,6 +102,10 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
     display_noc = display_noc or panel_pipeline
     if display_rsc_channel and not display_noc:
         raise ValueError('--display-rsc-channel needs --display-noc (or --panel-pipeline)')
+    if display_rsc_executor and not display_rsc_channel:
+        raise ValueError('--display-rsc-executor needs --display-rsc-channel')
+    if display_rsc_executor and not display_noc:
+        raise ValueError('--display-rsc-executor needs --display-noc (or --panel-pipeline)')
     display_resources = display_resources or display_noc or panel_pins or panel_touch or panel_identity or rpmh_irq
     root, end = adt.parse(blob)
     if end != len(blob) or b'lge,mh2lm\0' not in (root.prop('compatible') or b''):
@@ -196,6 +201,12 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
         mdss.props.append(('sweet,display-noc-abi', 0, struct.pack('<I', 1)))
         mdss.props.append(('sweet,display-noc-irq-abi', 0, struct.pack('<I', 1)))
         mdss.props.append(('sweet,display-noc-intid', 0, struct.pack('<I', 161)))
+        if display_rsc_executor:
+            # C6-13: tree-selected single owner for display RSC/TCS/wrapper and
+            # INTID 161. SweetMDSS keeps its BCM aggregation/compatibility layer
+            # but does not map fMaps[13..15] or claim INTID 161; display
+            # IOQcomRSCChannel becomes the sole physical writer and IRQ owner.
+            mdss.props.append(('sweet,display-noc-delegated', 0, struct.pack('<I', 1)))
     if display_resources:
         mdss.props.append(('sweet,display-resource-abi', 0, struct.pack('<I', 1)))
         rpmh = adt.Node()
@@ -262,20 +273,24 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
             rsc.props.append(('sweet,rsc-query', 0, struct.pack('<I', 1)))
         arm.children.append(rsc)
     if display_rsc_channel and not any(n.name == 'display-rsc-channel' for n in arm.children):
-        # C6-11: second independent IOQcomRSCChannel instance for the display
-        # RSC (MDSS RSCC, DRV0, 0x0af20000/0x0af21c00/0x0af30000, INTID 161
-        # described-not-armed). Carries no GIC range and no executor opt-in:
-        # SweetMDSS remains sole writer and INTID 161 owner, and this channel
-        # performs zero MMIO until a live IOQcomClockProvider RSC lease is held.
+        # C6-11 / C6-13: second independent IOQcomRSCChannel instance for the
+        # display RSC (MDSS RSCC, DRV0, 0x0af20000/0x0af21c00/0x0af30000,
+        # INTID 161). Without --display-rsc-executor (C6-11), carries 3 ranges
+        # and stays read-only. With --display-rsc-executor (C6-13), appends the
+        # GIC range and sweet,rsc-executor=1 so the channel becomes the sole
+        # display RSC hardware writer and INTID 161 owner.
         drsc = adt.Node()
+        drsc_ranges = NOC_WINDOWS + IRQ_WINDOWS[-1:] if display_rsc_executor else NOC_WINDOWS
         drsc.props = [('name', 0, b'display-rsc-channel\0'),
                       ('compatible', 0, b'sweet,display-rsc-channel\0'),
-                      ('reg', 0, encode(NOC_WINDOWS)),
+                      ('reg', 0, encode(drsc_ranges)),
                       ('sweet,rsc-abi', 0, struct.pack('<I', 1)),
                       ('sweet,rsc-role', 0, struct.pack('<I', 1)),
                       ('sweet,rsc-drv-id', 0, struct.pack('<I', 0)),
                       ('sweet,rsc-irq-abi', 0, struct.pack('<I', 1)),
                       ('sweet,rsc-intid', 0, struct.pack('<I', 161))]
+        if display_rsc_executor:
+            drsc.props.append(('sweet,rsc-executor', 0, struct.pack('<I', 1)))
         arm.children.append(drsc)
     if panel_pins:
         pins = adt.Node()
@@ -434,6 +449,7 @@ if __name__ == '__main__':
     parser.add_argument('--rpmh-transaction-query', action='store_true', help='C3-07: the display owner demonstrates the per-transaction record once on this boot (sweet,rpmh-transaction-query=1); requires --rpmh-irq and implies neither queue demonstration')
     parser.add_argument('--rpmh-command-group', action='store_true', help='C3-08: the display owner asks the command-group gate for its boundary once on this boot (sweet,rpmh-command-group=1); requires --rpmh-irq, writes no register and implies nothing else')
     parser.add_argument('--display-rsc-channel', action='store_true', help='C6-11: append the read-only display RSC channel (DRV0, NOC_WINDOWS, INTID 161 described-not-armed, zero MMIO before lease); requires --display-noc')
+    parser.add_argument('--display-rsc-executor', action='store_true', help='C6-13: hand display RSC/TCS/wrapper & INTID 161 execution ownership to display-rsc-channel (4th GIC range, sweet,rsc-executor=1) and set sweet,display-noc-delegated=1 on mdss; requires --display-rsc-channel and --display-noc')
     parser.add_argument('source', type=Path)
     parser.add_argument('destination', type=Path)
     args = parser.parse_args()
@@ -446,4 +462,5 @@ if __name__ == '__main__':
                       args.rsc_query, args.rsc_executor,
                       args.rpmh_queue_selftest, args.rpmh_queue_cancel,
                       args.rpmh_transaction_query, args.rpmh_command_group,
-                      args.rpmhcc, args.display_rsc_channel))
+                      args.rpmhcc, args.display_rsc_channel,
+                      args.display_rsc_executor))

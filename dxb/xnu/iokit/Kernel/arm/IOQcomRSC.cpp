@@ -64,14 +64,17 @@ rscRanges[kIOQcomRscExecutorRangeCount] = {
 	  (uint64_t)kIOQcomRscExecutorGicLength },
 };
 
-/* C6-11: SM8150 display RSC (MDSS RSCC, DRV0) geometry, identical to the three
- * NOC windows SweetMDSS already maps. Kept strictly separate from apps RSC so
- * neither channel can ever map or misidentify the other's hardware. */
+/* C6-11 / C6-13: SM8150 display RSC (MDSS RSCC, DRV0) geometry, identical to
+ * the three NOC windows plus optional GIC distributor window in executor mode.
+ * Kept strictly separate from apps RSC so neither channel can ever map or
+ * misidentify the other's hardware. */
 static const struct { const char *name; uint64_t physical; uint64_t length; }
-dispRscRanges[kIOQcomRscDisplayRangeCount] = {
+dispRscRanges[kIOQcomRscDisplayExecutorRangeCount] = {
 	{ "display-drv",     0x0af20000ULL, 0x1c00ULL },
 	{ "display-tcs",     0x0af21c00ULL, 0x3000ULL },
 	{ "display-wrapper", 0x0af30000ULL, 0x3fd4ULL },
+	{ "display-gic",     (uint64_t)kIOQcomRscDisplayGicPhysical,
+	  (uint64_t)kIOQcomRscDisplayGicLength },
 };
 
 /* C6-11: verified read-only display RSC register offsets (SweetMDSSNoC.inc). */
@@ -215,21 +218,16 @@ IOQcomRSCChannel::validateProperties(IOService *provider)
 	 * ownership stays with SweetMDSS, so any executor request is refused. */
 	OSData *executor=OSDynamicCast(OSData,provider?provider->getProperty("sweet,rsc-executor"):NULL);
 	if (executor) {
-		if (fRole==kIOQcomRscRoleDisplay) {
-			SWEET_LOG_ERROR("SWEET DISP RSC: phase=start result=%d channel=display detail=display-executor-unsupported\n",
-			 kIOReturnUnsupported);
-			return false;
-		}
 		if (executor->getLength()!=4) {
-			SWEET_LOG_ERROR("SWEET RSC: phase=start result=%d detail=bad-rsc-executor length=%u\n",
-			 kIOReturnBadArgument,(unsigned)executor->getLength());
+			SWEET_LOG_ERROR("%s phase=start result=%d detail=bad-rsc-executor length=%u\n",
+			 logPrefix(),kIOReturnBadArgument,(unsigned)executor->getLength());
 			return false;
 		}
 		uint32_t wanted=0;
 		memcpy(&wanted,executor->getBytesNoCopy(),4);
 		if (wanted!=kIOQcomRscExecutorAbi) {
-			SWEET_LOG_ERROR("SWEET RSC: phase=start result=%d detail=bad-rsc-executor value=%#x expected=%#x\n",
-			 kIOReturnBadArgument,wanted,kIOQcomRscExecutorAbi);
+			SWEET_LOG_ERROR("%s phase=start result=%d detail=bad-rsc-executor value=%#x expected=%#x\n",
+			 logPrefix(),kIOReturnBadArgument,wanted,kIOQcomRscExecutorAbi);
 			return false;
 		}
 		fExecutor=true;
@@ -305,8 +303,8 @@ IOQcomRSCChannel::describeIRQ(IOService *provider)
 	 * later, in setupExecutor, so the row says that instead of claiming an
 	 * absence this boot does not have. */
 	if (fRole==kIOQcomRscRoleDisplay) {
-		SWEET_LOG_INFO("SWEET DISP RSC: phase=irq channel=display drv=%u intid=%u detail=described-not-armed\n",
-		 fDrvId,fIntid);
+		SWEET_LOG_INFO("SWEET DISP RSC: phase=irq channel=display drv=%u intid=%u detail=%s\n",
+		 fDrvId,fIntid,fExecutor?"described-for-executor":"described-not-armed");
 	} else {
 		SWEET_LOG_INFO("SWEET RSC: phase=irq intid=%u detail=%s\n",fIntid,
 		 fExecutor?"described-for-executor":"described-not-armed");
@@ -323,8 +321,10 @@ IOQcomRSCChannel::mapWindows(IOService *provider)
 		return false;
 	}
 	if (fRole==kIOQcomRscRoleDisplay) {
-		for (unsigned i=0;i<kIOQcomRscDisplayRangeCount;i++) {
-			Window &w=fWindow[i];
+		const unsigned ranges=fExecutor?kIOQcomRscDisplayExecutorRangeCount:kIOQcomRscDisplayRangeCount;
+		for (unsigned i=0;i<ranges;i++) {
+			const unsigned index=(i<kIOQcomRscDisplayRangeCount)?i:kIOQcomRscWindowGIC;
+			Window &w=fWindow[index];
 			w.physical=dispRscRanges[i].physical;
 			w.length=0;
 			w.base=0;
@@ -357,6 +357,7 @@ IOQcomRSCChannel::mapWindows(IOService *provider)
 			}
 			SWEET_LOG_INFO("SWEET DISP RSC: phase=map channel=display drv=%u resource=%s result=0 length=%#llx\n",
 			 fDrvId,dispRscRanges[i].name,(unsigned long long)length);
+			if (index==kIOQcomRscWindowGIC) fGIC=w.base;
 		}
 		return true;
 	}
@@ -591,17 +592,26 @@ IOQcomRSCChannel::tcsRead(uint32_t offset)
 void
 IOQcomRSCChannel::tcsWrite(uint32_t offset,uint32_t value)
 {
+	(void)windowWrite(kIOQcomRscWindowTCS,offset,value);
+}
+
+bool
+IOQcomRSCChannel::windowWrite(unsigned window,uint32_t offset,uint32_t value)
+{
 	/* The only store in this file, and it exists only in the executor mode. A
 	 * store without the mode is a programming error, so it is refused loudly
-	 * rather than quietly ignored. */
+	 * rather than quietly ignored. Apps mode only writes TCS; display executor
+	 * mode may write DRV, TCS, or Wrapper after validating the clock lease. */
 	if (!fExecutor||!fLock) {
-		SWEET_LOG_ERROR("SWEET RSC: phase=store result=%d detail=not-executor offset=%#x\n",
-		 kIOReturnNotPermitted,offset);
-		return;
+		SWEET_LOG_ERROR("%s phase=store result=%d detail=not-executor offset=%#x\n",
+		 logPrefix(),kIOReturnNotPermitted,offset);
+		return false;
 	}
+	if (fRole==kIOQcomRscRoleApps&&window!=kIOQcomRscWindowTCS) return false;
+	if (fRole==kIOQcomRscRoleDisplay&&window>=kIOQcomRscDisplayRangeCount) return false;
 	bool ok=false;
 	IOLockLock(fLock);
-	Window &w=fWindow[kIOQcomRscWindowTCS];
+	Window &w=fWindow[window];
 	uint64_t end=(uint64_t)offset+sizeof(uint32_t);
 	if (w.base&&(offset&3u)==0&&w.length>=sizeof(uint32_t)&&end<=w.length) {
 		/* VM_WIMG_IO is not strongly ordered: the store must be published
@@ -614,9 +624,10 @@ IOQcomRSCChannel::tcsWrite(uint32_t offset,uint32_t value)
 	}
 	IOLockUnlock(fLock);
 	if (!ok) {
-		SWEET_LOG_ERROR("SWEET RSC: phase=store result=%d detail=out-of-window offset=%#x value=%#x writes=%u\n",
-		 kIOReturnBadArgument,offset,value,fStores);
+		SWEET_LOG_ERROR("%s phase=store result=%d detail=out-of-window offset=%#x value=%#x writes=%u\n",
+		 logPrefix(),kIOReturnBadArgument,offset,value,fStores);
 	}
+	return ok;
 }
 
 void
@@ -646,35 +657,43 @@ IOQcomRSCChannel::setupExecutor(IOService *provider)
 	 * that is half-programmed. Geometry and claim are read-only checks, so a
 	 * tree that describes an unsupported or already-live line fails here with
 	 * no store, no event source and no door. */
+	const bool isDisp=(fRole==kIOQcomRscRoleDisplay);
 	if (!fGIC) {
-		SWEET_LOG_ERROR("SWEET RSC: phase=executor result=%d detail=gic-window-absent\n",
-		 kIOReturnNotReady);
+		SWEET_LOG_ERROR("%s phase=executor result=%d detail=gic-window-absent\n",
+		 logPrefix(),kIOReturnNotReady);
 		return false;
 	}
-	if (!SweetAppsLine::geometry(fGIC)) {
-		SWEET_LOG_ERROR("SWEET RSC: phase=executor result=%d detail=unsupported-gic\n",
-		 kIOReturnUnsupported);
+	if (isDisp ? !SweetDispLine::geometry(fGIC) : !SweetAppsLine::geometry(fGIC)) {
+		SWEET_LOG_ERROR("%s phase=executor result=%d detail=unsupported-gic\n",
+		 logPrefix(),kIOReturnUnsupported);
 		return false;
 	}
-	if (!SweetAppsLine::claimable(fGIC)) {
-		SWEET_LOG_ERROR("SWEET RSC: phase=executor result=%d detail=line-already-live\n",
-		 kIOReturnBusy);
+	if (isDisp ? !SweetDispLine::claimable(fGIC) : !SweetAppsLine::claimable(fGIC)) {
+		SWEET_LOG_ERROR("%s phase=executor result=%d detail=line-already-live\n",
+		 logPrefix(),kIOReturnBusy);
 		return false;
 	}
 	fLoop=IOWorkLoop::workLoop();
 	if (!fLoop) {
-		SWEET_LOG_ERROR("SWEET RSC: phase=executor result=%d detail=no-workloop\n",
-		 kIOReturnNoResources);
+		SWEET_LOG_ERROR("%s phase=executor result=%d detail=no-workloop\n",
+		 logPrefix(),kIOReturnNoResources);
 		return false;
 	}
 	fIRQEvent=IOInterruptEventSource::interruptEventSource(this,irqAction);
 	if (!fIRQEvent||fLoop->addEventSource(fIRQEvent)!=kIOReturnSuccess) {
-		SWEET_LOG_ERROR("SWEET RSC: phase=executor result=%d detail=no-event-source\n",
-		 kIOReturnNoResources);
+		SWEET_LOG_ERROR("%s phase=executor result=%d detail=no-event-source\n",
+		 logPrefix(),kIOReturnNoResources);
 		OSSafeReleaseNULL(fIRQEvent);
 		return false;
 	}
 	fIRQEventAdded=true;
+	if (isDisp) {
+		if (!publishDisplayDoor()) return false;
+		SWEET_LOG_INFO("SWEET DISP RSC: phase=executor result=0 channel=display drv=%u owner=%s intid=%u epoch=%u windows=%u ranges=%u stores=0 writes-at-start=0 workloop=own\n",
+		 fDrvId,fDispDoor.name,fIntid,fDispDoor.epoch,
+		 kIOQcomRscDisplayExecutorWindowCount,kIOQcomRscDisplayExecutorRangeCount);
+		return true;
+	}
 	buildDoor();
 	if (!sweet_apps_door_publish(&fDoor)) {
 		SWEET_LOG_ERROR("SWEET RSC: phase=executor result=%d detail=door-refused\n",
@@ -691,14 +710,21 @@ void
 IOQcomRSCChannel::stopExecutor(void)
 {
 	if (!fExecutor) return;
+	const bool isDisp=(fRole==kIOQcomRscRoleDisplay);
 	/* Withdraw first: after this returns no new store or IRQ can enter, and the
-	 * display service sees an absent door instead of a line being dismantled. */
+	 * client sees an absent door instead of a line being dismantled. */
 	__atomic_store_n(&fIRQOnline,0u,__ATOMIC_RELEASE);
-	if (fDoorPublished) {
+	__atomic_store_n(&fIRQArmed,0u,__ATOMIC_RELEASE);
+	if (isDisp) {
+		withdrawDisplayDoor();
+	} else if (fDoorPublished) {
 		sweet_apps_door_withdraw(&fDoor);
 		fDoorPublished=false;
 	}
-	if (fIRQTouched&&fGIC) SweetAppsLine::mask(fGIC);
+	if (fIRQTouched&&fGIC) {
+		if (isDisp) SweetDispLine::mask(fGIC);
+		else SweetAppsLine::mask(fGIC);
+	}
 	if (fIRQEventAdded&&fLoop) {
 		fIRQEvent->disable();
 		fLoop->removeEventSource(fIRQEvent);
@@ -715,8 +741,13 @@ IOQcomRSCChannel::stopExecutor(void)
 	fIRQTouched=false;
 	__atomic_store_n(&fCompletion,(bool (*)(void *))NULL,__ATOMIC_RELEASE);
 	fCompletionTarget=NULL;
-	SWEET_LOG_INFO("SWEET RSC: phase=executor-stop result=0 stores=%u irqs=%u door=withdrawn\n",
-	 fStores,fIRQEntries);
+	if (isDisp) {
+		SWEET_LOG_INFO("SWEET DISP RSC: phase=executor-stop result=0 channel=display drv=%u epoch=%u stores=%u irqs=%u door=withdrawn\n",
+		 fDrvId,fDispDoor.epoch,fStores,fIRQEntries);
+	} else {
+		SWEET_LOG_INFO("SWEET RSC: phase=executor-stop result=0 stores=%u irqs=%u door=withdrawn\n",
+		 fStores,fIRQEntries);
+	}
 }
 
 IOReturn
@@ -778,7 +809,10 @@ IOQcomRSCChannel::handleIRQ(void)
 	 * count, post. No lock allocation, no client code, no payload scan and no
 	 * wait; the workloop thread decides what the completion means. */
 	if (!__atomic_load_n(&fIRQOnline,__ATOMIC_ACQUIRE)) return true;
-	if (fGIC) SweetAppsLine::mask(fGIC);
+	if (fGIC) {
+		if (fRole==kIOQcomRscRoleDisplay) SweetDispLine::mask(fGIC);
+		else SweetAppsLine::mask(fGIC);
+	}
 	__atomic_add_fetch(&fIRQEntries,1u,__ATOMIC_RELAXED);
 	if (!__atomic_exchange_n(&fIRQArmed,0u,__ATOMIC_ACQ_REL)) return true;
 	__atomic_store_n(&fIRQPosted,1u,__ATOMIC_RELEASE);
@@ -1007,8 +1041,20 @@ IOQcomRSCChannel::publishDisplayDoor(void)
 	memset(&fDispDoor,0,sizeof(fDispDoor));
 	fDispDoor.name="IOQcomRSCChannel";
 	fDispDoor.context=this;
+	fDispDoor.executor=fExecutor;
 	fDispDoor.observeWithLease=&IOQcomRSCChannel::doorObserveDisplay;
 	fDispDoor.writes=&IOQcomRSCChannel::doorDisplayWrites;
+	if (fExecutor) {
+		fDispDoor.readReg=&IOQcomRSCChannel::doorDispRead;
+		fDispDoor.writeReg=&IOQcomRSCChannel::doorDispWrite;
+		fDispDoor.prepareLine=&IOQcomRSCChannel::doorDispPrepareLine;
+		fDispDoor.admitTrigger=&IOQcomRSCChannel::doorDispAdmitTrigger;
+		fDispDoor.armTrigger=&IOQcomRSCChannel::doorDispArmTrigger;
+		fDispDoor.quietLine=&IOQcomRSCChannel::doorDispQuietLine;
+		fDispDoor.irq=&IOQcomRSCChannel::doorDispIrq;
+		fDispDoor.install=&IOQcomRSCChannel::doorDispInstall;
+		fDispDoor.irqs=&IOQcomRSCChannel::doorDispIrqs;
+	}
 	if (!sweet_disp_rsc_door_publish(&fDispDoor)) {
 		SWEET_LOG_ERROR("SWEET DISP RSC: phase=start result=%d channel=display drv=%u detail=disp-door-taken\n",
 		 kIOReturnExclusiveAccess,fDrvId);
@@ -1016,6 +1062,212 @@ IOQcomRSCChannel::publishDisplayDoor(void)
 	}
 	fDispDoorPublished=true;
 	return true;
+}
+
+bool
+IOQcomRSCChannel::validateDisplayLease(uint32_t bindingID,uint64_t leaseToken,
+ uint64_t *genOut) const
+{
+	if (genOut) *genOut=0;
+	if (bindingID==0||leaseToken<=kSweetClockLeaseTokenBase) return false;
+	uint64_t leaseGen=0;
+	if (sweet_clock_lease_door_validate(bindingID,leaseToken,&leaseGen)!=kIOReturnSuccess||leaseGen==0)
+		return false;
+	if (genOut) *genOut=leaseGen;
+	return true;
+}
+
+uint32_t
+IOQcomRSCChannel::dispSourceThunk(void *context)
+{
+	IOQcomRSCChannel *ch=(IOQcomRSCChannel *)context;
+	if (!ch) return ~0u;
+	uint32_t st=~0u, en=~0u;
+	if (!ch->readWindow(kIOQcomRscWindowTCS,kIOQcomRscTcsStatus,&st,&ch->fDoorReads)||
+	    !ch->readWindow(kIOQcomRscWindowTCS,kIOQcomRscTcsEnable,&en,&ch->fDoorReads)||
+	    st==~0u||en==~0u) return ~0u;
+	return st&en;
+}
+
+IOReturn
+IOQcomRSCChannel::dispReadReg(uint32_t bindingID,uint64_t leaseToken,
+ uint32_t window,uint32_t offset,uint32_t *valueOut)
+{
+	if (valueOut) *valueOut=~0u;
+	if (fRole!=kIOQcomRscRoleDisplay||!fExecutor||!fAccepting||!fMapped||isInactive())
+		return kIOReturnNotReady;
+	if (window>=kIOQcomRscDisplayRangeCount||!valueOut) return kIOReturnBadArgument;
+	if (!validateDisplayLease(bindingID,leaseToken,NULL)) return kIOReturnNotPermitted;
+	return readWindow(window,offset,valueOut,&fDoorReads)?kIOReturnSuccess:kIOReturnBadArgument;
+}
+
+IOReturn
+IOQcomRSCChannel::dispWriteReg(uint32_t bindingID,uint64_t leaseToken,
+ uint32_t window,uint32_t offset,uint32_t value)
+{
+	if (fRole!=kIOQcomRscRoleDisplay||!fExecutor||!fAccepting||!fMapped||isInactive())
+		return kIOReturnNotReady;
+	if (window>=kIOQcomRscDisplayRangeCount) return kIOReturnBadArgument;
+	if (!validateDisplayLease(bindingID,leaseToken,NULL)) return kIOReturnNotPermitted;
+	return windowWrite(window,offset,value)?kIOReturnSuccess:kIOReturnBadArgument;
+}
+
+IOReturn
+IOQcomRSCChannel::dispPrepareLine(uint32_t bindingID,uint64_t leaseToken)
+{
+	if (fRole!=kIOQcomRscRoleDisplay||!fExecutor||!fAccepting||!fMapped||isInactive()||!fGIC)
+		return kIOReturnNotReady;
+	if (!validateDisplayLease(bindingID,leaseToken,NULL)) return kIOReturnNotPermitted;
+	if (!fIRQTouched) {
+		uint32_t irq=~0u, enabled=~0u;
+		if (!readWindow(kIOQcomRscWindowTCS,kIOQcomRscTcsStatus,&irq,&fDoorReads)||
+		    !readWindow(kIOQcomRscWindowTCS,kIOQcomRscTcsEnable,&enabled,&fDoorReads)||
+		    irq==~0u||enabled==~0u||(irq&enabled)) return kIOReturnBusy;
+		SweetDispLine::Verdict pv=SweetDispLine::program(fGIC);
+		if (pv!=SweetDispLine::LineReady) {
+			return pv==SweetDispLine::LineForeign?kIOReturnBusy:kIOReturnIOError;
+		}
+		fIRQTouched=true;
+		fIRQDeadline=rscNowNS()+1000000ULL;
+	}
+	if (!fIRQConfigured) {
+		SweetDispLine::Verdict rv=SweetDispLine::retired(fGIC,rscNowNS(),fIRQDeadline);
+		if (rv!=SweetDispLine::LineReady) {
+			return rv==SweetDispLine::LineWait?kIOReturnNotReady:kIOReturnIOError;
+		}
+		fIRQConfigured=true;
+		__atomic_store_n(&fIRQOnline,1u,__ATOMIC_RELEASE);
+		setProperty("SweetRSCExecutorIRQ",(unsigned long long)fIntid,32);
+		SWEET_LOG_INFO("SWEET DISP RSC: phase=line result=0 channel=display drv=%u intid=%u epoch=%u owner=channel; ACTIVE completion on own workloop, no status polling\n",
+		 fDrvId,fIntid,fDispDoor.epoch);
+	}
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IOQcomRSCChannel::dispAdmitTrigger(uint32_t bindingID,uint64_t leaseToken)
+{
+	if (fRole!=kIOQcomRscRoleDisplay||!fExecutor||!fAccepting||!fMapped||isInactive()||!fGIC||!fIRQConfigured)
+		return kIOReturnNotReady;
+	if (!validateDisplayLease(bindingID,leaseToken,NULL)) return kIOReturnNotPermitted;
+	SweetDispLine::Verdict av=SweetDispLine::admit(fGIC,rscNowNS(),
+	 rscNowNS()+1000000ULL,dispSourceThunk,this,NULL);
+	if (av==SweetDispLine::LineWait) return kIOReturnNotReady;
+	if (av==SweetDispLine::LineForeign) return kIOReturnBusy;
+	if (av!=SweetDispLine::LineReady) return kIOReturnIOError;
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IOQcomRSCChannel::dispArmTrigger(uint32_t bindingID,uint64_t leaseToken,
+ uint32_t slotBase,uint32_t controlValue)
+{
+	if (fRole!=kIOQcomRscRoleDisplay||!fExecutor||!fAccepting||!fMapped||isInactive()||!fGIC||!fIRQConfigured)
+		return kIOReturnNotReady;
+	if (!validateDisplayLease(bindingID,leaseToken,NULL)) return kIOReturnNotPermitted;
+	uint32_t cur=0;
+	if (!readWindow(kIOQcomRscWindowTCS,slotBase+0x14u,&cur,&fDoorReads))
+		return kIOReturnBadArgument;
+	__atomic_store_n(&fIRQArmed,1u,__ATOMIC_RELEASE);
+	if (!windowWrite(kIOQcomRscWindowTCS,slotBase+0x14u,cur|controlValue)) {
+		__atomic_store_n(&fIRQArmed,0u,__ATOMIC_RELEASE);
+		return kIOReturnBadArgument;
+	}
+	SweetDispLine::unmask(fGIC);
+	return kIOReturnSuccess;
+}
+
+void
+IOQcomRSCChannel::dispQuietLine(void)
+{
+	__atomic_store_n(&fIRQArmed,0u,__ATOMIC_RELEASE);
+	if (fIRQTouched&&fGIC) SweetDispLine::mask(fGIC);
+}
+
+bool
+IOQcomRSCChannel::dispInstall(void *target,bool (*callback)(void *))
+{
+	if (fRole!=kIOQcomRscRoleDisplay||!fExecutor||!target||!callback) return false;
+	bool (*current)(void *)=__atomic_load_n(&fCompletion,__ATOMIC_ACQUIRE);
+	if (current) {
+		if (current==callback&&fCompletionTarget==target) return true;
+		SWEET_LOG_WARN("SWEET DISP RSC: phase=install result=%d channel=display drv=%u detail=client-already-installed\n",
+		 kIOReturnBusy,fDrvId);
+		return false;
+	}
+	fCompletionTarget=target;
+	__atomic_store_n(&fCompletion,callback,__ATOMIC_RELEASE);
+	SWEET_LOG_INFO("SWEET DISP RSC: phase=install result=0 channel=display drv=%u epoch=%u detail=completion-client\n",
+	 fDrvId,fDispDoor.epoch);
+	return true;
+}
+
+IOReturn
+IOQcomRSCChannel::doorDispRead(void *context,uint32_t bindingID,
+ uint64_t leaseToken,uint32_t window,uint32_t offset,uint32_t *valueOut)
+{
+	IOQcomRSCChannel *ch=(IOQcomRSCChannel *)context;
+	return ch?ch->dispReadReg(bindingID,leaseToken,window,offset,valueOut):kIOReturnNotReady;
+}
+
+IOReturn
+IOQcomRSCChannel::doorDispWrite(void *context,uint32_t bindingID,
+ uint64_t leaseToken,uint32_t window,uint32_t offset,uint32_t value)
+{
+	IOQcomRSCChannel *ch=(IOQcomRSCChannel *)context;
+	return ch?ch->dispWriteReg(bindingID,leaseToken,window,offset,value):kIOReturnNotReady;
+}
+
+IOReturn
+IOQcomRSCChannel::doorDispPrepareLine(void *context,uint32_t bindingID,
+ uint64_t leaseToken)
+{
+	IOQcomRSCChannel *ch=(IOQcomRSCChannel *)context;
+	return ch?ch->dispPrepareLine(bindingID,leaseToken):kIOReturnNotReady;
+}
+
+IOReturn
+IOQcomRSCChannel::doorDispAdmitTrigger(void *context,uint32_t bindingID,
+ uint64_t leaseToken)
+{
+	IOQcomRSCChannel *ch=(IOQcomRSCChannel *)context;
+	return ch?ch->dispAdmitTrigger(bindingID,leaseToken):kIOReturnNotReady;
+}
+
+IOReturn
+IOQcomRSCChannel::doorDispArmTrigger(void *context,uint32_t bindingID,
+ uint64_t leaseToken,uint32_t slotBase,uint32_t controlValue)
+{
+	IOQcomRSCChannel *ch=(IOQcomRSCChannel *)context;
+	return ch?ch->dispArmTrigger(bindingID,leaseToken,slotBase,controlValue):kIOReturnNotReady;
+}
+
+void
+IOQcomRSCChannel::doorDispQuietLine(void *context)
+{
+	IOQcomRSCChannel *ch=(IOQcomRSCChannel *)context;
+	if (ch) ch->dispQuietLine();
+}
+
+bool
+IOQcomRSCChannel::doorDispIrq(void *context)
+{
+	IOQcomRSCChannel *ch=(IOQcomRSCChannel *)context;
+	return ch?ch->handleIRQ():false;
+}
+
+bool
+IOQcomRSCChannel::doorDispInstall(void *context,void *target,bool (*callback)(void *))
+{
+	IOQcomRSCChannel *ch=(IOQcomRSCChannel *)context;
+	return ch?ch->dispInstall(target,callback):false;
+}
+
+uint32_t
+IOQcomRSCChannel::doorDispIrqs(void *context)
+{
+	IOQcomRSCChannel *ch=(IOQcomRSCChannel *)context;
+	return ch?(uint32_t)__atomic_load_n(&ch->fIRQEntries,__ATOMIC_ACQUIRE):0u;
 }
 
 void
@@ -1181,15 +1433,15 @@ IOQcomRSCChannel::observeDisplayWithLease(uint32_t bindingID,uint64_t leaseToken
 		out->leaseToken=leaseToken;
 		out->leaseGeneration=leaseGen;
 		out->reads=fReads;
-		out->writes=0;
+		out->writes=fStores;
 		out->owner="IOQcomRSCChannel";
 		out->detail="ok";
 	}
-	SWEET_LOG_INFO("SWEET DISP RSC: phase=identity channel=display drv=%u binding=%u token=%llu gen=%llu id=%#x major=%u config=%#x tcs=%u ncpt=%u reads=%u writes=0\n",
+	SWEET_LOG_INFO("SWEET DISP RSC: phase=identity channel=display drv=%u binding=%u token=%llu gen=%llu id=%#x major=%u config=%#x tcs=%u ncpt=%u reads=%u writes=%u\n",
 	 fDrvId,bindingID,(unsigned long long)leaseToken,(unsigned long long)leaseGen,
-	 id,major,config,tcsCount,ncpt,fReads);
-	SWEET_LOG_INFO("SWEET DISP RSC: phase=observe result=0 channel=display drv=%u irq=%u owner=SweetMDSS ctrl=%#x override=%#x power=%#x busy=%#x err=%#x irq-en=%#x irq-st=%#x reads=%u writes=0\n",
-	 fDrvId,fIntid,ctrl,override,power,seqBusy,errStatus,irqEn,irqSt,fReads);
+	 id,major,config,tcsCount,ncpt,fReads,fStores);
+	SWEET_LOG_INFO("SWEET DISP RSC: phase=observe result=0 channel=display drv=%u irq=%u owner=%s ctrl=%#x override=%#x power=%#x busy=%#x err=%#x irq-en=%#x irq-st=%#x reads=%u writes=%u\n",
+	 fDrvId,fIntid,fExecutor?"IOQcomRSCChannel":"SweetMDSS",ctrl,override,power,seqBusy,errStatus,irqEn,irqSt,fReads,fStores);
 	return kIOReturnSuccess;
 }
 
@@ -1238,24 +1490,33 @@ IOQcomRSCChannel::start(IOService *provider)
 	if (!mapWindows(provider)) goto fail;
 	fMapped=true;
 	if (fRole==kIOQcomRscRoleDisplay) {
-		/* C6-11: display RSC lives inside MDSS/DISPCC. Perform ZERO MMIO reads
-		 * and ZERO stores during start(); hardware observation happens strictly
-		 * via observeDisplayWithLease() after IOQcomClockProvider validates a
-		 * live display RSC access-clock lease. */
+		/* C6-11 / C6-13: display RSC lives inside MDSS/DISPCC. Perform ZERO MMIO
+		 * reads and ZERO stores during start(); all display RSC register access
+		 * happens strictly after IOQcomClockProvider validates a live display RSC
+		 * access-clock lease. */
 		fAccepting=true;
-		if (!publishDisplayDoor()) goto fail;
+		if (fExecutor) {
+			if (!setupExecutor(provider)) goto fail;
+		} else {
+			if (!publishDisplayDoor()) goto fail;
+		}
 		setProperty("SweetRSCChannelRole","display");
 		setProperty("SweetRSCChannelDrvID",(unsigned long long)fDrvId,32);
 		setProperty("SweetRSCChannelABI",(unsigned long long)kIOQcomRscAbi,32);
 		setProperty("SweetRSCChannelWrites",(unsigned long long)fStores,32);
-		setProperty("SweetRSCChannelExecutor",false);
+		setProperty("SweetRSCChannelExecutor",fExecutor);
 		setProperty("SweetRSCChannelSubmitAllowed",false);
 		setProperty("SweetRSCChannelIRQ",(unsigned long long)fIntid,32);
 		setProperty("SweetRSCChannelLeaseRequired",true);
 		registerService();
 		fRegistered=true;
-		SWEET_LOG_INFO("SWEET DISP RSC: phase=start result=0 channel=display drv=%u windows=%u ranges=%u reads=0 writes=0 irq=%u lease=required submit=not-ready executor=absent\n",
-		 fDrvId,kIOQcomRscDisplayMappedWindowCount,kIOQcomRscDisplayRangeCount,fIntid);
+		if (fExecutor) {
+			SWEET_LOG_INFO("SWEET DISP RSC: phase=start result=0 channel=display drv=%u windows=%u ranges=%u reads=0 writes=0 irq=%u lease=required submit=not-ready executor=channel epoch=%u\n",
+			 fDrvId,kIOQcomRscDisplayExecutorWindowCount,kIOQcomRscDisplayExecutorRangeCount,fIntid,fDispDoor.epoch);
+		} else {
+			SWEET_LOG_INFO("SWEET DISP RSC: phase=start result=0 channel=display drv=%u windows=%u ranges=%u reads=0 writes=0 irq=%u lease=required submit=not-ready executor=absent\n",
+			 fDrvId,kIOQcomRscDisplayMappedWindowCount,kIOQcomRscDisplayRangeCount,fIntid);
+		}
 		return true;
 	}
 	if (!readIdentity()) goto fail;
@@ -1332,8 +1593,9 @@ IOQcomRSCChannel::stop(IOService *provider)
 	withdrawDisplayDoor();
 	stopExecutor();
 	if (fRole==kIOQcomRscRoleDisplay) {
-		SWEET_LOG_INFO("SWEET DISP RSC: phase=stop result=0 channel=display drv=%u reads=%u writes=0 submit-attempts=%u executor=absent\n",
-		 fDrvId,fReads,(unsigned)__atomic_load_n(&fSubmitAttempts,__ATOMIC_RELAXED));
+		SWEET_LOG_INFO("SWEET DISP RSC: phase=stop result=0 channel=display drv=%u reads=%u writes=%u submit-attempts=%u executor=%s\n",
+		 fDrvId,fReads,fStores,(unsigned)__atomic_load_n(&fSubmitAttempts,__ATOMIC_RELAXED),
+		 fExecutor?"channel":"absent");
 	} else {
 		SWEET_LOG_INFO("SWEET RSC: phase=stop result=0 reads=%u writes=%u submit-attempts=%u executor=%s\n",
 		 fReads,fStores,(unsigned)__atomic_load_n(&fSubmitAttempts,__ATOMIC_RELAXED),

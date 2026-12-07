@@ -52,6 +52,7 @@ iokit/Kernel/arm/IOQcomRPMhARC.cpp                                 optional ioki
 iokit/Kernel/arm/IOQcomRPMhBCM.cpp                                 optional iokitcpp
 iokit/Kernel/arm/IOQcomRSC.cpp                                     optional iokitcpp
 iokit/Kernel/arm/SweetDispRscDoor.cpp                              optional iokitcpp
+iokit/Kernel/arm/SweetDispLine.cpp                                 optional iokitcpp
 iokit/Kernel/arm/SweetDispRscExecutor.cpp                          optional iokitcpp
 iokit/Kernel/arm/SweetRSCDatabase.cpp                              optional iokitcpp
 

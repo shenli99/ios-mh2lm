@@ -189,6 +189,20 @@ assert apps_line_source.count('readReg(base,off)')==1 and apps_line_source.count
 apps_door_source = load_tu('SweetAppsDoor.cpp')
 disp_rsc_door_header = load_tu('SweetDispRscDoor.h')
 disp_rsc_door_source = load_tu('SweetDispRscDoor.cpp')
+disp_line_header_raw = load_tu('SweetDispLine.h')
+disp_line_source_raw = load_tu('SweetDispLine.cpp')
+disp_line_header = disp_line_header_raw.replace('class SweetDispLine {',
+                                                'struct SweetDispLine {')
+disp_line_source = disp_line_source_raw.replace('uint32_t value = *(volatile uint32_t *)(base + off);',
+                                                'uint32_t value = readReg(base, off);')
+disp_line_source = disp_line_source.replace('*(volatile uint32_t *)(base + off) = value;',
+                                            'writeReg(base, off, value);')
+disp_line_source = disp_line_source.replace('*(volatile uint64_t *)(gic + kSweetDispGICRoute) = 0;',
+                                            'writeReg(gic, kSweetDispGICRoute, 0); writeReg(gic, kSweetDispGICRoute + 4, 0);')
+disp_line_source = re.sub(r'__asm__ volatile\("(dmb|dsb)[^"]*" ::: "memory"\);', '(void)0;',
+                          disp_line_source)
+assert 'volatile uint32_t *)' not in disp_line_source
+assert 'volatile uint64_t *)' not in disp_line_source
 clock_lease_door_header = load_tu('SweetClockLeaseDoor.h')
 clock_lease_door_source = load_tu('SweetClockLeaseDoor.cpp')
 # The door's lock is the router's serialisation and must not be a no-op: reuse
@@ -836,8 +850,8 @@ int main(){
 with tempfile.TemporaryDirectory(prefix='mh2lm-rsc-') as temp:
     cpp = Path(temp)/'test.cpp'
     cpp.write_text(prelude+extra+apps_door_header+apps_line_header+disp_rsc_door_header+
-                   clock_lease_door_header+db_header+rsc_header+apps_door_source+
-                   apps_line_source+disp_rsc_door_source+clock_lease_door_source+
+                   disp_line_header+clock_lease_door_header+db_header+rsc_header+apps_door_source+
+                   apps_line_source+disp_rsc_door_source+disp_line_source+clock_lease_door_source+
                    rsc_source+db_source+tests)
     if os.environ.get('MH2LM_KEEP_CPP'):
         Path('/tmp/mh2lm-rsc-kept.cpp').write_text(cpp.read_text())
@@ -852,9 +866,9 @@ with tempfile.TemporaryDirectory(prefix='mh2lm-rsc-') as temp:
     # access violation, so passing it means something.
     pristine = Path(temp)/'pristine.cpp'
     pristine.write_text(prelude+extra+apps_door_header+apps_line_header_raw+
-                        disp_rsc_door_header+clock_lease_door_header+db_header+
+                        disp_rsc_door_header+disp_line_header_raw+clock_lease_door_header+db_header+
                         rsc_header_raw+apps_door_source+apps_line_source_raw+
-                        disp_rsc_door_source+clock_lease_door_source+rsc_source+db_source)
+                        disp_rsc_door_source+disp_line_source_raw+clock_lease_door_source+rsc_source+db_source)
     syntax = ['-std=c++17', '-fsyntax-only']
     r = subprocess.run([os.environ.get('CXX', 'clang++-19'), *syntax, str(pristine)],
                        text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)

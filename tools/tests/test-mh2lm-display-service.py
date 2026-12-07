@@ -102,6 +102,8 @@ clock_lease_door_header = (arm/'SweetClockLeaseDoor.h').read_text() if (arm/'Swe
 clock_lease_door_source = (arm/'SweetClockLeaseDoor.cpp').read_text() if clock_lease_door_header else ''
 disp_rsc_door_header = (arm/'SweetDispRscDoor.h').read_text() if (arm/'SweetDispRscDoor.h').exists() else ''
 disp_rsc_door_source = (arm/'SweetDispRscDoor.cpp').read_text() if disp_rsc_door_header else ''
+disp_line_header = (arm/'SweetDispLine.h').read_text() if (arm/'SweetDispLine.h').exists() else ''
+disp_line_source = (arm/'SweetDispLine.cpp').read_text() if disp_line_header else ''
 apps_line_header = (arm/'SweetAppsLine.h').read_text() if (arm/'SweetAppsLine.h').exists() else ''
 apps_line_source = (arm/'SweetAppsLine.cpp').read_text() if apps_line_header else ''
 # C3-05: the bounded submission queue, also a separate translation unit.
@@ -146,11 +148,19 @@ if arc_header:
 if 'class SweetBCMInfo {' in rpmh_header:
     rpmh_header = rpmh_header.replace('class SweetBCMInfo {', 'struct SweetBCMInfo {', 1)
 apps_line_source = re.sub(r'__asm__ volatile\("(dmb|dsb)[^"]*" ::: "memory"\);', '(void)0;', apps_line_source)
+if disp_line_source:
+    disp_line_source = disp_line_source.replace('uint32_t value = *(volatile uint32_t *)(base + off);',
+                                                'uint32_t value = readReg(base, off);')
+    disp_line_source = disp_line_source.replace('*(volatile uint32_t *)(base + off) = value;',
+                                                'writeReg(base, off, value);')
+    disp_line_source = disp_line_source.replace('*(volatile uint64_t *)(gic + kSweetDispGICRoute) = 0;',
+                                                'writeReg(gic, kSweetDispGICRoute, 0); writeReg(gic, kSweetDispGICRoute + 4, 0);')
+    disp_line_source = re.sub(r'__asm__ volatile\("(dmb|dsb)[^"]*" ::: "memory"\);', '(void)0;', disp_line_source)
 source = re.sub(r'^#include.*\n', '', '\n'.join([
                 apps_door_header, apps_line_header, apps_queue_header,
-                disp_branch_door_header, disp_pll_door_header, disp_rcg_door_header, disp_domain_door_header, clock_lease_door_header, disp_rsc_door_header,
+                disp_branch_door_header, disp_pll_door_header, disp_rcg_door_header, disp_domain_door_header, clock_lease_door_header, disp_rsc_door_header, disp_line_header,
                 apps_line_source, apps_door_source, apps_queue_source,
-                disp_branch_door_source, disp_pll_door_source, disp_rcg_door_source, disp_domain_door_source, clock_lease_door_source, disp_rsc_door_source,
+                disp_branch_door_source, disp_pll_door_source, disp_rcg_door_source, disp_domain_door_source, clock_lease_door_source, disp_rsc_door_source, disp_line_source,
                 rpmh_executor_header, disp_rsc_executor_header, rpmh_header, vrm_header, arc_header, bcm_header,
                 rpmh_source, vrm_source, arc_source, bcm_source, rpmh_executor_source, disp_rsc_executor_source]),
                 flags=re.M)+'\n'+source

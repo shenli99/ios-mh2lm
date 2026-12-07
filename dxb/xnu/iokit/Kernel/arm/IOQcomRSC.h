@@ -57,6 +57,7 @@
 #include "SweetAppsDoor.h"
 #include "SweetAppsLine.h"
 #include "SweetDispRscDoor.h"
+#include "SweetDispLine.h"
 
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 
@@ -85,12 +86,22 @@ enum : unsigned {
 	kIOQcomRscWindowGIC = 4,
 };
 
-/* C6-11: display RSC read-only channel instance parameters.
+/* C3-04: the executor opt-in. The property is the whole owner switch; the
+ * window, the store licence and the IRQ claim all follow from it, and a boot
+ * without it behaves exactly as C3-01/02 shipped. */
+enum : uint32_t {
+	kIOQcomRscExecutorAbi = 1,
+	kIOQcomRscExecutorGicPhysical = 0x17a00000U,
+	kIOQcomRscExecutorGicLength = 0x10000U,
+};
+
+/* C6-11 / C6-13: display RSC channel instance parameters.
  * Display RSC is a distinct DRV (DRV0, 0x0af20000/0x1c00, TCS 0x0af21c00/0x3000,
  * wrapper 0x0af30000/0x3fd4, INTID 161) living inside the MDSS/DISPCC clock
- * domain. It stays read-only throughout C6-11 (SweetMDSS remains sole writer
- * and INTID 161 owner) and performs zero MMIO until a live IOQcomClockProvider
- * display RSC access-clock lease is presented and validated. */
+ * domain. Without sweet,rsc-executor it stays read-only (C6-11); with
+ * sweet,rsc-executor=1 and the 4th GIC range it becomes the sole display RSC
+ * physical writer and INTID 161 owner (C6-13). Every display RSC register
+ * access requires a live IOQcomClockProvider display RSC access-clock lease. */
 enum : uint32_t {
 	kIOQcomRscRoleApps = 0u,
 	kIOQcomRscRoleDisplay = 1u,
@@ -101,19 +112,14 @@ enum : uint32_t {
 	kIOQcomRscDisplayTcsMaxCount = 0x3000u / 0x2a0u,
 	kIOQcomRscDisplayMinNcpt = 1u,
 	kIOQcomRscDisplayMaxNcpt = 16u,
+	kIOQcomRscDisplayGicPhysical = kIOQcomRscExecutorGicPhysical,
+	kIOQcomRscDisplayGicLength = kIOQcomRscExecutorGicLength,
 };
 enum : unsigned {
 	kIOQcomRscDisplayRangeCount = 3u,
 	kIOQcomRscDisplayMappedWindowCount = 3u,
-};
-
-/* C3-04: the executor opt-in. The property is the whole owner switch; the
- * window, the store licence and the IRQ claim all follow from it, and a boot
- * without it behaves exactly as C3-01/02 shipped. */
-enum : uint32_t {
-	kIOQcomRscExecutorAbi = 1,
-	kIOQcomRscExecutorGicPhysical = 0x17a00000U,
-	kIOQcomRscExecutorGicLength = 0x10000U,
+	kIOQcomRscDisplayExecutorRangeCount = 4u,
+	kIOQcomRscDisplayExecutorWindowCount = 4u,
 };
 
 /* Vendor geometry, taken from the apps RSC node the display owner already
@@ -234,6 +240,7 @@ class IOQcomRSCChannel : public IOService {
 	 * SoC needs on a VM_WIMG_IO mapping. */
 	uint32_t tcsRead(uint32_t offset);
 	void tcsWrite(uint32_t offset, uint32_t value);
+	bool windowWrite(unsigned window, uint32_t offset, uint32_t value);
 	void lineQuiet(uint32_t bit);
 	IOReturn lineTriggerReady(void);
 	bool handleIRQ(void);
@@ -281,9 +288,37 @@ class IOQcomRSCChannel : public IOService {
 	}
 	bool publishDisplayDoor(void);
 	void withdrawDisplayDoor(void);
+	bool validateDisplayLease(uint32_t bindingID, uint64_t leaseToken,
+	 uint64_t *genOut) const;
+	IOReturn dispReadReg(uint32_t bindingID, uint64_t leaseToken,
+	 uint32_t window, uint32_t offset, uint32_t *valueOut);
+	IOReturn dispWriteReg(uint32_t bindingID, uint64_t leaseToken,
+	 uint32_t window, uint32_t offset, uint32_t value);
+	IOReturn dispPrepareLine(uint32_t bindingID, uint64_t leaseToken);
+	IOReturn dispAdmitTrigger(uint32_t bindingID, uint64_t leaseToken);
+	IOReturn dispArmTrigger(uint32_t bindingID, uint64_t leaseToken,
+	 uint32_t slotBase, uint32_t controlValue);
+	void dispQuietLine(void);
+	bool dispInstall(void *target, bool (*callback)(void *));
+	static uint32_t dispSourceThunk(void *context);
 	static IOReturn doorObserveDisplay(void *context, uint32_t bindingID,
 	 uint64_t leaseToken, SweetDispRscObservation *out);
 	static uint32_t doorDisplayWrites(void *context);
+	static IOReturn doorDispRead(void *context, uint32_t bindingID,
+	 uint64_t leaseToken, uint32_t window, uint32_t offset, uint32_t *valueOut);
+	static IOReturn doorDispWrite(void *context, uint32_t bindingID,
+	 uint64_t leaseToken, uint32_t window, uint32_t offset, uint32_t value);
+	static IOReturn doorDispPrepareLine(void *context, uint32_t bindingID,
+	 uint64_t leaseToken);
+	static IOReturn doorDispAdmitTrigger(void *context, uint32_t bindingID,
+	 uint64_t leaseToken);
+	static IOReturn doorDispArmTrigger(void *context, uint32_t bindingID,
+	 uint64_t leaseToken, uint32_t slotBase, uint32_t controlValue);
+	static void doorDispQuietLine(void *context);
+	static bool doorDispIrq(void *context);
+	static bool doorDispInstall(void *context, void *target,
+	 bool (*callback)(void *));
+	static uint32_t doorDispIrqs(void *context);
 public:
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -303,6 +338,8 @@ public:
 	/* C3-04: the store count and the owner flag are read by the ring rows and by
 	 * the host fixture, never by a client. */
 	unsigned channelStores(void) const { return fStores; }
+	unsigned channelIrqs(void) const { return fIRQEntries; }
+	uint32_t channelEpoch(void) const { return fDispDoor.epoch; }
 	uint32_t channelRole(void) const { return fRole; }
 	uint32_t channelDrvId(void) const { return fDrvId; }
 	uint32_t channelIntid(void) const { return fIntid; }
