@@ -124,6 +124,8 @@ arc_source = (arm/'IOQcomRPMhARC.cpp').read_text() if arc_header else ''
 # directly to compare every old value.
 bcm_header = (arm/'IOQcomRPMhBCM.h').read_text() if (arm/'IOQcomRPMhBCM.h').exists() else ''
 bcm_source = (arm/'IOQcomRPMhBCM.cpp').read_text() if bcm_header else ''
+disp_bcm_header = (arm/'IOQcomDispBCM.h').read_text() if (arm/'IOQcomDispBCM.h').exists() else ''
+disp_bcm_source = (arm/'IOQcomDispBCM.cpp').read_text() if disp_bcm_header else ''
 # The rail fixtures read the migrated rail's ledger to say what the rail is
 # aggregating, so this copy opens that one class's block the same way `class`
 # is opened to `struct` above. The product keeps those members private, which
@@ -161,8 +163,8 @@ source = re.sub(r'^#include.*\n', '', '\n'.join([
                 disp_branch_door_header, disp_pll_door_header, disp_rcg_door_header, disp_domain_door_header, clock_lease_door_header, disp_rsc_door_header, disp_line_header,
                 apps_line_source, apps_door_source, apps_queue_source,
                 disp_branch_door_source, disp_pll_door_source, disp_rcg_door_source, disp_domain_door_source, clock_lease_door_source, disp_rsc_door_source, disp_line_source,
-                rpmh_executor_header, disp_rsc_executor_header, rpmh_header, vrm_header, arc_header, bcm_header,
-                rpmh_source, vrm_source, arc_source, bcm_source, rpmh_executor_source, disp_rsc_executor_source]),
+                rpmh_executor_header, disp_rsc_executor_header, rpmh_header, vrm_header, arc_header, bcm_header, disp_bcm_header,
+                rpmh_source, vrm_source, arc_source, bcm_source, disp_bcm_source, rpmh_executor_source, disp_rsc_executor_source]),
                 flags=re.M)+'\n'+source
 if (arm/'SweetPanelPins.h').exists():
     pins_header = (arm/'SweetPanelPins.h').read_text().replace('class SweetPanelPins :', 'struct SweetPanelPins :').replace('class SweetPanelPinsClient :', 'struct SweetPanelPinsClient :')

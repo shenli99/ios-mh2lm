@@ -185,7 +185,11 @@ patched_prelude = c605_ns['prelude'].replace(
 assert 'virtual IOMemoryMap*mapDeviceMemoryWithIndex' in patched_prelude
 
 # Inject optional delegation flags into Harness() right before make(n) and displayMake(d, r)
+# and use real SM8150 display BCM VCDs (CN0=5, MM1=4, MM0=4, SH0=1, MC0=0, ACV=11).
 patched_helpers = c605_ns['helpers'].replace(
+    'const unsigned widths[]={4,32,32,16,4,0},vcds[]={0,2,1,2,0,11};',
+    'const unsigned widths[]={4,32,32,16,4,0},vcds[]={5,4,4,1,0,11};',
+).replace(
     'n=nub();r=make(n);d=displayNub();m=displayMake(d,r);',
     'n=nub();if(gDelegateRpmh){uint32_t _one=1;OSData*_dd=OSData::withBytes(&_one,4);n->setProperty("sweet,rpmh-executor-delegated",_dd);_dd->release();}'
     'r=make(n);d=displayNub();if(gDelegateMdss){uint32_t _one=1;OSData*_md=OSData::withBytes(&_one,4);d->setProperty("sweet,display-noc-delegated",_md);_md->release();}'

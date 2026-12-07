@@ -422,6 +422,21 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/SweetMDSSNoC.inc 'SWEET MDSS NOC: disp-exec=delegated maps=none; no rsc/tcs/wrapper/gic window here, no irq handler here'
             require_marker xnu/iokit/Kernel/arm/SweetMDSSNoC.inc 'SWEET MDSS NOC: phase=delegate result=0 owner=%s epoch=%u stores-here=0 irq-handlers-here=0'
             require_marker xnu/iokit/Kernel/arm/SweetMDSSNoC.inc 'SWEET MDSS NOC: active-exec=delegated tcs=%u commands=%u open=%u owner=IOQcomRSCChannel irq=161 epoch=%u channel-irqs=%u channel-stores=%u'
+            # C6-14: indivisible [MM1, MM0] display BCM/VCD group voter client (IOQcomDispBCM).
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomDispBCM.cpp'
+            require_marker xnu/iokit/Kernel/arm/SweetRPMh.h 'friend class IOQcomDispBCM;'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispBCM.h 'class IOQcomDispBCM'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispBCM.cpp 'IOQcomDispBCM::init(const SweetBCMInfo *mm1, const SweetBCMInfo *mm0)'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispBCM.cpp 'IOQcomDispBCM::plan(unsigned slot, const SweetBandwidth proposal[2], bool release,'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispBCM.cpp 'IOQcomDispBCM::commitGroup(uint64_t token, const SweetDispBCMPlan &plan)'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispBCM.cpp 'SWEET DISP BCM: group=mm-vcd owner=disp-bcm-mm vcd=%u members=2 mm1=%#x/u=%u mm0=%#x/u=%u; one atomic VCD group, aggregate and encoding folded here'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispBCM.cpp 'SWEET DISP BCM: token=%llu group=mm-vcd vcd=%u encode count=%u mm1=%#x:%#x mm0=%#x:%#x wait=%#x enable=%#x; atomic VCD commit on mm0'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispBCM.cpp 'SWEET DISP BCM: token=%llu group=mm-vcd vcd=%u commit count=%u mm1=%#x mm0=%#x owned=1; ledger moved on display RSC ACK only'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispBCM.cpp 'SWEET DISP BCM: token=%llu group=mm-vcd vcd=%u no-write mm1=%#x mm0=%#x owned=%u count=0; group unchanged, no TCS'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSNoC.inc 'fDispBCM.plan(slot,proposal.port,release,&fDispBCMPlan)'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSNoC.inc 'fDispBCM.commitGroup(status.token,fDispBCMPlan)'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSNoC.inc 'fDispBCM.retireSlot(fNoCSlot,lease.vote.port,fNoCReleasing,result)'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSNoC.inc 'SWEET DISP BCM: group=mm-vcd phase=bind detail=vcd-not-exclusive'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

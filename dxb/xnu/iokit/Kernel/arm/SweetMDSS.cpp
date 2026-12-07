@@ -19,6 +19,7 @@
 #include "SweetClockLeaseDoor.h"
 #include "SweetDispRscDoor.h"
 #include "SweetDispRscExecutor.h"
+#include "IOQcomDispBCM.h"
 #include "SweetDSILink.h"
 #include "SweetPanelProfile.h"
 #include "SweetPanelSDRColor.h"
@@ -470,6 +471,10 @@ class SweetMDSS : public SweetDisplayBackend {
  uint32_t fNoCApplied[SweetDisplayBCMCount];
  unsigned fNoCOrder[5];
  SweetRPMhWord fNoCOperations[SweetDispRscExecutor::kCapacity];
+ /* C6-14: single-ledger voter client for indivisible [MM1, MM0] VCD group. */
+ IOQcomDispBCM fDispBCM;
+ SweetDispBCMPlan fDispBCMPlan;
+ bool fDispBCMActive;
  /* Evidence only: never consumed by admission, completion or cleanup. */
  struct NoCRegisterSample {
   bool valid; uint64_t at;

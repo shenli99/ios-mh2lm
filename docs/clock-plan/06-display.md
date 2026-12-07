@@ -600,3 +600,16 @@ rate 多半是 Unknown，而一个大多数时候只能回答 Unknown 的能力�
 - **实机检验**：该组自然请求记录全部成员及真实完成；数据票仍走 display RSC。其他组保持原状态。
 - **预期结果**：一组数据带宽语义迁移通过，剩余组按实例继续。
 - **失败归属**：C6-14/<group-ID> aggregation／encode／commit／completion。
+
+#### C6-14 本机验证完成（待 0195 实机闭环，C6 当前保持 13/14，2026-12-07）
+
+- **迁移对象与不可拆分 VCD 组边界（基于 0194 真机 SM8150 Command DB 实况）**：
+  - **唯一不可拆分多成员组 `[MM1, MM0]`（共享 `vcd=4`）**：0194 真环实证 SM8150 显示侧 5 项 BCM 中仅 `MM1`（`0x50088`, `unit=1670000`, `width=32`, `vcd=4`）与 `MM0`（`0x50084`, `unit=1670000`, `width=64`, `vcd=4`）共享同一 VCD 并存在硬原子提交依赖（`cmd[0]=MM1` 无 `WAIT`/无 `COMMIT` `msg=0x10008`，`cmd[1]=MM0` 末条带 `WAIT+COMMIT` `msg=0x10108`、`data |= 1<<30`、`wait=0x2`、`enable=0x3`）；其余单成员组 `MC0`（`vcd=0`）、`SH0`（`vcd=1`）、`ACV`（`vcd=11`）保留在 `SweetMDSS` 兼容层，apps `CN0`（`vcd=5`）保持在 C4-09 `IOQcomRPMhBCM`（`IOQcomRPMhBCM.{h,cpp}` 零改动），display RSC 执行器保持在 C6-13 `IOQcomRSCChannel`（复用 `0194` ADT，无需新增 ADT 属性）。
+  - **纯语义 voter 客户端 `IOQcomDispBCM.{h,cpp}`（接入 `files.arm64`，`SweetRPMh.h` 仅对 `SweetBCMInfo` 开放友元）**：零 MMIO、零堆分配、零锁、零 `IOService`/`IOTimerEventSource`；独揽 4 槽双端口 `[port[0], port[1]]` 聚合（`MM1` 逐端口最大 avg/peak 32B×1 缩放；`MM0` 端口 avg 之和与最大 peak 32B×2 编码）、VCD 独占性与元数据校验、脏状态短路（未变发 `count=0` `no-write`，任意一成员变动均原子发 2 条不拆分）、单账本（`commitGroup()` 仅在 display RSC ACK 清理后推进 `fApplied`/`fOwned`，`retireSlot()` 仅在 `result==kIOReturnSuccess` 推进槽位）。
+  - **`SweetMDSS` 单账本与零回退边界**：`SweetMDSSNoC.inc` 校验 `MM1.vcd == MM0.vcd` 且不与 `SH0`/`MC0`/`ACV` 冲突（`mmVcdExclusive`）；委派树下若 VCD 非独占直接报错 `detail=vcd-not-exclusive` 返回 `kIOReturnUnsupported`（零回退写）；启用 `fDispBCMActive` 后，`SweetMDSS` 对 `MM1`/`MM0` 永不更新旧 `fNoCApplied`/`fNoCOwned`，仅由 `IOQcomDispBCM` 维护唯一聚合账本，同时兼容层继续独立提交 `MC0`/`SH0`/`ACV`。
+- **本机验证（已通过，待 CI `0195` 真机实测收口）**：
+  - **端到端宿主测试（ASan/UBSan）**：`tools/tests/test-mh2lm-disp-bcm-group.py`（独立 `IOQcomDispBCM` 单元与边界拒绝套件 ＋ 不对称单端口变化原子 2 条不拆组 ＋ 真实 SM8150 Command DB 全栈委派启动 / config-only `token=2` `no-write` 零 TCS 飞行 / 息屏释放 `[MM1=0, MM0=0x40000000]` / 唤醒重取 `token=3` ＋ 精确 TCS MMIO 写序 `MM1(0x10008/0x50088/no-commit) → MM0(0x10108/0x50084/commit) → wait=0x2 → enable=0x3` ＋ 单账本验证 `fNoCApplied[MM1/MM0]==0` & `fNoCOwned&(MM1|MM0)==0` ＋ Command DB VCD 冲突零回退拒绝 ＋ 在途撤门未 ACK 不推进账本 ＋ apps `CN0` 独立）＋ 17 套既有时钟/DISPCC/RSC/display/RPMh 回归套件（**18/18 全绿**，含 `test-mh2lm-rpmh-bcm-cn0.py` 与 `test-mh2lm-display-noc.py`）。
+  - **变异检验**：**10/10** 独立 C6-14 变异全杀（100%）。
+  - **ARM64 交叉编译**：基于 `artifact-0194/buildtree` 真 XNU 环境编译全部 **14** 个内核目标文件（含新增 `IOQcomDispBCM.cpp` 5,512 B 与 `SweetMDSS.cpp` 344,936 B）全部 `rc=0`。
+  - **审计器自检**：`audit-clock-log.py --c6-14` ＋ `make-c6-14-ring.py` ＋ `selftest-c6-14-auditor.py`（8/8 实编 C++ 产物行零归一化逐字节一致、17 个合成环变体 2 正 15 负、与真 `0194` 环双向范围检查）及 `selftest-c6-13-auditor.py`、`selftest-c6-12-auditor.py` 回归全绿。
+  - **状态说明**：当前仅完成本机验证，待 CircleCI 构建 **`0195`** 并于真机 LG G8X 提取 `sweetlog-0195-0.bin` 经 `--c6-14` 全链审计通过后，再正式收口 **C6-14**（届时 C6 主进度将由 **13/14 → 14/14** 完结）。

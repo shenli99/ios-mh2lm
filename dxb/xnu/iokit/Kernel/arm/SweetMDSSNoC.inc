@@ -582,15 +582,18 @@ bool SweetMDSS::noCPlan(const SweetDisplayBandwidth &v)
  if (v.port[0].average>~0ULL-v.port[1].average) return false;
  uint64_t average=v.port[0].average+v.port[1].average;
  uint64_t peak=v.port[0].peak>v.port[1].peak ? v.port[0].peak : v.port[1].peak;
- unsigned x=0,y=0,a=0,b=0;
- if (!fNoCInfo[SweetBCMMM1].scale(v.port[0].average,32,1,&x) ||
-     !fNoCInfo[SweetBCMMM1].scale(v.port[1].average,32,1,&a) ||
-     !fNoCInfo[SweetBCMMM1].scale(v.port[0].peak,32,1,&y) ||
-     !fNoCInfo[SweetBCMMM1].scale(v.port[1].peak,32,1,&b)) return false;
- if (a>x) x=a;
- if (b>y) y=b;
- fNoCValues[SweetBCMMM1]=(x||y ? 1u<<29 : 0u)|(x<<14)|y;
- for (unsigned r=SweetBCMMM0;r<SweetDisplayBCMCount;++r) {
+ if (!fDispBCMActive) {
+  unsigned x=0,y=0,a=0,b=0;
+  if (!fNoCInfo[SweetBCMMM1].scale(v.port[0].average,32,1,&x) ||
+      !fNoCInfo[SweetBCMMM1].scale(v.port[1].average,32,1,&a) ||
+      !fNoCInfo[SweetBCMMM1].scale(v.port[0].peak,32,1,&y) ||
+      !fNoCInfo[SweetBCMMM1].scale(v.port[1].peak,32,1,&b)) return false;
+  if (a>x) x=a;
+  if (b>y) y=b;
+  fNoCValues[SweetBCMMM1]=(x||y ? 1u<<29 : 0u)|(x<<14)|y;
+ }
+ unsigned firstLegacy=fDispBCMActive ? SweetBCMSH0 : SweetBCMMM0;
+ for (unsigned r=firstLegacy;r<SweetDisplayBCMCount;++r) {
   unsigned width=r==SweetBCMMM0 ? 32 : (r==SweetBCMSH0 ? 16 : 4);
   unsigned ports=r==SweetBCMMM0 ? 2 : 4;
   SweetBandwidth bandwidth=r==SweetBCMMM0 ? SweetBandwidth{average,peak} :
@@ -600,7 +603,8 @@ bool SweetMDSS::noCPlan(const SweetDisplayBandwidth &v)
   if (!fNoCInfo[r].encode(bandwidth.average,bandwidth.peak,width,ports,&fNoCValues[r])) return false;
  }
  fNoCCount=0;
- for (unsigned r=1;r<SweetDisplayBCMCount;++r)
+ unsigned firstOrder=fDispBCMActive ? SweetBCMSH0 : SweetBCMMM1;
+ for (unsigned r=firstOrder;r<SweetDisplayBCMCount;++r)
   if (((fNoCOwned&(1u<<r)) && fNoCApplied[r]!=fNoCValues[r]) ||
       (!(fNoCOwned&(1u<<r)) && fNoCValues[r])) fNoCOrder[fNoCCount++]=r;
  for (unsigned i=1;i<fNoCCount;++i) {
@@ -609,6 +613,16 @@ bool SweetMDSS::noCPlan(const SweetDisplayBandwidth &v)
    fNoCOrder[j]=fNoCOrder[j-1]; --j;
   }
   fNoCOrder[j]=value;
+ }
+ if (fDispBCMActive && fDispBCMPlan.count==IOQcomDispBCM::kMembers) {
+  /* Insert the indivisible [MM1, MM0] group atomically at its shared VCD. */
+  unsigned pos=0;
+  uint32_t gvcd=fDispBCM.vcd();
+  while (pos<fNoCCount && fNoCInfo[fNoCOrder[pos]].vcd<gvcd) ++pos;
+  for (unsigned k=fNoCCount;k>pos;--k) fNoCOrder[k+1]=fNoCOrder[k-1];
+  fNoCOrder[pos]=SweetBCMMM1;
+  fNoCOrder[pos+1]=SweetBCMMM0;
+  fNoCCount+=IOQcomDispBCM::kMembers;
  }
  return true;
 }
@@ -645,6 +659,24 @@ IOReturn SweetMDSS::beginBandwidth(unsigned slot,const SweetDisplayBandwidth &pr
  }
  for (unsigned r=0;r<SweetDisplayBCMCount;++r)
   if (fRPMh->copyBCMInfo((SweetDisplayBCM)r,&fNoCInfo[r])!=kIOReturnSuccess) return kIOReturnNotReady;
+ bool mmVcdExclusive=fNoCInfo[SweetBCMMM1].vcd==fNoCInfo[SweetBCMMM0].vcd;
+ for (unsigned r=SweetBCMSH0;mmVcdExclusive && r<SweetDisplayBCMCount;++r)
+  if (fNoCInfo[r].vcd==fNoCInfo[SweetBCMMM1].vcd) mmVcdExclusive=false;
+ if (mmVcdExclusive) {
+  if (!fDispBCM.bound() && !fDispBCM.init(&fNoCInfo[SweetBCMMM1],&fNoCInfo[SweetBCMMM0]))
+   return kIOReturnUnsupported;
+  fDispBCMActive=true;
+  IOReturn brc=fDispBCM.plan(slot,proposal.port,release,&fDispBCMPlan);
+  if (brc!=kIOReturnSuccess) return brc;
+ } else {
+  if (fNoCDelegated) {
+   SWEET_LOG_ERROR("SWEET DISP BCM: group=mm-vcd phase=bind detail=vcd-not-exclusive mm1-vcd=%u mm0-vcd=%u; refusing fallback\n",
+       fNoCInfo[SweetBCMMM1].vcd,fNoCInfo[SweetBCMMM0].vcd);
+   return kIOReturnUnsupported;
+  }
+  fDispBCMActive=false;
+  fDispBCMPlan={};
+ }
  unsigned check=0;
  if (!fNoCInfo[0].scale(target.registerPeak,4,1,&check) || !noCPlan(target)) return kIOReturnBadArgument;
  if (!fNoCClaimed) {
@@ -661,6 +693,7 @@ IOReturn SweetMDSS::beginBandwidth(unsigned slot,const SweetDisplayBandwidth &pr
  if (!release) { lease={}; lease.vote=proposal; lease.status.token=++fNoCNextToken; }
  lease.status.state=release ? SweetNoCReleasing : SweetNoCPending;
  lease.status.acknowledged=0; lease.status.registerAcknowledged=false; lease.status.uncertain=false;
+ if (fDispBCMActive) fDispBCM.logPlan(lease.status.token,fDispBCMPlan);
  fNoCPhase=NAppsRaise; fNoCDeadline=scanout_now()+1500000000ULL;
  fNoCEvidence={}; fNoCEvidence.requestAt=fNoCDeadline-1500000000ULL;
  fNoCTimer->setTimeoutUS(1); return kIOReturnSuccess;
@@ -700,22 +733,39 @@ IOReturn SweetMDSS::noCQueueGroup(void)
   if (chosen<0 && idle && idle!=~0u && irq!=~0u && !(irq&(1u<<t)) && (!enabled || (fNoCSlotsOwned&(1u<<t)))) chosen=(int)t;
  }
  if (chosen<0) return kIOReturnBusy;
- fNoCGroup=1;
- unsigned vcd=fNoCInfo[fNoCOrder[fNoCCursor]].vcd;
- while (fNoCCursor+fNoCGroup<fNoCCount && fNoCInfo[fNoCOrder[fNoCCursor+fNoCGroup]].vcd==vcd) ++fNoCGroup;
+ const bool migratedGroup=fDispBCMActive && fNoCOrder[fNoCCursor]==SweetBCMMM1;
+ if (migratedGroup) {
+  if (fDispBCMPlan.count!=IOQcomDispBCM::kMembers || fNoCCursor+IOQcomDispBCM::kMembers>fNoCCount ||
+      fNoCOrder[fNoCCursor+1]!=SweetBCMMM0) return kIOReturnIOError;
+  fNoCGroup=fDispBCMPlan.count;
+ } else {
+  fNoCGroup=1;
+  unsigned vcd=fNoCInfo[fNoCOrder[fNoCCursor]].vcd;
+  while (fNoCCursor+fNoCGroup<fNoCCount &&
+         !(fDispBCMActive && fNoCOrder[fNoCCursor+fNoCGroup]==SweetBCMMM1) &&
+         fNoCInfo[fNoCOrder[fNoCCursor+fNoCGroup]].vcd==vcd) ++fNoCGroup;
+ }
  if (fNoCGroup>fNoCNCPT) return kIOReturnNoResources; /* Never split a VCD commit. */
  fNoCTCS=(unsigned)chosen; fNoCSavedIRQ=noCRd(kSweetDispRscWindowTCS,NIRQEnable);
  if (fNoCDoorFault) return kIOReturnNotReady;
  if (fNoCSavedIRQ==~0u) return kIOReturnIOError;
  fNoCOp=fNoCOps=0; fNoCExecuting=fNoCProgress=fNoCWriteIssued=false;
  uint32_t b=fNoCTCS*NStride, bit=1u<<fNoCTCS;
- fNoCEnable=(1u<<fNoCGroup)-1u; fNoCWait=1u<<(fNoCGroup-1);
+ fNoCEnable=migratedGroup ? fDispBCMPlan.enableMask : ((1u<<fNoCGroup)-1u);
+ fNoCWait=migratedGroup ? fDispBCMPlan.waitMask : (1u<<(fNoCGroup-1));
  noCAdd(NIRQEnable,fNoCSavedIRQ&~bit);
  for (unsigned c=0;c<fNoCGroup;++c) {
-  unsigned r=fNoCOrder[fNoCCursor+c]; bool last=c+1==fNoCGroup;
-  noCAdd(b+NMessage+c*NCommandStride,8u|(1u<<16)|(last ? 1u<<8 : 0u));
-  noCAdd(b+NAddress+c*NCommandStride,fNoCInfo[r].address);
-  noCAdd(b+NDataRegister+c*NCommandStride,fNoCValues[r]|(last ? 1u<<30 : 0u));
+  if (migratedGroup) {
+   const SweetDispBCMCommand &cmd=fDispBCMPlan.cmd[c];
+   noCAdd(b+NMessage+c*NCommandStride,cmd.message);
+   noCAdd(b+NAddress+c*NCommandStride,cmd.address);
+   noCAdd(b+NDataRegister+c*NCommandStride,cmd.data);
+  } else {
+   unsigned r=fNoCOrder[fNoCCursor+c]; bool last=c+1==fNoCGroup;
+   noCAdd(b+NMessage+c*NCommandStride,8u|(1u<<16)|(last ? 1u<<8 : 0u));
+   noCAdd(b+NAddress+c*NCommandStride,fNoCInfo[r].address);
+   noCAdd(b+NDataRegister+c*NCommandStride,fNoCValues[r]|(last ? 1u<<30 : 0u));
+  }
  }
  noCAdd(b+NWait,fNoCWait); noCAdd(b+NEnable,fNoCEnable);
  uint32_t control=noCRd(kSweetDispRscWindowTCS,b+NControl)&~NTrigger;
@@ -730,10 +780,16 @@ IOReturn SweetMDSS::noCQueueGroup(void)
  fNoCEvidence.groupDeadline=fNoCStepDeadline;
  fNoCEvidence.cursor=fNoCCursor; fNoCEvidence.count=fNoCGroup; fNoCEvidence.tcs=fNoCTCS;
  for (unsigned c=0;c<fNoCGroup;++c) {
-  unsigned r=fNoCOrder[fNoCCursor+c]; bool last=c+1==fNoCGroup;
-  fNoCEvidence.commands[c]={r,fNoCInfo[r].vcd,fNoCInfo[r].address,
-      8u|(1u<<16)|(last ? 1u<<8 : 0u),fNoCValues[r]|(last ? 1u<<30 : 0u),
-      NIssued|(last ? NComplete : 0u),0,0};
+  if (migratedGroup) {
+   const SweetDispBCMCommand &cmd=fDispBCMPlan.cmd[c];
+   fNoCEvidence.commands[c]={cmd.resource,cmd.vcd,cmd.address,cmd.message,cmd.data,
+       NIssued|(cmd.commit ? NComplete : 0u),0,0};
+  } else {
+   unsigned r=fNoCOrder[fNoCCursor+c]; bool last=c+1==fNoCGroup;
+   fNoCEvidence.commands[c]={r,fNoCInfo[r].vcd,fNoCInfo[r].address,
+       8u|(1u<<16)|(last ? 1u<<8 : 0u),fNoCValues[r]|(last ? 1u<<30 : 0u),
+       NIssued|(last ? NComplete : 0u),0,0};
+  }
  }
  return kIOReturnSuccess;
 }
@@ -957,9 +1013,14 @@ void SweetMDSS::advanceNoC(void)
  }
  if (fNoCOps) {
   fNoCSlotsOwned|=bit;
-  for (unsigned c=0;c<fNoCGroup;++c) {
-   unsigned r=fNoCOrder[fNoCCursor+c];
-   fNoCApplied[r]=fNoCValues[r]; fNoCOwned|=1u<<r; status.acknowledged|=1u<<r;
+  if (fDispBCMActive && fNoCOrder[fNoCCursor]==SweetBCMMM1) {
+   fDispBCM.commitGroup(status.token,fDispBCMPlan);
+   status.acknowledged|=(1u<<SweetBCMMM1)|(1u<<SweetBCMMM0);
+  } else {
+   for (unsigned c=0;c<fNoCGroup;++c) {
+    unsigned r=fNoCOrder[fNoCCursor+c];
+    fNoCApplied[r]=fNoCValues[r]; fNoCOwned|=1u<<r; status.acknowledged|=1u<<r;
+   }
   }
   fNoCCursor+=fNoCGroup;
   if (fNoCCursor<fNoCCount) {
@@ -1018,6 +1079,7 @@ void SweetMDSS::finishNoC(IOReturn result,bool uncertain,const char *reason)
  quietNoCIRQ();
  NoCLease &lease=fNoCLeases[fNoCSlot];
  lease.status.result=result; lease.status.uncertain=uncertain;
+ if (fDispBCMActive) fDispBCM.retireSlot(fNoCSlot,lease.vote.port,fNoCReleasing,result);
  if (result==kIOReturnSuccess) {
   lease.active=!fNoCReleasing;
   lease.status.state=fNoCReleasing ? SweetNoCReleased : SweetNoCHeld;
@@ -1045,6 +1107,8 @@ void SweetMDSS::stopNoC(void)
  fNoCExecutorReported=false;
  fNoCInstalled=false;
  if (noCBusy()) finishNoC(kIOReturnAborted,fNoCTouched);
+ fDispBCM.reset();
+ fDispBCMActive=false;
  if (fNoCTimer) fNoCTimer->cancelTimeout();
  /* No implicit CN0/BCM withdrawal or clock/domain collapse during teardown. */
 }

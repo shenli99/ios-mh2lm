@@ -66,10 +66,10 @@ enum SweetDisplayBCM : unsigned { SweetBCMCN0, SweetBCMMM1, SweetBCMMM0,
 class SweetBCMInfo {
  friend class SweetRPMh;
  friend class SweetMDSS;
- /* C4-09: the migrated CN0 vote's owner builds the word from this row, so the
-  * row's scale rule and geometry are readable by exactly that one client and
-  * nobody else. */
+ /* C4-09 / C6-14: the migrated BCM voter clients build words from this row, so
+  * the row's scale/encode rules and geometry stay private to the owners. */
  friend class IOQcomRPMhBCM;
+ friend class IOQcomDispBCM;
  uint32_t address, unit;
  unsigned width, vcd, enableMask;
  bool encode(uint64_t,uint64_t,unsigned,unsigned,uint32_t *) const;
