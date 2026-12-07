@@ -601,15 +601,25 @@ rate 多半是 Unknown，而一个大多数时候只能回答 Unknown 的能力�
 - **预期结果**：一组数据带宽语义迁移通过，剩余组按实例继续。
 - **失败归属**：C6-14/<group-ID> aggregation／encode／commit／completion。
 
-#### C6-14 本机验证完成（待 0195 实机闭环，C6 当前保持 13/14，2026-12-07）
+#### C6-14 实机收口（0195，C6 全部 14/14 主卡实机完结，2026-12-07）
 
 - **迁移对象与不可拆分 VCD 组边界（基于 0194 真机 SM8150 Command DB 实况）**：
   - **唯一不可拆分多成员组 `[MM1, MM0]`（共享 `vcd=4`）**：0194 真环实证 SM8150 显示侧 5 项 BCM 中仅 `MM1`（`0x50088`, `unit=1670000`, `width=32`, `vcd=4`）与 `MM0`（`0x50084`, `unit=1670000`, `width=64`, `vcd=4`）共享同一 VCD 并存在硬原子提交依赖（`cmd[0]=MM1` 无 `WAIT`/无 `COMMIT` `msg=0x10008`，`cmd[1]=MM0` 末条带 `WAIT+COMMIT` `msg=0x10108`、`data |= 1<<30`、`wait=0x2`、`enable=0x3`）；其余单成员组 `MC0`（`vcd=0`）、`SH0`（`vcd=1`）、`ACV`（`vcd=11`）保留在 `SweetMDSS` 兼容层，apps `CN0`（`vcd=5`）保持在 C4-09 `IOQcomRPMhBCM`（`IOQcomRPMhBCM.{h,cpp}` 零改动），display RSC 执行器保持在 C6-13 `IOQcomRSCChannel`（复用 `0194` ADT，无需新增 ADT 属性）。
   - **纯语义 voter 客户端 `IOQcomDispBCM.{h,cpp}`（接入 `files.arm64`，`SweetRPMh.h` 仅对 `SweetBCMInfo` 开放友元）**：零 MMIO、零堆分配、零锁、零 `IOService`/`IOTimerEventSource`；独揽 4 槽双端口 `[port[0], port[1]]` 聚合（`MM1` 逐端口最大 avg/peak 32B×1 缩放；`MM0` 端口 avg 之和与最大 peak 32B×2 编码）、VCD 独占性与元数据校验、脏状态短路（未变发 `count=0` `no-write`，任意一成员变动均原子发 2 条不拆分）、单账本（`commitGroup()` 仅在 display RSC ACK 清理后推进 `fApplied`/`fOwned`，`retireSlot()` 仅在 `result==kIOReturnSuccess` 推进槽位）。
   - **`SweetMDSS` 单账本与零回退边界**：`SweetMDSSNoC.inc` 校验 `MM1.vcd == MM0.vcd` 且不与 `SH0`/`MC0`/`ACV` 冲突（`mmVcdExclusive`）；委派树下若 VCD 非独占直接报错 `detail=vcd-not-exclusive` 返回 `kIOReturnUnsupported`（零回退写）；启用 `fDispBCMActive` 后，`SweetMDSS` 对 `MM1`/`MM0` 永不更新旧 `fNoCApplied`/`fNoCOwned`，仅由 `IOQcomDispBCM` 维护唯一聚合账本，同时兼容层继续独立提交 `MC0`/`SH0`/`ACV`。
-- **本机验证（已通过，待 CI `0195` 真机实测收口）**：
+- **本机验证（已通过）**：
   - **端到端宿主测试（ASan/UBSan）**：`tools/tests/test-mh2lm-disp-bcm-group.py`（独立 `IOQcomDispBCM` 单元与边界拒绝套件 ＋ 不对称单端口变化原子 2 条不拆组 ＋ 真实 SM8150 Command DB 全栈委派启动 / config-only `token=2` `no-write` 零 TCS 飞行 / 息屏释放 `[MM1=0, MM0=0x40000000]` / 唤醒重取 `token=3` ＋ 精确 TCS MMIO 写序 `MM1(0x10008/0x50088/no-commit) → MM0(0x10108/0x50084/commit) → wait=0x2 → enable=0x3` ＋ 单账本验证 `fNoCApplied[MM1/MM0]==0` & `fNoCOwned&(MM1|MM0)==0` ＋ Command DB VCD 冲突零回退拒绝 ＋ 在途撤门未 ACK 不推进账本 ＋ apps `CN0` 独立）＋ 17 套既有时钟/DISPCC/RSC/display/RPMh 回归套件（**18/18 全绿**，含 `test-mh2lm-rpmh-bcm-cn0.py` 与 `test-mh2lm-display-noc.py`）。
   - **变异检验**：**10/10** 独立 C6-14 变异全杀（100%）。
   - **ARM64 交叉编译**：基于 `artifact-0194/buildtree` 真 XNU 环境编译全部 **14** 个内核目标文件（含新增 `IOQcomDispBCM.cpp` 5,512 B 与 `SweetMDSS.cpp` 344,936 B）全部 `rc=0`。
   - **审计器自检**：`audit-clock-log.py --c6-14` ＋ `make-c6-14-ring.py` ＋ `selftest-c6-14-auditor.py`（8/8 实编 C++ 产物行零归一化逐字节一致、17 个合成环变体 2 正 15 负、与真 `0194` 环双向范围检查）及 `selftest-c6-13-auditor.py`、`selftest-c6-12-auditor.py` 回归全绿。
-  - **状态说明**：当前仅完成本机验证，待 CircleCI 构建 **`0195`** 并于真机 LG G8X 提取 `sweetlog-0195-0.bin` 经 `--c6-14` 全链审计通过后，再正式收口 **C6-14**（届时 C6 主进度将由 **13/14 → 14/14** 完结）。
+- **0195 实机收口证据（2026-12-07）**：
+  - 内核 `kernel.development.mh2lm`（`18,280,400 B`，SHA256 `125c24fd…`，`SHA256SUMS: OK`，构建树全部 96/96 份核心源码与 `acfa33d` 逐字节一致）；打包脚本 `out-bs/mk16k-0195.sh`（新增 8 条 C6-14 符号门＋6 条字面量门，沿用 `0194` `ADT_DISPCC` `25,160 B` / `25601842…`，拿 `0194` 内核负向门禁精确报缺 `__ZN13IOQcomDispBCM10retireSlotEjPK14SweetBandwidthbi`，两趟 19 张镜像逐字节一致）；主图 `boot-16k-0195-gpioirq-panel-pipeline.img`（`35,545,088 B`，SHA256 `d4c80aba…`，内嵌 FAT ramdisk 抽回 `kernel.macho` 与 `kernel.macho.adt` 逐字节一致）；`fastboot boot` 一次亮屏进桌面，显示、触控、调亮度与完整息屏→亮屏唤醒全部无异常。
+  - 真环 `logs/sweetlog-0195-0.bin`（SHA256 `fcb325db…`，`4,198,400 B`，`total=512231` / `flush_sequence=10` / 未回卷，5,737 行）经 `--c6-14` 全链审计一次 `rc=0`（报告 `scratch/artifact-0128/device-log-review-0195-c6-14.json`）：`clock_error=0`、`error_inventory` 空、`clock_warn=15`（零新增）、`clock_lines_total=268`、`console_rows.longest=251/254`。
+  - **关键实机行序（覆盖启动抬票 ＋ config-only `no-write` ＋ 息屏归零 ＋ 亮屏重取全四态，`encodes=3` / `commits=3` / `nowrites=1`）**：
+    - **Apps `CN0` 独立**：第 2435 行 `SWEET RPMH BCM: name=CN0 owner=bcm-cn0` 照常独立运行；
+    - **首次绑定与启动抬票（`token=1`）**：第 2472 行绑定 `group=mm-vcd owner=disp-bcm-mm vcd=4 members=2 mm1=0x50088/u=1670000 mm0=0x50084/u=1670000` → 第 2473 行编码 `encode count=2 mm1=0x50088:0x20000ef9 mm0=0x50084:0x60001df1 wait=0x2 enable=0x3` → 第 2605 行 display `IOQcomRSCChannel`（`epoch=1`, `entries=0`）完成 `commands=2` ACTIVE 事务 → 第 2609 行 ACK 后提交 `commit count=2 mm1=0x20000ef9 mm0=0x20001df1 owned=1` → `SWEET MDSS NOC: token=1 state=2 ACK mask=0x3e` → `operation=1`；
+    - **Config-only 未变短路（`token=2`）**：`no-write mm1=0x20000ef9 mm0=0x20001df1 owned=1 count=0` → `SWEET MDSS NOC: token=2 state=2 ACK mask=0`（零 TCS 飞行）；
+    - **息屏归零（`token=1 state=4`）**：`encode count=2 mm1=0x50088:0 mm0=0x50084:0x40000000 wait=0x2 enable=0x3` → `commands=2 entries=0` 完成 → `commit count=2 mm1=0 mm0=0 owned=1` → `ACK mask=0x3e` → `operation=2 parked=1 data-parked=1`；
+    - **亮屏重取（`token=3 state=2`）**：`encode count=2 mm1=0x50088:0x20000ef9 mm0=0x50084:0x60001df1 wait=0x2 enable=0x3` → `commands=2 entries=0` 完成 → `commit count=2 mm1=0x20000ef9 mm0=0x20001df1 owned=1` → `ACK mask=0x3e` → `operation=3 data-restored=1 link-rebuilt=1 own-rails=0xf`；全卡 `evidence=proven`/`card_evidence=true`/`unexpected=false`。
+  - **双向不兜底实测成立**：真 `0195` 交 `--c6-13` 与 `--c6-12` 均拒，真 `0194` 交 `--c6-14` 拒，`--c6-13` 仍收真 `0194`。
+  - **里程碑**：**C6-14 正式实机收口，C6 全部 14/14 主卡（C6-01～C6-14，含子卡 C6-03b/C6-03c/C6-09b）实机全数完结。**
