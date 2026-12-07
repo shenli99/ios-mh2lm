@@ -356,18 +356,28 @@ rate 多半是 Unknown，而一个大多数时候只能回答 Unknown 的能力�
 - **预期结果**：display RSC 有可供未来 channel 使用的单向依赖接口。
 - **失败归属**：C6-06 dependency／lease／access-fence。
 
-#### C6-06 实现与本机验证（待 0189 实机收口，2026-12-06）
+#### C6-06 实现、本机验证与 0189 实机收口（2026-12-07）
 
 - **单向依赖接口与公共句柄绑定**：
   - 复用 `SweetClockLeaseDoor` 与 `IOQcomClockProvider` 多消费者组表（零 ABI 变更）：`SweetClockLeaseDoor.h` 新增 `kSweetClockLeaseRscMask=0x381u`、`kSweetClockLeaseRscCount=4u` 与 `kSweetDispClockLocalNonGdscAhb=5u`／`kSweetDispClockLocalRsccAhb=13u`／`kSweetDispClockLocalRsccVsync=14u`；`IOQcomDispCC::ownsHandoffClock()` 现开放全部 10 支已于 C6-03／03b／03c 实机闭环的显示 branch（含 `cc2:0x5` `non_gdsc_ahb`，拒绝未拥有 ID，保持 `writeRegister(`=10、`*(volatile uint32_t *)`=1 零新增写路径）；`IOQcomClockProvider` 对 `"SweetMDSS-RSC"` / `"rsc-*"` 独立输出 `phase=rsc-bind`、`phase=rsc-lease-acquire`、`phase=rsc-lease-release`（资源 `cc2:0x5`，单向依赖 `SweetMDSS -> IOQcomClockProvider -> IOQcomDispCC`，零回调、零 RSC 访问）。
   - `SweetMDSSClock.inc` 新增独立绑定 `fRscClockBinding`（`ensureRscClockBinding()`，绑定 4 支真实 `IOQcomClockHandle`：`cc2:0x5, 0x7, 0xd, 0xe` / `mask=0x381`）与 `rscClockLeaseProviderValid(uint64_t)`；`retainLocalClocks(SweetClockRSC)` 与 `finishLocalClocks` 独家经 `IOQcomClockProvider` 签发/释放 `> 0x10000` token，**零本地 token 回退**；`stopLocalClocks()` 统一解绑释放全部 4 个句柄。
   - **严格 RSC 访问护栏**：`SweetMDSSNoC.inc` 在 `noCClocksReady()` 中强校验 `rscClockLeaseProviderValid(fNoCClockToken)`（失败输出 `gate=clock-provider-lease`），并在 `prepareNoCIRQ()` 首次读 TCS 前加护栏 `noCClocksReady()`；display RSC 本体、TCS 与 INTID161 IRQ 保持由 `SweetMDSS` 拥有不动。
-- **本机验证（已通过，待 0189 实机闭环）**：
+- **本机验证（已通过）**：
   - **端到端宿主测试（ASan/UBSan）**：`tools/tests/test-mh2lm-dispcc-rsc-lease-binding.py`（真实 `IOQcomClockProvider`＋`IOQcomDispCC`＋全部 5 扇真实门＋`SweetMDSS`，零夹具门）：验证 0189 同形自然启动中 `rsc-bind (binding=1, handles=4)` → `rsc-lease-acquire (token=65537)` → `token=65537 state=2 mask=0x381`（Held 瞬间 `rscOpCount()==0`）严格早于 `SWEET MDSS RSC: enter CLK`／TCS 完成／`TCS_USE_OK returned`／`SWEET MDSS NOC: token=1 state=2 ACK mask=0x3e`，静默释放带宽时 `rsc-lease-release (holders=0)` 严格晚于 `TCS_USE_OK returned`；验证缺提供方／撤 DISPCC／伪造非 provider 槽／代次过期（`generation-stale`）／父源丢失（AHB RCG halt、非法 sel、`0x400c` halt）全部零 RSC/TCS/wrapper MMIO 访问；验证部分绑定零句柄泄漏回滚与 `stop()` 归零；全部 28 套时钟／DISPCC／MDSS 宿主回归套件 28/28 全绿。
   - **变异检验**：10/10 独立变异全杀（100%）。
   - **ARM64 交叉编译**：基于 `artifact-0188/buildtree` 八文件交叉编译全 `rc=0`。
   - **审计器自检**：`audit-clock-log.py --c6-06`（隐含 `--c6-03c`）＋`make-c6-06-ring.py`＋`selftest-c6-06-auditor.py`（4/4 实编 C++ 产物行逐字节一致、14 变体 1 正 13 负、与真 `0188` 环双向范围检查）全部 PASS。
-  - **进度说明**：C6 主进度暂保持 **8/14**，待 `0189` 云端编译与真机环闭环后推进至 **9/14**。
+- **0189 实机收口证据（2026-12-07）**：
+  - 内核 `kernel.development.mh2lm`（`18,242,768 B`，SHA256 `76fa7a18…`，`SHA256SUMS: OK`，构建树全部 88 份 `IOQcom*`/`Sweet*` 源码与 `1855d91` 逐字节一致）；打包脚本 `out-bs/mk16k-0189.sh`（新增 2 条 C6-06 符号门＋9 条字面量门；拿 `0188` 内核负向门禁报缺 `__ZN9SweetMDSS21ensureRscClockBindingEv`；两趟 19 张镜像逐字节一致）；主图 `boot-16k-0189-gpioirq-panel-pipeline.img`（`35,545,088 B`，SHA256 `bf005327…`，内嵌 FAT ramdisk 抽回 `kernel.macho` `76fa7a18…` 与 ADT `8d69b945…` 逐字节核对通过）；`fastboot boot` 一次顺利亮屏进桌面，实测亮度调节与完整息屏/唤醒恢复全程无异常。
+  - 真环 `logs/sweetlog-0189-0.bin`（SHA256 `5bbe84fa…`，`4,198,400 B`，`total=512070` / `flush_sequence=12` / 未回卷，5,787 行）经全链（含 `--c6-06`）审计一次 `rc=0`（报告 `scratch/artifact-0128/device-log-review-0189-c6-06.json`）：`clock_error=0`、`error_inventory` 空、`clock_warn=15`（零新增）、`clock_lines_total=263`、`console_rows.longest=251/254`。
+  - **关键实机行序（三组独立公共消费者句柄共存：`RSC binding=1` / `DSI0 binding=2` / `MDP binding=3`）**：
+    - 第 2343～2344 行 `IOQcomClockProvider` 与 `SweetMDSS` 成对落地 `phase=rsc-bind result=0 binding=1 generation=2 handles=4 mask=0x381 first-handle=17`；
+    - 第 2345～2346 行成对落地 `phase=rsc-lease-acquire role=rsc-access token=65537 holders=1 handles=4`；
+    - 第 2353 行落地 `SWEET MDSS CLOCK: token=65537 state=2 mask=0x381 owned=0x80`（**严格早于**第 2354 行 `SWEET MDSS RSC: enter CLK` 首次 display RSC 窗口访问）；
+    - 第 2442 行 `SWEET MDSS NOC IRQ: fresh ACTIVE completion` → 第 2482 行 `SWEET MDSS RSC: TCS_USE_OK returned; CLK state retained` → 第 2483 行 `SWEET MDSS NOC: token=1 state=2 ACK mask=0x3e` 原数据带宽请求完整收束；
+    - 随后 DSI0（`binding=2`, `first-handle=21`, `managed=65538`, `panel=65539`, `xfer=65541..`）与 MDP（`binding=3`, `first-handle=28`, `mdp-scanout=65540` → OFF `holders=0` → ON `65889`）及第 5662 行 `operation=3 parked=0 data-restored=1 link-rebuilt=1` 全绿，`verdict.disp_rsc_lease_binding.evidence=proven` / `card_evidence=true` / `unexpected=false`。
+  - **双向不兜底实测成立**：真 `0189` 交 `--c6-03c` 拒，真 `0188` 交 `--c6-06` 拒，`--c6-03c` 仍收真 `0188`。
+  - **边界诚实说明与进度推进**：真机亮屏与息屏/唤醒期间 `managedConfigHeld()` 持续保持 `registerPeak != 0`，故 `65537` 保持持有（`releases=0`, `final_holders=1`），不会在活动配置通道下过早释放；全释放路径（`TCS_USE_OK returned` 后释放 `holders=0`）与全部无租约／伪造／过期／父源丢失零 RSC MMIO 访问护栏均已在宿主 ASan/UBSan 双端测试与 10/10 变异中覆盖。**C6 14 卡主进度由 8/14 → 9/14**（C6-01／02／03／04／05／06／07／08／09 实机收口，外加 C6-03b／C6-03c 子卡）。
 
 ### C6-07 转交显示 GDSC 的既有底层操作
 
