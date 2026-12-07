@@ -1,0 +1,148 @@
+# C9-01 结果：逐资源能力覆盖表与第一层真实息屏作战清单
+
+[返回 C9](09-coverage.md) · [返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)
+
+- **日期**：2026-12-07
+- **代码基线**：`/home/shenli/work1/ref/ios-mh2lm` `full-source`（代码基线 `54cec6d` / 文档头 `f5ae1c8`，已含 `C0–C6` 全部实机收口至 `0195` 及 `0196` USB 充电回归）
+- **验收等级**：**调查完成（纯源码＋既有实机证据对账，零新增硬件写入、零新镜像）**
+- **前置来源**：[C0-02 所有权表](C0-02-OWNERSHIP.md)、[C0-04 需求清单](C0-04-DEMAND.md)、[C0-05 控制器范围](C0-05-SCOPE.md)、[C2](02-gcc.md)、[C3](03-rsc.md)、[C4](04-rpmh-clients.md)、[C5](05-rate-and-power.md)、[C6](06-display.md)、[STATUS](../STATUS.md)
+
+> **纪律说明**：本表按单资源／单能力粒度登记，**不以控制器“Ready”代替未实现能力**；源码存在但真机未执行过写转换的能力，显式标为「本地已验／真机未触发」或「受阻」，严禁写成实机通过。
+
+---
+
+## 一、逐资源能力覆盖总表
+
+能力列约定：`Q`=QueryConfig/State、`E`=Enable/PowerOn/Start、`D`=Disable/PowerOff/Stop、`R`=SetRate/RCG、`Rst`=Reset、`Res`=Cold Restore/Rebuild。符号含义：
+- **实机** = 已有真实 LG G8X 日志环证据；
+- **本地** = 仅宿主测试／变异覆盖，真机未实际触发写转换；
+- **只读** = 仅查询／门控检查，禁止写；
+- **拒绝(实机)** = 真机实测按名拒绝（如 `users-present`、`mnd-width-zero`、`domain-absent`）；
+- **—** = 未实现／不支持（调用返回 `Unsupported`/`NotReady`）。
+
+### 1.1 GCC（`cc1`，`IOQcomGCC`，4 个常驻页＋1 个可选 NPU 探测页）
+
+| 资源 ID | 资源名与寄存器（物理／偏移） | 类型 | 使用者 | 父源 | Domain / Corner | Q | E | D | R | Rst | Res | `caps` 掩码 | 原 writer → 现 owner | 证据等级与实机锚点 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `cc1:0x1` | `gcc_disp_ahb_clk`（`0x10b00c`，`pinned=1`） | Branch (`HALT_DELAY`) | DISPCC / MDSS 访问前置（保护） | 继承（未知父） | 无（0） | 实机 | — | — | — | — | — | `0x3` | ABL 继承 → `IOQcomGCC`（只读） | **实机通过（只读）**：`0126–0196`（`raw=0x80000003`，每轮 C5/C6 门实时重读） |
+| `cc1:0x2` | `gcc_disp_hf_axi_clk`（`0x10b038`） | Branch (`HALT_CHECK`) | MDSS AXI 数据路径（保护） | 继承（未知父） | 无（0） | 实机 | — | — | — | — | — | `0x3` | ABL 继承 → `IOQcomGCC`（只读） | **实机通过（只读）**：`0126–0196`（只读快照与解码，零写） |
+| `cc1:0x3` | `gcc_disp_xo_clk`（`0x10b048`，`pinned=1`） | Branch (`HALT_DELAY`) | DISPCC XO 参考（保护） | `BI_TCXO` (19.2 MHz) | 无（0） | 实机 | — | — | — | — | — | `0x3` | ABL 继承 → `IOQcomGCC`（只读） | **实机通过（只读）**：`0126–0196` |
+| `cc1:0x4` | `gcc_pdm_xo4_clk`（`0x133008`） | Branch (`HALT_CHECK`) | C2-03/04/05 诊断样本（无消费外设） | `BI_TCXO` (19.2 MHz) | 无（0） | 实机 | 实机* | 实机* | — | — | — | `0x3`（门控需 opt-in 树） | 无 → `IOQcomGCC` | **实机通过**：`0130/0131`（C2-03）、`0132`（C2-04 关/开）、`0133`（C2-05 共享引用）；默认产品树零写 |
+| `cc1:0x5` | `gcc_pdm2_clk_src`（`0x133010`/`0x133014`，`mnd=0`） | RCG (`HALT_DELAY`) | C2-02 / C5-04/05/06/10/11/12 诊断样本 | `XO` / `GPLL0_MAIN` / `GPLL0_EVEN` | `CX` (`9.6/19.2/60 MHz`) | 实机 | — | — | 实机（整分频） / 拒绝(分数) | — | — | `0x403` | 无 → `IOQcomGCC` | **实机通过**：`0172`（C5-04 19.2↔9.6）、`0173`（C5-05 父扫描）、`0174`（C5-06 分数拒绝）、`0176`（C5-10 仲裁）、`0178/0179`（C5-11/12 corner 联动）；**注**：root 为 `ROOT_OFF`，仅证编码与仲裁、不证运行频率 |
+| `cc1:0x6` | `gcc_pdm2_clk`（`0x13300c`） | Branch (`HALT_CHECK`) | C2-02 只读诊断 | `cc1:0x5` | 无（0） | 实机 | — | — | — | — | — | `0x3` | 无 → `IOQcomGCC` | **实机通过（只读）**：`0126–0196` |
+| `cc1:0x7` | `gcc_xo_div4_clk`（`0x143008`） | Branch (`HALT_CHECK`) | C2-08 debugcc 测量参考基准 | `XO/4` (4.8 MHz) | 无（0） | 实机 | 实机* | 实机* | — | — | — | `0x3`（测量 opt-in） | 无 → `IOQcomGCC` | **实机通过**：`0129/0131`（C2-08 测频基准启停＋还原） |
+| `debugcc` | `0x162000/04/08/38/3c` | Debug Mux + 计数器 | 验收测频基础设施 | `cc1:0x7` | 无（0） | 实机* | 实机* | 实机* | — | — | — | opt-in 树 | 无 → `IOQcomGCC` | **实机通过**：`0129/0131`（C2-08，写前保存＋写后验证还原） |
+| `S4` (opt-in) | `gcc_npu_axi_clk`（`0x14d008`） | `BRANCH_VOTED` | C2-06 样本（无消费外设） | 继承 | 无（0） | 实机* | 实机* | 实机* | — | — | — | opt-in 树 | 无 → `IOQcomGCC` | **实机通过（单票来回）**：`0138`（C2-06，聚合 OFF 未覆盖） |
+| `S5` (opt-in) | `gcc_npu_bcr`（reset id 3） | Reset (BCR) | C2-07 样本（无消费外设） | — | 无（0） | 实机* | — | — | — | 实机* | — | opt-in 树 | 无 → `IOQcomGCC` | **实机通过（落点/脉宽/复原）**：`0139`（C2-07，无硬件复位代理） |
+| UFS / USB GCC | UFS / USB branch & GDSC（未映射入 `IOQcomGCC`） | 保护对象 | `sweet_ufs` / `sweet_usb` | ABL 继承 | ABL 继承 | 只读（`sweet_usb.c`） | — | — | — | — | — | 未登记 | ABL 继承（XNU 无 writer） | **未实机覆盖（故意保护不接管）**：按 C0-04 保护，不运行 `disable-unused` |
+
+### 1.2 DISPCC（`cc2`，`IOQcomDispCC`，`0x0af00000 / 0x20000`）
+
+> `IOQcomDispCC` 公开时钟列表保持 C6-01/02 的 2 项（`cc2:0x1`, `cc2:0x2`），其余已迁移资源经 4 扇单 owner 交接门（`SweetDispBranchDoor` / `SweetDispPllDoor` / `SweetDispRcgDoor` / `SweetDispDomainDoor`）及 `IOQcomClockProvider` 公共句柄组（`SweetClockLeaseDoor`）暴露，全文件唯一写辅助为 `IOQcomDispCC::writeRegister()`。
+
+| 资源 ID | 资源名与偏移 | 类型 | 使用者 | 父源 | Domain / Corner | Q | E | D | R | Rst | Res | 能力 / 模式 | 原 writer → 现 owner | 证据等级与实机锚点 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `cc2:0x3` | `MDSS Core GDSC`（`0x3000`） | Local GDSC | `SweetMDSS-Core` (`binding=1`) | 访问：`cc1:0x1` | `CX` (`vdd_mm`) | 实机 | **本地（真机受阻：缺冷态）** | **本地（真机仅拒 `users-present`）** | — | — | — | `caps=0x301`；handoff `warm-hold` | `SweetMDSSCore.inc` → `IOQcomDispCC`（`dp_wr=0`） | **C5-01(0169) / C6-07(0184) 实机通过（暖持票 `0xf822f000`）**；**C5-02(0170) 受阻（`already-on`, `stores=0`）**；**C5-03(0171) 仅证拒绝（`users-present`）** |
+| `cc2:0x4` | `disp_cc_pll1`（`0x1000`，600 MHz） | Trion PLL | `SweetMDSS-Core`（供 `AHB RCG`） | `BI_TCXO` (19.2 MHz) | `CX` (`vdd_mm`) | 实机 | 实机（C6-08 15 写） / C5-07 拒绝 | **—（待 C5-08）** | —（待 C5-09） | — | — | `caps=0x101`；handoff `600 MHz` | `SweetMDSSCore.inc` → `IOQcomDispCC`（`dp_wr=0`） | **C6-08(0181–0196) 实机通过（每次启动 15 写锁定 600 MHz）**；C5-07(0175) 仅证到达态观测与 `users-present` 拒绝；**停止能力尚未实现（下一卡 `C5-08`）** |
+| `PLL0`（未分配独立公号） | `disp_cc_pll0`（`0x0000`，1380 MHz） | Trion PLL | `SweetMDSS-Core`（供 `MDP RCG`） | `BI_TCXO` (19.2 MHz) | `CX` (`vdd_mm`) | 实机 | —（写禁用） | — | — | — | — | handoff **只读**（`write-unverified`） | ABL 继承，`SweetMDSSCore.inc` 旧写已删 → `IOQcomDispCC`（只读） | **C6-09b(0190) / C6-10(0191–0196) 实机通过（只读验证 1380 MHz）**；写路径按 C6-08/C6-10 保持禁用（未来需停/重起 `PLL0` 时单开 `C6-08b`） |
+| `cc2:0x6` | `disp_cc_mdss_ahb_clk_src`（`0x22bc`/`0x22c0`） | RCG (`mnd=0`) | `SweetMDSS-Core`（供 branch 0/7/8） | `sel=0` XO 19.2 MHz / `sel=4` PLL1 75 MHz | `CX` | 实机 | — | — | 实机（75 MHz） / 本地（XO 19.2 MHz） | — | — | handoff RCG (`root=0`) | `SweetMDSSCore.inc` → `IOQcomDispCC`（`dp_wr=0`） | **C6-09(0183–0196) 实机通过（`CFG=0x40f` + `CMD 0x10→0x11` 两写）**；切回 `XO 19.2 MHz` 本地已验、真机将在 `C5-08` 实测 |
+| `cc2:0x2` | `disp_cc_mdss_mdp_clk_src`（`0x20c8`/`0x20cc`） | RCG (`mnd=0`) | `SweetMDSS-Core`（供 `branch=1`） | `sel=0` XO 19.2 MHz / `sel=1` PLL0 460 MHz / (`4/5` 未知) | `CX` (`vdd_mm`) | 实机 | — | — | 实机（460 MHz） / 本地（XO 19.2 MHz） | — | — | 列表 `caps=0x1`；handoff RCG (`root=1`) | `SweetMDSSCore.inc` → `IOQcomDispCC`（`dp_wr=0`） | **C6-02(0157) 只读 + C6-09b(0190–0196) 实机通过（345→460 MHz 两写）**；切回 `XO 19.2 MHz` 本地已验 |
+| `cc2:0x7` | `disp_cc_mdss_ahb_clk`（`branch=0`, `0x2080`） | Branch (`HALT`) | Core / RSC / DSI0 / MDP | `cc2:0x6` (AHB RCG) | 无（访问受 `cc1:0x1`） | 实机 | 本地 | 本地 | — | — | — | handoff + 公共句柄 | `SweetMDSS` → `IOQcomDispCC`（`dp_wr=0`） | **C6-03b(0185)/C6-04/05/06/10 实机通过（所有权＋租约）**；真机暖启动由 ABL 继承开启，冷启/停写仅本地覆盖 |
+| `cc2:0x1` | `disp_cc_mdss_mdp_clk`（`branch=1`, `0x200c`） | Branch (`HALT`) | Core / DSI0 / MDP | `cc2:0x2` (MDP RCG) | 无 | 实机 | 本地 | 本地 | — | — | — | 列表 `caps=0x1` + handoff + 公共句柄 | `SweetMDSS` → `IOQcomDispCC`（`dp_wr=0`） | **C6-02(0157)/C6-03b(0185)/C6-05(0187)/C6-10(0191) 实机通过**；暖启动继承开启，冷启/停写仅本地覆盖 |
+| `cc2:0x8` | `disp_cc_mdss_vsync_clk`（`branch=2`, `0x2024`） | Branch (`HALT`) | DSI0 / MDP | `vsync_clk_src`（未迁） | 无 | 实机 | 本地 | 本地 | — | — | — | handoff + 公共句柄 | `SweetMDSS` → `IOQcomDispCC`（`dp_wr=0`） | **C6-03b(0185)/C6-04/05 实机通过（所有权＋租约）**；暖启动继承开启，冷启/停写仅本地覆盖 |
+| `cc2:0x9` | `disp_cc_mdss_esc0_clk`（`branch=3`, `0x2038`） | Branch (`HALT`) | DSI0 / Link ULPS | `esc0_clk_src`（未迁） | 无 | 实机 | 实机 | 实机 | — | — | — | handoff + 公共句柄 | `SweetMDSS` → `IOQcomDispCC`（`dp_wr=0`） | **C6-03b(0185) + C6-04(0186–0196) 实机通过**：息屏关/亮屏开 `writes=29/30` 零直写 |
+| `cc2:0xa` | `disp_cc_mdss_byte0_clk`（`branch=4`, `0x2028`） | Branch (`HALT`) | DSI0 / Link PHY0 | `byte0_clk_src` (`0x2110`) | 无 | 实机 | 实机 | 实机 | — | — | — | handoff + 公共句柄 | `SweetMDSS` → `IOQcomDispCC`（`dp_wr=0`） | **C6-03b(0185–0196) 实机通过**：暖重建及息屏/亮屏关开写零直写 |
+| `cc2:0xb` | `disp_cc_mdss_byte0_intf_clk`（`branch=5`, `0x202c`） | Branch (`HALT`) | DSI0 / Link PHY0 | `0x2128` div (`/2`) | 无 | 实机 | 实机 | 实机 | — | — | — | handoff + 公共句柄 | `SweetMDSS` → `IOQcomDispCC`（`dp_wr=0`） | **C6-03b(0185–0196) 实机通过**：暖重建及息屏/亮屏关开写零直写 |
+| `cc2:0xc` | `disp_cc_mdss_pclk0_clk`（`branch=6`, `0x2004`） | Branch (`HALT`) | DSI0 / Link PHY0 | `pclk0_clk_src` (`0x2098`) | 无 | 实机 | 实机 | 实机 | — | — | — | handoff + 公共句柄 | `SweetMDSS` → `IOQcomDispCC`（`dp_wr=0`） | **C6-03b(0185–0196) 实机通过**：暖重建及息屏/亮屏关开写零直写 |
+| `cc2:0x5` | `disp_cc_mdss_non_gdsc_ahb_clk`（`branch=7`, `0x4004`） | `BRANCH_VOTED` | `SweetMDSS-RSC` (`binding=2`) | `cc2:0x6` (AHB RCG) | 非 GDSC（CX） | 实机 | 实机 | 本地 | — | — | — | handoff (`voted`) + 公共句柄 | `SweetMDSSClock.inc` → `IOQcomDispCC`（`dp_wr=0`） | **C6-03(0180–0196) / C6-06(0189) 实机通过（启动开写＋租约）**；末位释放 10 µs settle 仅本地覆盖 |
+| `cc2:0xd` | `disp_cc_mdss_rscc_ahb_clk`（`branch=8`, `0x400c`） | Branch (`HALT`) | `SweetMDSS-RSC` | `cc2:0x6` (AHB RCG) | 非 GDSC | 实机 | 本地 | 本地 | — | — | — | handoff + 公共句柄 | `SweetMDSSClock.inc` → `IOQcomDispCC`（`dp_wr=0`） | **C6-03c(0188) / C6-06(0189) 实机通过（所有权＋租约）**；暖启动继承开启，冷启/停写仅本地覆盖 |
+| `cc2:0xe` | `disp_cc_mdss_rscc_vsync_clk`（`branch=9`, `0x4008`） | Branch (`HALT`) | `SweetMDSS-RSC` | `vsync_clk_src` | 非 GDSC | 实机 | 本地 | 本地 | — | — | — | handoff + 公共句柄 | `SweetMDSSClock.inc` → `IOQcomDispCC`（`dp_wr=0`） | **C6-03c(0188) / C6-06(0189) 实机通过（所有权＋租约）**；暖启动继承开启，冷启/停写仅本地覆盖 |
+| 未迁移（Link） | `byte0_clk_src` (`0x2110`)、`pclk0_clk_src` (`0x2098`)、`byte0_intf_div` (`0x2128`)、`DSI0 misc/reset` (`0x8000`) | Link RCG / Div / Misc | `SweetMDSSLink.inc` | DSI0 PHY PLL (`0x0ae94400`) | `CX` / MDSS | `SweetMDSS` | `SweetMDSS` | `SweetMDSS` | `SweetMDSS` | `SweetMDSS` (`0x8000`) | `SweetMDSS` (link rebuild) | 未进 `IOQcomDispCC` | **仍为 `SweetMDSSLink.inc` 唯一 writer**（9 处 `dp_wr`） | **C6 明确未迁范围**；随 `operation=2/3` 已实机验证，后续按需走 `C9-R`／`C9-T` |
+| 未迁移（只读） | `RSCC_BCR` (`0x4000`)、未用孤儿 RCG (`0x22a4`/`0x20e0`) | Reset / RCG | 仅只读核验 | — | — | 只读 | — | — | — | — | — | 无写路径 | 无 writer（`SweetMDSS` 只读） | 仅只读检查，零写 |
+
+### 1.3 RPMhCC（`cc3`，`IOQcomRPMhCC`）与 RSC 通道（`IOQcomRSCChannel`）
+
+| 资源 ID | 资源名与地址 / DRV | 类型 | 使用者 | 父源 / 通道 | Domain / Corner | Q | E | D | R | Rst | Res | 能力 / 模式 | 原 writer → 现 owner | 证据等级与实机锚点 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `cc3:0x1` | `xo.lvl`（CmdDB ARC） | RPMh ARC clock | C4 诊断样本（无消费外设） | apps RSC (`DRV2`) | `active\|wake\|sleep`（仅 ACTIVE 实机） | 实机 | 实机 | 实机 | 只读 (19.2 MHz) | — | — | `QueryRate\|Enable\|Disable` + 缓存/失效 | 无 → `IOQcomRPMhCC` → `IOQcomRSCChannel(apps)` | **实机通过**：`0158–0164`（C4-01～06 投票/撤票/别名聚合/confirmed 去重/epoch 失效） |
+| `cc3:0x2` | `xo.lvl.ao`（同 `xo.lvl` CmdDB） | RPMh ARC alias | C4-04 别名诊断样本 | apps RSC (`DRV2`) | `active\|wake` | 实机 | 实机 | 实机 | 只读 (19.2 MHz) | — | — | 同上（共享票账本） | 无 → `IOQcomRPMhCC` → `IOQcomRSCChannel(apps)` | **实机通过**：`0162–0164`（C4-04/05/06） |
+| `RSC(apps)` | `0x18220000` / TCS `0x18220d00` / `INTID 37` | `IOQcomRSCChannel` (`DRV2`) | `SweetRPMh` / VRM / ARC / CN0 / `IOQcomRPMhCC` | 独立通道（TCS `0..1` active） | `apps` | 实机 | 实机（ACTIVE） | 实机（ACTIVE） | — | — | —（待 C8-08） | ACTIVE 执行器已迁；**SLEEP/WAKE TCS 未接管** | `SweetRPMh` → `IOQcomRSCChannel(apps)` | **实机通过（C3 8/8）**：`0140–0154`, `0158–0196`；SLEEP/WAKE 属 `C8-01～06` |
+| `RSC(disp)` | `0x0af20000` / TCS `0x0af21c00` / wrap `0x0af30000` / `INTID 161` | `IOQcomRSCChannel` (`DRV0`) | `SweetMDSSNoC` / `IOQcomDispBCM` | 租约前置：`SweetMDSS-RSC` (`cc2:0x5/7/d/e`) | **MDSS Core GDSC 域内** | 实机 | 实机（ACTIVE） | 实机（ACTIVE） | — | — | **待 C8-07 / 第一层** | ACTIVE 执行器已迁（`epoch=1`, `SweetDispRscExecutor`） | `SweetMDSSNoC.inc` → `IOQcomRSCChannel(display)` | **实机通过（C6-11/12/13）**：`0192–0196`（20/20 笔自然完成，`entries=0`）；GDSC 下电后冷重建待第一层/`C8-07` |
+
+### 1.4 RPMh 资源客户端（VRM / ARC / BCM）
+
+| 资源名 | CmdDB 地址 / 属性 | 类型 | 使用者 | 通道 | Q | E | D | R | Rst | Res | 原 writer → 现 owner | 当前息屏（`operation=2`）状态 | 证据等级与实机锚点 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `ldoc3` (`SweetRailHost`) | `0x41e00/04/08` (`1.2V`, `21.8 mA`) | VRM Rail | `SweetMDSS`（**与 UFS/USB PHY 共享**） | apps RSC | 实机 | 实机 | **保护禁关（末票拒）** | — | — | — | `SweetRPMh` → `IOQcomRPMhVRM` (C4-07) | **保持开启**（`own-rails` bit2） | **实机通过**：`0165–0196`（C4-07，末位撤票按 `lastDisableRequiresHandoff` 拒绝） |
+| `ldoa5` (`SweetRailPHY`) | VRM (`0.88V`, `36 mA`) | VRM Rail | `SweetMDSS`（**与 USB/UFS PHY 共享**） | apps RSC | 实机 | 实机 | **保护禁关（末票拒）** | — | — | — | `SweetRPMh` 兼容层（未迁 `IOQcomRPMhVRM`） | **保持开启**（`own-rails` bit3） | **实机通过（兼容路径）**：`0165–0196`；按需扩至 `IOQcomRPMhVRM` 可另立 `C9-R` |
+| `ldoa14` / `ldoa17` | Panel `VDDI 1.8V` / `VPNL 3.0V` | VRM Rail | `SweetMDSS`（面板独占） | apps RSC | 实机 | 实机 | 实机（释放本方票） | — | — | 实机 | `SweetRPMh` 兼容层（未迁 `IOQcomRPMhVRM`） | **息屏已释放本方票**（`panel-released=0x3`） | **实机通过（兼容路径）**：`0186–0196`（`operation=2/3`；物理 rail-off 不作断言） |
+| `cx.lvl` / `mx.lvl` / `mmcx.lvl` | `0x30000` (8) / `0x30010` (8) / `0x30080` (7) | ARC Corner 链 | `SweetMDSS` + `IOQcomRPMhCornerBridge` | apps RSC | 实机 | 实机 | 实机（C5-12 诊断降票） | — | — | — | `SweetRPMh` → `IOQcomRPMhARC` (C4-08) | **息屏仍保持 `SweetDisplayTurbo`（未降/未撤）** | **实机通过**：`0166–0196`（C4-08 5 段升票），`0178/0179`（C5-11/12 诊断升降票） |
+| `CN0` | `0x50048` (`vcd=5`, `u=20000`, `w=4`) | Apps BCM（配置带宽） | `SweetMDSS` (`fManagedConfigBandwidth`) | apps RSC | 实机 | 实机 | 本地（真机未清零） | 实机 (`300 MB/s`) | — | — | `SweetRPMh` → `IOQcomRPMhBCM` (C4-09) | **息屏仍保持 `300 MB/s` config floor** | **实机通过**：`0168–0196`（C4-09 编码＋`no-write` 去重） |
+| `[MM1, MM0]` | `0x50088` (`w=32`) + `0x50084` (`w=64`), `vcd=4` | Display BCM 原子组 | `SweetMDSS`（显示数据带宽） | display RSC | 实机 | 实机 | 实机（息屏归零） | 实机 | — | 实机 | `SweetMDSSNoC.inc` → `IOQcomDispBCM` (C6-14) | **息屏已归零**（`0 / 0x40000000`） | **实机通过**：`0195/0196`（C6-14 全四态覆盖） |
+| `MC0` / `SH0` / `ACV` | `vcd=0` / `vcd=1` / `vcd=11` (`0x8`) | Display BCM 单成员组 | `SweetMDSS`（显示数据带宽） | display RSC | 实机 | 实机 | 实机（息屏归零） | 实机 | — | 实机 | `SweetMDSSNoC.inc` 兼容层（未迁） | **息屏已归零** | **实机通过（兼容路径）**：`0194–0196`；后续按需单立 `C6-14` 同型实例卡 |
+
+### 1.5 公共消费者句柄组与未启用控制器
+
+- **已接入 `IOQcomClockProvider` + `SweetClockLeaseDoor` 的 4 组消费者**：
+  1. `SweetMDSS-Core`（6 句柄：`cc2:0x3/0x4/0x6/0x2/0x7/0x1`，`mask=0x3f`）— C6-10（`0191–0196` 实机通过）
+  2. `SweetMDSS-RSC`（4 句柄：`cc2:0x5/0x7/0xd/0xe`，`mask=0x381`）— C6-06（`0189–0196` 实机通过）
+  3. `SweetMDSS-DSI0`（7 句柄：`cc2:0x7,0x1,0x8..0xc`，`mask=0x7f`）— C6-04（`0186–0196` 实机通过）
+  4. `SweetMDSS-MDP`（7 句柄：`cc2:0x1,0x7,0x8..0xc`，`mask=0x7f`）— C6-05（`0187–0196` 实机通过）
+  - **遗留本地占位票**：`fClockBootToken`（`token=1`, `mask=0x7f`，早于 `IOQcomClockProvider::start()` 的暖接管锚点）仍在 `SweetMDSSClock.inc` 中贯穿息屏保持持有。
+- **暂缓／不适用控制器（与 [C0-04](C0-04-DEMAND.md) / [C0-05](C0-05-SCOPE.md) 一致，无变化）**：
+  - `VIDEOCC` (`0xab00000`)、`CAMCC` (`0xad00000`)、`GPUCC` (`0x2c90000`)、`NPUCC` (`0x9910000`)：**暂缓（无近期消费者）**。
+  - `SCC` (`0x2b10000`)：**本设备不适用**（LG DTB `disabled`）。
+  - `CPUCC/OSM`：**不在时钟计划内**（属 CPU DVFS / 电源计划）。
+
+---
+
+## 二、源码直写与单写者一致性本地核对（C9-01 本地检验）
+
+基线 `54cec6d` / `f5ae1c8` 源码静态核对结果（2026-12-07 实跑 `git grep`）：
+
+1. **`SweetMDSSCore.inc`**：`dp_wr(dp_dispcc, ...)` 计数 = **0**；全部 GDSC/PLL1/AHB RCG/MDP RCG/branch 写已收归 `IOQcomDispCC::writeRegister()`，`PLL0` 写路径保持禁用。
+2. **`SweetMDSSClock.inc`**：`dp_wr(dp_dispcc, ...)` 计数 = **0**；全部 10 支显示 branch (`0..9`) 已收归 `IOQcomDispCC::writeRegister()`。
+3. **`SweetMDSSNoC.inc`**：在 `sweet,display-noc-delegated=1` 树下物理不映射 `fMaps[13..15]` 与 `fMaps[11]`（`stores-here=0`、`irq-handlers-here=0`、`entries=0`）；旧直接执行路径仅对未委派旧树保留（待后续 `C9-04` 统一评估退役）。
+4. **`SweetMDSSLink.inc`**：全树仅余 **9 行** `dp_wr(dp_dispcc, ...)`，且全部落在明确未迁范围——`0x8000`（DSI0 misc/reset mask，5 处）、`0x2110`/`0x2098`（DSI0 byte0/pclk0 link RCG，3 处）与 `0x2128`（`byte0_intf` `/2` 分频器，1 处）；**零与 `IOQcomDispCC` 重叠的双 writer**。
+5. **待 `C9-04` 评估退役的旧兼容路径**（暂保留至第一层真实息屏冷重建闭环后统一清理）：
+   - `SweetMDSSNoC.inc` 非委派直连 display RSC 路径与 `MM1`/`MM0` 旧账本兼容分支；
+   - `SweetRPMh.cpp` 旧兼容直连 apps RSC 执行分支（若默认树全部切到 `executor=channel`）。
+
+---
+
+## 三、第一层（真实息屏：显示核心下电与冷重建）精确作战清单
+
+### 3.1 当前 `operation=2`（息屏）后的真实硬件状态盘点
+
+在 `0195/0196` 实机 `operation=2`（`parked=1 data-parked=1 link-down=1 own-rails=0xc panel-released=0x3`）后：
+- **已关闭／已归零**：面板 DCS Sleep/DisplayOff + Reset-Low + 面板供电 `ldoa14`/`ldoa17` 本方票撤回；DSI0 PHY/link 下电（`LinkDormant`）；`branch=3/4/5/6`（`esc0`/`byte0`/`byte0_intf`/`pclk0`）门控关闭；`SweetMDSS-MDP` 租约释放（`holders=0`）；`SweetMDSS-DSI0` 租约释放（`holders=0`）；显示数据带宽 `[MM1,MM0]/MC0/SH0/ACV` 归零。
+- **仍常开（第一层要逐项安全下电并冷重建的精确清单）**：
+  1. **`disp_cc_pll1` (`cc2:0x4`, `0x1000`, 600 MHz)** — 仅被 `disp_cc_mdss_ahb_clk_src` (`cc2:0x6`, `0x22bc/0x22c0`) 选中（`sel=4`）；
+  2. **`disp_cc_mdss_ahb_clk_src` (`cc2:0x6`, `0x22bc/0x22c0`)** — 停在 `PLL1 75 MHz`（`0x40f`），尚未切回 `XO 19.2 MHz`（`sel=0`）；
+  3. **`disp_cc_mdss_mdp_clk_src` (`cc2:0x2`, `0x20c8/0x20cc`)** — 停在 `PLL0 460 MHz`（`0x100105`），尚未切回 `XO 19.2 MHz`（`sel=0`）；
+  4. **`fManagedConfigBandwidth` (`CN0` `300 MB/s`)** — 持续占用 `apps RSC` config floor，连带锁死 `fNoCClockToken` (`SweetMDSS-RSC` 4 支 `branch=0/7/8/9`) 无法释放；
+  5. **`fClockBootToken` (`token=1`) + `fCoreCoordToken` + `branch=0/1/2` (`ahb`/`mdp`/`vsync`)** — 暖启动遗留占位与核心时钟在息屏期持续开启，导致 `MDSS Core GDSC` 永远有活跃使用者；
+  6. **`MDSS Core GDSC` (`cc2:0x3`, `0x3000`)** — 从未塌缩（`col=0`, `0xf822f000`），导致 `C5-03` 无合法窗口、`C5-02` 永缺冷态样本；
+  7. **`fManagedARC` (`cx.lvl`/`mx.lvl`/`mmcx.lvl` `SweetDisplayTurbo`)** — 在 GDSC 常开期间持续钉在高 corner，无法回落。
+- **第一层明确保持不动（防破坏其他子系统）**：
+  - `GCC_DISP_AHB (cc1:0x1)` / `GCC_DISP_HF_AXI (cc1:0x2)` / `GCC_DISP_XO (cc1:0x3)`（访问 DISPCC 必需且按 C0-04 保持继承保护）；
+  - `ldoc3` / `ldoa5`（`own-rails=0xc`，与 UFS/USB PHY 共享，继续禁止撤末票）；
+  - `disp_cc_pll0`（`0x0000`，ABL 继承 1380 MHz，当前只读未迁写；将 `MDP RCG` 切回 `XO` 即可与 `PLL0` 脱钩，不阻塞 GDSC 下电；若后续需连同 `PLL0` 停机，另开 `C6-08b` 独立迁写）。
+
+### 3.2 第一层分卡推进顺序（每卡一件事、全走已有单写者 owner）
+
+| 序号 | 对应卡片 | 具体动作（下电 → 亮屏恢复） | 依赖与护栏 | 本卡顺带闭环的时钟计划卡 |
+|---|---|---|---|---|
+| **L1-1** | **`C5-08`（下一张卡）** | 为 `IOQcomDispCC` 增加 `disp_cc_pll1`（`cc2:0x4`, `0x1000`）受控停机能力，并在显示息屏（`operation=2` 尾部）先将 `AHB RCG (cc2:0x6)` 切至 `XO 19.2 MHz (sel=0)` → 校验全部 4 个候选 RCG (`0x22bc/0x22a4/0x20c8/0x20e0`) 零选中 `PLL1` → 停 `PLL1`（`OPMODE=0`, 清 `OUTCTRL`/`USER_CTL`）→ 亮屏（`operation=3` 首部）由已配置停止态重启 `PLL1`（锁定 600 MHz）并切回 `AHB 75 MHz` | 零触碰 `GDSC`/`PLL0`/`CN0`/`ARC`；任何下游仍选 `PLL1` 时零写拒绝；超时保持不确定账本不强行覆盖 | **直接闭环 `C5-08`**，并顺带补齐 **`C5-07` 真机从已配置停止态启动的实机证据** |
+| **L1-2** | **显示核心静默退票（息屏 `CN0` + `RSC` + 核心 branch 排空）** | 息屏 `operation=2` 在 `L1-1` 后进一步释放 `fManagedConfigBandwidth`（`CN0 → 0`）→ 排空并释放 `fNoCClockToken`（`branch=7/8/9` 末位关写，含 `branch=7` 10 µs settle 真机实测）→ 将 `MDP RCG` 切回 `XO 19.2 MHz` 并释放核心 `branch=0/1/2`（安全挂起 `fClockBootToken` 仅在显示静默窗口生效）→ 亮屏逆序恢复 | 确认 `MDP/DSI/IRQ/DMA` 全静默、display RSC `TCS_USE_OK` 已归还、无并发访问；`GCC_DISP_AHB` 保持开启 | 补齐 `branch=0/1/2/7/8/9` 真实关/开与 `CN0` 归零的实机覆盖，为 `C5-03` 扫清全部 `users-present` 阻塞 |
+| **L1-3** | **`C5-03` 真塌缩 + `C5-02` 真冷上电 + display ARC 降票 + `C8-07` 冷重建** | 在 `L1-2` 全部域内使用者静默且 `stopped=0xf` 后，经 `IOQcomDispCC::powerDomainOff(cc2:0x3)` 真塌缩 `MDSS Core GDSC (0x3000)`，确认塌缩后撤销/降低 `fManagedARC`（`cx/mx/mmcx` 脱离 Turbo）；亮屏时逆序：重抬 display ARC → `IOQcomDispCC::powerDomainOn(cc2:0x3)` 真冷上电 → 冷重启 `PLL1`/RCG/核心 branch → 重初始化 display RSC（含丢状态读回证据）→ 复用已有 `mode=7` `SweetPanelPipelineRebuild` 重建 MDSS 流水线与 DSI/面板 | 塌缩后严禁任何域内 MDSS/DSI/display-RSC MMIO 访问；`ldoc3`/`ldoa5` 维持 `0xc` 不动；亮屏重建先取得真实丢状态证据再按 desired 重建 | **同时闭环 `C5-03`（真塌缩）、解锁 `C5-02`（真冷上电）并交付 `C8-07`（显示本地资源丢状态冷重建实机证据）** |
+| **L1-4** | **`C9-04` + `C9-05`** | 确认第一层冷重建稳定无回退需求后，删除已退役的旧直写/兼容路径并发布本轮时钟系统正式交付边界 | 仅删除不可达旧路径，不扩大默认行为 | **完成 `C9` 收口**，随后可无缝转入低功耗第二层（USB/触控/UFS/后台止血）或 `C8-01/02/04` |
+
+---
+
+## 四、明确结论
+
+1. **当前时钟能力缺口一眼可查**：
+   - `GCC`（C2 8/8）、`apps RSC`（C3 8/8）、`RPMhCC/VRM/ARC/CN0`（C4 9/9）、`DISPCC + display RSC + [MM1,MM0]`（C6 14/14）全部已单写者归口并实机闭环。
+   - 当前直接阻塞“真实息屏下电”的唯一硬件能力缺口在 **`C5-08`（停 `disp_cc_pll1`）→ 核心息屏退票 → `C5-03`/`C5-02`/`C8-07`（`MDSS Core GDSC 0x3000` 真下电与冷重建）**。
+2. **下一张具体代码卡**：**`C5-08`（停止已拥有的受控 PLL `disp_cc_pll1` / `cc2:0x4`）**，从最安全、不塌缩 GDSC、单一下游（`AHB RCG`）的环节切入第一层。

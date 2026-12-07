@@ -1,6 +1,6 @@
 # C9：按资源组扩展、跨 CC 验证与交付收口
 
-[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：未开始。
+[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：**C9-01 已完成（2026-12-07，纯源码＋既有实机证据对账，零新镜像，详见 [C9-01 逐资源能力覆盖表与第一层真实息屏作战清单](C9-01-COVERAGE.md)）**；C9-02～C9-05 待第一层真实息屏（`C5-08` → 核心息屏退票 → `C5-03`/`C5-02`/`C8-07`）闭环后按需推进与收口。
 
 ## 阶段目标与退出条件
 
