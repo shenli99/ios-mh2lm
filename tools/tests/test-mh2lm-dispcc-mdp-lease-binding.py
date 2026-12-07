@@ -269,51 +269,52 @@ int main(){
    Harness h;initNaturalRegs();
    h.begin();h.finish();
    assert(h.m->fScanoutState==SweetScanoutActive&&sourceWritten());
-   assert(h.m->fRscClockBinding==1u&&h.m->fDsiClockBinding==2u&&h.m->fMdpClockBinding==0u);
-   assert(cc.prov->fHandles==11u);
-   assert(h.m->fNoCClockToken==65537ULL);
-   assert(h.m->fManagedClock==65538ULL);
+   assert(h.m->fCoreCoordBinding==1u&&h.m->fRscClockBinding==2u&&h.m->fDsiClockBinding==3u&&h.m->fMdpClockBinding==0u);
+   assert(cc.prov->fHandles==17u);
+   assert(h.m->fCoreCoordToken==65537ULL);
+   assert(h.m->fNoCClockToken==65538ULL);
+   assert(h.m->fManagedClock==65539ULL);
 
-   /* Prepare DSI0 (65539) -> start MDP scanout (binding=3, token=65540) -> post-enable DSI release */
+   /* Prepare DSI0 (65540) -> start MDP scanout (binding=4, token=65541) -> post-enable DSI release */
    {
     std::lock_guard<std::recursive_mutex> g(h.m->fLoop->gate);
     h.m->fLifecycleLineage=true;
     assert(h.m->retainDisplayClient(1,false));
     h.m->fDisplayClientState=SweetMDSS::ClientsPreparing;
     h.m->publishDisplayClients("prepare DSI held; hardware readiness required");
-    assert(h.m->fPanelDSIClock==65539ULL);
+    assert(h.m->fPanelDSIClock==65540ULL);
 
     assert(h.m->retainDisplayClient(2,false));
     h.m->publishDisplayClients("MDP held before pipeline/IRQ/kickoff; autorefresh retains vote");
-    assert(h.m->fMdpClockBinding==3u&&h.m->fMdpClockGeneration==1u);
-    assert(h.m->fMdpClock==65540ULL);
-    assert(cc.prov->fHandles==18u); /* 4 RSC + 7 DSI0 + 7 MDP real IOQcomClockHandles! */
-    assert(h.m->displayClientHeld(65540ULL,2));
+    assert(h.m->fMdpClockBinding==4u&&h.m->fMdpClockGeneration==1u);
+    assert(h.m->fMdpClock==65541ULL);
+    assert(cc.prov->fHandles==24u); /* 6 Core + 4 RSC + 7 DSI0 + 7 MDP real IOQcomClockHandles! */
+    assert(h.m->displayClientHeld(65541ULL,2));
 
     assert(h.m->releaseDisplayClient(1));
     h.m->fDisplayClientState=SweetMDSS::ClientsActive;
     h.m->publishDisplayClients("post-enable DSI released; MDP owns continuous scan");
-    assert(h.m->fPanelDSIClock==0u&&h.m->fMdpClock==65540ULL);
-    assert(h.m->displayClientHeld(65540ULL,2));
+    assert(h.m->fPanelDSIClock==0u&&h.m->fMdpClock==65541ULL);
+    assert(h.m->displayClientHeld(65541ULL,2));
 
-    /* Command transfer acquires/releases dsi0-xfer (65541), while MDP scanout
-     * lease 65540 stays continuously valid after command completion! */
+    /* Command transfer acquires/releases dsi0-xfer (65542), while MDP scanout
+     * lease 65541 stays continuously valid after command completion! */
     assert(h.m->prepareDSICommandBuffer()==kIOReturnSuccess);
     h.m->fDsiDisplayEngine=true;
     assert(h.m->acquireDSITransfer());
-    assert(h.m->fDsiTransferClock==65541ULL&&h.m->displayClientHeld(65540ULL,2));
+    assert(h.m->fDsiTransferClock==65542ULL&&h.m->displayClientHeld(65541ULL,2));
     assert(h.m->releaseDSITransfer());
-    assert(h.m->fDsiTransferClock==0u&&h.m->displayClientHeld(65540ULL,2));
+    assert(h.m->fDsiTransferClock==0u&&h.m->displayClientHeld(65541ULL,2));
     assert(h.m->localClocksReady());
    }
 
    /* Verify exact ordered C6-05 product rows! */
-   size_t pMdpBind=logPos("SWEET CLOCK: planID=C6 resource=cc2:0x1 consumer=SweetMDSS-MDP phase=mdp-bind result=0 binding=3 generation=1 handles=7 mask=0x7f first-handle=12");
-   size_t mMdpBind=logPos("SWEET MDSS CLOCK: mdp-bind owner=IOQcomClockProvider binding=3 generation=1 handles=7 mask=0x7f first-handle=12");
-   size_t pMdpAcq=logPos("SWEET CLOCK: planID=C6 resource=cc2:0x1 consumer=SweetMDSS-MDP phase=mdp-lease-acquire result=0 role=mdp-scanout token=65540 generation=1 mask=0x7f holders=1 handles=7");
-   size_t mMdpAcq=logPos("SWEET MDSS CLOCK: mdp-lease role=mdp-scanout op=acquire token=65540 owner=IOQcomClockProvider generation=1 holders=1 mask=0x7f");
-   size_t cliMdp=logPos("SWEET MDSS CLIENT CLOCK: MDP held before pipeline/IRQ/kickoff; autorefresh retains vote state=1 dsi=65539 mdp=65540 suspended=0; shared core floor retained");
-   size_t cliPost=logPos("SWEET MDSS CLIENT CLOCK: post-enable DSI released; MDP owns continuous scan state=2 dsi=0 mdp=65540 suspended=0; shared core floor retained");
+   size_t pMdpBind=logPos("SWEET CLOCK: planID=C6 resource=cc2:0x1 consumer=SweetMDSS-MDP phase=mdp-bind result=0 binding=4 generation=1 handles=7 mask=0x7f first-handle=18");
+   size_t mMdpBind=logPos("SWEET MDSS CLOCK: mdp-bind owner=IOQcomClockProvider binding=4 generation=1 handles=7 mask=0x7f first-handle=18");
+   size_t pMdpAcq=logPos("SWEET CLOCK: planID=C6 resource=cc2:0x1 consumer=SweetMDSS-MDP phase=mdp-lease-acquire result=0 role=mdp-scanout token=65541 generation=1 mask=0x7f holders=1 handles=7");
+   size_t mMdpAcq=logPos("SWEET MDSS CLOCK: mdp-lease role=mdp-scanout op=acquire token=65541 owner=IOQcomClockProvider generation=1 holders=1 mask=0x7f");
+   size_t cliMdp=logPos("SWEET MDSS CLIENT CLOCK: MDP held before pipeline/IRQ/kickoff; autorefresh retains vote state=1 dsi=65540 mdp=65541 suspended=0; shared core floor retained");
+   size_t cliPost=logPos("SWEET MDSS CLIENT CLOCK: post-enable DSI released; MDP owns continuous scan state=2 dsi=0 mdp=65541 suspended=0; shared core floor retained");
    assert(pMdpBind!=std::string::npos&&pMdpBind<mMdpBind&&mMdpBind<pMdpAcq&&pMdpAcq<mMdpAcq&&mMdpAcq<cliMdp&&cliMdp<cliPost);
 
    if(dump){
@@ -334,27 +335,27 @@ int main(){
     * unprepare DSI -> prepare DSI -> restore MDP (holders=1) -> post-enable DSI! */
    {
     std::lock_guard<std::recursive_mutex> g(h.m->fLoop->gate);
-    assert(h.m->retainDisplayClient(1,false)); /* 65542 */
+    assert(h.m->retainDisplayClient(1,false)); /* 65543 */
     h.m->fDisplayClientState=SweetMDSS::ClientsStopping;
     h.m->publishDisplayClients("pre-disable DSI held before MDP drain");
-    assert(h.m->releaseDisplayClient(2)); /* releases 65540, holders=0 */
+    assert(h.m->releaseDisplayClient(2)); /* releases 65541, holders=0 */
     assert(h.m->fMdpClock==0u);
     h.m->publishDisplayClients("MDP released after scan/IRQ drain; DSI retained for OFF");
     assert(h.m->releaseDisplayClient(1));
     h.m->fDisplayClientState=SweetMDSS::ClientsOff;
 
     /* Restore ON */
-    assert(h.m->retainDisplayClient(1,false)); /* 65543 */
+    assert(h.m->retainDisplayClient(1,false)); /* 65544 */
     h.m->fDisplayClientState=SweetMDSS::ClientsPreparing;
-    assert(h.m->retainDisplayClient(2,false)); /* 65544 */
-    assert(h.m->fMdpClock==65544ULL&&h.m->displayClientHeld(65544ULL,2));
+    assert(h.m->retainDisplayClient(2,false)); /* 65545 */
+    assert(h.m->fMdpClock==65545ULL&&h.m->displayClientHeld(65545ULL,2));
     assert(h.m->releaseDisplayClient(1));
     h.m->fDisplayClientState=SweetMDSS::ClientsActive;
-    assert(h.m->displayClientHeld(65544ULL,2));
+    assert(h.m->displayClientHeld(65545ULL,2));
    }
-   assert(logged("SWEET CLOCK: planID=C6 resource=cc2:0x1 consumer=SweetMDSS-MDP phase=mdp-lease-release result=0 role=mdp-scanout token=65540 generation=1 mask=0x7f holders=0"));
-   assert(logged("SWEET MDSS CLOCK: mdp-lease role=mdp-scanout op=release token=65540 owner=IOQcomClockProvider generation=1 holders=0 mask=0x7f"));
-   assert(logged("SWEET CLOCK: planID=C6 resource=cc2:0x1 consumer=SweetMDSS-MDP phase=mdp-lease-acquire result=0 role=mdp-scanout token=65544 generation=1 mask=0x7f holders=1 handles=7"));
+   assert(logged("SWEET CLOCK: planID=C6 resource=cc2:0x1 consumer=SweetMDSS-MDP phase=mdp-lease-release result=0 role=mdp-scanout token=65541 generation=1 mask=0x7f holders=0"));
+   assert(logged("SWEET MDSS CLOCK: mdp-lease role=mdp-scanout op=release token=65541 owner=IOQcomClockProvider generation=1 holders=0 mask=0x7f"));
+   assert(logged("SWEET CLOCK: planID=C6 resource=cc2:0x1 consumer=SweetMDSS-MDP phase=mdp-lease-acquire result=0 role=mdp-scanout token=65545 generation=1 mask=0x7f holders=1 handles=7"));
    /* New frame still completes cleanly with provider-owned MDP scanout lease! */
    realFrame(h.m);h.scan();
    assert(h.m->fScanoutState==SweetScanoutActive);

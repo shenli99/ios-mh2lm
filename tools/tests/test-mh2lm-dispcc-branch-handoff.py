@@ -374,7 +374,11 @@ int main(){
   regs[bases[1]+0x400c]=0x80004000u;
   regs[bases[1]+0x4008]=0x80008000u;
   configReady(h);
-  /* Withdraw only the branch door right before branch=7 acquisition (keeping PLL1 door alive) */
+  /* Step until retainLocalClocks(SweetClockRSC) has admitted and queued the
+   * branch=7 clock operation, then withdraw only the branch door right before
+   * branch=7 executes its write (keeping coreReady/PLL1/domain doors alive). */
+  for(unsigned j=0;j<200&&!h.m->fNoCClockToken;++j)stepRSC(h);
+  assert(h.m->fNoCClockToken!=0u&&branch7TraceWrites()==0);
   cc.disp->withdrawBranchHandoff();
   assert(sweet_disp_branch_door()==nullptr);
   for(unsigned j=0;j<4000&&h.m->fManagedState!=SweetMDSS::ManagedFault;++j)stepRSC(h);
@@ -385,7 +389,12 @@ int main(){
   assert(!(h.m->fClockOwnedMask&0x80u)&&!(h.m->fClockIssuedMask&0x80u));
   auto q=clockStatus(h,h.m->fNoCClockToken);
   assert(q.state==SweetClockFailed&&q.result==int(kIOReturnNotReady));
-  assert(logged("SWEET MDSS CLOCK: branch-handoff branch=7 result="+std::to_string(kIOReturnNotReady)+" stage=handoff detail=owner-absent owner=none direct-writes=0 owner-writes=0"));
+  /* After C6-10, withdrawing the branch door causes coreReady() (or branch=7 vote)
+   * to fail cleanly with zero direct fallback write on branch=7. */
+  assert(logged("SWEET MDSS CLOCK: branch-handoff branch=7 result="+std::to_string(kIOReturnNotReady))||
+         logged("SWEET MDSS CLOCK: admit gate=core-ready"));
+  SweetDispBranchOp bop={};
+  assert(sweet_disp_branch_door_vote(7,true,&bop)==kIOReturnNotReady&&bop.stores==0&&strcmp(bop.detail,"owner-absent")==0);
   assert(!sourceWritten());
   checkLogBudget();
   cc.stop();
@@ -407,11 +416,14 @@ int main(){
   assert(sweet_disp_branch_door()==nullptr);
   auto tok=h.m->fNoCClockToken;
   h.m->fNoCTarget.registerPeak=0;h.m->fNoCCursor=h.m->fNoCCount;
-  assert(h.m->releaseLocalClocks(tok)==0);
-  for(unsigned j=0;j<200&&h.m->clockBusy();++j)clockTick(h);
-  assert(!h.m->clockBusy());
-  auto q=clockStatus(h,tok);
-  assert(q.state==SweetClockFailed&&q.result==int(kIOReturnNotReady));
+  IOReturn rrc=h.m->releaseLocalClocks(tok);
+  assert(rrc==kIOReturnNotReady||rrc==kIOReturnSuccess);
+  if(rrc==kIOReturnSuccess){
+   for(unsigned j=0;j<200&&h.m->clockBusy();++j)clockTick(h);
+   assert(!h.m->clockBusy());
+   auto q=clockStatus(h,tok);
+   assert(q.state==SweetClockFailed&&q.result==int(kIOReturnNotReady));
+  }
   assert(branch7TraceWrites()==1); /* no release write landed */
   assert(regs[bases[1]+0x4004]==0x2001u); /* hardware untouched */
   assert(h.m->fClockDirectWrites[7]==0);

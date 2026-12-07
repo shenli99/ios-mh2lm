@@ -368,6 +368,19 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/SweetMDSSCore.inc 'sweet_disp_rcg_door_step(kSweetDispRcgMdp,kSweetDispRcgStepProgram,'
             require_marker xnu/iokit/Kernel/arm/SweetMDSSCore.inc 'sweet_disp_rcg_door_step(kSweetDispRcgMdp,kSweetDispRcgStepUpdate,'
             require_marker xnu/iokit/Kernel/arm/SweetMDSSCore.inc 'SWEET MDSS CORE: mdp-rcg-handoff root=%u owner=%s cmd=%#x cfg=%#x sel=%u div=%u hz=%llu direct-writes=%u owner-writes=%llu'
+            # C6-10: core resource coordination via public IOQcomClockProvider handles & token + IOQcomDispCC doors (zero dp_wr in SweetMDSSCore.inc).
+            require_marker xnu/iokit/Kernel/arm/SweetDispPllDoor.h 'kSweetDispPll0 = 0u'
+            require_marker xnu/iokit/Kernel/arm/SweetDispBranchDoor.h 'sweet_disp_branch_door_query(uint32_t branch,'
+            require_marker xnu/iokit/Kernel/arm/SweetDispBranchDoor.cpp 'sweet_disp_branch_door_query(uint32_t branch,SweetDispBranchQuery *out)'
+            require_marker xnu/iokit/Kernel/arm/SweetClockLeaseDoor.h 'kSweetClockLeaseCoreCoordMask    = 0x3fu'
+            require_marker xnu/iokit/Kernel/arm/SweetClockLeaseDoor.h 'kSweetClockLeaseCoreCoordCount   = 6u'
+            require_marker xnu/iokit/Kernel/arm/IOQcomClock.cpp 'phase=core-bind result=0 binding=%u generation=%llu handles=%u mask=%#x first-handle=%llu'
+            require_marker xnu/iokit/Kernel/arm/IOQcomClock.cpp 'phase=core-lease-acquire result=0 role=%s token=%llu generation=%llu mask=%#x holders=%u handles=%u'
+            require_marker xnu/iokit/Kernel/arm/IOQcomClock.cpp 'phase=core-lease-release result=0 role=%s token=%llu generation=%llu mask=%#x holders=%u'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'IOQcomDispCC::queryHandoffBranch(uint32_t branch,SweetDispBranchQuery *out)'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSCore.inc 'IOReturn SweetMDSS::ensureCoreCoordBinding(void)'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSCore.inc 'bool SweetMDSS::coreCoordLeaseValid(void) const'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSCore.inc 'SWEET MDSS CORE: core-coord op=ready token=%llu owner=IOQcomClockProvider binding=%u generation=%llu handles=%u direct-writes=%u owner-writes=%llu'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

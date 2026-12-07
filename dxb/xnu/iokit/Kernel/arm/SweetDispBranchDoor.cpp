@@ -84,6 +84,30 @@ sweet_disp_branch_door_withdraw(const SweetDispBranchDoor *door)
 }
 
 IOReturn
+sweet_disp_branch_door_query(uint32_t branch,SweetDispBranchQuery *out)
+{
+	if (!out) return kIOReturnBadArgument;
+	memset(out,0,sizeof *out);
+	out->branch=branch;
+	out->owner="none";
+	out->detail="owner-absent";
+	IOLock *lock=disp_branch_door_lock();
+	if (!lock) {
+		out->detail="lock-absent";
+		return kIOReturnNoMemory;
+	}
+	IOLockLock(lock);
+	const SweetDispBranchDoor *door=__atomic_load_n(&dispBranchDoorOwner,__ATOMIC_ACQUIRE);
+	if (!door || !door->queryBranch) {
+		IOLockUnlock(lock);
+		return kIOReturnNotReady;
+	}
+	IOReturn rc=door->queryBranch(door->context,branch,out);
+	IOLockUnlock(lock);
+	return rc;
+}
+
+IOReturn
 sweet_disp_branch_door_vote(uint32_t branch,bool enable,SweetDispBranchOp *op)
 {
 	if (!op) return kIOReturnBadArgument;

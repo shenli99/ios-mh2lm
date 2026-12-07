@@ -409,10 +409,15 @@ class SweetMDSS : public SweetDisplayBackend {
  unsigned fCoreRootDirectWrites[2];
  unsigned fCoreDomainDirectWrites;
  uint32_t fCoreDomainBefore, fCoreDomainWant;
+ uint32_t fCoreCoordBinding;
+ uint64_t fCoreCoordGeneration, fCoreCoordToken, fCoreCoordFirstHandle;
  uint64_t fCoreCN0, fCoreDeadline, fCoreStepDeadline, fCoreWait;
  uint32_t fCoreRootCFG;
  bool fCoreCold;
  IOReturn fCoreResult;
+ IOReturn ensureCoreCoordBinding(void);
+ bool coreCoordLeaseValid(void) const;
+ void releaseCoreCoordLease(bool unbind);
  bool coreBusy(void) const;
  bool coreConfigAccessible(void);
  bool corePLLReady(unsigned);

@@ -12,49 +12,90 @@ bool SweetMDSS::coreConfigAccessible(void)
   * to enable. Do not read MDSS, DSI, display RSC or PHY through this check. */
  return dp_gcc && dp_dispcc && (dp_rd(dp_gcc,GCC_DISP_AHB)&CBCR_ENABLE);
 }
+IOReturn SweetMDSS::ensureCoreCoordBinding(void)
+{
+ if (fCoreCoordBinding) return kIOReturnSuccess;
+ const uint32_t ids[kSweetClockLeaseCoreCoordCount]={
+  kSweetDispClockLocalMdssGdsc,
+  kSweetDispClockLocalPll1,
+  kSweetDispClockLocalAhbSrc,
+  kSweetDispClockLocalMdpSrc,
+  kSweetDispClockLocalAhb,
+  kSweetDispClockLocalMdp,
+ };
+ SweetClockLeaseBindOp bop={};
+ IOReturn rc=sweet_clock_lease_door_bind(this,"SweetMDSS-Core",
+     kSweetClockLeaseControllerDispCC,ids,kSweetClockLeaseCoreCoordCount,
+     kSweetClockLeaseCoreCoordMask,&bop);
+ if (rc!=kIOReturnSuccess || !bop.bindingID ||
+     bop.handleCount!=kSweetClockLeaseCoreCoordCount) {
+  SWEET_LOG_ERROR("SWEET MDSS CORE: core-bind result=%d detail=%s owner=%s handles=%u mask=%#x\n",
+      (int)rc,bop.detail?bop.detail:"bind-refused",bop.owner?bop.owner:"none",
+      bop.handleCount,(unsigned)kSweetClockLeaseCoreCoordMask);
+  return rc!=kIOReturnSuccess ? rc : kIOReturnNotReady;
+ }
+ fCoreCoordBinding=bop.bindingID;
+ fCoreCoordGeneration=bop.generation;
+ fCoreCoordFirstHandle=bop.firstHandleToken;
+ SWEET_LOG_INFO("SWEET MDSS CORE: core-bind owner=%s binding=%u generation=%llu handles=%u mask=%#x first-handle=%llu\n",
+     bop.owner?bop.owner:"unknown",fCoreCoordBinding,
+     (unsigned long long)fCoreCoordGeneration,bop.handleCount,bop.mask,
+     (unsigned long long)fCoreCoordFirstHandle);
+ return kIOReturnSuccess;
+}
+
+bool SweetMDSS::coreCoordLeaseValid(void) const
+{
+ if (!fCoreCoordBinding || fCoreCoordToken<=kSweetClockLeaseTokenBase) return false;
+ return sweet_clock_lease_door_validate(fCoreCoordBinding,fCoreCoordToken)==kIOReturnSuccess;
+}
+
+void SweetMDSS::releaseCoreCoordLease(bool unbind)
+{
+ if (fCoreCoordToken && fCoreCoordBinding) {
+  const char *role=fCoreCold ? "core-cold" : "core-warm";
+  SweetClockLeaseOp lop={};
+  IOReturn rc=sweet_clock_lease_door_release(fCoreCoordBinding,fCoreCoordToken,role,false,&lop);
+  if (rc==kIOReturnSuccess) {
+   SWEET_LOG_INFO("SWEET MDSS CORE: core-coord op=release role=%s token=%llu owner=%s binding=%u generation=%llu holders=%u\n",
+       role,(unsigned long long)fCoreCoordToken,lop.owner?lop.owner:"unknown",
+       fCoreCoordBinding,(unsigned long long)lop.generation,lop.holders);
+  }
+  fCoreCoordToken=0;
+ }
+ if (unbind && fCoreCoordBinding) {
+  sweet_clock_lease_door_unbind(fCoreCoordBinding);
+  fCoreCoordBinding=0;
+  fCoreCoordGeneration=0;
+  fCoreCoordFirstHandle=0;
+ }
+}
+
 bool SweetMDSS::corePLLReady(unsigned pll)
 {
  if (pll>1) return false;
  bool configured=(fCoreProgrammedPLL&(1u<<pll))!=0;
- if (pll==kSweetDispPll1) {
-  /* C6-08: disp_cc_pll1 (0x1000) is owned by IOQcomDispCC via SweetDispPllDoor. */
-  SweetDispPllQuery q={};
-  if (sweet_disp_pll_door_query(pll,&q)!=kIOReturnSuccess || !q.readable) return false;
-  if (!(q.mode&0x80000000u) || (q.mode&0x00700080u)) return false;
-  if (configured) {
-   observeLineageValue("core-pll-mode",kSweetDispPll1BaseOffset,5u,q.mode,5u,false);
-   observeLineageValue("core-pll-opmode",kSweetDispPll1BaseOffset+0x38u,1u,q.opmode,~0u,false);
-   observeLineageValue("core-pll-output",kSweetDispPll1BaseOffset+0xcu,1u,q.userCtl,1u,false);
-   observeLineageValue("core-pll-L",kSweetDispPll1BaseOffset+4u,0x1fu,q.lVal,~0u,false);
-   observeLineageValue("core-pll-alpha",kSweetDispPll1BaseOffset+0x40u,0x4000u,q.alphaVal,~0u,false);
-   return true;
-  }
-  return q.ready;
- }
- uint32_t b=pll*0x1000u, mode=dp_rd(dp_dispcc,b);
- if (!(mode&0x80000000u) || (mode&0x00700080u)) return false;
+ /* C6-08/C6-10: both disp_cc_pll0 (read-only) and disp_cc_pll1 (read/write)
+  * are queried solely through IOQcomDispCC via SweetDispPllDoor. */
+ SweetDispPllQuery q={};
+ if (sweet_disp_pll_door_query(pll,&q)!=kIOReturnSuccess || !q.readable) return false;
+ if (!(q.mode&0x80000000u) || (q.mode&0x00700080u)) return false;
  if (configured) {
-  observeLineage("core-pll-mode",dp_dispcc,b,5u,5u);
-  observeLineage("core-pll-opmode",dp_dispcc,b+0x38,1u);
-  observeLineage("core-pll-output",dp_dispcc,b+0xc,1u,1u);
-  observeLineage("core-pll-L",dp_dispcc,b+4,pll ? 0x1fu : 0x47u);
-  observeLineage("core-pll-alpha",dp_dispcc,b+0x40,pll ? 0x4000u : 0xe000u);
+  const uint32_t baseOff=(pll==kSweetDispPll1)?kSweetDispPll1BaseOffset:kSweetDispPll0BaseOffset;
+  observeLineageValue("core-pll-mode",baseOff,5u,q.mode,5u,false);
+  observeLineageValue("core-pll-opmode",baseOff+0x38u,1u,q.opmode,~0u,false);
+  observeLineageValue("core-pll-output",baseOff+0xcu,1u,q.userCtl,1u,false);
+  observeLineageValue("core-pll-L",baseOff+4u,pll ? 0x1fu : 0x47u,q.lVal,~0u,false);
+  observeLineageValue("core-pll-alpha",baseOff+0x40u,pll ? 0x4000u : 0xe000u,q.alphaVal,~0u,false);
   return true;
  }
- return (mode&5u)==5u && dp_rd(dp_dispcc,b+0x38)==1u && (dp_rd(dp_dispcc,b+0xc)&1u) &&
-     dp_rd(dp_dispcc,b+4)==(pll ? 0x1fu : 0x47u) && dp_rd(dp_dispcc,b+0x40)==(pll ? 0x4000u : 0xe000u);
+ return q.ready;
 }
 bool SweetMDSS::corePLLAdmissible(unsigned pll)
 {
  if (corePLLReady(pll)) return true; /* Keep a live PLL; never retune it. */
- if (pll==kSweetDispPll1) {
-  SweetDispPllQuery q={};
-  if (sweet_disp_pll_door_query(pll,&q)!=kIOReturnSuccess || !q.readable || !q.admissible) return false;
- } else {
-  uint32_t b=pll*0x1000u, mode=dp_rd(dp_dispcc,b);
-  /* Partially running/FSM-controlled/unknown state is not a cold PLL. */
-  if ((mode&0xf0700081u) || dp_rd(dp_dispcc,b+0x38)!=0) return false;
- }
+ SweetDispPllQuery q={};
+ if (sweet_disp_pll_door_query(pll,&q)!=kIOReturnSuccess || !q.readable || !q.admissible) return false;
  /* All DISPCC roots which can select these core PLLs, per LG's parent maps.
   * An enabled orphan root is a fault, not permission to restart its parent. */
  const uint32_t roots[]={0x22bc,0x22a4,0x20c8,0x20e0};
@@ -93,7 +134,7 @@ bool SweetMDSS::corePreflight(void)
 bool SweetMDSS::coreReady(void)
 {
  SweetDispDomainQuery dq={};
- if (fCorePhase!=CoreReady || !coreConfigAccessible() ||
+ if (fCorePhase!=CoreReady || !coreCoordLeaseValid() || !coreConfigAccessible() ||
      sweet_disp_domain_door_query(kSweetDispDomainMdssCoreGdsc,&dq)!=kIOReturnSuccess ||
      !dq.readable || !dq.poweredOn ||
      !corePLLReady(0) || !corePLLReady(1)) return false;
@@ -106,11 +147,10 @@ bool SweetMDSS::coreReady(void)
   if (rq.cmd&0x800000f1u) return false;
   observeLineageValue("core-ready-root",kSweetDispRcgMdpCfgOffset,0x100105u,rq.cfg,0x10371fu,false);
  }
- const uint32_t branches[]={0x2080,0x200c};
  for (unsigned i=0;i<2;++i) {
-  uint32_t v=dp_rd(dp_dispcc,branches[i]);
-  if (v&CBCR_OFF) return false;
-  observeLineage("core-branch-request",dp_dispcc,branches[i],1u,1u);
+  SweetDispBranchQuery bq={};
+  if (sweet_disp_branch_door_query(i,&bq)!=kIOReturnSuccess || !bq.readable || bq.clockOff) return false;
+  observeLineageValue("core-branch-request",bq.offset,1u,bq.cbcr,1u,false);
  }
  return true;
 }
@@ -137,6 +177,25 @@ IOReturn SweetMDSS::beginCoreResources(SweetCoreStart kind)
   if (sweet_disp_domain_door_query(kSweetDispDomainMdssCoreGdsc,&dq)!=kIOReturnSuccess ||
       !dq.readable || !dq.poweredOn || !clockCanGate()) return kIOReturnBusy;
  }
+ /* C6-10: bind and acquire public core resource coordination handles & token
+  * from IOQcomClockProvider strictly before starting any core hardware phase.
+  * Zero local token fallback when the provider is absent or withdrawn. */
+ IOReturn brc=ensureCoreCoordBinding();
+ if (brc!=kIOReturnSuccess) return brc;
+ const char *role=cold ? "core-cold" : "core-warm";
+ SweetClockLeaseOp lop={};
+ IOReturn lrc=sweet_clock_lease_door_acquire(fCoreCoordBinding,role,
+     kSweetClockLeaseCoreCoordMask,false,&lop);
+ if (lrc!=kIOReturnSuccess || lop.token<=kSweetClockLeaseTokenBase) {
+  SWEET_LOG_ERROR("SWEET MDSS CORE: core-coord op=begin role=%s result=%d detail=%s owner=%s binding=%u\n",
+      role,(int)lrc,lop.detail?lop.detail:"acquire-refused",
+      lop.owner?lop.owner:"none",fCoreCoordBinding);
+  return lrc!=kIOReturnSuccess ? lrc : kIOReturnNotReady;
+ }
+ fCoreCoordToken=lop.token;
+ SWEET_LOG_INFO("SWEET MDSS CORE: core-coord op=begin role=%s token=%llu owner=%s binding=%u generation=%llu handles=%u mask=%#x\n",
+     role,(unsigned long long)fCoreCoordToken,lop.owner?lop.owner:"unknown",
+     fCoreCoordBinding,(unsigned long long)lop.generation,lop.handleCount,lop.mask);
  /* Warm admission already checked GCC access, domain and idle. Read only
   * the DISPCC local context before this operation changes core resources.
   * Never add this diagnostic register access to the cold-domain path. */
@@ -157,7 +216,7 @@ void SweetMDSS::advanceCoreResources(void)
  if (!coreBusy()) return;
  uint64_t now=scanout_now();
  if (now>=fCoreDeadline) { finishCoreResources(kIOReturnTimeout); return; }
- if (!coreConfigAccessible() || !fRPMh || !fRPMhConsumer) {
+ if (!coreCoordLeaseValid() || !coreConfigAccessible() || !fRPMh || !fRPMhConsumer) {
   finishCoreResources(kIOReturnNotReady); return;
  }
  SweetDisplayPowerStatus power={};
@@ -215,7 +274,6 @@ void SweetMDSS::advanceCoreResources(void)
   if (fCorePhase>=CoreStable && !dq.poweredOn) {
    finishCoreResources(kIOReturnNotReady); return;
   }
-  uint32_t b=fCorePLL*0x1000u;
   switch (fCorePhase) {
    case CoreDomain: {
     /* C6-07: MDSS core GDSC (0x3000) writes execute solely through IOQcomDispCC
@@ -280,19 +338,10 @@ void SweetMDSS::advanceCoreResources(void)
      uint32_t mask=c==8 ? 1u<<23 : (c==9 ? 1u : (c==11 ? 4u : ~0u));
      observeLineageValue("core-pll-write",op.offset,op.value,op.value,mask,true);
     } else {
-     /* TRION v2: no v1 TEST_CTL_HI=2 write. One bounded write per timer.
-      * Configure only STANDBY/output-disabled PLLs; never reset a live parent. */
-     const uint32_t offsets[]={4,8,0x40,0x18,0x1c,0x20,0x10,0x14,0,0,0x38,0};
-     const uint32_t values[]={0x47u,0x44u,0xe000u,0x20485699u,0x2267u,0x24u,0x805u,0xd0u,0,0,0,0};
-     uint32_t value=values[c];
-     if (c==8) value=dp_rd(dp_dispcc,b)|(1u<<23);
-     if (c==9) value=dp_rd(dp_dispcc,b)&~1u;
-     if (c==11) value=dp_rd(dp_dispcc,b)|4u;
-     fClockTouched=true; dp_wr(dp_dispcc,b+offsets[c],value);
-     ++fCorePllDirectWrites[fCorePLL];
-     /* Configuration readback is diagnostic; LOCK remains the completion. */
-     uint32_t mask=c==8 ? 1u<<23 : (c==9 ? 1u : (c==11 ? 4u : ~0u));
-     observeLineage("core-pll-write",dp_dispcc,b+offsets[c],value,mask,true);
+     /* C6-10: unverified PLL0 write path remains disabled; zero direct dp_wr. */
+     SWEET_LOG_ERROR("SWEET MDSS CORE: pll-handoff pll=%u result=%d stage=config detail=write-unverified-disabled owner=IOQcomDispCC direct-writes=%u owner-writes=0\n",
+         fCorePLL,(int)kIOReturnUnsupported,fCorePllDirectWrites[fCorePLL]);
+     finishCoreResources(kIOReturnUnsupported); return;
     }
     if (++fCoreCursor==12) fCorePhase=CorePLLRun;
     break;
@@ -311,9 +360,9 @@ void SweetMDSS::advanceCoreResources(void)
      fClockTouched=true;
      observeLineageValue("core-pll-run",op.offset,1u,op.value,~0u,true);
     } else {
-     fClockTouched=true; dp_wr(dp_dispcc,b+0x38,1u);
-     ++fCorePllDirectWrites[fCorePLL];
-     observeLineage("core-pll-run",dp_dispcc,b+0x38,1u,~0u,true);
+     SWEET_LOG_ERROR("SWEET MDSS CORE: pll-handoff pll=%u result=%d stage=run detail=write-unverified-disabled owner=IOQcomDispCC direct-writes=%u owner-writes=0\n",
+         fCorePLL,(int)kIOReturnUnsupported,fCorePllDirectWrites[fCorePLL]);
+     finishCoreResources(kIOReturnUnsupported); return;
     }
     fCorePhase=CorePLLLock; fCoreStepDeadline=now+1000000ULL; break;
    case CorePLLLock:
@@ -330,8 +379,7 @@ void SweetMDSS::advanceCoreResources(void)
      if (q.locked) fCorePhase=CorePLLOut;
      else if (now>=fCoreStepDeadline) { finishCoreResources(kIOReturnTimeout); return; }
     } else {
-     if (dp_rd(dp_dispcc,b)&0x80000000u) fCorePhase=CorePLLOut;
-     else if (now>=fCoreStepDeadline) { finishCoreResources(kIOReturnTimeout); return; }
+     finishCoreResources(kIOReturnUnsupported); return;
     }
     break;
    case CorePLLOut:
@@ -346,8 +394,9 @@ void SweetMDSS::advanceCoreResources(void)
       finishCoreResources(prc!=kIOReturnSuccess ? prc : kIOReturnIOError); return;
      }
     } else {
-     dp_wr(dp_dispcc,b+0xc,dp_rd(dp_dispcc,b+0xc)|7u);
-     ++fCorePllDirectWrites[fCorePLL];
+     SWEET_LOG_ERROR("SWEET MDSS CORE: pll-handoff pll=%u result=%d stage=out detail=write-unverified-disabled owner=IOQcomDispCC direct-writes=%u owner-writes=0\n",
+         fCorePLL,(int)kIOReturnUnsupported,fCorePllDirectWrites[fCorePLL]);
+     finishCoreResources(kIOReturnUnsupported); return;
     }
     fCorePhase=CorePLLGlobal; break;
    case CorePLLGlobal:
@@ -365,8 +414,9 @@ void SweetMDSS::advanceCoreResources(void)
          fCorePLL,op.owner?op.owner:"unknown",fCorePllDirectWrites[fCorePLL],
          (unsigned long long)op.ownerWrites,op.mode);
     } else {
-     dp_wr(dp_dispcc,b,dp_rd(dp_dispcc,b)|1u);
-     ++fCorePllDirectWrites[fCorePLL];
+     SWEET_LOG_ERROR("SWEET MDSS CORE: pll-handoff pll=%u result=%d stage=global detail=write-unverified-disabled owner=IOQcomDispCC direct-writes=%u owner-writes=0\n",
+         fCorePLL,(int)kIOReturnUnsupported,fCorePllDirectWrites[fCorePLL]);
+     finishCoreResources(kIOReturnUnsupported); return;
     }
     if (!corePLLReady(fCorePLL)) { finishCoreResources(kIOReturnIOError); return; }
     if (++fCorePLL==2) { fCorePLL=0; fCorePhase=CoreRoot; }
@@ -495,11 +545,19 @@ void SweetMDSS::advanceCoreResources(void)
     fCorePhase=CoreRoot; break;
    }
    case CoreBranches: {
-    const uint32_t branches[]={0x2080,0x200c};
-    unsigned i=fCoreCursor/2; uint32_t off=branches[i], v=dp_rd(dp_dispcc,off);
+    unsigned i=fCoreCursor/2;
+    SweetDispBranchQuery bq={};
+    IOReturn qrc=sweet_disp_branch_door_query(i,&bq);
+    if (qrc!=kIOReturnSuccess || !bq.readable) {
+     SWEET_LOG_ERROR("SWEET MDSS CORE: branch-handoff branch=%u result=%d stage=handoff detail=%s owner=%s direct-writes=%u owner-writes=%llu\n",
+         i,(int)(qrc!=kIOReturnSuccess ? qrc : kIOReturnNotReady),
+         bq.detail?bq.detail:"query-refused",bq.owner?bq.owner:"none",
+         fClockDirectWrites[i],(unsigned long long)bq.ownerWrites);
+     finishCoreResources(qrc!=kIOReturnSuccess ? qrc : kIOReturnNotReady); return;
+    }
     if (!(fCoreCursor&1u)) {
-     if (!(v&1u)) {
-      if (!fCoreCold || !(v&CBCR_OFF)) { finishCoreResources(kIOReturnNotReady); return; }
+     if (!bq.enabled) {
+      if (!fCoreCold || !bq.clockOff) { finishCoreResources(kIOReturnNotReady); return; }
       /* C6-03b: single-writer handoff for AHB (0, 0x2080) and MDP (1, 0x200c).
        * Never fall back to a direct dp_wr(). */
       SweetDispBranchOp op={};
@@ -528,7 +586,7 @@ void SweetMDSS::advanceCoreResources(void)
       }
       rootCmd=q.cmd;
      }
-     if ((v&CBCR_OFF) || (rootCmd&0x800000f1u)) {
+     if (bq.clockOff || (rootCmd&0x800000f1u)) {
       if (now>=fCoreStepDeadline) { finishCoreResources(kIOReturnTimeout); return; }
       break;
      }
@@ -557,7 +615,16 @@ void SweetMDSS::finishCoreResources(IOReturn rc)
   fCorePhase=CoreFault; fClockFault=true;
   SWEET_LOG_ERROR("SWEET MDSS CORE: failed phase=%u rc=%#x pll=%u root=%u; votes/partial effects retained, no reset/rollback/collapse\n",
       phase,(unsigned)rc,fCorePLL,fCoreRoot);
+  releaseCoreCoordLease(false);
  } else {
+  SweetDispDomainQuery dq={};
+  (void)sweet_disp_domain_door_query(kSweetDispDomainMdssCoreGdsc,&dq);
+  unsigned directWrites=fCoreDomainDirectWrites+fCorePllDirectWrites[0]+
+      fCorePllDirectWrites[1]+fCoreRootDirectWrites[0]+fCoreRootDirectWrites[1];
+  SWEET_LOG_INFO("SWEET MDSS CORE: core-coord op=ready token=%llu owner=IOQcomClockProvider binding=%u generation=%llu handles=%u direct-writes=%u owner-writes=%llu\n",
+      (unsigned long long)fCoreCoordToken,fCoreCoordBinding,
+      (unsigned long long)fCoreCoordGeneration,(unsigned)kSweetClockLeaseCoreCoordCount,
+      directWrites,(unsigned long long)dq.ownerWrites);
   SWEET_LOG_INFO("SWEET MDSS CORE: profile2 GDSC held, PLL0=1380MHz PLL1=600MHz inherited-mask=%#x AHB=75MHz MDP=460MHz cold=%u; PHY/link outside this operation\n",
       fCoreInheritedPLL,fCoreCold);
  }
@@ -570,5 +637,6 @@ void SweetMDSS::stopCoreResources(void)
   fCorePhase=CoreStopped; fCoreResult=kIOReturnAborted;
   setProperty("SweetDisplayCoreState",(unsigned long long)fCorePhase,32);
  }
+ releaseCoreCoordLease(true);
  /* Parent votes and hardware are retained until a full link teardown exists. */
 }

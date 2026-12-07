@@ -691,7 +691,7 @@ class IOQcomClockProvider : public IOService {
 	/* C6-04: consumer clock-group handle binding and provider-issued lease
 	 * ledger exposed through SweetClockLeaseDoor. fLock protects the tables;
 	 * retained IOQcomClockHandle pointers are always released outside fLock. */
-	enum : unsigned { kIOQcomConsumerGroupMax=4, kIOQcomConsumerLeaseMax=8 };
+	enum : unsigned { kIOQcomConsumerGroupMax=6, kIOQcomConsumerLeaseMax=12 };
 	struct ConsumerGroup {
 		uint32_t bindingID, controller, mask, handleCount, holders;
 		uint64_t generation, firstHandleToken;

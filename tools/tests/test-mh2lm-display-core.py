@@ -84,9 +84,13 @@ struct Cold {
  SweetDispBranchDoor dispDoor{};
  uint64_t dispDoorWrites=0;
  bool dispDoorActive=false;
+ SweetClockLeaseDoor leaseDoor{};
+ Harness::FixtureLeaseState leaseState{};
+ bool leaseDoorActive=false;
  Cold(){
   dispDoor.name="IOQcomDispCC-fixture";dispDoor.context=&dispDoorWrites;
   dispDoor.voteBranch=Harness::fixtureDispVote;dispDoor.writes=Harness::fixtureDispWrites;
+  dispDoor.queryBranch=Harness::fixtureDispQuery;
   dispDoorActive=sweet_disp_branch_door_publish(&dispDoor);assert(dispDoorActive);
   pllDoor.name="IOQcomDispCC-fixture";pllDoor.context=&pllDoorWrites;
   pllDoor.queryPll=Harness::fixturePllQuery;pllDoor.stepPll=Harness::fixturePllStep;pllDoor.writes=Harness::fixturePllWrites;
@@ -97,6 +101,11 @@ struct Cold {
   domainDoor.name="IOQcomDispCC-fixture";domainDoor.context=&domainDoorWrites;
   domainDoor.queryDomain=Harness::fixtureDomainQuery;domainDoor.holdDomain=Harness::fixtureDomainHold;domainDoor.writes=Harness::fixtureDomainWrites;
   domainDoorActive=sweet_disp_domain_door_publish(&domainDoor);assert(domainDoorActive);
+  leaseDoor.name="IOQcomClockProvider-fixture";leaseDoor.context=&leaseState;
+  leaseDoor.bindGroup=Harness::fixtureLeaseBind;leaseDoor.unbindGroup=Harness::fixtureLeaseUnbind;
+  leaseDoor.acquireLease=Harness::fixtureLeaseAcquire;leaseDoor.releaseLease=Harness::fixtureLeaseRelease;
+  leaseDoor.validateLease=Harness::fixtureLeaseValidate;
+  leaseDoorActive=sweet_clock_lease_door_publish(&leaseDoor);assert(leaseDoorActive);
   warmFixture();coreFixture();n=nub();r=make(n);m=new SweetMDSS();
   m->fLoop=IOWorkLoop::workLoop();m->fGate=IOCommandGate::commandGate(m);
   assert(m->fLoop->addEventSource(m->fGate)==0);m->fGateAdded=true;
@@ -108,7 +117,8 @@ struct Cold {
   for(unsigned i=0;i<1500&&r->fBusy;++i)::step(m,r);
   assert(!r->fBusy);
   regs[bases[1]+0x3000]=1;
-  for(unsigned pll=0;pll<2;++pll){regs[bases[1]+pll*0x1000]=0;regs[bases[1]+pll*0x1000+0x38]=0;}
+  /* C6-10: PLL0 stays warm-inherited (unverified PLL0 write disabled); PLL1 is cold. */
+  regs[bases[1]+0x1000]=0;regs[bases[1]+0x1000+0x38]=0;
   const unsigned roots[]={0x22bc,0x20c8,0x22a4,0x20e0};
   for(auto root:roots){regs[bases[1]+root]=0x80000000;regs[bases[1]+root+4]=1;}
   regs[bases[1]+0x2080]=regs[bases[1]+0x200c]=0x80000000;
@@ -118,6 +128,7 @@ struct Cold {
  void step(){::step(m,r);physical(m);}
  void finish(){for(unsigned i=0;i<4000&&m->coreBusy();++i)step();assert(m->fCorePhase==CoreReady&&m->coreReady());}
  ~Cold(){m->stop(n);auto before=trace.size();SweetMDSS::clockTimerAction(m,m->fClockTimer);assert(before==trace.size());
+  if(leaseDoorActive){sweet_clock_lease_door_withdraw(&leaseDoor);leaseDoorActive=false;}
   if(domainDoorActive){sweet_disp_domain_door_withdraw(&domainDoor);domainDoorActive=false;}
   if(rcgDoorActive){sweet_disp_rcg_door_withdraw(&rcgDoor);rcgDoorActive=false;}
   if(pllDoorActive){sweet_disp_pll_door_withdraw(&pllDoor);pllDoorActive=false;}
@@ -148,11 +159,18 @@ int main(){
   trace.clear();assert(h.m->setPanelPower(false)==0&&h.m->setPanelPower(true)==0);
   assert(!coreWrite(bases[1],bases[1]+0x8000)); // DCS does not gate/collapse the core.
  }
- for(unsigned mask=1;mask<=3;mask+=2){
-  offPLLs=mask;Harness h;h.begin();h.finish();assert(h.m->coreReady());
-  assert(h.m->fCoreInheritedPLL==(3u&~mask));
-  assert(regs[bases[1]+8]==0x44);assert(!coreWrite(bases[1]+0x24,bases[1]+0x30)); // v2 never writes v1 TEST
-  if(mask==3)assert(regs[bases[1]+0x1008]==0x44);
+ /* C6-10: PLL1 cold bring-up (PLL0 warm-inherited) succeeds via public doors,
+  * while unverified PLL0 cold write (offPLLs=1) is refused cleanly with zero writes! */
+ {
+  offPLLs=2;Harness h;h.begin();h.finish();assert(h.m->coreReady());
+  assert(h.m->fCoreInheritedPLL==1u);
+  assert(regs[bases[1]+0x1008]==0x44);assert(!coreWrite(bases[1]+0x1024,bases[1]+0x1030));
+  assert(!coreWrite(bases[1],bases[1]+0x44));
+ }
+ {
+  offPLLs=1;Harness h;trace.clear();
+  assert(h.m->beginScanout(h.pool,h.channel)!=0);
+  assert(!coreWrite(bases[1],bases[1]+0x44)&&!writes()&&!sourceWritten()&&!h.pool->pinned);
  }offPLLs=0;
  // Reject mismatched live rates/FSM/orphan consumers before any resource vote.
  for(unsigned fault=0;fault<6;++fault){Harness h;
@@ -178,7 +196,7 @@ int main(){
   assert(h.m->fCorePhase==CoreFault&&h.m->fManagedState==SweetMDSS::ManagedFault&&!sourceWritten()&&!h.pool->pinned);
  }
  {
-  offPLLs=1;Harness h;h.begin();untilCore(h,CorePLLRun);physicalLock=false;
+  offPLLs=2;Harness h;h.begin();untilCore(h,CorePLLRun);physicalLock=false;
   for(unsigned i=0;i<30&&h.m->fScanoutState!=SweetScanoutFailed;++i)h.step();
   assert(h.m->fCorePhase==CoreFault&&!sourceWritten()&&!h.pool->pinned);offPLLs=0;
  }
@@ -198,7 +216,7 @@ int main(){
    if(c.m->fCorePhase==CoreConfigVote)
     for(auto op:trace)assert(!(op.addr>=bases[1]&&op.addr<bases[1]+0x20000));
   }
-  c.finish();assert(c.m->fCoreOwnedBranches==3&&!c.m->fCoreInheritedPLL);
+  c.finish();assert(c.m->fCoreOwnedBranches==3&&c.m->fCoreInheritedPLL==1u);
   for(auto op:trace)assert(!(op.addr>=0x0ae00000&&op.addr<0x0af00000)&&!(op.addr>=DR&&op.addr<DW+0x4000));
   // This controller does not read powered-off pipeline/DSI/PHY/display RSC.
  }

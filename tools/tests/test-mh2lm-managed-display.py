@@ -64,7 +64,7 @@ struct Harness {
  static IOReturn fixtureLeaseBind(void*ctx,IOService*,const char*,uint32_t ctrl,const uint32_t*,unsigned count,uint32_t mask,SweetClockLeaseBindOp*op){
   auto*st=(FixtureLeaseState*)ctx;
   memset(op,0,sizeof *op);op->controller=ctrl;op->mask=mask;op->owner="IOQcomClockProvider-fixture";op->stage="bind";
-  if((count!=kSweetClockLeaseDsiCount&&count!=kSweetClockLeaseMdpCoreCount&&count!=kSweetClockLeaseRscCount)||!mask){op->detail="bad-argument";return kIOReturnBadArgument;}
+  if((count!=kSweetClockLeaseDsiCount&&count!=kSweetClockLeaseMdpCoreCount&&count!=kSweetClockLeaseRscCount&&count!=kSweetClockLeaseCoreCoordCount)||!mask){op->detail="bad-argument";return kIOReturnBadArgument;}
   uint32_t bid=st->nextBinding++;st->groups[bid]={mask,count,0};
   op->bindingID=bid;op->handleCount=count;op->generation=2;op->firstHandleToken=16;op->detail="bound";
   return kIOReturnSuccess;
@@ -202,14 +202,16 @@ struct Harness {
   if(!out)return kIOReturnBadArgument;
   memset(out,0,sizeof *out);
   out->pll=pll;out->owner="IOQcomDispCC-fixture";out->ownerWrites=w?*w:0;
-  if(pll!=kSweetDispPll1){out->detail="pll-not-owned";return kIOReturnNotFound;}
-  uint32_t b=kSweetDispPll1BaseOffset;
+  if(pll!=kSweetDispPll0&&pll!=kSweetDispPll1){out->detail="pll-not-owned";return kIOReturnNotFound;}
+  const bool isPll0=(pll==kSweetDispPll0);
+  uint32_t b=isPll0?kSweetDispPll0BaseOffset:kSweetDispPll1BaseOffset;
+  uint32_t wantL=isPll0?0x47u:0x1fu, wantAlpha=isPll0?0xe000u:0x4000u;
   out->mode=readReg(bases[1],b);out->lVal=readReg(bases[1],b+4);out->calVal=readReg(bases[1],b+8);
   out->userCtl=readReg(bases[1],b+0xc);out->opmode=readReg(bases[1],b+0x38);out->alphaVal=readReg(bases[1],b+0x40);
   out->readable=true;out->locked=(out->mode&0x80000000u)!=0;
-  out->ready=out->locked&&!(out->mode&0x00700080u)&&(out->mode&5u)==5u&&out->opmode==1u&&(out->userCtl&1u)&&out->lVal==0x1fu&&out->alphaVal==0x4000u;
-  out->admissible=!(out->mode&0xf0700081u)&&out->opmode==0u;
-  out->detail=out->ready?"ready":(out->admissible?"admissible":"not-admissible");
+  out->ready=out->locked&&!(out->mode&0x00700080u)&&(out->mode&5u)==5u&&out->opmode==1u&&(out->userCtl&1u)&&out->lVal==wantL&&out->alphaVal==wantAlpha;
+  out->admissible=(!isPll0)&&!(out->mode&0xf0700081u)&&out->opmode==0u;
+  out->detail=isPll0?(out->ready?"ready-readonly":"write-unverified"):(out->ready?"ready":(out->admissible?"admissible":"not-admissible"));
   return kIOReturnSuccess;
  }
  static IOReturn fixturePllStep(void*ctx,uint32_t pll,uint32_t step,uint32_t cursor,SweetDispPllOp*op){
@@ -258,10 +260,24 @@ struct Harness {
   op->detail=(branch==kSweetDispBranchNonGdscAhb)?(enable?"voted-enable":"voted-disable"):(enable?"branch-enable":"branch-disable");
   return kIOReturnSuccess;
  }
+ static IOReturn fixtureDispQuery(void*ctx,uint32_t branch,SweetDispBranchQuery*out){
+  auto*w=(uint64_t*)ctx;
+  if(!out)return kIOReturnBadArgument;
+  memset(out,0,sizeof *out);
+  out->branch=branch;out->owner="IOQcomDispCC-fixture";out->ownerWrites=w?*w:0;
+  uint32_t off=sweet_disp_branch_handoff_offset(branch);
+  if(!sweet_disp_branch_is_handoff(branch)||!off){out->detail="branch-not-owned";return kIOReturnNotFound;}
+  uint32_t v=readReg(bases[1],off);
+  out->offset=off;out->cbcr=v;out->readable=true;
+  out->enabled=(v&1u)!=0;out->clockOff=(v&0x80000000u)!=0;
+  out->detail="queried";
+  return kIOReturnSuccess;
+ }
  static uint64_t fixtureDispWrites(void*ctx){return ctx?*(uint64_t*)ctx:0;}
  Harness(){
   dispDoor.name="IOQcomDispCC-fixture";dispDoor.context=&dispDoorWrites;
   dispDoor.voteBranch=Harness::fixtureDispVote;dispDoor.writes=Harness::fixtureDispWrites;
+  dispDoor.queryBranch=Harness::fixtureDispQuery;
   dispDoorActive=sweet_disp_branch_door_publish(&dispDoor);assert(dispDoorActive);
   pllDoor.name="IOQcomDispCC-fixture";pllDoor.context=&pllDoorWrites;
   pllDoor.queryPll=Harness::fixturePllQuery;pllDoor.stepPll=Harness::fixturePllStep;pllDoor.writes=Harness::fixturePllWrites;

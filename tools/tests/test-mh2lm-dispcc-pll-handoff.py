@@ -365,7 +365,10 @@ int main(){
   SweetDispPllOp op={};
   SweetDispPllQuery q={};
   /* Unpublished PLL0 is refused with zero stores */
-  assert(cc.disp->queryHandoffPll(0,&q)==kIOReturnNotFound&&strcmp(q.detail,"pll-not-owned")==0);
+  /* C6-10: PLL0 is read-only queryable (admissible=false), while stepHandoffPll(0)
+   * stays refused with zero stores; out-of-range PLL2 is refused by both. */
+  assert(cc.disp->queryHandoffPll(0,&q)==kIOReturnSuccess&&q.readable&&!q.admissible);
+  assert(cc.disp->queryHandoffPll(2,&q)==kIOReturnNotFound&&strcmp(q.detail,"pll-not-owned")==0);
   assert(cc.disp->stepHandoffPll(0,kSweetDispPllStepConfig,0,&op)==kIOReturnNotFound&&op.stores==0&&cc.disp->registerWrites()==0);
   /* Invalid cursor / step refused with zero stores */
   assert(cc.disp->stepHandoffPll(1,kSweetDispPllStepConfig,12,&op)==kIOReturnBadArgument&&op.stores==0);

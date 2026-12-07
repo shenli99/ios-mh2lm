@@ -412,6 +412,15 @@ IOQcomDispCC::handoffBranchVoteThunk(void *context,uint32_t branch,bool enable,
 	return self->voteHandoffBranch(branch,enable,op);
 }
 
+IOReturn
+IOQcomDispCC::handoffBranchQueryThunk(void *context,uint32_t branch,
+ SweetDispBranchQuery *out)
+{
+	IOQcomDispCC *self=(IOQcomDispCC *)context;
+	if (!self) return kIOReturnNotReady;
+	return self->queryHandoffBranch(branch,out);
+}
+
 uint64_t
 IOQcomDispCC::handoffBranchWritesThunk(void *context)
 {
@@ -426,6 +435,7 @@ IOQcomDispCC::publishBranchHandoff(void)
 	fBranchDoor.context=this;
 	fBranchDoor.voteBranch=IOQcomDispCC::handoffBranchVoteThunk;
 	fBranchDoor.writes=IOQcomDispCC::handoffBranchWritesThunk;
+	fBranchDoor.queryBranch=IOQcomDispCC::handoffBranchQueryThunk;
 	if (!sweet_disp_branch_door_publish(&fBranchDoor)) {
 		memset(&fBranchDoor,0,sizeof fBranchDoor);
 		fBranchDoorPublished=false;
@@ -455,6 +465,38 @@ IOQcomDispCC::withdrawBranchHandoff(void)
 	sweet_disp_branch_door_withdraw(&fBranchDoor);
 	fBranchDoorPublished=false;
 	memset(&fBranchDoor,0,sizeof fBranchDoor);
+}
+
+/* C6-10: read-only CBCR query for migrated display branches (0..9), zero stores. */
+IOReturn
+IOQcomDispCC::queryHandoffBranch(uint32_t branch,SweetDispBranchQuery *out)
+{
+	if (!out) return kIOReturnBadArgument;
+	memset(out,0,sizeof *out);
+	out->branch=branch;
+	out->owner="IOQcomDispCC";
+	out->ownerWrites=fWrites;
+	const DispHandoffBranch *entry=findHandoffBranch(branch);
+	if (!entry) {
+		out->detail="branch-not-owned";
+		return kIOReturnNotFound;
+	}
+	out->offset=entry->offset;
+	if (!fRegistered||!fMapped||!fWindow.base) {
+		out->detail="window-absent";
+		return kIOReturnNotReady;
+	}
+	uint32_t cbcr=0;
+	if (!readRegister(entry->offset,&cbcr)) {
+		out->detail="read-refused";
+		return kIOReturnNotReady;
+	}
+	out->cbcr=cbcr;
+	out->readable=true;
+	out->enabled=(cbcr&1u)!=0;
+	out->clockOff=(cbcr&0x80000000u)!=0;
+	out->detail="queried";
+	return kIOReturnSuccess;
 }
 
 /* C6-03 / C6-03b single-writer execution for migrated display branches (0..7).
@@ -616,7 +658,7 @@ IOQcomDispCC::queryHandoffPll(uint32_t pll,SweetDispPllQuery *out)
 	out->pll=pll;
 	out->owner="IOQcomDispCC";
 	out->ownerWrites=fWrites;
-	if (pll!=kSweetDispPll1) {
+	if (pll!=kSweetDispPll0&&pll!=kSweetDispPll1) {
 		out->detail="pll-not-owned";
 		return kIOReturnNotFound;
 	}
@@ -624,13 +666,17 @@ IOQcomDispCC::queryHandoffPll(uint32_t pll,SweetDispPllQuery *out)
 		out->detail="window-absent";
 		return kIOReturnNotReady;
 	}
+	const bool isPll0=(pll==kSweetDispPll0);
+	const uint32_t baseOff=isPll0?kSweetDispPll0BaseOffset:kIOQcomDispPll1Offset;
+	const uint32_t wantL=isPll0?0x47u:kIOQcomDispPll1ExpectedL;
+	const uint32_t wantAlpha=isPll0?0xe000u:kIOQcomDispPll1ExpectedAlpha;
 	uint32_t mode=0,lVal=0,calVal=0,userCtl=0,opmode=0,alphaVal=0;
-	if (!readRegister(kIOQcomDispPll1Offset+kIOQcomTrionModeOffset,&mode)||
-	 !readRegister(kIOQcomDispPll1Offset+kIOQcomTrionLOffset,&lVal)||
-	 !readRegister(kIOQcomDispPll1Offset+kIOQcomTrionCalLOffset,&calVal)||
-	 !readRegister(kIOQcomDispPll1Offset+kIOQcomTrionUserCtlOffset,&userCtl)||
-	 !readRegister(kIOQcomDispPll1Offset+kIOQcomTrionOpmodeOffset,&opmode)||
-	 !readRegister(kIOQcomDispPll1Offset+kIOQcomTrionAlphaOffset,&alphaVal)) {
+	if (!readRegister(baseOff+kIOQcomTrionModeOffset,&mode)||
+	 !readRegister(baseOff+kIOQcomTrionLOffset,&lVal)||
+	 !readRegister(baseOff+kIOQcomTrionCalLOffset,&calVal)||
+	 !readRegister(baseOff+kIOQcomTrionUserCtlOffset,&userCtl)||
+	 !readRegister(baseOff+kIOQcomTrionOpmodeOffset,&opmode)||
+	 !readRegister(baseOff+kIOQcomTrionAlphaOffset,&alphaVal)) {
 		out->detail="read-refused";
 		return kIOReturnNotReady;
 	}
@@ -647,9 +693,15 @@ IOQcomDispCC::queryHandoffPll(uint32_t pll,SweetDispPllQuery *out)
 	out->ready=out->locked&&noFsmOrUpdate&&
 	 (mode&(kIOQcomTrionOutCtrl|kIOQcomTrionResetN))==(kIOQcomTrionOutCtrl|kIOQcomTrionResetN)&&
 	 opmode==kIOQcomTrionRun&&(userCtl&1u)!=0&&
-	 lVal==kIOQcomDispPll1ExpectedL&&alphaVal==kIOQcomDispPll1ExpectedAlpha;
-	out->admissible=(mode&kIOQcomTrionLiveMask)==0&&opmode==kIOQcomTrionStandby;
-	out->detail=out->ready?"ready":(out->admissible?"admissible":"not-admissible");
+	 lVal==wantL&&alphaVal==wantAlpha;
+	/* C6-10: PLL0 write handoff is not real-device verified; query stays
+	 * read-only and never authorizes cold PLL0 programming (admissible=false). */
+	out->admissible=(!isPll0)&&(mode&kIOQcomTrionLiveMask)==0&&opmode==kIOQcomTrionStandby;
+	if (isPll0) {
+		out->detail=out->ready?"ready-readonly":"write-unverified";
+	} else {
+		out->detail=out->ready?"ready":(out->admissible?"admissible":"not-admissible");
+	}
 	return kIOReturnSuccess;
 }
 
@@ -2011,6 +2063,11 @@ IOQcomDispCC::ownsHandoffClock(uint32_t localID) const
 		if (dispHandoffBranches[i].localID==localID)
 			return true;
 	}
+	/* C6-10: core coordination public handles cover migrated GDSC, PLL1, AHB RCG,
+	 * and MDP RCG in addition to the 10 display branches above (zero MMIO). */
+	if (localID==kIOQcomDispMdpSrc||localID==kIOQcomDispMdssCoreGdsc||
+	    localID==kIOQcomDispPll1||localID==kIOQcomDispAhbSrc)
+		return true;
 	return false;
 }
 

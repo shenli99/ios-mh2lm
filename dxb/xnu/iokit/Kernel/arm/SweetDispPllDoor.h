@@ -16,6 +16,8 @@
 #include <IOKit/IOReturn.h>
 
 enum : uint32_t {
+	kSweetDispPll0 = 0u,
+	kSweetDispPll0BaseOffset = 0x0000u,
 	kSweetDispPll1 = 1u,
 	kSweetDispPll1BaseOffset = 0x1000u,
 	kSweetDispPll1ConfigSteps = 12u,

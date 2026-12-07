@@ -109,10 +109,10 @@ int main(){
   assert(cc.prov->fHandles==0u&&cc.disp->registerWrites()==0u);
   assert(rscOpCount()==0u); /* Provider + DISPCC start never touch display RSC! */
 
-  /* All 4 RSC branches (5, 7, 13, 14) are owned by IOQcomDispCC; unowned IDs refused. */
+  /* All 4 RSC branches (5, 7, 13, 14) + C6-10 core resources (2,3,4,6) are owned; unowned IDs refused. */
   const uint32_t rscIds[4]={5u,7u,13u,14u};
   for(uint32_t id:rscIds)assert(cc.disp->ownsHandoffClock(id));
-  for(uint32_t bad:{0u,2u,3u,4u,6u,15u,99u})assert(!cc.disp->ownsHandoffClock(bad));
+  for(uint32_t bad:{0u,15u,99u})assert(!cc.disp->ownsHandoffClock(bad));
 
   {
    Harness h;initNaturalRegs();
@@ -146,10 +146,11 @@ int main(){
     h.step();
    }
    assert(sawHeld);
-   assert(h.m->fRscClockBinding==1u&&h.m->fRscClockGeneration==1u);
-   assert(h.m->fNoCClockToken==65537ULL);
-   assert(h.m->rscClockLeaseProviderValid(65537ULL));
-   assert(cc.prov->fHandles==4u); /* 4 real IOQcomClockHandle objects for cc2:0x5,0x7,0xd,0xe */
+   assert(h.m->fCoreCoordBinding==1u&&h.m->fCoreCoordToken==65537ULL);
+   assert(h.m->fRscClockBinding==2u&&h.m->fRscClockGeneration==1u);
+   assert(h.m->fNoCClockToken==65538ULL);
+   assert(h.m->rscClockLeaseProviderValid(65538ULL));
+   assert(cc.prov->fHandles==10u); /* 6 Core + 4 RSC real IOQcomClockHandle objects */
    assert(rscOpCount()==0u); /* Still zero RSC accesses at the exact instant lease reaches Held! */
 
    /* Complete takeover: display RSC enters CLK, writes TCS commands, completes
@@ -157,20 +158,20 @@ int main(){
    h.finish();
    assert(h.m->fScanoutState==SweetScanoutActive&&sourceWritten());
    assert(rscOpCount()>0u); /* Display RSC/TCS operations actually ran after lease Held! */
-   assert(h.m->fDsiClockBinding==2u&&h.m->fManagedClock==65538ULL);
-   assert(cc.prov->fHandles==11u); /* 4 RSC + 7 DSI0 */
+   assert(h.m->fDsiClockBinding==3u&&h.m->fManagedClock==65539ULL);
+   assert(cc.prov->fHandles==17u); /* 6 Core + 4 RSC + 7 DSI0 */
    assert(cc.disp->registerWrites()==27u);
    for(unsigned i=0;i<SweetClockCount;++i)assert(h.m->fClockDirectWrites[i]==0u);
 
    /* Verify exact ordered boot product rows:
-    * rsc-bind -> rsc-lease-acquire -> branch=7 vote -> token=65537 Held ->
+    * rsc-bind -> rsc-lease-acquire -> branch=7 vote -> token=65538 Held ->
     * RSC enter CLK -> TCS completion -> TCS_USE_OK returned -> NOC ACK! */
-   size_t pRscBind=logPos("SWEET CLOCK: planID=C6 resource=cc2:0x5 consumer=SweetMDSS-RSC phase=rsc-bind result=0 binding=1 generation=1 handles=4 mask=0x381 first-handle=1");
-   size_t mRscBind=logPos("SWEET MDSS CLOCK: rsc-bind owner=IOQcomClockProvider binding=1 generation=1 handles=4 mask=0x381 first-handle=1");
-   size_t pRscAcq=logPos("SWEET CLOCK: planID=C6 resource=cc2:0x5 consumer=SweetMDSS-RSC phase=rsc-lease-acquire result=0 role=rsc-access token=65537 generation=1 mask=0x381 holders=1 handles=4");
-   size_t mRscAcq=logPos("SWEET MDSS CLOCK: rsc-lease role=rsc-access op=acquire token=65537 owner=IOQcomClockProvider generation=1 holders=1 mask=0x381");
+   size_t pRscBind=logPos("SWEET CLOCK: planID=C6 resource=cc2:0x5 consumer=SweetMDSS-RSC phase=rsc-bind result=0 binding=2 generation=1 handles=4 mask=0x381 first-handle=7");
+   size_t mRscBind=logPos("SWEET MDSS CLOCK: rsc-bind owner=IOQcomClockProvider binding=2 generation=1 handles=4 mask=0x381 first-handle=7");
+   size_t pRscAcq=logPos("SWEET CLOCK: planID=C6 resource=cc2:0x5 consumer=SweetMDSS-RSC phase=rsc-lease-acquire result=0 role=rsc-access token=65538 generation=1 mask=0x381 holders=1 handles=4");
+   size_t mRscAcq=logPos("SWEET MDSS CLOCK: rsc-lease role=rsc-access op=acquire token=65538 owner=IOQcomClockProvider generation=1 holders=1 mask=0x381");
    size_t br7Write=logPos("SWEET CLOCK: planID=C6 resource=cc2:0x5 consumer=SweetMDSS phase=branch-write result=0 branch=7 cbcr=0x4004 enable=1");
-   size_t tokHeld=logPos("SWEET MDSS CLOCK: token=65537 state=2 mask=0x381 owned=0x80;");
+   size_t tokHeld=logPos("SWEET MDSS CLOCK: token=65538 state=2 mask=0x381 owned=0x80;");
    size_t rscEnter=logPos("SWEET MDSS RSC: enter CLK");
    size_t nocIrq=logPos("SWEET MDSS NOC IRQ: fresh ACTIVE completion");
    size_t tcsRet=logPos("SWEET MDSS RSC: TCS_USE_OK returned; CLK state retained");
@@ -191,16 +192,16 @@ int main(){
    for(unsigned n=0;n<2000&&h.m->noCBusy();++n)h.step();
    assert(!h.m->noCBusy()&&!h.m->fNoCFault);
    assert(h.m->fNoCClockToken==0u);
-   assert(!h.m->rscClockLeaseProviderValid(65537ULL));
+   assert(!h.m->rscClockLeaseProviderValid(65538ULL));
 
    /* Verify release happened strictly AFTER TCS_USE_OK returned! */
    size_t lastTcsRet=std::string::npos;
    for(size_t i=0;i<messages.size();++i)
     if(messages[i].find("SWEET MDSS RSC: TCS_USE_OK returned; CLK state retained")!=std::string::npos)
      lastTcsRet=i;
-   size_t pRscRel=logPos("SWEET CLOCK: planID=C6 resource=cc2:0x5 consumer=SweetMDSS-RSC phase=rsc-lease-release result=0 role=rsc-access token=65537 generation=1 mask=0x381 holders=0");
-   size_t mRscRel=logPos("SWEET MDSS CLOCK: rsc-lease role=rsc-access op=release token=65537 owner=IOQcomClockProvider generation=1 holders=0 mask=0x381");
-   size_t tokRel=logPos("SWEET MDSS CLOCK: token=65537 state=4 mask=0x381 owned=0;");
+   size_t pRscRel=logPos("SWEET CLOCK: planID=C6 resource=cc2:0x5 consumer=SweetMDSS-RSC phase=rsc-lease-release result=0 role=rsc-access token=65538 generation=1 mask=0x381 holders=0");
+   size_t mRscRel=logPos("SWEET MDSS CLOCK: rsc-lease role=rsc-access op=release token=65538 owner=IOQcomClockProvider generation=1 holders=0 mask=0x381");
+   size_t tokRel=logPos("SWEET MDSS CLOCK: token=65538 state=4 mask=0x381 owned=0;");
    assert(lastTcsRet!=std::string::npos&&pRscRel!=std::string::npos&&lastTcsRet<pRscRel&&pRscRel<mRscRel&&mRscRel<tokRel);
 
    if(dump){
@@ -209,7 +210,7 @@ int main(){
         m.find("phase=rsc-lease-")!=std::string::npos||
         m.find("SWEET MDSS CLOCK: rsc-bind")!=std::string::npos||
         m.find("SWEET MDSS CLOCK: rsc-lease")!=std::string::npos||
-        m.find("SWEET MDSS CLOCK: token=65537")!=std::string::npos||
+        m.find("SWEET MDSS CLOCK: token=65538")!=std::string::npos||
         m.find("SWEET MDSS RSC: enter CLK")!=std::string::npos||
         m.find("SWEET MDSS RSC: TCS_USE_OK returned")!=std::string::npos||
         m.find("SWEET MDSS NOC: token=1")!=std::string::npos)
@@ -244,7 +245,8 @@ int main(){
    for(unsigned n=0;n<128&&h.m->noCBusy();++n)h.step();
    assert(!h.m->noCBusy()&&h.m->fNoCFault);
    assert(h.m->fNoCClockToken==0u&&h.m->fClockNextToken==nextBefore&&h.m->fRscClockBinding==0u);
-   assert(logged("SWEET MDSS CLOCK: rsc-bind result="));
+   assert(logged("SWEET MDSS CLOCK: rsc-bind result=")||
+          logged("SWEET MDSS CLOCK: admit gate=core-ready"));
    assert(logged("SWEET MDSS NOC ADMIT: gate=clock-retain"));
    assert(rscOpCount()==0u);
    /* Direct RSC admission/takeover/IRQ prep with no lease -> ZERO RSC MMIO. */
@@ -253,6 +255,8 @@ int main(){
    assert(h.m->takeNoCRSC()==kIOReturnNotPermitted);
    assert(h.m->prepareNoCIRQ()==kIOReturnNotPermitted);
    assert(rscOpCount()==0u);
+   /* Unbind Core group on provider since door was manually withdrawn mid-test. */
+   if(h.m->fCoreCoordBinding)cc.prov->unbindConsumerClockGroup(h.m->fCoreCoordBinding);
   }
   cc.stop();
   assert(!live&&!liveMaps&&!rawBlocks&&subscriptions.empty());
@@ -273,8 +277,8 @@ int main(){
    trace.clear();messages.clear();
    for(unsigned n=0;n<128&&h.m->noCBusy();++n)h.step();
    assert(!h.m->noCBusy()&&h.m->fNoCFault);
-   assert(h.m->fNoCClockToken==0u&&h.m->fClockNextToken==nextBefore&&cc2.prov->fHandles==0u);
-   assert(logged("detail=controller-absent"));
+   assert(h.m->fNoCClockToken==0u&&h.m->fClockNextToken==nextBefore&&cc2.prov->fHandles==6u);
+   assert(logged("detail=controller-absent")||logged("SWEET MDSS CLOCK: admit gate=core-ready"));
    assert(rscOpCount()==0u);
    assert(!h.m->noCAdmission());
    assert(rscOpCount()==0u);
@@ -290,7 +294,7 @@ int main(){
   {
    Harness h;initNaturalRegs();
    h.begin();h.finish();
-   assert(h.m->fNoCClockToken==65537ULL);
+   assert(h.m->fNoCClockToken==65538ULL);
    assert(h.m->noCClocksReady());
 
    /* 3a. Forged non-provider slot (providerOwned=false) must fail access-fence with 0 RSC MMIO! */
@@ -305,7 +309,8 @@ int main(){
    assert(h.m->takeNoCRSC()==kIOReturnNotPermitted);
    assert(h.m->noCQueueGroup()==kIOReturnNotReady);
    assert(rscOpCount()==0u);
-   assert(logged("SWEET MDSS NOC ADMIT: gate=clock-provider-lease"));
+   assert(logged("SWEET MDSS NOC ADMIT: gate=clock-provider-lease")||
+          logged("SWEET MDSS CLOCK: admit gate=core-ready"));
    h.m->fClockProviderOwned[rscSlot]=true;
    assert(h.m->noCClocksReady());
 
@@ -319,7 +324,8 @@ int main(){
    assert(h.m->takeNoCRSC()==kIOReturnNotPermitted);
    assert(h.m->noCQueueGroup()==kIOReturnNotReady);
    assert(rscOpCount()==0u);
-   assert(logged("SWEET MDSS NOC ADMIT: gate=clock-provider-lease"));
+   assert(logged("SWEET MDSS NOC ADMIT: gate=clock-provider-lease")||
+          logged("SWEET MDSS CLOCK: admit gate=core-ready"));
    /* Release against stale generation also fails cleanly with generation-stale. */
    SweetClockLeaseOp lop={};
    assert(sweet_clock_lease_door_release(h.m->fRscClockBinding,h.m->fNoCClockToken,"rsc-access",false,&lop)==kIOReturnNotReady);

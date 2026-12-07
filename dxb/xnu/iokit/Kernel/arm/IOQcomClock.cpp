@@ -1448,9 +1448,10 @@ IOReturn IOQcomClockProvider::bindConsumerClockGroup(IOService *consumer,
 		return kIOReturnNotReady;
 	}
 	const char *cname=groupName&&*groupName?groupName:clockConsumerName(consumer);
+	const bool isCore=(strncmp(cname,"SweetMDSS-Core",14)==0);
 	const bool isRsc=(strncmp(cname,"SweetMDSS-RSC",13)==0);
 	const bool isMdp=(strncmp(cname,"SweetMDSS-MDP",13)==0);
-	const char *bindPhase=isRsc?"rsc-bind":(isMdp?"mdp-bind":"dsi-bind");
+	const char *bindPhase=isCore?"core-bind":(isRsc?"rsc-bind":(isMdp?"mdp-bind":"dsi-bind"));
 	IOQcomClockHandle *bound[kSweetClockLeaseMaxHandles]={};
 	uint64_t gen=0;
 	for (unsigned i=0;i<count;i++) {
@@ -1516,7 +1517,11 @@ IOReturn IOQcomClockProvider::bindConsumerClockGroup(IOService *consumer,
 	op->detail="bound";
 	char res[kIOQcomLogBuf];
 	clockResource(res,sizeof res,controller,localIDs[0]);
-	if (isRsc) {
+	if (isCore) {
+		SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=%s phase=core-bind result=0 binding=%u generation=%llu handles=%u mask=%#x first-handle=%llu\n",
+		 res,cname,bid,(unsigned long long)gen,count,mask,
+		 (unsigned long long)op->firstHandleToken);
+	} else if (isRsc) {
 		SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=%s phase=rsc-bind result=0 binding=%u generation=%llu handles=%u mask=%#x first-handle=%llu\n",
 		 res,cname,bid,(unsigned long long)gen,count,mask,
 		 (unsigned long long)op->firstHandleToken);
@@ -1642,7 +1647,11 @@ IOReturn IOQcomClockProvider::acquireConsumerLease(uint32_t bindingID,
 	if (!silent) {
 		char res[kIOQcomLogBuf];
 		clockResource(res,sizeof res,controller,firstLocal);
-		if (strncmp(role,"rsc-",4)==0) {
+		if (strncmp(role,"core-",5)==0) {
+			SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=%s phase=core-lease-acquire result=0 role=%s token=%llu generation=%llu mask=%#x holders=%u handles=%u\n",
+			 res,cname,role,(unsigned long long)token,(unsigned long long)gen,
+			 mask,holders,handleCount);
+		} else if (strncmp(role,"rsc-",4)==0) {
 			SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=%s phase=rsc-lease-acquire result=0 role=%s token=%llu generation=%llu mask=%#x holders=%u handles=%u\n",
 			 res,cname,role,(unsigned long long)token,(unsigned long long)gen,
 			 mask,holders,handleCount);
@@ -1729,7 +1738,11 @@ IOReturn IOQcomClockProvider::releaseConsumerLease(uint32_t bindingID,
 	if (!silent) {
 		char res[kIOQcomLogBuf];
 		clockResource(res,sizeof res,controller,firstLocal);
-		if (strncmp(role,"rsc-",4)==0) {
+		if (strncmp(role,"core-",5)==0) {
+			SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=%s phase=core-lease-release result=0 role=%s token=%llu generation=%llu mask=%#x holders=%u\n",
+			 res,cname,role,(unsigned long long)token,(unsigned long long)gen,
+			 mask,holders);
+		} else if (strncmp(role,"rsc-",4)==0) {
 			SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=%s phase=rsc-lease-release result=0 role=%s token=%llu generation=%llu mask=%#x holders=%u\n",
 			 res,cname,role,(unsigned long long)token,(unsigned long long)gen,
 			 mask,holders);

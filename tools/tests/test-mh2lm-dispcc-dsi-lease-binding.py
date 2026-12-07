@@ -336,9 +336,10 @@ int main(){
   const uint32_t dsiIds[7]={7u,1u,8u,9u,10u,11u,12u};
   for(uint32_t id:dsiIds)assert(cc.disp->ownsHandoffClock(id));
   assert(cc.disp->ownsHandoffClock(5u));  /* C6-06: voted non-GDSC AHB owned for RSC binding */
+  assert(cc.disp->ownsHandoffClock(2u));  /* C6-10: MDP RCG owned for core coordination */
+  assert(cc.disp->ownsHandoffClock(3u));  /* C6-10: MDSS core GDSC owned for core coordination */
   assert(!cc.disp->ownsHandoffClock(0u));
-  assert(!cc.disp->ownsHandoffClock(2u));
-  assert(!cc.disp->ownsHandoffClock(3u));
+  assert(!cc.disp->ownsHandoffClock(15u));
   assert(!cc.disp->ownsHandoffClock(99u));
 
   {
@@ -355,14 +356,16 @@ int main(){
    assert(h.m->fLinkPhase==SweetMDSS::LinkReady);
    assert(h.m->fScanoutState==SweetScanoutActive&&sourceWritten());
 
-   /* All 4 RSC (binding=1) + 7 DSI0 (binding=2) branches bound into 11 real IOQcomClockHandle objects! */
-   assert(h.m->fRscClockBinding==1u);
-   assert(h.m->fDsiClockBinding==2u);
+   /* 6 Core (binding=1) + 4 RSC (binding=2) + 7 DSI0 (binding=3) = 17 real IOQcomClockHandle objects! */
+   assert(h.m->fCoreCoordBinding==1u);
+   assert(h.m->fRscClockBinding==2u);
+   assert(h.m->fDsiClockBinding==3u);
    assert(h.m->fDsiClockGeneration==1u);
-   assert(cc.prov->fHandles==11u);
+   assert(cc.prov->fHandles==17u);
    /* Managed DSI0 token came exclusively from IOQcomClockProvider (> 0x10000). */
-   assert(h.m->fNoCClockToken==65537ULL);
-   assert(h.m->fManagedClock==65538ULL);
+   assert(h.m->fCoreCoordToken==65537ULL);
+   assert(h.m->fNoCClockToken==65538ULL);
+   assert(h.m->fManagedClock==65539ULL);
    /* Panel DSI0 client prepare -> MDP start -> post-enable DSI release. */
    {
     std::lock_guard<std::recursive_mutex> g(h.m->fLoop->gate);
@@ -370,20 +373,20 @@ int main(){
     assert(h.m->retainDisplayClient(1,false));
     h.m->fDisplayClientState=SweetMDSS::ClientsPreparing;
     h.m->publishDisplayClients("prepare DSI held; hardware readiness required");
-    assert(h.m->fPanelDSIClock==65539ULL);
+    assert(h.m->fPanelDSIClock==65540ULL);
     assert(h.m->retainDisplayClient(2,false));
     h.m->publishDisplayClients("MDP held before pipeline/IRQ/kickoff; autorefresh retains vote");
-    assert(h.m->fMdpClock==65540ULL); /* C6-05: provider-issued MDP scanout token */
+    assert(h.m->fMdpClock==65541ULL); /* C6-05: provider-issued MDP scanout token */
     assert(h.m->releaseDisplayClient(1));
     h.m->fDisplayClientState=SweetMDSS::ClientsActive;
     h.m->publishDisplayClients("post-enable DSI released; MDP owns continuous scan");
-    assert(h.m->fPanelDSIClock==0u&&h.m->fMdpClock==65540ULL);
+    assert(h.m->fPanelDSIClock==0u&&h.m->fMdpClock==65541ULL);
    }
    assert(cc.disp->registerWrites()==27u);
    for(unsigned i=0;i<=7;++i)assert(h.m->fClockDirectWrites[i]==0u);
 
    /* Brightness DCS transfer via real acquireDSITransfer/releaseDSITransfer +
-    * setBrightness/setPanelPower: acquires & releases dsi0-xfer (token=65541)
+    * setBrightness/setPanelPower: acquires & releases dsi0-xfer (token=65542)
     * via IOQcomClockProvider, zero extra DISPCC MMIO writes! */
    runDcsAck(h);
    {
@@ -391,7 +394,7 @@ int main(){
     assert(h.m->prepareDSICommandBuffer()==kIOReturnSuccess);
     h.m->fDsiDisplayEngine=true;
     assert(h.m->acquireDSITransfer());
-    assert(h.m->fDsiTransferClock==65541ULL&&h.m->dsiTransferClockReady());
+    assert(h.m->fDsiTransferClock==65542ULL&&h.m->dsiTransferClockReady());
     assert(h.m->releaseDSITransfer());
     assert(h.m->fDsiTransferClock==0u);
     /* Re-clear fLifecycleLineage for direct legacy DCS brightness/panel power check
@@ -402,27 +405,27 @@ int main(){
    assert(h.m->setPanelPower(false)==kIOReturnSuccess);
    assert(h.m->setPanelPower(true)==kIOReturnSuccess);
    assert(h.m->fDsiTransferClock==0u);
-   assert(h.m->fManagedClock==65538ULL);
+   assert(h.m->fManagedClock==65539ULL);
    assert(cc.disp->registerWrites()==27u);
 
    /* Verify exact ordered C6-04 log trajectory! */
-   size_t pBind=logPos("SWEET CLOCK: planID=C6 resource=cc2:0x7 consumer=SweetMDSS phase=dsi-bind result=0 binding=2 generation=1 handles=7 mask=0x7f first-handle=");
-   size_t mBind=logPos("SWEET MDSS CLOCK: dsi-bind owner=IOQcomClockProvider binding=2 generation=1 handles=7 mask=0x7f first-handle=");
-   size_t pMan=logPos("SWEET CLOCK: planID=C6 resource=cc2:0x7 consumer=SweetMDSS phase=dsi-lease-acquire result=0 role=dsi0-managed token=65538 generation=1 mask=0x7f holders=1 handles=7");
-   size_t mMan=logPos("SWEET MDSS CLOCK: dsi-lease role=dsi0-managed op=acquire token=65538 owner=IOQcomClockProvider generation=1 holders=1 mask=0x7f");
-   size_t pPanAcq=logPos("SWEET CLOCK: planID=C6 resource=cc2:0x7 consumer=SweetMDSS phase=dsi-lease-acquire result=0 role=dsi0-panel token=65539 generation=1 mask=0x7f holders=2 handles=7");
-   size_t mPanAcq=logPos("SWEET MDSS CLOCK: dsi-lease role=dsi0-panel op=acquire token=65539 owner=IOQcomClockProvider generation=1 holders=2 mask=0x7f");
-   size_t mCliPrep=logPos("SWEET MDSS CLIENT CLOCK: prepare DSI held; hardware readiness required state=1 dsi=65539 mdp=0");
-   size_t mMdpRet=logPos("SWEET MDSS CLIENT CLOCK: MDP held before pipeline/IRQ/kickoff; autorefresh retains vote state=1 dsi=65539 mdp=65540");
-   size_t pPanRel=logPos("SWEET CLOCK: planID=C6 resource=cc2:0x7 consumer=SweetMDSS phase=dsi-lease-release result=0 role=dsi0-panel token=65539 generation=1 mask=0x7f holders=1");
-   size_t mPanRel=logPos("SWEET MDSS CLOCK: dsi-lease role=dsi0-panel op=release token=65539 owner=IOQcomClockProvider generation=1 holders=1 mask=0x7f");
-   size_t mCliPost=logPos("SWEET MDSS CLIENT CLOCK: post-enable DSI released; MDP owns continuous scan state=2 dsi=0 mdp=65540");
-   size_t pXferAcq=logPos("SWEET CLOCK: planID=C6 resource=cc2:0x7 consumer=SweetMDSS phase=dsi-lease-acquire result=0 role=dsi0-xfer token=65541 generation=1 mask=0x7f holders=2 handles=7");
-   size_t mXferAcq=logPos("SWEET MDSS CLOCK: dsi-lease role=dsi0-xfer op=acquire token=65541 owner=IOQcomClockProvider generation=1 holders=2 mask=0x7f");
-   size_t mDsiAcq=logPos("SWEET MDSS DSI CLOCK: acquired token=65541 mask=0x7f");
-   size_t pXferRel=logPos("SWEET CLOCK: planID=C6 resource=cc2:0x7 consumer=SweetMDSS phase=dsi-lease-release result=0 role=dsi0-xfer token=65541 generation=1 mask=0x7f holders=1");
-   size_t mXferRel=logPos("SWEET MDSS CLOCK: dsi-lease role=dsi0-xfer op=release token=65541 owner=IOQcomClockProvider generation=1 holders=1 mask=0x7f");
-   size_t mDsiRel=logPos("SWEET MDSS DSI CLOCK: released token=65541 after command idle");
+   size_t pBind=logPos("SWEET CLOCK: planID=C6 resource=cc2:0x7 consumer=SweetMDSS phase=dsi-bind result=0 binding=3 generation=1 handles=7 mask=0x7f first-handle=");
+   size_t mBind=logPos("SWEET MDSS CLOCK: dsi-bind owner=IOQcomClockProvider binding=3 generation=1 handles=7 mask=0x7f first-handle=");
+   size_t pMan=logPos("SWEET CLOCK: planID=C6 resource=cc2:0x7 consumer=SweetMDSS phase=dsi-lease-acquire result=0 role=dsi0-managed token=65539 generation=1 mask=0x7f holders=1 handles=7");
+   size_t mMan=logPos("SWEET MDSS CLOCK: dsi-lease role=dsi0-managed op=acquire token=65539 owner=IOQcomClockProvider generation=1 holders=1 mask=0x7f");
+   size_t pPanAcq=logPos("SWEET CLOCK: planID=C6 resource=cc2:0x7 consumer=SweetMDSS phase=dsi-lease-acquire result=0 role=dsi0-panel token=65540 generation=1 mask=0x7f holders=2 handles=7");
+   size_t mPanAcq=logPos("SWEET MDSS CLOCK: dsi-lease role=dsi0-panel op=acquire token=65540 owner=IOQcomClockProvider generation=1 holders=2 mask=0x7f");
+   size_t mCliPrep=logPos("SWEET MDSS CLIENT CLOCK: prepare DSI held; hardware readiness required state=1 dsi=65540 mdp=0");
+   size_t mMdpRet=logPos("SWEET MDSS CLIENT CLOCK: MDP held before pipeline/IRQ/kickoff; autorefresh retains vote state=1 dsi=65540 mdp=65541");
+   size_t pPanRel=logPos("SWEET CLOCK: planID=C6 resource=cc2:0x7 consumer=SweetMDSS phase=dsi-lease-release result=0 role=dsi0-panel token=65540 generation=1 mask=0x7f holders=1");
+   size_t mPanRel=logPos("SWEET MDSS CLOCK: dsi-lease role=dsi0-panel op=release token=65540 owner=IOQcomClockProvider generation=1 holders=1 mask=0x7f");
+   size_t mCliPost=logPos("SWEET MDSS CLIENT CLOCK: post-enable DSI released; MDP owns continuous scan state=2 dsi=0 mdp=65541");
+   size_t pXferAcq=logPos("SWEET CLOCK: planID=C6 resource=cc2:0x7 consumer=SweetMDSS phase=dsi-lease-acquire result=0 role=dsi0-xfer token=65542 generation=1 mask=0x7f holders=2 handles=7");
+   size_t mXferAcq=logPos("SWEET MDSS CLOCK: dsi-lease role=dsi0-xfer op=acquire token=65542 owner=IOQcomClockProvider generation=1 holders=2 mask=0x7f");
+   size_t mDsiAcq=logPos("SWEET MDSS DSI CLOCK: acquired token=65542 mask=0x7f");
+   size_t pXferRel=logPos("SWEET CLOCK: planID=C6 resource=cc2:0x7 consumer=SweetMDSS phase=dsi-lease-release result=0 role=dsi0-xfer token=65542 generation=1 mask=0x7f holders=1");
+   size_t mXferRel=logPos("SWEET MDSS CLOCK: dsi-lease role=dsi0-xfer op=release token=65542 owner=IOQcomClockProvider generation=1 holders=1 mask=0x7f");
+   size_t mDsiRel=logPos("SWEET MDSS DSI CLOCK: released token=65542 after command idle");
    assert(pBind!=std::string::npos&&pBind<mBind&&mBind<pMan&&pMan<mMan);
    assert(mMan<pPanAcq&&pPanAcq<mPanAcq&&mPanAcq<mCliPrep&&mCliPrep<mMdpRet);
    assert(mMdpRet<pPanRel&&pPanRel<mPanRel&&mPanRel<mCliPost&&mCliPost<pXferAcq&&pXferAcq<mXferAcq&&mXferAcq<mDsiAcq);
@@ -460,7 +463,7 @@ int main(){
    Harness h;initNaturalRegs();
    h.begin();h.finish();
    uint64_t origManaged=h.m->fManagedClock;
-   assert(origManaged==65538ULL);
+   assert(origManaged==65539ULL);
    uint64_t writesBefore=cc.disp->registerWrites();
 
    /* Exercise explicit display client acquire/release (DSI0 vs MDP). */
@@ -497,7 +500,7 @@ int main(){
     if(h.m->localClockStatus(origManaged,&st)==kIOReturnSuccess&&st.state==SweetClockReleased)break;
     h.step();
    }
-   assert(logged("phase=dsi-lease-release result=0 role=dsi0-managed token=65538 generation=1 mask=0x7f holders=0"));
+   assert(logged("phase=dsi-lease-release result=0 role=dsi0-managed token=65539 generation=1 mask=0x7f holders=0"));
    uint64_t nextManaged=0;
    assert(h.m->retainLocalClocks(SweetClockDSI0,&nextManaged)==kIOReturnSuccess);
    assert(nextManaged>origManaged);

@@ -354,6 +354,8 @@ class IOQcomDispCC : public IOQcomClockController {
 	void withdrawBranchHandoff(void);
 	static IOReturn handoffBranchVoteThunk(void *context,uint32_t branch,bool enable,
 	 SweetDispBranchOp *op);
+	static IOReturn handoffBranchQueryThunk(void *context,uint32_t branch,
+	 SweetDispBranchQuery *out);
 	static uint64_t handoffBranchWritesThunk(void *context);
 	/* C6-08: publish/withdraw single-writer disp_cc_pll1 handoff door (zero stores). */
 	bool publishPllHandoff(void);
@@ -404,8 +406,9 @@ public:
 	IOReturn copyPllState(uint32_t localID,IOQcomPllState *state) APPLE_KEXT_OVERRIDE;
 	IOReturn startPll(uint32_t localID,IOQcomPllStart *attempt) APPLE_KEXT_OVERRIDE;
 	bool copyPllName(uint32_t localID,char *buffer,unsigned size) APPLE_KEXT_OVERRIDE;
-	/* C6-03: execute one voted branch write (branch=7, CBCR 0x4004) through
-	 * this controller's single counted writeRegister() helper. */
+	/* C6-03 / C6-03b / C6-03c / C6-10: read-only CBCR query and single-writer
+	 * branch vote for migrated display branches (0..9). */
+	IOReturn queryHandoffBranch(uint32_t branch,SweetDispBranchQuery *out);
 	IOReturn voteHandoffBranch(uint32_t branch,bool enable,SweetDispBranchOp *op);
 	/* C6-08: read-only query and bounded single-step execution for disp_cc_pll1
 	 * (PLL1, base 0x1000) through this controller's single bounded helpers. */

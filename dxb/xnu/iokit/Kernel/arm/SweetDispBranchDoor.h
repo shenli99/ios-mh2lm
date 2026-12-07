@@ -88,20 +88,38 @@ struct SweetDispBranchOp {
 	const char *detail;       /* static reason word */
 };
 
+struct SweetDispBranchQuery {
+	uint32_t branch;          /* MDSS branch index (0..9) */
+	uint32_t offset;          /* CBCR offset inside DISPCC */
+	uint32_t cbcr;            /* CBCR register value read by owner */
+	uint64_t ownerWrites;     /* owner's cumulative write tally */
+	bool readable;            /* true iff hardware read succeeded */
+	bool enabled;             /* bit 0 (BRANCH_ENABLE) */
+	bool clockOff;            /* bit 31 (CLK_OFF) */
+	const char *owner;        /* published owner name ("IOQcomDispCC" / "none") */
+	const char *detail;       /* static reason word */
+};
+
 struct SweetDispBranchDoor {
 	const char *name;
 	void *context;
 	IOReturn (*voteBranch)(void *context, uint32_t branch, bool enable,
 	                       SweetDispBranchOp *op);
 	uint64_t (*writes)(void *context);
+	IOReturn (*queryBranch)(void *context, uint32_t branch,
+	                        SweetDispBranchQuery *out);
 };
 
 /* Single-owner publication: fails with ExclusiveAccess if another owner already
  * holds the door. Withdraw only retires the caller's own table and synchronizes
- * with any in-flight voteBranch() call before the owner unmaps its window. */
+ * with any in-flight voteBranch()/queryBranch() call before unmapping. */
 bool sweet_disp_branch_door_publish(const SweetDispBranchDoor *door);
 void sweet_disp_branch_door_withdraw(const SweetDispBranchDoor *door);
 const SweetDispBranchDoor *sweet_disp_branch_door(void);
+
+/* Read one migrated branch CBCR through the single published owner (zero stores). */
+IOReturn sweet_disp_branch_door_query(uint32_t branch,
+                                      SweetDispBranchQuery *out);
 
 /* Execute one voted branch register write through the single published owner.
  * Returns kIOReturnNotReady with stores=0 if no owner is published. */
