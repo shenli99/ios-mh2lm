@@ -486,6 +486,18 @@ rate 多半是 Unknown，而一个大多数时候只能回答 Unknown 的能力�
 - **预期结果**：原 core 协调层保留，硬件操作经公共资源接口完成。
 - **失败归属**：C6-10 orchestration／dependency-wait／core-ready。
 
+#### C6-10 实现与本机验证（本地验证通过、待 0191 实机验收，2026-12-07）
+
+- **协调边界与零直写收口**：
+  - **公共句柄绑定与协调 token**：复用单 owner `SweetClockLeaseDoor`（零 ABI 变更）与 `IOQcomClockProvider` 多消费者组表（容量扩至 `kIOQcomConsumerGroupMax=6` / `kIOQcomConsumerLeaseMax=12`）；`IOQcomDispCC::ownsHandoffClock()` 放行全部 14 项已迁移 DISPCC 资源（10 支显示 branch ＋ GDSC `cc2:0x3` ＋ PLL1 `cc2:0x4` ＋ AHB RCG `cc2:0x6` ＋ MDP RCG `cc2:0x2`，零 MMIO，保持 `writeRegister(`=10 / `*(volatile uint32_t *)`=1）；`SweetMDSSCore.inc` 在 `beginCoreResources()` 中通过 `ensureCoreCoordBinding()` 向 `IOQcomClockProvider` 绑定 `"SweetMDSS-Core"`（6 支真实 `IOQcomClockHandle`：`cc2:0x3/0x4/0x6/0x2/0x7/0x1`，`mask=0x3f`）并签发公共协调 token（`role="core-warm"`/`"core-cold"`，`token > 0x10000`，零本地回退）；`advanceCoreResources()` 每步与 `coreReady()` 均以无反向等待的锁内 `coreCoordLeaseValid()` 护栏校验证书，`finishCoreResources()` 在成功时输出 `core-coord op=ready`（显式与下游 RSC/DSI0/MDP 最终完成区分）、失败或 `stopCoreResources()` 时释放 token 并解绑句柄。
+  - **零残留直写与未验写禁用**：`SweetDispPllDoor.h` 与 `IOQcomDispCC::queryHandoffPll()` 支持 `PLL0`（`pll=0`, `0x0000..0x0040`）只读查询（`admissible=false`, `detail=ready-readonly/write-unverified`），`stepHandoffPll(0)` 与 `SweetMDSSCore.inc` 中未验的 `PLL0` 写路径保持禁用并彻底删除所有 `dp_wr`（`SweetMDSSCore.inc` 全文 `dp_wr(` 计数 = **0**）；`SweetDispBranchDoor.{h,cpp}` 新增 `sweet_disp_branch_door_query()`（`IOQcomDispCC::queryHandoffBranch()`），`coreReady()` 与 `CoreBranches` 改为独家经门查询 `0x2080`/`0x200c`，消除全部已迁移 core 资源的直接 `dp_rd`。
+- **本机验证（已通过，待 0191 实机闭环）**：
+  - **端到端宿主测试（ASan/UBSan）**：`tools/tests/test-mh2lm-dispcc-core-coordination.py`（真实 `IOQcomClockProvider`＋`IOQcomDispCC`＋5 扇真实门＋`SweetMDSS`，零夹具门）＋15 套既有 DISPCC/core/clock 回归套件（16/16 全绿），覆盖自然暖启动 `binding=1`/`6 handles`/`token=65537` → `GDSC (1) → PLL0(RO) → PLL1 (16) → AHB RCG (18) → MDP RCG (20)` → `core-coord op=ready` → `CoreReady`（严格早于 `SweetScanoutActive`）、`PLL0` 只读查询与冷写零写入拒绝、`queryHandoffBranch` 只读与拒绝矩阵、缺 provider / 中途撤 DISPCC / 中途撤 lease 门 / `stopCoreResources()` 零回退与零泄漏。
+  - **变异检验**：10/10 独立变异全杀（100%）。
+  - **ARM64 交叉编译**：基于 `artifact-0190/buildtree` 真 XNU 环境编译 8 个显示/时钟内核目标文件全部 `rc=0`。
+  - **审计器自检**：`audit-clock-log.py --c6-10` ＋ `make-c6-10-ring.py` ＋ `selftest-c6-10-auditor.py`（5/5 实编 C++ 产物行逐字节一致、15 合成环变体 1 正 14 负、与真 `0190` 环双向范围检查）及 `c6-09b`/`c6-06` 回归自检全绿。
+  - **实机状态**：**待 `0191` 实机验收**（C6 主进度当前维持 **9/14**，0191 实机闭环后推进至 **10/14**）。
+
 ### C6-11 建立 display RSC 的只读 channel 实例
 
 - **目标**：公共 channel 可以识别 display DRV 的独立布局和依赖。
