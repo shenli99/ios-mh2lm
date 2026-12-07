@@ -379,7 +379,7 @@ int main(){
     h.m->publishDisplayClients("post-enable DSI released; MDP owns continuous scan");
     assert(h.m->fPanelDSIClock==0u&&h.m->fMdpClock==65540ULL);
    }
-   assert(cc.disp->registerWrites()==25u);
+   assert(cc.disp->registerWrites()==27u);
    for(unsigned i=0;i<=7;++i)assert(h.m->fClockDirectWrites[i]==0u);
 
    /* Brightness DCS transfer via real acquireDSITransfer/releaseDSITransfer +
@@ -403,7 +403,7 @@ int main(){
    assert(h.m->setPanelPower(true)==kIOReturnSuccess);
    assert(h.m->fDsiTransferClock==0u);
    assert(h.m->fManagedClock==65538ULL);
-   assert(cc.disp->registerWrites()==25u);
+   assert(cc.disp->registerWrites()==27u);
 
    /* Verify exact ordered C6-04 log trajectory! */
    size_t pBind=logPos("SWEET CLOCK: planID=C6 resource=cc2:0x7 consumer=SweetMDSS phase=dsi-bind result=0 binding=2 generation=1 handles=7 mask=0x7f first-handle=");

@@ -148,9 +148,10 @@ enum : uint32_t {
 	kIOQcomDispPll1Offset=0x1000,
 	/* C6-03: disp_cc_mdss_non_gdsc_ahb_clk CBCR offset (BRANCH_VOTED). */
 	kIOQcomDispNonGdscAhbOffset=kSweetDispBranchNonGdscAhbOffset,
-	/* C6-09: disp_cc_mdss_ahb_clk_src CMD/CFG offsets. */
+	/* C6-09/C6-09b: disp_cc_mdss_ahb_clk_src & disp_cc_mdss_mdp_clk_src CMD/CFG offsets. */
 	kIOQcomDispAhbCmdOffset=kSweetDispRcgAhbCmdOffset,
 	kIOQcomDispAhbCfgOffset=kSweetDispRcgAhbCfgOffset,
+	kIOQcomDispMdpSrcCfgOffset=kSweetDispRcgMdpCfgOffset,
 };
 
 /* C6-02: the field layout of the two registers above, transcribed from the
@@ -365,6 +366,7 @@ class IOQcomDispCC : public IOQcomClockController {
 	/* C6-09: publish/withdraw single-writer AHB RCG handoff door (zero stores). */
 	bool publishRcgHandoff(void);
 	void withdrawRcgHandoff(void);
+	bool dispPll0Ready(uint64_t *rateHzOut);
 	static IOReturn handoffRcgQueryThunk(void *context,uint32_t root,
 	 SweetDispRcgQuery *out);
 	static IOReturn handoffRcgStepThunk(void *context,uint32_t root,uint32_t step,

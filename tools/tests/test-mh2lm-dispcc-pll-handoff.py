@@ -244,7 +244,7 @@ int main(){
    for(unsigned j=0;j<4000&&!h.m->coreReady()&&h.m->fManagedState!=SweetMDSS::ManagedFault;++j)h.step();
    assert(h.m->coreReady());
    assert(h.m->fCoreInheritedPLL==1u); /* PLL0 inherited, PLL1 programmed */
-   assert(cc.disp->registerWrites()==18u); /* 1 GDSC + 15 PLL1 + 2 AHB RCG */
+   assert(cc.disp->registerWrites()==20u); /* 1 GDSC + 15 PLL1 + 2 AHB RCG + 2 MDP RCG */
    assert(pll1TraceWrites()==15u);
    assert(pll1V1TestWrites()==0u);
    assert(h.m->fCorePllDirectWrites[1]==0u&&h.m->fCorePllDirectWrites[0]==0u);
@@ -253,14 +253,14 @@ int main(){
    /* Continue through branch=7 (19th write on IOQcomDispCC) and active scanout */
    h.finish();
    assert(h.m->fScanoutState==SweetScanoutActive&&sourceWritten());
-   assert(cc.disp->registerWrites()==19u);
+   assert(cc.disp->registerWrites()==21u);
    assert(h.m->fClockDirectWrites[7]==0u&&h.m->fCorePllDirectWrites[1]==0u);
    assert(logged("SWEET CLOCK: planID=C6 resource=cc2:0x4 consumer=SweetMDSS phase=pll-config result=0 pll=1 steps=12 l=0x1f cal=0x44 alpha=0x4000 writes=13"));
    assert(logged("SWEET CLOCK: planID=C6 resource=cc2:0x4 consumer=SweetMDSS phase=pll-run result=0 pll=1 opmode=0x1 stores=1 writes=14"));
    assert(logged("SWEET CLOCK: planID=C6 resource=cc2:0x4 consumer=SweetMDSS phase=pll-enable result=0 pll=1 mode=0x84800005 user=0x7 opmode=0x1 stores=2 writes=16"));
    assert(logged("SWEET MDSS CORE: pll-handoff pll=1 owner=IOQcomDispCC inherited=0 steps=15 direct-writes=0 owner-writes=16 mode=0x84800005"));
-   assert(logged("SWEET CLOCK: planID=C6 resource=cc2:0x5 consumer=SweetMDSS phase=branch-write result=0 branch=7 cbcr=0x4004 enable=1 before=0 want=0x1 immediate=0 stores=1 writes=19"));
-   assert(logged("SWEET MDSS CLOCK: branch-handoff branch=7 owner=IOQcomDispCC enable=1 before=0 want=0x1 immediate=0 direct-writes=0 owner-writes=19"));
+   assert(logged("SWEET CLOCK: planID=C6 resource=cc2:0x5 consumer=SweetMDSS phase=branch-write result=0 branch=7 cbcr=0x4004 enable=1 before=0 want=0x1 immediate=0 stores=1 writes=21"));
+   assert(logged("SWEET MDSS CLOCK: branch-handoff branch=7 owner=IOQcomDispCC enable=1 before=0 want=0x1 immediate=0 direct-writes=0 owner-writes=21"));
    checkLogBudget();
    if(dump){
     for(auto&m:messages){
@@ -289,7 +289,7 @@ int main(){
    for(unsigned j=0;j<4000&&!h.m->coreReady()&&h.m->fManagedState!=SweetMDSS::ManagedFault;++j)h.step();
    assert(h.m->coreReady());
    assert(h.m->fCoreInheritedPLL==3u);
-   assert(cc.disp->registerWrites()==3u&&pll1TraceWrites()==0u&&h.m->fCorePllDirectWrites[1]==0u); /* 1 GDSC + 0 PLL1 + 2 AHB RCG */
+   assert(cc.disp->registerWrites()==5u&&pll1TraceWrites()==0u&&h.m->fCorePllDirectWrites[1]==0u); /* 1 GDSC + 0 PLL1 + 2 AHB RCG + 2 MDP RCG */
    assert(logged("SWEET MDSS CORE: pll-handoff pll=1 owner=IOQcomDispCC inherited=1 steps=0 direct-writes=0 owner-writes=1 mode=0x80000005"));
    h.finish();
    assert(h.m->fScanoutState==SweetScanoutActive);

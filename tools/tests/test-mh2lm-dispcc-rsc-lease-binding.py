@@ -159,7 +159,7 @@ int main(){
    assert(rscOpCount()>0u); /* Display RSC/TCS operations actually ran after lease Held! */
    assert(h.m->fDsiClockBinding==2u&&h.m->fManagedClock==65538ULL);
    assert(cc.prov->fHandles==11u); /* 4 RSC + 7 DSI0 */
-   assert(cc.disp->registerWrites()==25u);
+   assert(cc.disp->registerWrites()==27u);
    for(unsigned i=0;i<SweetClockCount;++i)assert(h.m->fClockDirectWrites[i]==0u);
 
    /* Verify exact ordered boot product rows:

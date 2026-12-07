@@ -358,7 +358,7 @@ int main(){
    /* New frame still completes cleanly with provider-owned MDP scanout lease! */
    realFrame(h.m);h.scan();
    assert(h.m->fScanoutState==SweetScanoutActive);
-   assert(cc.disp->registerWrites()==25u);
+   assert(cc.disp->registerWrites()==27u);
    checkLogBudget();
   }
   assert(cc.prov->fHandles==0u); /* stopLocalClocks() unbound DSI0 + MDP! */

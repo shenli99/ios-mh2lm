@@ -142,14 +142,18 @@ struct Harness {
   if(!out)return kIOReturnBadArgument;
   memset(out,0,sizeof *out);
   out->root=root;out->owner="IOQcomDispCC-fixture";out->ownerWrites=w?*w:0;
-  if(root!=kSweetDispRcgAhb){out->detail="root-not-owned";return kIOReturnNotFound;}
-  out->cmd=readReg(bases[1],kSweetDispRcgAhbCmdOffset);
-  out->cfg=readReg(bases[1],kSweetDispRcgAhbCfgOffset);
+  if(root!=kSweetDispRcgAhb&&root!=kSweetDispRcgMdp){out->detail="root-not-owned";return kIOReturnNotFound;}
+  const bool isMdp=(root==kSweetDispRcgMdp);
+  const uint32_t cmdOff=isMdp?kSweetDispRcgMdpCmdOffset:kSweetDispRcgAhbCmdOffset;
+  const uint32_t cfgOff=isMdp?kSweetDispRcgMdpCfgOffset:kSweetDispRcgAhbCfgOffset;
+  out->cmd=readReg(bases[1],cmdOff);
+  out->cfg=readReg(bases[1],cfgOff);
   out->sel=(out->cfg>>8)&7u;out->div=out->cfg&0x1fu;out->mode=(out->cfg>>12)&3u;
   out->readable=true;out->updatePending=(out->cmd&0xf1u)!=0;out->rootOff=(out->cmd&0x80000000u)!=0;
   if(!out->updatePending&&out->mode==0){
    if(out->sel==kSweetDispRcgSelXo){out->decodedHz=out->div?(19200000ULL*2ULL)/(out->div+1u):19200000ULL;out->rateKnown=true;}
-   else if(out->sel==kSweetDispRcgSelPll1Main){out->decodedHz=out->div?(600000000ULL*2ULL)/(out->div+1u):600000000ULL;out->rateKnown=true;}
+   else if(!isMdp&&out->sel==kSweetDispRcgSelPll1Main){out->decodedHz=out->div?(600000000ULL*2ULL)/(out->div+1u):600000000ULL;out->rateKnown=true;}
+   else if(isMdp&&out->sel==kSweetDispRcgSelPll0Main){out->decodedHz=out->div?(1380000000ULL*2ULL)/(out->div+1u):1380000000ULL;out->rateKnown=true;}
   }
   out->detail=out->updatePending?"update-pending":(out->rateKnown?"configured":"src-unknown");
   return kIOReturnSuccess;
@@ -159,29 +163,34 @@ struct Harness {
   if(!op)return kIOReturnBadArgument;
   memset(op,0,sizeof *op);
   op->root=root;op->step=step;op->targetHz=targetHz;op->owner="IOQcomDispCC-fixture";op->ownerWrites=w?*w:0;
-  if(root!=kSweetDispRcgAhb){op->stage="handoff";op->detail="root-not-owned";return kIOReturnNotFound;}
+  if(root!=kSweetDispRcgAhb&&root!=kSweetDispRcgMdp){op->stage="handoff";op->detail="root-not-owned";return kIOReturnNotFound;}
+  const bool isMdp=(root==kSweetDispRcgMdp);
+  const uint32_t cmdOff=isMdp?kSweetDispRcgMdpCmdOffset:kSweetDispRcgAhbCmdOffset;
+  const uint32_t cfgOff=isMdp?kSweetDispRcgMdpCfgOffset:kSweetDispRcgAhbCfgOffset;
   if(step==kSweetDispRcgStepProgram){
-   uint32_t cmd=readReg(bases[1],kSweetDispRcgAhbCmdOffset);
+   uint32_t cmd=readReg(bases[1],cmdOff);
    if(cmd&0xf1u){op->stage="program";op->detail="update-pending";return kIOReturnBusy;}
    uint32_t cfgBits=0,div=0;
-   if(parentSel==kSweetDispRcgSelPll1Main&&targetHz==75000000ULL){cfgBits=0x40fu;div=15u;}
-   else if(parentSel==kSweetDispRcgSelXo&&targetHz==19200000ULL){cfgBits=0u;div=0u;}
+   if(!isMdp&&parentSel==kSweetDispRcgSelPll1Main&&targetHz==75000000ULL){cfgBits=0x40fu;div=15u;}
+   else if(!isMdp&&parentSel==kSweetDispRcgSelXo&&targetHz==19200000ULL){cfgBits=0u;div=0u;}
+   else if(isMdp&&parentSel==kSweetDispRcgSelPll0Main&&targetHz==460000000ULL){cfgBits=0x100105u;div=5u;}
+   else if(isMdp&&parentSel==kSweetDispRcgSelXo&&targetHz==19200000ULL){cfgBits=0x100000u;div=0u;}
    else{op->stage="program";op->detail="rate-unsupported";return kIOReturnBadArgument;}
-   uint32_t before=readReg(bases[1],kSweetDispRcgAhbCfgOffset);
+   uint32_t before=readReg(bases[1],cfgOff);
    uint32_t want=(before&~kSweetDispRcgCfgMask)|cfgBits;
-   writeReg(bases[1],kSweetDispRcgAhbCfgOffset,want);
+   writeReg(bases[1],cfgOff,want);
    if(w)(*w)++;
-   op->offset=kSweetDispRcgAhbCfgOffset;op->before=before;op->want=want;op->sel=parentSel;op->div=div;
+   op->offset=cfgOff;op->before=before;op->want=want;op->sel=parentSel;op->div=div;
    op->stores=1u;op->ownerWrites=w?*w:0;op->stage="program";op->detail="cfg-programmed";
    return kIOReturnSuccess;
   }
   if(step==kSweetDispRcgStepUpdate){
-   uint32_t before=readReg(bases[1],kSweetDispRcgAhbCmdOffset);
+   uint32_t before=readReg(bases[1],cmdOff);
    if(before&0xe1u){op->stage="update";op->detail="update-pending";return kIOReturnBusy;}
    uint32_t want=before|1u;
-   writeReg(bases[1],kSweetDispRcgAhbCmdOffset,want);
+   writeReg(bases[1],cmdOff,want);
    if(w)(*w)++;
-   op->offset=kSweetDispRcgAhbCmdOffset;op->before=before;op->want=want;
+   op->offset=cmdOff;op->before=before;op->want=want;
    op->stores=1u;op->ownerWrites=w?*w:0;op->stage="update";op->detail="update-issued";
    return kIOReturnSuccess;
   }

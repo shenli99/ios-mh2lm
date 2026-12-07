@@ -38,9 +38,8 @@ assert 'sweet_disp_rcg_door_step(kSweetDispRcgAhb,kSweetDispRcgStepUpdate,' in c
 assert 'sweet_disp_rcg_door_query(kSweetDispRcgAhb,&' in core_inc
 for phase_marker in ('case CoreRoot:', 'case CoreRootUpdate:', 'case CoreRootWait:'):
     p_idx = core_inc.index(phase_marker)
-    if_idx = core_inc.index('if (fCoreRoot==kSweetDispRcgAhb)', p_idx)
-    else_idx = core_inc.index('} else {', if_idx)
-    assert 'dp_wr(' not in core_inc[if_idx:else_idx], f'dp_wr reachable for AHB RCG in {phase_marker}'
+    end_idx = core_inc.index('break;', p_idx)
+    assert 'dp_wr(' not in core_inc[p_idx:end_idx], f'dp_wr reachable in {phase_marker}'
 assert 'dp_wr(dp_dispcc,0x22bc' not in core_inc
 assert 'dp_wr(dp_dispcc,0x22c0' not in core_inc
 
@@ -259,26 +258,26 @@ int main(){
    h.begin();
    for(unsigned j=0;j<4000&&!h.m->coreReady()&&h.m->fManagedState!=SweetMDSS::ManagedFault;++j)h.step();
    assert(h.m->coreReady());
-   assert(cc.disp->registerWrites()==18u); /* 1 GDSC + 15 PLL1 + 2 AHB RCG */
+   assert(cc.disp->registerWrites()==20u); /* 1 GDSC + 15 PLL1 + 2 AHB RCG + 2 MDP RCG */
    assert(ahbRcgTraceWrites()==2u);
-   assert(mdpRcgTraceWrites()==2u);        /* MDP RCG (root=1) still on SweetMDSSCore.inc */
-   assert(h.m->fCoreRootDirectWrites[0]==0u&&h.m->fCoreRootDirectWrites[1]==2u);
+   assert(mdpRcgTraceWrites()==2u);
+   assert(h.m->fCoreRootDirectWrites[0]==0u&&h.m->fCoreRootDirectWrites[1]==0u);
    assert(h.m->fCorePllDirectWrites[1]==0u);
    assert(regs[bases[1]+0x22c0]==0x40fu&&(regs[bases[1]+0x22bc]&0x800000f1u)==0u);
    SweetDispRcgQuery rq={};
    assert(cc.disp->queryHandoffRcg(0,&rq)==kIOReturnSuccess);
    assert(rq.readable&&!rq.updatePending&&!rq.rootOff&&rq.rateKnown);
    assert(rq.sel==4u&&rq.div==15u&&rq.mode==0u&&rq.decodedHz==75000000ULL);
-   /* Continue through branch=7 (19th write on IOQcomDispCC) and active scanout */
+   /* Continue through branch=7 (21st write on IOQcomDispCC) and active scanout */
    h.finish();
    assert(h.m->fScanoutState==SweetScanoutActive&&sourceWritten());
-   assert(cc.disp->registerWrites()==19u);
-   assert(h.m->fClockDirectWrites[7]==0u&&h.m->fCoreRootDirectWrites[0]==0u);
+   assert(cc.disp->registerWrites()==21u);
+   assert(h.m->fClockDirectWrites[7]==0u&&h.m->fCoreRootDirectWrites[0]==0u&&h.m->fCoreRootDirectWrites[1]==0u);
    assert(logged("SWEET CLOCK: planID=C6 resource=cc2:0x6 consumer=SweetMDSS phase=rcg-program result=0 root=0 cfg-off=0x22c0 before=0x1 want=0x40f sel=4 div=15 hz=75000000 stores=1 writes=17"));
    assert(logged("SWEET CLOCK: planID=C6 resource=cc2:0x6 consumer=SweetMDSS phase=rcg-update result=0 root=0 cmd-off=0x22bc before=0x10 want=0x11 stores=1 writes=18"));
    assert(logged("SWEET MDSS CORE: rcg-handoff root=0 owner=IOQcomDispCC cmd=0 cfg=0x40f sel=4 div=15 hz=75000000 direct-writes=0 owner-writes=18"));
-   assert(logged("SWEET CLOCK: planID=C6 resource=cc2:0x5 consumer=SweetMDSS phase=branch-write result=0 branch=7 cbcr=0x4004 enable=1 before=0 want=0x1 immediate=0 stores=1 writes=19"));
-   assert(logged("SWEET MDSS CLOCK: branch-handoff branch=7 owner=IOQcomDispCC enable=1 before=0 want=0x1 immediate=0 direct-writes=0 owner-writes=19"));
+   assert(logged("SWEET CLOCK: planID=C6 resource=cc2:0x5 consumer=SweetMDSS phase=branch-write result=0 branch=7 cbcr=0x4004 enable=1 before=0 want=0x1 immediate=0 stores=1 writes=21"));
+   assert(logged("SWEET MDSS CLOCK: branch-handoff branch=7 owner=IOQcomDispCC enable=1 before=0 want=0x1 immediate=0 direct-writes=0 owner-writes=21"));
    checkLogBudget();
    if(dump){
     for(auto&m:messages){
@@ -408,9 +407,9 @@ int main(){
   regs[bases[1]+0x1000]=0x80000005u;regs[bases[1]+0x1038]=1u;regs[bases[1]+0x100c]=7u;
   regs[bases[1]+0x1004]=0x1fu;regs[bases[1]+0x1040]=0x4000u;
   regs[bases[1]+0x22bc]=0u;regs[bases[1]+0x22c0]=1u;
-  /* Unowned MDP RCG (root=1) refused with zero stores */
-  assert(cc.disp->queryHandoffRcg(1,&q)==kIOReturnNotFound&&strcmp(q.detail,"root-not-owned")==0);
-  assert(cc.disp->stepHandoffRcg(1,kSweetDispRcgStepProgram,kSweetDispRcgSelPll1Main,75000000ULL,&op)==kIOReturnNotFound&&op.stores==0);
+  /* Unowned RCG (root=2) refused with zero stores */
+  assert(cc.disp->queryHandoffRcg(2,&q)==kIOReturnNotFound&&strcmp(q.detail,"root-not-owned")==0);
+  assert(cc.disp->stepHandoffRcg(2,kSweetDispRcgStepProgram,kSweetDispRcgSelPll1Main,75000000ULL,&op)==kIOReturnNotFound&&op.stores==0);
   /* Unallowed parent selectors (1, 5, 7) refused with zero stores */
   for(uint32_t badSel : {1u, 2u, 5u, 7u}){
    assert(cc.disp->stepHandoffRcg(0,kSweetDispRcgStepProgram,badSel,75000000ULL,&op)==kIOReturnBadArgument);

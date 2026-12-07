@@ -355,6 +355,19 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/SweetMDSSClock.inc 'IOReturn SweetMDSS::ensureRscClockBinding(void)'
             require_marker xnu/iokit/Kernel/arm/SweetMDSSClock.inc 'bool SweetMDSS::rscClockLeaseProviderValid(uint64_t token) const'
             require_marker xnu/iokit/Kernel/arm/SweetMDSSNoC.inc 'SWEET MDSS NOC ADMIT: gate=clock-provider-lease token=%llu binding=%u'
+            # C6-09b: single-writer disp_cc_mdss_mdp_clk_src (root=1, 0x20c8/0x20cc, cc2:0x2, 460 MHz) handoff from SweetMDSSCore to IOQcomDispCC.
+            require_marker xnu/iokit/Kernel/arm/SweetDispRcgDoor.h 'kSweetDispRcgMdp = 1u'
+            require_marker xnu/iokit/Kernel/arm/SweetDispRcgDoor.h 'kSweetDispRcgMdpCmdOffset = 0x20c8u'
+            require_marker xnu/iokit/Kernel/arm/SweetDispRcgDoor.h 'kSweetDispRcgMdpCfgOffset = 0x20ccu'
+            require_marker xnu/iokit/Kernel/arm/SweetDispRcgDoor.h 'kSweetDispRcgSelPll0Main = 1u'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.h 'kIOQcomDispMdpSrcCfgOffset=kSweetDispRcgMdpCfgOffset,'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'IOQcomDispCC::dispPll0Ready(uint64_t *rateHzOut)'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'phase=mdp-rcg-handoff result=0 root=%u cmd=%#x cfg=%#x target-hz=460000000 writes=%llu'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'phase=mdp-rcg-program result=0 root=%u cfg-off=%#x before=%#x want=%#x sel=%u div=%u hz=%llu stores=1 writes=%llu'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDispCC.cpp 'phase=mdp-rcg-update result=0 root=%u cmd-off=%#x before=%#x want=%#x stores=1 writes=%llu'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSCore.inc 'sweet_disp_rcg_door_step(kSweetDispRcgMdp,kSweetDispRcgStepProgram,'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSCore.inc 'sweet_disp_rcg_door_step(kSweetDispRcgMdp,kSweetDispRcgStepUpdate,'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSCore.inc 'SWEET MDSS CORE: mdp-rcg-handoff root=%u owner=%s cmd=%#x cfg=%#x sel=%u div=%u hz=%llu direct-writes=%u owner-writes=%llu'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

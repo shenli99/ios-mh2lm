@@ -856,6 +856,34 @@ static const DispRcgRate dispAhbRcgRates[] = {
 	{ kSweetDispRcgSelPll1Main, 15u, 0x40fu, 75000000ULL },
 };
 
+/* Verified disp_cc_mdss_mdp_clk_src parent-map and rate points from
+ * dispcc-sm8150.c (ftbl_disp_cc_mdss_mdp_clk_src):
+ *   - sel=0 (bi_tcxo, 19.2 MHz), hid_div=0, HW_CLK_CTRL_MODE -> 19.2 MHz (CFG 0x100000)
+ *   - sel=1 (disp_cc_pll0_out_main, 1380 MHz), hid_div=5, HW_CLK_CTRL_MODE -> 460 MHz (CFG 0x100105)
+ * No M/N/D mode or new parent selectors are admitted in C6-09b. */
+static const DispRcgRate dispMdpRcgRates[] = {
+	{ kSweetDispRcgSelXo,       0u,  0x100000u, kIOQcomDispXoHz },
+	{ kSweetDispRcgSelPll0Main, 5u,  0x100105u, 460000000ULL },
+};
+
+bool
+IOQcomDispCC::dispPll0Ready(uint64_t *rateHzOut)
+{
+	if (rateHzOut) *rateHzOut=0;
+	if (!fRegistered||!fMapped||!fWindow.base) return false;
+	uint32_t mode=0, lVal=0, userCtl=0, opmode=0, alphaVal=0;
+	if (!readRegister(0x0000u,&mode)||!readRegister(0x0004u,&lVal)||
+	 !readRegister(0x000cu,&userCtl)||!readRegister(0x0038u,&opmode)||
+	 !readRegister(0x0040u,&alphaVal)) return false;
+	if (!(mode&0x80000000u)||(mode&0x00700080u)) return false;
+	if ((mode&5u)!=5u||opmode!=1u||!(userCtl&1u)||lVal!=0x47u||alphaVal!=0xe000u)
+		return false;
+	uint64_t hz=trionCalcRate(kIOQcomDispXoHz,lVal,alphaVal);
+	if (!hz) return false;
+	if (rateHzOut) *rateHzOut=hz;
+	return true;
+}
+
 IOReturn
 IOQcomDispCC::handoffRcgQueryThunk(void *context,uint32_t root,SweetDispRcgQuery *out)
 {
@@ -899,6 +927,10 @@ IOQcomDispCC::publishRcgHandoff(void)
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s owner=dispcc phase=rcg-handoff result=0 root=%u cmd=%#x cfg=%#x target-hz=75000000 writes=%llu\n",
 	 resource,(unsigned)kSweetDispRcgAhb,(unsigned)kIOQcomDispAhbCmdOffset,
 	 (unsigned)kIOQcomDispAhbCfgOffset,(unsigned long long)fWrites);
+	dispResource(resource,sizeof resource,kIOQcomDispMdpSrc);
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s owner=dispcc phase=mdp-rcg-handoff result=0 root=%u cmd=%#x cfg=%#x target-hz=460000000 writes=%llu\n",
+	 resource,(unsigned)kSweetDispRcgMdp,(unsigned)kIOQcomDispMdpSrcCmdOffset,
+	 (unsigned)kIOQcomDispMdpSrcCfgOffset,(unsigned long long)fWrites);
 	return true;
 }
 
@@ -919,7 +951,7 @@ IOQcomDispCC::queryHandoffRcg(uint32_t root,SweetDispRcgQuery *out)
 	out->root=root;
 	out->owner="IOQcomDispCC";
 	out->ownerWrites=fWrites;
-	if (root!=kSweetDispRcgAhb) {
+	if (root!=kSweetDispRcgAhb&&root!=kSweetDispRcgMdp) {
 		out->detail="root-not-owned";
 		return kIOReturnNotFound;
 	}
@@ -927,9 +959,11 @@ IOQcomDispCC::queryHandoffRcg(uint32_t root,SweetDispRcgQuery *out)
 		out->detail="window-absent";
 		return kIOReturnNotReady;
 	}
+	const bool isMdp=(root==kSweetDispRcgMdp);
+	const uint32_t cmdOff=isMdp?kIOQcomDispMdpSrcCmdOffset:kIOQcomDispAhbCmdOffset;
+	const uint32_t cfgOff=isMdp?kIOQcomDispMdpSrcCfgOffset:kIOQcomDispAhbCfgOffset;
 	uint32_t cmd=0, cfg=0;
-	if (!readRegister(kIOQcomDispAhbCmdOffset,&cmd)||
-	 !readRegister(kIOQcomDispAhbCfgOffset,&cfg)) {
+	if (!readRegister(cmdOff,&cmd)||!readRegister(cfgOff,&cfg)) {
 		out->detail="read-refused";
 		return kIOReturnNotReady;
 	}
@@ -956,7 +990,7 @@ IOQcomDispCC::queryHandoffRcg(uint32_t root,SweetDispRcgQuery *out)
 		out->detail="configured";
 		return kIOReturnSuccess;
 	}
-	if (out->sel==kSweetDispRcgSelPll1Main) {
+	if (!isMdp&&out->sel==kSweetDispRcgSelPll1Main) {
 		SweetDispPllQuery pq={};
 		if (queryHandoffPll(kSweetDispPll1,&pq)==kIOReturnSuccess&&
 		 pq.readable&&pq.locked&&pq.lVal) {
@@ -967,6 +1001,17 @@ IOQcomDispCC::queryHandoffRcg(uint32_t root,SweetDispRcgQuery *out)
 				out->detail="configured";
 				return kIOReturnSuccess;
 			}
+		}
+		out->detail="parent-not-ready";
+		return kIOReturnSuccess;
+	}
+	if (isMdp&&out->sel==kSweetDispRcgSelPll0Main) {
+		uint64_t parentHz=0;
+		if (dispPll0Ready(&parentHz)&&parentHz) {
+			out->decodedHz=out->div?(parentHz*2ULL)/(out->div+1u):parentHz;
+			out->rateKnown=true;
+			out->detail="configured";
+			return kIOReturnSuccess;
 		}
 		out->detail="parent-not-ready";
 		return kIOReturnSuccess;
@@ -992,9 +1037,13 @@ IOQcomDispCC::stepHandoffRcg(uint32_t root,uint32_t step,uint32_t parentSel,
 	op->targetHz=targetHz;
 	op->owner="IOQcomDispCC";
 	op->ownerWrites=fWrites;
+	const bool isMdp=(root==kSweetDispRcgMdp);
+	const uint32_t localID=isMdp?kIOQcomDispMdpSrc:kIOQcomDispAhbSrc;
+	const uint32_t cmdOff=isMdp?kIOQcomDispMdpSrcCmdOffset:kIOQcomDispAhbCmdOffset;
+	const uint32_t cfgOff=isMdp?kIOQcomDispMdpSrcCfgOffset:kIOQcomDispAhbCfgOffset;
 	char resource[kIOQcomLogBuf];
-	dispResource(resource,sizeof resource,kIOQcomDispAhbSrc);
-	if (root!=kSweetDispRcgAhb) {
+	dispResource(resource,sizeof resource,localID);
+	if (root!=kSweetDispRcgAhb&&root!=kSweetDispRcgMdp) {
 		op->stage="handoff";
 		op->detail="root-not-owned";
 		SWEET_LOG_WARN("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=rcg-handoff-op result=%d stage=handoff detail=root-not-owned root=%u writes=%llu\n",
@@ -1013,7 +1062,8 @@ IOQcomDispCC::stepHandoffRcg(uint32_t root,uint32_t step,uint32_t parentSel,
 	switch (step) {
 	case kSweetDispRcgStepProgram: {
 		stageName="program";
-		if (parentSel!=kSweetDispRcgSelXo&&parentSel!=kSweetDispRcgSelPll1Main) {
+		const uint32_t pllSel=isMdp?kSweetDispRcgSelPll0Main:kSweetDispRcgSelPll1Main;
+		if (parentSel!=kSweetDispRcgSelXo&&parentSel!=pllSel) {
 			op->stage=stageName;
 			op->detail="parent-not-allowed";
 			SWEET_LOG_WARN("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=rcg-handoff-op result=%d stage=program detail=parent-not-allowed root=%u sel=%u hz=%llu writes=%llu\n",
@@ -1021,11 +1071,13 @@ IOQcomDispCC::stepHandoffRcg(uint32_t root,uint32_t step,uint32_t parentSel,
 			 (unsigned long long)targetHz,(unsigned long long)fWrites);
 			return kIOReturnBadArgument;
 		}
+		const DispRcgRate *table=isMdp?dispMdpRcgRates:dispAhbRcgRates;
+		const unsigned tableCount=isMdp?(unsigned)(sizeof dispMdpRcgRates/sizeof dispMdpRcgRates[0])
+		                               :(unsigned)(sizeof dispAhbRcgRates/sizeof dispAhbRcgRates[0]);
 		const DispRcgRate *rate=NULL;
-		for (unsigned i=0;i<sizeof dispAhbRcgRates/sizeof dispAhbRcgRates[0];i++) {
-			if (dispAhbRcgRates[i].parentSel==parentSel&&
-			 dispAhbRcgRates[i].hz==targetHz) {
-				rate=&dispAhbRcgRates[i];
+		for (unsigned i=0;i<tableCount;i++) {
+			if (table[i].parentSel==parentSel&&table[i].hz==targetHz) {
+				rate=&table[i];
 				break;
 			}
 		}
@@ -1038,7 +1090,7 @@ IOQcomDispCC::stepHandoffRcg(uint32_t root,uint32_t step,uint32_t parentSel,
 			return kIOReturnBadArgument;
 		}
 		uint32_t cmd=0;
-		if (!readRegister(kIOQcomDispAhbCmdOffset,&cmd)) {
+		if (!readRegister(cmdOff,&cmd)) {
 			op->stage=stageName;
 			op->detail="read-refused";
 			return kIOReturnNotReady;
@@ -1050,7 +1102,7 @@ IOQcomDispCC::stepHandoffRcg(uint32_t root,uint32_t step,uint32_t parentSel,
 			 resource,kIOReturnBusy,root,cmd,(unsigned long long)fWrites);
 			return kIOReturnBusy;
 		}
-		if (parentSel==kSweetDispRcgSelPll1Main) {
+		if (!isMdp&&parentSel==kSweetDispRcgSelPll1Main) {
 			SweetDispPllQuery pq={};
 			if (queryHandoffPll(kSweetDispPll1,&pq)!=kIOReturnSuccess||!pq.ready) {
 				op->stage=stageName;
@@ -1059,13 +1111,21 @@ IOQcomDispCC::stepHandoffRcg(uint32_t root,uint32_t step,uint32_t parentSel,
 				 resource,kIOReturnNotReady,root,parentSel,(unsigned long long)fWrites);
 				return kIOReturnNotReady;
 			}
+		} else if (isMdp&&parentSel==kSweetDispRcgSelPll0Main) {
+			if (!dispPll0Ready(NULL)) {
+				op->stage=stageName;
+				op->detail="parent-not-ready";
+				SWEET_LOG_WARN("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=rcg-handoff-op result=%d stage=program detail=parent-not-ready root=%u sel=%u writes=%llu\n",
+				 resource,kIOReturnNotReady,root,parentSel,(unsigned long long)fWrites);
+				return kIOReturnNotReady;
+			}
 		}
-		if (!readRegister(kIOQcomDispAhbCfgOffset,&before)) {
+		if (!readRegister(cfgOff,&before)) {
 			op->stage=stageName;
 			op->detail="read-refused";
 			return kIOReturnNotReady;
 		}
-		fullOff=kIOQcomDispAhbCfgOffset;
+		fullOff=cfgOff;
 		want=(before&~kSweetDispRcgCfgMask)|rate->cfgBits;
 		op->sel=rate->parentSel;
 		op->div=rate->div;
@@ -1074,13 +1134,13 @@ IOQcomDispCC::stepHandoffRcg(uint32_t root,uint32_t step,uint32_t parentSel,
 	}
 	case kSweetDispRcgStepUpdate: {
 		stageName="update";
-		if (!readRegister(kIOQcomDispAhbCmdOffset,&before)) {
+		if (!readRegister(cmdOff,&before)) {
 			op->stage=stageName;
 			op->detail="read-refused";
 			return kIOReturnNotReady;
 		}
 		/* SM8150 hardware sets CMD_DIRTY_CFG (bit 4, 0x10) as soon as CFG_RCGR
-		 * (0x22c0) is written (observed on 0182: cmd=0x10 right after program).
+		 * is written (observed on 0182: cmd=0x10 right after program).
 		 * Refuse an already-pending CMD_UPDATE (bit 0) or unexpected M/N/D
 		 * dirty bits (bits 7:5), while allowing DIRTY_CFG (0x10) to be latched
 		 * by setting CMD_UPDATE (bit 0). */
@@ -1091,7 +1151,7 @@ IOQcomDispCC::stepHandoffRcg(uint32_t root,uint32_t step,uint32_t parentSel,
 			 resource,kIOReturnBusy,root,before,(unsigned long long)fWrites);
 			return kIOReturnBusy;
 		}
-		fullOff=kIOQcomDispAhbCmdOffset;
+		fullOff=cmdOff;
 		want=before|kIOQcomDispCmdUpdate;
 		break;
 	}
@@ -1115,13 +1175,24 @@ IOQcomDispCC::stepHandoffRcg(uint32_t root,uint32_t step,uint32_t parentSel,
 	op->ownerWrites=fWrites;
 	if (step==kSweetDispRcgStepProgram) {
 		op->detail="cfg-programmed";
-		SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=rcg-program result=0 root=%u cfg-off=%#x before=%#x want=%#x sel=%u div=%u hz=%llu stores=1 writes=%llu\n",
-		 resource,root,fullOff,before,want,op->sel,op->div,
-		 (unsigned long long)op->targetHz,(unsigned long long)fWrites);
+		if (isMdp) {
+			SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=mdp-rcg-program result=0 root=%u cfg-off=%#x before=%#x want=%#x sel=%u div=%u hz=%llu stores=1 writes=%llu\n",
+			 resource,root,fullOff,before,want,op->sel,op->div,
+			 (unsigned long long)op->targetHz,(unsigned long long)fWrites);
+		} else {
+			SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=rcg-program result=0 root=%u cfg-off=%#x before=%#x want=%#x sel=%u div=%u hz=%llu stores=1 writes=%llu\n",
+			 resource,root,fullOff,before,want,op->sel,op->div,
+			 (unsigned long long)op->targetHz,(unsigned long long)fWrites);
+		}
 	} else {
 		op->detail="update-issued";
-		SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=rcg-update result=0 root=%u cmd-off=%#x before=%#x want=%#x stores=1 writes=%llu\n",
-		 resource,root,fullOff,before,want,(unsigned long long)fWrites);
+		if (isMdp) {
+			SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=mdp-rcg-update result=0 root=%u cmd-off=%#x before=%#x want=%#x stores=1 writes=%llu\n",
+			 resource,root,fullOff,before,want,(unsigned long long)fWrites);
+		} else {
+			SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=rcg-update result=0 root=%u cmd-off=%#x before=%#x want=%#x stores=1 writes=%llu\n",
+			 resource,root,fullOff,before,want,(unsigned long long)fWrites);
+		}
 	}
 	return kIOReturnSuccess;
 }

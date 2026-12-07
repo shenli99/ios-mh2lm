@@ -21,13 +21,18 @@ enum : uint32_t {
 	kSweetDispRcgAhb = 0u,
 	kSweetDispRcgAhbCmdOffset = 0x22bcu,
 	kSweetDispRcgAhbCfgOffset = 0x22c0u,
+	kSweetDispRcgMdp = 1u,
+	kSweetDispRcgMdpCmdOffset = 0x20c8u,
+	kSweetDispRcgMdpCfgOffset = 0x20ccu,
 	kSweetDispRcgCfgMask = 0x10371fu, /* preserves unrelated/reserved CFG bits */
 };
 
-/* Verified disp_cc_parent_map_0 selectors for disp_cc_mdss_ahb_clk_src:
- * sel=0 (bi_tcxo, 19.2 MHz) and sel=4 (disp_cc_pll1_out_main, 600 MHz). */
+/* Verified disp_cc parent-map selectors:
+ * AHB (root=0): sel=0 (bi_tcxo, 19.2 MHz), sel=4 (disp_cc_pll1_out_main, 600 MHz).
+ * MDP (root=1): sel=0 (bi_tcxo, 19.2 MHz), sel=1 (disp_cc_pll0_out_main, 1380 MHz). */
 enum : uint32_t {
-	kSweetDispRcgSelXo = 0u,
+	kSweetDispRcgSelXo       = 0u,
+	kSweetDispRcgSelPll0Main = 1u,
 	kSweetDispRcgSelPll1Main = 4u,
 };
 

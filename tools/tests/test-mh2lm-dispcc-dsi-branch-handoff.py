@@ -306,24 +306,24 @@ int main(){
    assert(h.m->fScanoutState==SweetScanoutActive&&sourceWritten());
 
    /* Total IOQcomDispCC writes = 1(GDSC) + 15(PLL1) + 2(AHB RCG) + 1(branch7) + 6(link branches) = 25 */
-   assert(cc.disp->registerWrites()==25u);
+   assert(cc.disp->registerWrites()==27u);
    for(unsigned i=0;i<=7;++i)assert(h.m->fClockDirectWrites[i]==0u);
    assert(regWrites(0x202c)==2u&&regWrites(0x2004)==2u&&regWrites(0x2028)==2u);
    assert(regs[bases[1]+0x2028]==0x1u&&regs[bases[1]+0x202c]==0x1u&&regs[bases[1]+0x2004]==0x1u);
 
    /* Exact ordered C6-03b rows: OFF 5->6->4 (writes 20,21,22), ON 4->6->5 (writes 23,24,25) */
-   size_t p20=logPos("SWEET CLOCK: planID=C6 resource=cc2:0xb consumer=SweetMDSS phase=dsi-branch-write result=0 branch=5 cbcr=0x202c enable=0 before=0x1 want=0 immediate=0 stores=1 writes=20");
-   size_t m20=logPos("SWEET MDSS LINK: branch-handoff branch=5 owner=IOQcomDispCC enable=0 before=0x1 want=0 immediate=0 direct-writes=0 owner-writes=20");
-   size_t p21=logPos("SWEET CLOCK: planID=C6 resource=cc2:0xc consumer=SweetMDSS phase=dsi-branch-write result=0 branch=6 cbcr=0x2004 enable=0 before=0x1 want=0 immediate=0 stores=1 writes=21");
-   size_t m21=logPos("SWEET MDSS LINK: branch-handoff branch=6 owner=IOQcomDispCC enable=0 before=0x1 want=0 immediate=0 direct-writes=0 owner-writes=21");
-   size_t p22=logPos("SWEET CLOCK: planID=C6 resource=cc2:0xa consumer=SweetMDSS phase=dsi-branch-write result=0 branch=4 cbcr=0x2028 enable=0 before=0x1 want=0 immediate=0 stores=1 writes=22");
-   size_t m22=logPos("SWEET MDSS LINK: branch-handoff branch=4 owner=IOQcomDispCC enable=0 before=0x1 want=0 immediate=0 direct-writes=0 owner-writes=22");
-   size_t p23=logPos("SWEET CLOCK: planID=C6 resource=cc2:0xa consumer=SweetMDSS phase=dsi-branch-write result=0 branch=4 cbcr=0x2028 enable=1 before=0x80000000 want=0x80000001 immediate=0x80000001 stores=1 writes=23");
-   size_t m23=logPos("SWEET MDSS LINK: branch-handoff branch=4 owner=IOQcomDispCC enable=1 before=0x80000000 want=0x80000001 immediate=0x80000001 direct-writes=0 owner-writes=23");
-   size_t p24=logPos("SWEET CLOCK: planID=C6 resource=cc2:0xc consumer=SweetMDSS phase=dsi-branch-write result=0 branch=6 cbcr=0x2004 enable=1 before=0x80000000 want=0x80000001 immediate=0x80000001 stores=1 writes=24");
-   size_t m24=logPos("SWEET MDSS LINK: branch-handoff branch=6 owner=IOQcomDispCC enable=1 before=0x80000000 want=0x80000001 immediate=0x80000001 direct-writes=0 owner-writes=24");
-   size_t p25=logPos("SWEET CLOCK: planID=C6 resource=cc2:0xb consumer=SweetMDSS phase=dsi-branch-write result=0 branch=5 cbcr=0x202c enable=1 before=0x80000000 want=0x80000001 immediate=0x80000001 stores=1 writes=25");
-   size_t m25=logPos("SWEET MDSS LINK: branch-handoff branch=5 owner=IOQcomDispCC enable=1 before=0x80000000 want=0x80000001 immediate=0x80000001 direct-writes=0 owner-writes=25");
+   size_t p20=logPos("SWEET CLOCK: planID=C6 resource=cc2:0xb consumer=SweetMDSS phase=dsi-branch-write result=0 branch=5 cbcr=0x202c enable=0 before=0x1 want=0 immediate=0 stores=1 writes=22");
+   size_t m20=logPos("SWEET MDSS LINK: branch-handoff branch=5 owner=IOQcomDispCC enable=0 before=0x1 want=0 immediate=0 direct-writes=0 owner-writes=22");
+   size_t p21=logPos("SWEET CLOCK: planID=C6 resource=cc2:0xc consumer=SweetMDSS phase=dsi-branch-write result=0 branch=6 cbcr=0x2004 enable=0 before=0x1 want=0 immediate=0 stores=1 writes=23");
+   size_t m21=logPos("SWEET MDSS LINK: branch-handoff branch=6 owner=IOQcomDispCC enable=0 before=0x1 want=0 immediate=0 direct-writes=0 owner-writes=23");
+   size_t p22=logPos("SWEET CLOCK: planID=C6 resource=cc2:0xa consumer=SweetMDSS phase=dsi-branch-write result=0 branch=4 cbcr=0x2028 enable=0 before=0x1 want=0 immediate=0 stores=1 writes=24");
+   size_t m22=logPos("SWEET MDSS LINK: branch-handoff branch=4 owner=IOQcomDispCC enable=0 before=0x1 want=0 immediate=0 direct-writes=0 owner-writes=24");
+   size_t p23=logPos("SWEET CLOCK: planID=C6 resource=cc2:0xa consumer=SweetMDSS phase=dsi-branch-write result=0 branch=4 cbcr=0x2028 enable=1 before=0x80000000 want=0x80000001 immediate=0x80000001 stores=1 writes=25");
+   size_t m23=logPos("SWEET MDSS LINK: branch-handoff branch=4 owner=IOQcomDispCC enable=1 before=0x80000000 want=0x80000001 immediate=0x80000001 direct-writes=0 owner-writes=25");
+   size_t p24=logPos("SWEET CLOCK: planID=C6 resource=cc2:0xc consumer=SweetMDSS phase=dsi-branch-write result=0 branch=6 cbcr=0x2004 enable=1 before=0x80000000 want=0x80000001 immediate=0x80000001 stores=1 writes=26");
+   size_t m24=logPos("SWEET MDSS LINK: branch-handoff branch=6 owner=IOQcomDispCC enable=1 before=0x80000000 want=0x80000001 immediate=0x80000001 direct-writes=0 owner-writes=26");
+   size_t p25=logPos("SWEET CLOCK: planID=C6 resource=cc2:0xb consumer=SweetMDSS phase=dsi-branch-write result=0 branch=5 cbcr=0x202c enable=1 before=0x80000000 want=0x80000001 immediate=0x80000001 stores=1 writes=27");
+   size_t m25=logPos("SWEET MDSS LINK: branch-handoff branch=5 owner=IOQcomDispCC enable=1 before=0x80000000 want=0x80000001 immediate=0x80000001 direct-writes=0 owner-writes=27");
    assert(p20!=std::string::npos&&p20<m20&&m20<p21&&p21<m21&&m21<p22&&p22<m22);
    assert(m22<p23&&p23<m23&&m23<p24&&p24<m24&&m24<p25&&p25<m25);
    checkLogBudget();
@@ -427,11 +427,11 @@ int main(){
    if(regs[bases[1]+0x200c]&1u)regs[bases[1]+0x200c]&=~0x80000000u;
   }
   assert(m->fCorePhase==CoreReady&&m->coreReady());
-  /* 1 GDSC + 15 PLL1 + 2 AHB RCG + 2 CoreBranches (0x2080, 0x200c) = 20 */
-  assert(cc.disp->registerWrites()==20u);
+  /* 1 GDSC + 15 PLL1 + 2 AHB RCG + 2 MDP RCG + 2 CoreBranches (0x2080, 0x200c) = 22 */
+  assert(cc.disp->registerWrites()==22u);
   assert(m->fClockDirectWrites[0]==0u&&m->fClockDirectWrites[1]==0u);
-  assert(logged("SWEET MDSS CORE: branch-handoff branch=0 owner=IOQcomDispCC enable=1 before=0x80000000 want=0x80000001 immediate=0x80000001 direct-writes=0 owner-writes=19"));
-  assert(logged("SWEET MDSS CORE: branch-handoff branch=1 owner=IOQcomDispCC enable=1 before=0x80000220 want=0x80000221 immediate=0x80000221 direct-writes=0 owner-writes=20"));
+  assert(logged("SWEET MDSS CORE: branch-handoff branch=0 owner=IOQcomDispCC enable=1 before=0x80000000 want=0x80000001 immediate=0x80000001 direct-writes=0 owner-writes=21"));
+  assert(logged("SWEET MDSS CORE: branch-handoff branch=1 owner=IOQcomDispCC enable=1 before=0x80000220 want=0x80000221 immediate=0x80000221 direct-writes=0 owner-writes=22"));
   checkLogBudget();
   m->stop(n);m->release();queued.clear();destroy(r,n);dropNub(n);rpmhOwner=0;
   cc.stop();
@@ -452,12 +452,12 @@ int main(){
    h.begin();
    untilLink(h,SweetMDSS::LinkLaneIdle);
    /* Core + branch7 completed (19 writes); now withdraw branch door before link OFF */
-   assert(cc.disp->registerWrites()==19u);
+   assert(cc.disp->registerWrites()==21u);
    cc.disp->withdrawBranchHandoff();
    assert(sweet_disp_branch_door()==nullptr);
    for(unsigned i=0;i<2000&&h.m->fScanoutState!=SweetScanoutFailed;++i)h.step();
    assert(h.m->fScanoutState==SweetScanoutFailed&&h.m->fLinkPhase==SweetMDSS::LinkFault);
-   assert(cc.disp->registerWrites()==19u);
+   assert(cc.disp->registerWrites()==21u);
    assert(regWrites(0x202c)==0u&&regWrites(0x2004)==0u&&regWrites(0x2028)==0u);
    assert(regs[bases[1]+0x202c]==1u&&regs[bases[1]+0x2004]==1u&&regs[bases[1]+0x2028]==1u);
    assert(h.m->fClockDirectWrites[4]==0u&&h.m->fClockDirectWrites[5]==0u&&h.m->fClockDirectWrites[6]==0u);
@@ -481,12 +481,12 @@ int main(){
    regs[bases[1]+0x2028]=0x1u;regs[bases[1]+0x202c]=0x1u;regs[bases[1]+0x2004]=0x1u;
    h.begin();
    untilLink(h,SweetMDSS::LinkRoots);
-   /* 3 OFF writes already landed via IOQcomDispCC (writes=22); withdraw before ON */
-   assert(cc.disp->registerWrites()==22u);
+   /* 3 OFF writes already landed via IOQcomDispCC (writes=24); withdraw before ON */
+   assert(cc.disp->registerWrites()==24u);
    cc.disp->withdrawBranchHandoff();
    for(unsigned i=0;i<2000&&h.m->fScanoutState!=SweetScanoutFailed;++i)h.step();
    assert(h.m->fScanoutState==SweetScanoutFailed&&h.m->fLinkPhase==SweetMDSS::LinkFault);
-   assert(cc.disp->registerWrites()==22u);
+   assert(cc.disp->registerWrites()==24u);
    /* Still exactly 1 write each (the OFF writes); ZERO fallback ON writes! */
    assert(regWrites(0x2028)==1u&&regWrites(0x2004)==1u&&regWrites(0x202c)==1u);
    assert((regs[bases[1]+0x2028]&1u)==0u&&(regs[bases[1]+0x2004]&1u)==0u&&(regs[bases[1]+0x202c]&1u)==0u);
