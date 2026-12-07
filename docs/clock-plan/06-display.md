@@ -458,18 +458,23 @@ rate 多半是 Unknown，而一个大多数时候只能回答 Unknown 的能力�
   - **双向不兜底实测成立**：真 `0183` 交 `--c6-08` 拒（报含 C6-09 行），真 `0181` 交 `--c6-09` 报 `predates C6-09`，`--c6-08` 仍收真 `0181`，失败的真 `0182` 交 `--c6-09` 拒。
   - **边界诚实说明**：本卡仅迁移 `disp_cc_mdss_ahb_clk_src`（`root=0`）；`MDP RCG`（`root=1`, `0x20c8`/`0x20cc`）由下方实例卡 `C6-09b` 承接，不新增 M/N/D 或新 parent；`~0x10371f` 保留位、XO 19.2 MHz 频点、缺 owner / 中途撤门零回退与全拒绝矩阵均已在宿主 ASan/UBSan 双端测试与 10/10 变异中覆盖。
 
-#### C6-09b 实例卡：`disp_cc_mdss_mdp_clk_src` 单 writer 迁移（`root=1` / `0x20c8`・`0x20cc` / `cc2:0x2` / 460 MHz，本地验证通过、待 0190 实机验收，2026-12-07）
+#### C6-09b 实例卡：`disp_cc_mdss_mdp_clk_src` 单 writer 迁移（`root=1` / `0x20c8`・`0x20cc` / `cc2:0x2` / 460 MHz，已于 0190 实机收口，2026-12-07）
 
 - **迁移对象与交接单**：
   - **资源**：`disp_cc_mdss_mdp_clk_src`（`root=1`，`CMD_RCGR=0x20c8`、`CFG_RCGR=0x20cc`，`IOQcomDispCC` 侧资源 ID `cc2:0x2`）。自然启动时 ABL 保持 `PLL0` 1380 MHz 锁定且 `CFG_RCGR=0x100107`（345 MHz），显示 core 初始化每次都通过 `CoreRoot`/`CoreRootUpdate`/`CoreRootWait` 写入 `CFG=(before & ~0x10371f) | 0x100105`（`sel=1` `PLL0_OUT_MAIN`, `div=5`, `HW_CLK_CTRL_MODE=0x100000` ⇒ `460 MHz`）与 `CMD|=1`（2 笔写），为 `C6-10` 补齐最后一条未迁移的 core RCG 写路径；不新增 M/N/D 或新 parent。
   - **旧方 → 新方**：`SweetMDSSCore.inc`（`corePLLAdmissible`/`corePreflight`/`coreReady`/`CoreRoot`/`CoreRootUpdate`/`CoreRootWait`/`CoreBranches` 对 `0x20c8`/`0x20cc` 的全部直接读写）→ `IOQcomDispCC::queryHandoffRcg(1, ...)` / `IOQcomDispCC::stepHandoffRcg(1, ...)`（复用既有单 owner `SweetDispRcgDoor`，两笔写统一经 `IOQcomDispCC::writeRegister()` 唯一写辅助执行，保持全文件 `writeRegister(`=10 / `*(volatile uint32_t *)`=1 不变）。
   - **在途条件与不可逆边界**：`IOQcomDispCC::publishRcgHandoff()` 在 `phase=rcg-handoff` 之后、`dispcc phase=register` 之前零写发布 `phase=mdp-rcg-handoff result=0 root=1 cmd=0x20c8 cfg=0x20cc target-hz=460000000 writes=0`；`IOQcomDispCC::dispPll0Ready()` 经 `readRegister()` 核验 `PLL0`（`0x0000..0x0040`：`LOCK_DET`、无 FSM、`(mode&5)==5`、`opmode==1`、`userCtl&1`、`L==0x47`、`alpha==0xe000` ⇒ `1380 MHz`）；`stepHandoffRcg(1, ...)` 仅放行已核实父源（`sel=0` XO 19.2 MHz `0x100000`、`sel=1` PLL0_MAIN 460 MHz `0x100105`），保留 `~0x10371f` 位、在 `Update` 延续 `before & 0xe1u` 放行 SM8150 `CMD_DIRTY_CFG=0x10`，拒绝越界父源（含 AHB 的 `sel=4`）、未支持频点、未就绪 `PLL0`、在途更新、未拥有 `root>=2` 与未映射窗口（均零写入）；`SweetMDSSCore.inc` 彻底清零所有直接 `0x20c8`/`0x20cc` 读写与回退写（`fCoreRootDirectWrites[1]==0`），累计 `IOQcomDispCC::fWrites` 串联 `GDSC (1) → PLL1 (2..16) → AHB RCG (17..18) → MDP RCG (19..20) → branch=7 (21) → DSI0 warm rebuild (22..27)`。
-- **本机验证（已通过，待 0190 实机闭环）**：
+- **本机验证（已通过）**：
   - **端到端宿主测试（ASan/UBSan）**：`tools/tests/test-mh2lm-dispcc-mdp-rcg-handoff.py` ＋ 15 套既有 DISPCC/显示回归套件（16/16 全绿），验证 0190 同形自然启动 `writes=19/20` → `branch=7 (21)` → `SweetScanoutActive`（零直写）、`~0x10371f` 保留位与 `HW_CLK_CTRL_MODE`（460 MHz / 19.2 MHz）、`Program`/`Update`/`Wait` 三阶段中途撤门零回退、完整拒绝矩阵及 `CoreRootWait` 超时，全环日志行 ≤ 254 B。
   - **变异检验**：10/10 独立变异全杀（100%）。
-  - **ARM64 交叉编译**：基于 `artifact-0189/buildtree` 真 XNU 环境编译 8 个显示/时钟内核目标文件（`IOQcomClock`、`IOQcomDispCC`、`SweetClockLeaseDoor`、`SweetDispBranchDoor`、`SweetDispDomainDoor`、`SweetDispPllDoor`、`SweetDispRcgDoor`、`SweetMDSS`）全部 `rc=0`。
+  - **ARM64 交叉编译**：基于 `artifact-0189/buildtree` 真 XNU 环境编译 8 个显示/时钟内核目标文件全部 `rc=0`。
   - **审计器自检**：`audit-clock-log.py --c6-09b` ＋ `make-c6-09b-ring.py` ＋ `selftest-c6-09b-auditor.py`（4/4 实编 C++ 产物行逐字节一致且零归一化、20 个合成环变体 1 正 19 负、与真 `0189` 环双向范围检查）全绿。
-  - **实机状态**：**待 `0190` 实机验收**（C6 主进度维持 **9/14**，本实例卡不递增主进度计数；实机闭环后直接进入 `C6-10`）。
+- **0190 实机收口证据（2026-12-07）**：
+  - 内核 `kernel.development.mh2lm`（`18,259,296 B`，SHA256 `93287f63…`，`SHA256SUMS: OK`，构建树全部 115/115 份 `IOQcom*`/`Sweet*` 源码与 `900a38f` 逐字节一致）；打包脚本 `out-bs/mk16k-0190.sh`（新增 `__ZN12IOQcomDispCC13dispPll0ReadyEPy` 符号门＋6 条 C6-09b 字面量门，拿 `0189` 内核负向门禁精确拒收，两趟 19 张镜像逐字节一致）；主图 `boot-16k-0190-gpioirq-panel-pipeline.img`（`35,545,088 B`，SHA256 `0a6a130e…`，内嵌 FAT ramdisk 抽回 `kernel.macho` 逐字节一致、`kernel.macho.adt` `24,652 B`）；`fastboot boot` 一次亮屏进桌面，显示、触摸、亮度调节与完整息屏→唤醒恢复全部无异常。
+  - 真环 `logs/sweetlog-0190-0.bin`（SHA256 `96977128…`，`4,198,400 B`，`total=511109` / `flush_sequence=10` / 未回卷，5,735 行）经 `--c6-09b` 全链审计一次 `rc=0`（报告 `scratch/artifact-0128/device-log-review-0190-c6-09b.json`）：`clock_error=0`、`error_inventory` 空、`clock_warn=15`（零新增）、`clock_lines_total=266`（较 0189 净增本卡 3 行）、`console_rows.longest=251/254`。
+  - **关键实机行序**：第 224 行零写发布 `phase=mdp-rcg-handoff root=1 cmd=0x20c8 cfg=0x20cc target-hz=460000000 writes=0`（严格位于第 223 行 `rcg-handoff` 与第 226 行 `dispcc phase=register` 之间）；自然启动串联第 2410～2411 行 GDSC（`writes=1`）→ 第 2423～2428 行 PLL1（`writes=16`）→ 第 2429～2432 行 AHB RCG（`writes=18`）→ **第 2433 行 `mdp-rcg-program`（`before=0x100107 want=0x100105 sel=1 div=5 hz=460000000 writes=19`）→ 第 2435 行 `mdp-rcg-update`（`before=0x10 want=0x11 writes=20`）→ 第 2436 行 `SWEET MDSS CORE: mdp-rcg-handoff`（`cmd=0 cfg=0x100105 sel=1 div=5 hz=460000000 direct-writes=0 owner-writes=20`）** → 第 2437 行 `CoreReady` → 第 2447～2448 行 `branch=7`（`writes=21`, `direct-writes=0`）→ 第 2610～2867 行 DSI0 warm rebuild（`writes=22..27`）及息屏/亮屏 `branch=3` `esc0`，RSC（`binding=1 token=65537`）、DSI0（`binding=2`）、MDP（`binding=3`, `65540`→OFF `0`→ON `65734`）与第 5563 行 `operation=3` 全部 `evidence=proven` / `card_evidence=true` / `unexpected=false`。
+  - **双向不兜底实测成立**：真 `0190` 交 `--c6-06` 拒（报含 C6-09b 行），真 `0189` 交 `--c6-09b` 报 `predates C6-09b`，`--c6-06` 仍收真 `0189`。
+  - **进度说明**：本实例卡实机闭环（C6 主进度保持 **9/14**），`SweetMDSSCore.inc` 全部自然写路径（GDSC `0x3000` / PLL1 `0x1000` / AHB RCG `0x22bc/0x22c0` / MDP RCG `0x20c8/0x20cc` / branches `0..9`）已全部单写者归口 `IOQcomDispCC`，现直接具备进入 **C6-10** 的完整前置条件。
 
 ### C6-10 将现有 core 资源协调改用公共句柄
 
