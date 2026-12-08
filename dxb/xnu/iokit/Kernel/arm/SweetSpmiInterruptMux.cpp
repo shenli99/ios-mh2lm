@@ -25,6 +25,7 @@
 #include "../../../bsd/dev/sweet_spmi.h"
 #include "../../../bsd/dev/sweet_adc5.h"
 #include "../../../bsd/dev/sweet_spmi_mux.h"
+#include "IOQcomPDC.h"
 #define SWEET_LOG_SINK IOLog
 #include "../../../bsd/dev/sweet_log_level.h"
 
@@ -32,7 +33,6 @@ extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int
 extern "C" void ml_io_unmap(vm_offset_t, vm_size_t);
 
 #define MUX_GICD_PA       0x17a00000u
-#define MUX_PDC_PA        0x0b220000u
 #define MUX_INTID         513u
 #define MUX_SPI_WORD      (MUX_INTID / 32u)
 #define MUX_SPI_BIT       (1u << (MUX_INTID % 32u))
@@ -320,8 +320,8 @@ SweetSpmiInterruptMux::disableHardware(void)
 	if (gicd) {
 		write32(gicd, 0x180u + 4u * MUX_SPI_WORD, MUX_SPI_BIT);
 	}
-	if (pdc) {
-		write32(pdc, 0x10u, read32(pdc, 0x10u) & ~2u);
+	if (pdcController && pdcToken) {
+		(void)pdcController->disablePin(pdcPin, pdcToken);
 	}
 	for (unsigned i = 0; i < sizeof(routes) / sizeof(routes[0]); ++i) {
 		MuxRoute &route = routes[i];
@@ -391,10 +391,12 @@ SweetSpmiInterruptMux::probeGicDelivery(void)
 	unsigned off = 4u * MUX_SPI_WORD;
 	uint32_t pending = read32(gicd, 0x200u + off) & MUX_SPI_BIT;
 	uint32_t active = read32(gicd, 0x300u + off) & MUX_SPI_BIT;
-	uint32_t pdcEnable = read32(pdc, 0x10u);
-	if (pending || active || (pdcEnable & 2u)) {
+	IOQcomPdcPinState pdcState = {};
+	bool pdcOk = pdcController && pdcToken &&
+	    pdcController->queryPin(pdcPin, &pdcState) == kIOReturnSuccess;
+	if (pending || active || !pdcOk || pdcState.enabled) {
 		SWEET_LOG_WARN("SWEET MUX: GIC probe refused pending=%u active=%u pdc=%#x\n",
-		    pending ? 1 : 0, active ? 1 : 0, pdcEnable);
+		    pending ? 1 : 0, active ? 1 : 0, pdcOk ? pdcState.bankValue : 0u);
 		return false;
 	}
 	__atomic_store_n(&probeHits, 0u, __ATOMIC_RELEASE);
@@ -763,11 +765,10 @@ SweetSpmiInterruptMux::initializeHardware(void)
 	}
 	eventAdded = true;
 	gicd = mapMMIO(MUX_GICD_PA, 0x10000);
-	pdc = mapMMIO(MUX_PDC_PA, 0x400);
 	core = mapMMIO(SWEET_DEV_SPMI_CORE_PA, 0x2000);
 	cfg = mapMMIO(SWEET_DEV_SPMI_CFG_PA, 0x1000);
 	obs = mapMMIO(SWEET_DEV_SPMI_OBS_PA, 0x10000);
-	if (!gicd || !pdc || !core || !cfg || !obs) {
+	if (!gicd || !core || !cfg || !obs) {
 		SWEET_LOG_ERROR("SWEET MUX: upstream or PMIC map failed; IRQ unavailable\n");
 		return -1;
 	}
@@ -779,10 +780,24 @@ SweetSpmiInterruptMux::initializeHardware(void)
 		return -1;
 	}
 	apidCount = count;
-	if ((read32(pdc, 0x114u) & 7u) != 4u) {
-		SWEET_LOG_ERROR("SWEET MUX: PDC polarity invalid; IRQ unavailable\n");
+	pdcController = IOQcomPDC::copyController();
+	if (!pdcController) {
+		SWEET_LOG_ERROR("SWEET MUX: IOQcomPDC unavailable; IRQ unavailable\n");
 		return -1;
 	}
+	if (pdcController->claimSpi(MUX_INTID, "sweet-spmi-mux", &pdcPin, &pdcToken) != kIOReturnSuccess) {
+		SWEET_LOG_ERROR("SWEET MUX: PDC claim spi=%u failed; IRQ unavailable\n", MUX_INTID);
+		return -1;
+	}
+	IOQcomPdcPinState pdcState = {};
+	if (pdcController->queryPin(pdcPin, &pdcState) != kIOReturnSuccess ||
+	    (pdcState.config & 7u) != kIOQcomPdcLevelHigh) {
+		SWEET_LOG_ERROR("SWEET MUX: PDC polarity invalid pin=%u cfg=%#x; IRQ unavailable\n",
+		    pdcPin, pdcState.config);
+		return -1;
+	}
+	SWEET_LOG_INFO("SWEET MUX: PDC delegated spi=%u pin=%u cfg=%#x enabled=%u owner=IOQcomPDC\n",
+	    MUX_INTID, pdcPin, pdcState.config, pdcState.enabled ? 1u : 0u);
 	hardwareTouched = true;
 	if (!configureGic() || !probeGicDelivery()) {
 		SWEET_LOG_ERROR("SWEET MUX: PDC polarity, GIC config or delivery probe failed; IRQ unavailable\n");
@@ -824,9 +839,9 @@ SweetSpmiInterruptMux::endRouteUpdate(void)
 			/* Last consumer detached. Keep the upstream SPI masked. */
 			return true;
 		}
-		write32(pdc, 0x10u, read32(pdc, 0x10u) | 2u);
-		if ((read32(pdc, 0x10u) & 2u) == 0) {
-			SWEET_LOG_ERROR("SWEET MUX: PDC pin 1 enable failed; IRQ disabled\n");
+		if (!pdcController || !pdcToken ||
+		    pdcController->enablePin(pdcPin, pdcToken) != kIOReturnSuccess) {
+			SWEET_LOG_ERROR("SWEET MUX: PDC pin %u enable failed; IRQ disabled\n", pdcPin);
 			disableHardware();
 			return false;
 		}
@@ -1299,7 +1314,15 @@ SweetSpmiInterruptMux::releaseResources(void)
 	if (obs) { unmapMMIO(obs, 0x10000); obs = 0; }
 	if (cfg) { unmapMMIO(cfg, 0x1000); cfg = 0; }
 	if (core) { unmapMMIO(core, 0x2000); core = 0; }
-	if (pdc) { unmapMMIO(pdc, 0x400); pdc = 0; }
+	if (pdcController) {
+		if (pdcToken) {
+			(void)pdcController->releasePin(pdcPin, pdcToken);
+			pdcToken = 0;
+			pdcPin = 0;
+		}
+		pdcController->release();
+		pdcController = NULL;
+	}
 	if (gicd) { unmapMMIO(gicd, 0x10000); gicd = 0; }
 }
 

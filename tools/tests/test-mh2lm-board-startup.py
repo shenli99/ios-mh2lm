@@ -66,10 +66,11 @@ prelude = r'''
 #define SWEET_LOG_INFO(...) ((void)0)
 #define SWEET_LOG_ERROR(...) ((void)0)
 static std::vector<int> calls;
-static bool muxFail, keysDisabled, keyFail, adcFail;
+static bool pdcFail, muxFail, keysDisabled, keyFail, adcFail;
 /* GIC controller entry points the board calls before the children. */
 int gic_install() { return 0; }
 void gic_log_enabled(const char *) {}
+int sweet_pdc_start() { calls.push_back(0); return pdcFail ? -1 : 0; }
 int sweet_spmi_mux_start() { calls.push_back(1); return muxFail ? -1 : 0; }
 int sweet_adc5_init() { calls.push_back(7); return adcFail ? -1 : 0; }
 void sweet_keys_init() {
@@ -80,19 +81,21 @@ void sweet_touch_init() { calls.push_back(3); }
 void sweet_usb_probe() { calls.push_back(4); }
 void sweet_sample_start() { calls.push_back(5); }
 void sweet_display_probe_init() { calls.push_back(6); }
+void sweet_platform_probe_run() { calls.push_back(8); }
 '''
 checks = r'''
 int main(int argc, char **argv) {
     if (argc>1) {
+        pdcFail=!std::strcmp(argv[1],"pdc-fail");
         muxFail=!std::strcmp(argv[1],"mux-fail");
         adcFail=!std::strcmp(argv[1],"adc-fail");
         keysDisabled=!std::strcmp(argv[1],"keys-disabled");
         keyFail=!std::strcmp(argv[1],"keys-fail");
     }
     sweet_board_init();
-    assert((calls==std::vector<int>{1,7,2,3,4,5,6}));
+    assert((calls==std::vector<int>{0,1,7,2,3,4,5,6,8}));
     sweet_board_init(); // root mount retries must not duplicate drivers
-    assert(calls.size()==7);
+    assert(calls.size()==9);
     std::printf("PASS: board startup %s; independent fan-out, one-shot\n",argc>1?argv[1]:"normal");
 }
 '''
@@ -102,7 +105,7 @@ with tempfile.TemporaryDirectory(prefix='mh2lm-board-start-') as d:
     src.write_text(prelude+body+checks)
     subprocess.run([os.environ.get('CXX','c++'), '-std=c++17', '-O1', '-g',
                     '-fsanitize=address,undefined', str(src), '-o', str(binary)], check=True)
-    for scenario in ['normal','keys-disabled','keys-fail','mux-fail','adc-fail']:
+    for scenario in ['normal','pdc-fail','keys-disabled','keys-fail','mux-fail','adc-fail']:
         subprocess.run([str(binary),scenario],
                        env=dict(os.environ, ASAN_OPTIONS='detect_leaks=0'), check=True)
 print('PASS: BSD phase, UFS storage-only startup, key consumer ownership')

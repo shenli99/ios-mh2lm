@@ -23,6 +23,8 @@ extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
 extern void ml_io_unmap(vm_offset_t, vm_size_t);
 extern kern_return_t thread_terminate(thread_t);
 extern void sweet_hid_key(int key, int down);
+extern int sweet_pdc_query_spi(uint32_t spi, uint32_t *pin_out, uint32_t *bank_out,
+    uint32_t *enabled_out, uint32_t *config_out);
 
 
 #define KEYS_CORE_PA     SWEET_DEV_SPMI_CORE_PA
@@ -32,7 +34,6 @@ extern void sweet_hid_key(int key, int down);
 #define KEYS_GPIO_RT     SWEET_DEV_VOL_GPIO_RT
 #define KEYS_GPIO2_RT    SWEET_DEV_VOL_GPIO2_RT
 #define KEYS_NO_APID     0xffffu
-#define KEYS_PDC_PA      0x0b220000u
 #define KEYS_GICD_PA     0x17a00000u
 #define KEYS_PMIC_INTID  513u
 
@@ -109,22 +110,18 @@ keys_rd(vm_offset_t base, uint32_t off)
 	return v;
 }
 
-/* Read-only snapshots of the two upstream gates. The SM8150 PDC pin map
- * identifies pin 1 as the EE0 PMIC peripheral IRQ feeding GIC INTID 513.
- * Keep these probes independent so a fault in either mapping is isolated. */
+/* Read-only snapshot delegated to IOQcomPDC (zero private PDC MMIO map). */
 static void
 keys_irq_diag_pdc(void)
 {
-	vm_offset_t pdc = keys_map(KEYS_PDC_PA, 0x400);
-	if (!pdc) {
-		SWEET_LOG_WARN("SWEET KEYS IRQ PDC: map failed pa=%#x\n", KEYS_PDC_PA);
+	uint32_t pin = 0, enable = 0, enabled = 0, config = 0;
+	if (sweet_pdc_query_spi(KEYS_PMIC_INTID, &pin, &enable, &enabled, &config) != 0) {
+		SWEET_LOG_WARN("SWEET KEYS IRQ PDC: IOQcomPDC query unavailable intid=%u\n",
+		    KEYS_PMIC_INTID);
 		return;
 	}
-	uint32_t enable = keys_rd(pdc, 0x10u);
-	uint32_t config = keys_rd(pdc, 0x114u);
-	SWEET_LOG_DEBUG("SWEET KEYS IRQ PDC: pin=1 intid=%u enable-bank=%#x enabled=%u config=%#x (read-only)\n",
-	    KEYS_PMIC_INTID, enable, (enable >> 1) & 1u, config);
-	keys_unmap(pdc, 0x400);
+	SWEET_LOG_DEBUG("SWEET KEYS IRQ PDC: pin=%u intid=%u enable-bank=%#x enabled=%u config=%#x (via IOQcomPDC)\n",
+	    pin, KEYS_PMIC_INTID, enable, enabled, config);
 }
 
 static void

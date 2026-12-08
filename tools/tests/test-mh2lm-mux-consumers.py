@@ -31,6 +31,8 @@ def function(text, name):
     return text[a:end]+'\n'
 
 mux=read('iokit/Kernel/arm/SweetSpmiInterruptMux.cpp')
+pdc_header=read('iokit/Kernel/arm/IOQcomPDC.h')
+pdc_src=read('iokit/Kernel/arm/IOQcomPDC.cpp')
 header=read('bsd/dev/sweet_spmi_mux.h')
 client=read('iokit/Kernel/arm/SweetSpmiMuxClient.cpp')
 client_header=read('bsd/dev/sweet_spmi_mux_client.h')
@@ -53,10 +55,13 @@ for name,body in {'read32':'return hwRead(base, off);',
                   'read64':'return hwRead(base, off) | (uint64_t(hwRead(base, off + 4)) << 32);',
                   'write64':'hwWrite(base, off, uint32_t(value)); hwWrite(base, off + 4, uint32_t(value >> 32));'}.items():
     old=function(mux,name); a=old.index('{'); mux=mux.replace(old,old[:a]+'{ '+body+' }\n')
+for name,body in {'pdcRead32':'return hwRead(base, off);',
+                  'pdcWrite32':'hwWrite(base, off, v);'}.items():
+    old=function(pdc_src,name); a=old.index('{'); pdc_src=pdc_src.replace(old,old[:a]+'{ '+body+' }\n')
 
 # Add registry capabilities to the shared historical hardware fixture.
-prelude=prelude.replace('using IOReturn = int;', 'using IOReturn = int; using IOOptionBits = unsigned;')
-prelude=prelude.replace('kIOReturnNotPermitted=2,','kIOReturnBusy=6, kIOReturnNoMemory=5, kIOReturnNotPermitted=2,')
+prelude=prelude.replace('using IOReturn = int;', 'using IOReturn = int; using IOOptionBits = unsigned; using IOPMPowerFlags = unsigned long;')
+prelude=prelude.replace('kIOReturnNotPermitted=2,','kIOReturnNotFound=7, kIOReturnUnsupported=8, kIOReturnBusy=6, kIOReturnNoMemory=5, kIOReturnNotPermitted=2,')
 prelude=prelude.replace('virtual void free() {}','virtual bool init() { return true; }\n    virtual void free() {}')
 prelude=prelude.replace('struct OSDictionary {};','struct OSDictionary : OSObject {};')
 prelude=prelude.replace('struct OSObject {', 'static std::atomic<int> liveObjects{0};\nstruct OSObject {\n    OSObject() { ++liveObjects; }')
@@ -92,6 +97,16 @@ struct IOService : OSObject {
     unsigned messages=0;
     void messageClients(unsigned) { ++messages; }
     void setName(const char *) {}
+    const char *getName() const { return "IOService"; }
+    static IOService *getPMRootDomain() { return nullptr; }
+    IOService *copyParentEntry(const void *) const { return nullptr; }
+    void PMinit() {}
+    void joinPMtree(IOService *) {}
+    IOReturn registerPowerDriver(IOService *, void *, unsigned long) { return kIOReturnSuccess; }
+    void PMstop() {}
+    virtual IOReturn setPowerState(unsigned long, IOService *) { return 0; }
+    virtual IOReturn powerStateWillChangeTo(unsigned long, unsigned long, IOService *) { return 0; }
+    virtual IOReturn powerStateDidChangeTo(unsigned long, unsigned long, IOService *) { return 0; }
     OSObject *getProperty(const char *k) { return properties[k]=="true"?kOSBooleanTrue:nullptr; }
     bool setProperty(const char *k,const char *v) { properties[k]=v; return true; }
     bool setProperty(const char *k,bool v) { properties[k]=v?"true":"false"; return true; }
@@ -111,6 +126,11 @@ struct IOService : OSObject {
     }
 };
 struct IOPlatformExpert : IOService {};
+using IORegistryEntry = IOService;
+enum : unsigned long { kIOPMPowerStateVersion1=1, kIOPMPowerOn=2, kIOPMDeviceUsable=0x8000, kIOPMAckImplied=0 };
+struct IOPMPowerState { unsigned long version, capabilityFlags, outputPowerCharacter, inputPowerRequirement, staticPower, stateOrder, powerToAttain, timeToAttain, settleUpTime, timeToLower, settleDownTime, powerDomainBudget; };
+struct IORegistryPlane {};
+static const IORegistryPlane *gIOPowerPlane = nullptr;
 static IOPlatformExpert platform;
 IOPlatformExpert *IOService::getPlatform() { return &platform; }
 static std::recursive_mutex registryLock;
@@ -323,9 +343,38 @@ void IOService::registerService(unsigned) {
         registry.push_back(this); deliver(gIOFirstMatchNotification,this);
     }
 }
+static IOQcomPDCDevice *testPdcNub;
+static IOQcomPDC *testPdcService;
+static void ensurePdcStarted() {
+    if (testPdcService) return;
+    unsigned savedFail=testMapFail; testMapFail=0;
+    testPdcNub=new IOQcomPDCDevice; assert(testPdcNub->init());
+    testPdcService=new IOQcomPDC; assert(testPdcService->init());
+    assert(testPdcService->attach(testPdcNub));
+    assert(testPdcService->start(testPdcNub));
+    testPdcService->mockStarted=true;
+    testMapFail=savedFail;
+}
+static void stopPdcIfRunning() {
+    if (testPdcService) {
+        testPdcService->terminate(2);
+        testPdcService->release();
+        testPdcService=nullptr;
+    }
+    if (testPdcNub) {
+        testPdcNub->terminate(2);
+        testPdcNub->release();
+        testPdcNub=nullptr;
+    }
+}
 static IOService keyOwner,battOwner;
 static int keyContext;
-static int startMux() { return sweet_spmi_mux_start(); }
+static int startMux() {
+    ensurePdcStarted();
+    int rc=sweet_spmi_mux_start();
+    if (rc!=0) stopPdcIfRunning();
+    return rc;
+}
 static int testAttach(unsigned group,unsigned events,SweetMuxNotify cb,void *context) {
     return testInstance->attachConsumer(group?&battOwner:&keyOwner,group,events,cb,context)==0?0:-1;
 }
@@ -340,6 +389,7 @@ static void inject(unsigned apid,unsigned bits) {
 }
 static void endProvider() {
     if (!platform.children.empty()) platform.children.front()->terminate(2);
+    stopPdcIfRunning();
     pump();
 }
 static void cleanupBattery(SweetBattery &b) {
@@ -370,7 +420,7 @@ checks=r'''
 static void startBattery(SweetBattery &b) {
     b.poll();b.fLoop->runAction(SweetBattery::startIrqAction,&b);
 }
-static void assertNoLeaks() { pump();assert(notifiers.empty() && mappings.empty() && platform.children.empty() && registry.empty()); }
+static void assertNoLeaks() { stopPdcIfRunning(); pump();assert(notifiers.empty() && mappings.empty() && platform.children.empty() && registry.empty()); }
 static void ownerCleanup(const char *mode) {
     bool early=!std::strcmp(mode,"early");
     if (early) assert(startMux()==0);
@@ -916,7 +966,7 @@ int main(int argc,char **argv) {
 '''
 # Private layout is exposed only for host assertions; actual sources stay private.
 prelude+='\nextern \"C\" int sweet_spmi_adc5_irq_read(unsigned reg,uint8_t *out) { return sweet_spmi_read(2,0x3100|reg,out); }\n'
-units=strip(read('bsd/dev/sweet_spmi.h'))+strip(header).replace('private:','public:')+strip(mux)+strip(client_header).replace('private:','public:')+strip(client)
+units=strip(read('bsd/dev/sweet_spmi.h'))+strip(pdc_header)+strip(header).replace('private:','public:')+strip(pdc_src)+strip(mux)+strip(client_header).replace('private:','public:')+strip(client)
 units+=adapters+strip(keys).replace('private:','public:')+startup_adapter
 units+=strip(adc_header)+strip(adc_service_header).replace('private:','public:')+adc_adapter+strip(adc)+registry_impl
 units+='\n#define state (testInstance->state)\n#define routes (testInstance->routes)\n#define bindings (testInstance->bindings)\n#define ackRoute(r) testInstance->ackRoute(r)\n'

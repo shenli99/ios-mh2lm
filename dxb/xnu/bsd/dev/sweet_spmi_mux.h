@@ -37,6 +37,7 @@ typedef void (*SweetMuxNotify)(void *context, unsigned events);
 #include <IOKit/IOService.h>
 #include <IOKit/IOInterruptEventSource.h>
 #include <IOKit/IOWorkLoop.h>
+class IOQcomPDC;
 #define SWEET_MUX_ROUTE_COUNT 20u
 enum { MUX_KEYS = SWEET_MUX_KEYS, MUX_BATTERY = SWEET_MUX_BATTERY, MUX_ADC5 = SWEET_MUX_ADC5, MUX_GROUPS = 3 };
 struct MuxRoute {
@@ -96,7 +97,10 @@ private:
  unsigned drainMasks[4] = {};
  uint64_t lastGicNs = 0;
 	MuxRoute routes[SWEET_MUX_ROUTE_COUNT] = {};
-	vm_offset_t gicd = 0, pdc = 0, core = 0, cfg = 0, obs = 0;
+	vm_offset_t gicd = 0, core = 0, cfg = 0, obs = 0;
+	IOQcomPDC *pdcController = NULL;
+	uint32_t pdcPin = 0;
+	uint64_t pdcToken = 0;
 	IOWorkLoop *workLoop = NULL;
 	IOInterruptEventSource *eventSource = NULL;
 	volatile unsigned state = 0; /* 0 off, 1 ready/idle, 2 pending, 3 failed, 4 probe, 5 maintenance */
