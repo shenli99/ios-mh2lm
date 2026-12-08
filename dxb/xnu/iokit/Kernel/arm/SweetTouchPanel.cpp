@@ -211,12 +211,26 @@ SweetTouchPanel::irqConfiguration(void)
 }
 
 #include <IOKit/IOLib.h>
+#include <IOKit/pwr_mgt/IOPM.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/c++/OSData.h>
 #include <sys/errno.h>
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
+#include <string.h>
 #define SWEET_LOG_SINK IOLog
 #include "../../../bsd/dev/sweet_log_level.h"
+
+enum : unsigned long {
+ kSweetTouchPowerStateOff = 0,
+ kSweetTouchPowerStateOn  = 1,
+ kSweetTouchPowerStateCount = 2
+};
+static IOPMPowerState kSweetTouchPowerStates[kSweetTouchPowerStateCount] = {
+ { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+ { kIOPMPowerStateVersion1, kIOPMPowerOn | kIOPMDeviceUsable,
+   kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }
+};
 OSDefineMetaClassAndStructors(SweetTouchPanel,IOService);
 OSDefineMetaClassAndStructors(SweetTouchPanelClient,OSObject);
 struct TouchPanelRequest { unsigned op; uint64_t client,token; uint64_t *out; SweetTouchPanelStatus *status; bool *available; };
@@ -307,6 +321,7 @@ bool SweetTouchPanel::start(IOService *p)
 
  setProperty("SweetTouchPanelABI",1ULL,32);
  setProperty("SweetTouchPanelWritesEnabled",sweetTouchPanelNative(mode));
+ (void)attachPowerPlane(p);
  SWEET_LOG_INFO("SWEET TOUCH PANEL: native binding mode=%u; sole legacy worker retained, no automatic pause/resume\n",fMode);
  registerService();return true;
 }
@@ -322,6 +337,7 @@ void SweetTouchPanel::refresh(void)
       p.state==SWEET_TOUCH_RESUME_REQUESTED || p.state==SWEET_TOUCH_RESUMING;
   fStatus.quiesced=p.available && p.state==SWEET_TOUCH_QUIESCED;
   fStatus.ready=p.available && p.state==SWEET_TOUCH_RUNNING;
+  fStatus.deepSleep=fStatus.quiesced && p.deep_sleep!=0u;
   fStatus.result=(fStatus.quiesced || fStatus.ready) ? kIOReturnSuccess :
       (pending && p.available ? kIOReturnNotReady : kIOReturnIOError);
   if (pending && p.available) return;
@@ -329,7 +345,7 @@ void SweetTouchPanel::refresh(void)
  fBusy=false;
  if (fTimer) fTimer->cancelTimeout();
  if (fStatus.result!=kIOReturnSuccess) {
-  fPoisoned=true;fStatus.uncertain=fTouched;fStatus.quiesced=fStatus.ready=false;
+  fPoisoned=true;fStatus.uncertain=fTouched;fStatus.quiesced=fStatus.ready=fStatus.deepSleep=false;
   SWEET_LOG_ERROR("SWEET TOUCH PANEL: worker unavailable/failed token=%llu state=%u; no implicit resume\n",fStatus.token,fStatus.state);
  }
 }
@@ -342,7 +358,7 @@ IOReturn SweetTouchPanel::action(OSObject *owner,void *arg,void *,void *,void *)
   if (s->fSession) { (void)sweet_touch_panel_close(s->fSession);s->fSession=0; }
   if (s->fStatus.token) {
    s->fStatus.state=SWEET_TOUCH_STOPPED;s->fStatus.result=kIOReturnAborted;
-   s->fStatus.quiesced=s->fStatus.ready=false;s->fStatus.uncertain=s->fTouched;
+   s->fStatus.quiesced=s->fStatus.ready=s->fStatus.deepSleep=false;s->fStatus.uncertain=s->fTouched;
   }
   s->fBusy=false;return kIOReturnSuccess;
  }
@@ -357,7 +373,7 @@ IOReturn SweetTouchPanel::action(OSObject *owner,void *arg,void *,void *,void *)
   if (s->fSession) { (void)sweet_touch_panel_close(s->fSession);s->fSession=0; }
   s->fBusy=false;s->fPoisoned=true;
   s->fStatus.state=SWEET_TOUCH_STOPPED;s->fStatus.result=kIOReturnAborted;
-  s->fStatus.quiesced=s->fStatus.ready=false;s->fStatus.uncertain=s->fTouched;
+  s->fStatus.quiesced=s->fStatus.ready=s->fStatus.deepSleep=false;s->fStatus.uncertain=s->fTouched;
   return kIOReturnSuccess;
  }
  if (!s->fAccepting || s->isInactive()) return kIOReturnNotReady;
@@ -411,7 +427,7 @@ void SweetTouchPanel::timerAction(OSObject *owner,IOTimerEventSource *)
   (void)sweet_touch_panel_close(s->fSession);s->fSession=0;
   s->fBusy=false;s->fPoisoned=true;
   s->fStatus.state=SWEET_TOUCH_FAILED;s->fStatus.result=kIOReturnTimeout;
-  s->fStatus.ready=s->fStatus.quiesced=false;s->fStatus.uncertain=true;
+  s->fStatus.ready=s->fStatus.quiesced=s->fStatus.deepSleep=false;s->fStatus.uncertain=true;
   SWEET_LOG_ERROR("SWEET TOUCH PANEL: worker deadline; cancelled, no quiescence assumed\n");
   return;
  }
@@ -419,7 +435,8 @@ void SweetTouchPanel::timerAction(OSObject *owner,IOTimerEventSource *)
 }
 IOReturn SweetTouchPanel::request(unsigned op,uint64_t id,uint64_t *token)
 { if (!token) return kIOReturnBadArgument;*token=0;TouchPanelRequest r={};r.op=op;r.client=id;r.out=token;return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
-IOReturn SweetTouchPanel::attachConsumer(uint64_t *id) { return request(OpAttach,0,id); }
+IOReturn SweetTouchPanel::attachConsumer(uint64_t *id)
+{ (void)retryPowerPlaneAttach(); return request(OpAttach,0,id); }
 IOReturn SweetTouchPanel::quiesce(uint64_t id,uint64_t *token) { return request(OpQuiesce,id,token); }
 IOReturn SweetTouchPanel::resume(uint64_t id,uint64_t *token) { return request(OpResume,id,token); }
 IOReturn SweetTouchPanel::detachConsumer(uint64_t id)
@@ -440,10 +457,203 @@ void SweetTouchPanel::shutdown(void)
  else if (fSession) { (void)sweet_touch_panel_close(fSession);fSession=0; }
  if (fTimerAdded) { fLoop->removeEventSource(fTimer);fTimerAdded=false; }
 }
+bool SweetTouchPanel::attachPowerPlane(IOService *provider)
+{
+ if (!fPmLock) fPmLock=IOLockAlloc();
+ if (!fPmLock) return false;
+ IOLockLock(fPmLock);
+ if (fPmRegistered && !fPmStopping) {
+  IOLockUnlock(fPmLock);
+  return true;
+ }
+ fPmProvider=provider;
+ fPmStopping=false;
+ if (!provider || !IOService::getPMRootDomain()) {
+  fPmAttachState=kSweetTouchPmDeferred;
+  IOLockUnlock(fPmLock);
+  return false;
+ }
+ IOLockUnlock(fPmLock);
+
+ PMinit();
+ IOLockLock(fPmLock);
+ fPmInitialized=true;
+ IOLockUnlock(fPmLock);
+
+ provider->joinPMtree(this);
+ IOLockLock(fPmLock);
+ fPmJoined=true;
+ IOLockUnlock(fPmLock);
+
+ IOReturn rc=registerPowerDriver(this,kSweetTouchPowerStates,kSweetTouchPowerStateCount);
+ if (rc!=kIOReturnSuccess) {
+  PMstop();
+  IOLockLock(fPmLock);
+  fPmInitialized=false;
+  fPmJoined=false;
+  fPmRegistered=false;
+  fPmAttachState=kSweetTouchPmFailed;
+  fPmLastRefusal=rc;
+  IOLockUnlock(fPmLock);
+  return false;
+ }
+ IOLockLock(fPmLock);
+ fPmRegistered=true;
+ fPmCurrentState=(uint32_t)kSweetTouchPowerStateOn;
+ fPmAttachState=kSweetTouchPmAttached;
+ uint32_t curState=fPmCurrentState;
+ uint32_t onAcks=fPmOnCallbacks;
+ IOLockUnlock(fPmLock);
+
+ char parent[32];
+ bool regConn=probePowerParent(parent,sizeof(parent));
+ SWEET_LOG_INFO("SWEET TOUCH PM: planID=L2-1 phase=pm-attach attached=1 joined=1 reg=1 reg-conn=%u parent=%s states=2 cur=%u on-acks=%u off-sup=0\n",
+     regConn ? 1u : 0u, parent[0] ? parent : "none", curState, onAcks);
+ return true;
+}
+
+bool SweetTouchPanel::retryPowerPlaneAttach(void)
+{
+ IOService *provider=NULL;
+ if (!fPmLock) return false;
+ IOLockLock(fPmLock);
+ bool canRetry=(fPmAttachState==kSweetTouchPmDeferred) && !fPmStopping &&
+               !fPmRegistered && (fPmProvider!=NULL);
+ if (canRetry) provider=fPmProvider;
+ IOLockUnlock(fPmLock);
+ if (!canRetry) return false;
+ return attachPowerPlane(provider);
+}
+
+void SweetTouchPanel::detachPowerPlane(void)
+{
+ bool needStop=false;
+ if (fPmLock) {
+  IOLockLock(fPmLock);
+  fPmStopping=true;
+  fPmProvider=NULL;
+  needStop=fPmInitialized;
+  fPmInitialized=false;
+  fPmJoined=false;
+  fPmRegistered=false;
+  if (needStop || fPmAttachState!=kSweetTouchPmDetached)
+   fPmAttachState=kSweetTouchPmStopped;
+  IOLockUnlock(fPmLock);
+ } else {
+  needStop=fPmInitialized;
+  fPmStopping=true;
+  fPmProvider=NULL;
+  fPmInitialized=false;
+  fPmJoined=false;
+  fPmRegistered=false;
+  if (needStop) fPmAttachState=kSweetTouchPmStopped;
+ }
+ if (needStop) PMstop();
+}
+
+bool SweetTouchPanel::probePowerParent(char *nameBuf, unsigned nameSize) const
+{
+ if (nameBuf && nameSize) nameBuf[0]='\0';
+ if (!gIOPowerPlane) return false;
+ IORegistryEntry *hop1=copyParentEntry(gIOPowerPlane);
+ if (!hop1) return false;
+ IORegistryEntry *hop2=hop1->copyParentEntry(gIOPowerPlane);
+ IORegistryEntry *target=hop2 ? hop2 : hop1;
+ IORegistryEntry *root=(IORegistryEntry *)IOService::getPMRootDomain();
+ const char *nm=target->getName();
+ bool matched=(root && target==root) || (nm && strcmp(nm,"IOPMrootDomain")==0);
+ if (nameBuf && nameSize && nm) snprintf(nameBuf,nameSize,"%s",nm);
+ if (hop2) hop2->release();
+ hop1->release();
+ return matched;
+}
+
+void SweetTouchPanel::fillPowerPlaneState(SweetTouchPowerPlaneState *out) const
+{
+ if (!out) return;
+ memset(out,0,sizeof *out);
+ out->powerStates=(uint32_t)kSweetTouchPowerStateCount;
+ out->offSupported=false;
+ if (fPmLock) IOLockLock(fPmLock);
+ out->attachState=fPmAttachState;
+ out->currentState=fPmCurrentState;
+ out->pmInitialized=fPmInitialized;
+ out->joinedTree=fPmJoined;
+ out->registeredDriver=fPmRegistered;
+ out->onCallbacks=fPmOnCallbacks;
+ out->refusedTransitions=fPmRefusedTransitions;
+ out->lastRefusal=fPmLastRefusal;
+ bool live=fPmRegistered && !fPmStopping;
+ if (fPmLock) IOLockUnlock(fPmLock);
+ if (live)
+  out->registryConnected=probePowerParent(out->parentName,sizeof out->parentName);
+}
+
+IOReturn SweetTouchPanel::copyPowerPlaneState(SweetTouchPowerPlaneState *state)
+{
+ if (!state) return kIOReturnBadArgument;
+ (void)retryPowerPlaneAttach();
+ fillPowerPlaneState(state);
+ return kIOReturnSuccess;
+}
+
+IOReturn SweetTouchPanel::requestPowerPlaneTransition(unsigned long targetState, SweetTouchPowerPlaneState *state)
+{
+ if (state) memset(state,0,sizeof *state);
+ (void)retryPowerPlaneAttach();
+ bool live=false;
+ if (fPmLock) {
+  IOLockLock(fPmLock);
+  live=fPmRegistered && !fPmStopping;
+  IOLockUnlock(fPmLock);
+ }
+ if (!live) {
+  fillPowerPlaneState(state);
+  return kIOReturnNotReady;
+ }
+ IOReturn rc=setPowerState(targetState,this);
+ fillPowerPlaneState(state);
+ return rc;
+}
+
+IOReturn SweetTouchPanel::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice)
+{
+ if (whatDevice!=this) return kIOPMAckImplied;
+ if (!fPmLock) return kIOReturnNotReady;
+ IOLockLock(fPmLock);
+ if (fPmStopping || !fPmInitialized) {
+  IOLockUnlock(fPmLock);
+  return kIOPMAckImplied;
+ }
+ if (powerStateOrdinal==kSweetTouchPowerStateOn) {
+  fPmCurrentState=(uint32_t)kSweetTouchPowerStateOn;
+  fPmOnCallbacks++;
+  IOLockUnlock(fPmLock);
+  return kIOPMAckImplied;
+ }
+ /* Touch sleep/wake ordering is fenced with display supply rails by SweetMDSS;
+  * refuse unsolicited root-domain OFF rather than bypassing the panel fence. */
+ fPmRefusedTransitions++;
+ fPmLastRefusal=kIOReturnUnsupported;
+ IOLockUnlock(fPmLock);
+ return kIOReturnUnsupported;
+}
+
+IOReturn SweetTouchPanel::powerStateWillChangeTo(IOPMPowerFlags, unsigned long, IOService *)
+{
+ return kIOPMAckImplied;
+}
+
+IOReturn SweetTouchPanel::powerStateDidChangeTo(IOPMPowerFlags, unsigned long, IOService *)
+{
+ return kIOPMAckImplied;
+}
+
 bool SweetTouchPanel::willTerminate(IOService *p,IOOptionBits o)
-{ shutdown();return IOService::willTerminate(p,o); }
+{ detachPowerPlane(); shutdown(); return IOService::willTerminate(p,o); }
 void SweetTouchPanel::stop(IOService *p)
 {
+ detachPowerPlane();
  shutdown();
  sweet_touch_hook_detach(this);
  if (fIRQRegistered) {
@@ -464,6 +674,8 @@ void SweetTouchPanel::stop(IOService *p)
 }
 void SweetTouchPanel::free(void)
 {
+ detachPowerPlane();
+ if (fPmLock) { IOLockFree(fPmLock); fPmLock=NULL; }
  shutdown();
  sweet_touch_hook_detach(this);
  if (fIRQRegistered) {

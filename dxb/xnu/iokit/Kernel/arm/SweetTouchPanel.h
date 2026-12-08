@@ -16,7 +16,28 @@ struct SweetTouchPanelStatus {
  uint64_t token;
  unsigned state;
  IOReturn result;
- bool quiesced, ready, uncertain;
+ bool quiesced, ready, uncertain, deepSleep;
+};
+enum SweetTouchPmAttachState : uint32_t {
+ kSweetTouchPmDetached = 0,
+ kSweetTouchPmDeferred = 1,
+ kSweetTouchPmAttached = 2,
+ kSweetTouchPmStopped  = 3,
+ kSweetTouchPmFailed   = 4
+};
+struct SweetTouchPowerPlaneState {
+ uint32_t attachState;
+ uint32_t powerStates;
+ uint32_t currentState;
+ uint32_t onCallbacks;
+ uint32_t refusedTransitions;
+ IOReturn lastRefusal;
+ bool pmInitialized;
+ bool joinedTree;
+ bool registeredDriver;
+ bool registryConnected;
+ bool offSupported;
+ char parentName[32];
 };
 /*
  * sweettouchpanel: 1 = binding only, 2 = native worker, 3 = 2 plus the
@@ -44,12 +65,24 @@ class SweetTouchPanel : public IOService {
  unsigned fMode;
  uint64_t fSession, fClient, fNextClient, fDeadline;
  SweetTouchPanelStatus fStatus;
+ /* L2-1: IOKit Power Plane (gIOPowerPlane) attachment state. Leaf lock fPmLock
+  * is never held across PMinit/joinPMtree/registerPowerDriver/PMstop or fGate. */
+ IOLock *fPmLock;
+ IOService *fPmProvider;
+ uint32_t fPmAttachState, fPmCurrentState, fPmOnCallbacks, fPmRefusedTransitions;
+ IOReturn fPmLastRefusal;
+ bool fPmInitialized, fPmJoined, fPmRegistered, fPmStopping;
  enum Operation { OpAttach, OpDetach, OpQuery, OpQuiesce, OpResume, OpStop, OpInfo, OpCancel, OpFailed };
  static IOReturn action(OSObject *,void *,void *,void *,void *);
  static void timerAction(OSObject *,IOTimerEventSource *);
  static uint64_t nowNS(void);
  void refresh(void);
  void shutdown(void);
+ bool attachPowerPlane(IOService *);
+ bool retryPowerPlaneAttach(void);
+ void detachPowerPlane(void);
+ bool probePowerParent(char *, unsigned) const;
+ void fillPowerPlaneState(SweetTouchPowerPlaneState *) const;
  IOReturn request(unsigned,uint64_t,uint64_t *);
 public:
  bool start(IOService *) APPLE_KEXT_OVERRIDE;
@@ -57,6 +90,11 @@ public:
  void stop(IOService *) APPLE_KEXT_OVERRIDE;
  void free(void) APPLE_KEXT_OVERRIDE;
  IOWorkLoop *getWorkLoop(void) const APPLE_KEXT_OVERRIDE { return fLoop; }
+ IOReturn setPowerState(unsigned long, IOService *) APPLE_KEXT_OVERRIDE;
+ IOReturn powerStateWillChangeTo(IOPMPowerFlags, unsigned long, IOService *) APPLE_KEXT_OVERRIDE;
+ IOReturn powerStateDidChangeTo(IOPMPowerFlags, unsigned long, IOService *) APPLE_KEXT_OVERRIDE;
+ IOReturn copyPowerPlaneState(SweetTouchPowerPlaneState *);
+ IOReturn requestPowerPlaneTransition(unsigned long, SweetTouchPowerPlaneState *);
  /* GIC line ownership; called by the worker's C hooks. */
  void irqMask(void);
  void irqUnmask(void);

@@ -277,10 +277,13 @@ static void*IOMallocData(size_t n){void*p=malloc(n);if(p)++rawBlocks;return p;}
 static void IOFreeData(void*p,size_t){assert(rawBlocks);--rawBlocks;free(p);}
 struct OSObject {
  std::atomic<unsigned> refs{1};
+ std::string objName;
  OSObject(){++live;} virtual ~OSObject(){--live;}
  virtual bool init(){return true;} virtual void free(){}
  void retain(){assert(refs.fetch_add(1));}
  void release(){if(refs.fetch_sub(1)==1){free();delete this;}}
+ const char*getName()const{return objName.empty()?"IOService":objName.c_str();}
+ void setName(const char*n){objName=n?n:"";}
 };
 using IOLock=std::mutex;
 static IOLock *IOLockAlloc(){return new IOLock;}
@@ -368,6 +371,38 @@ struct IOService : OSObject {
  virtual IOReturn disableInterrupt(int){return kIOReturnSuccess;}
  virtual IOReturn unregisterInterrupt(int){return kIOReturnSuccess;}
  OSObject*getProperty(const char*k){return properties.count(k)?properties[k]:nullptr;}
+ IOService*pmParent=nullptr;
+ bool pmInited=false;
+ static inline int pmInitCalls=0,pmJoinCalls=0,pmRegisterCalls=0,pmStopCalls=0;
+ static inline IOReturn pmRegisterResult=kIOReturnSuccess;
+ static inline bool pmRootEnabled=true;
+ static inline IOService*pmRootCustom=nullptr;
+ static IOService*getPMRootDomain();
+ IOService*copyParentEntry(const void*plane)const{
+  if(!plane||!pmParent)return nullptr;
+  pmParent->retain();return pmParent;
+ }
+ void PMinit(){pmInited=true;++pmInitCalls;}
+ void joinPMtree(IOService*driver);
+ IOReturn registerPowerDriver(IOService*driver,void*states,unsigned long count){
+  ++pmRegisterCalls;
+  if(!pmInited||!driver||!states||count<2)return kIOReturnBadArgument;
+  if(pmRegisterResult!=kIOReturnSuccess)return pmRegisterResult;
+  (void)driver->setPowerState(1,driver);
+  return kIOReturnSuccess;
+ }
+ void PMstop(){
+  if(!pmInited)return;
+  pmInited=false;++pmStopCalls;
+  if(pmParent){pmParent->release();pmParent=nullptr;}
+ }
+ virtual IOReturn setPowerState(unsigned long,IOService*){return 0;}
+ virtual IOReturn powerStateWillChangeTo(unsigned long,unsigned long,IOService*){return 0;}
+ virtual IOReturn powerStateDidChangeTo(unsigned long,unsigned long,IOService*){return 0;}
+ void free()override{
+  if(pmParent){pmParent->release();pmParent=nullptr;}
+  OSObject::free();
+ }
  bool isInactive(){return inactive;}
  int getResources(){return 0;}IOMemoryMap*mapDeviceMemoryWithIndex(unsigned i){mapCalls.push_back(i);assert(i<19);if(i==missingMap)return nullptr;auto*m=new IOMemoryMap(i);if(pinsNub){assert(i<2);m->customPA=i?0x03908000:0x03d06000;m->customSize=0x1000;}if(rpmhNub){assert(i<4);static const uintptr_t pa[]={0x18220000,0x18220d00,0x0c3f000c,0x17a00000};static const size_t n[]={0x100,0x3000,8,0x10000};m->customPA=pa[i];m->customSize=n[i];}return m;}
  void setProperty(const char*,unsigned long long,unsigned){}void setProperty(const char*,bool){}
@@ -403,6 +438,54 @@ IONotifier*IOService::registerInterest(const char*k,Interest cb,void*t){
 }
 void IOService::messageClients(unsigned type){for(auto*n:subscriptions)if(n->observed==this)n->interest(n->target,nullptr,type,this,nullptr,0);}
 static void emit(const char*k,IOService*p){for(auto*n:subscriptions)if(n->kind==k)n->cb(n->target,nullptr,p,n);}
+/* Shared IOKit Power Plane host fixture primitives (matches XNU IOServicePM). */
+using IORegistryEntry=IOService;
+using IOPMPowerFlags=unsigned long;
+enum : unsigned long {
+ kIOPMPowerStateVersion1=1,
+ kIOPMPowerOn=0x00000002,
+ kIOPMDeviceUsable=0x00008000,
+ kIOPMAckImplied=0
+};
+struct IOPMPowerState {
+ unsigned long version;
+ IOPMPowerFlags capabilityFlags;
+ IOPMPowerFlags outputPowerCharacter;
+ IOPMPowerFlags inputPowerRequirement;
+ unsigned long staticPower;
+ unsigned long stateOrder;
+ unsigned long powerToAttain;
+ unsigned long timeToAttain;
+ unsigned long settleUpTime;
+ unsigned long timeToLower;
+ unsigned long settleDownTime;
+ unsigned long powerDomainBudget;
+};
+struct IORegistryPlane {};
+static const IORegistryPlane gIOPowerPlaneObj{};
+static const IORegistryPlane *gIOPowerPlane=&gIOPowerPlaneObj;
+struct IOPMrootDomain : IOService {};
+static IOService*defaultPmRootSingleton(){
+ static IOPMrootDomain *r=nullptr;
+ if(!r){r=new IOPMrootDomain();r->setName("IOPMrootDomain");--live;}
+ return r;
+}
+inline IOService*IOService::getPMRootDomain(){
+ if(!pmRootEnabled)return nullptr;
+ return pmRootCustom?pmRootCustom:defaultPmRootSingleton();
+}
+inline void IOService::joinPMtree(IOService*driver){
+ ++pmJoinCalls;
+ if(!driver)return;
+ IOService*root=IOService::getPMRootDomain();
+ if(!root)return;
+ if(driver->pmParent){driver->pmParent->release();driver->pmParent=nullptr;}
+ IOService*conn=new IOService();
+ conn->setName("IOPowerConnection");
+ root->retain();
+ conn->pmParent=root;
+ driver->pmParent=conn;
+}
 static int enabled=1,probeEnabled=1,powerEnabled=0,irqProbeMode=0,irqMode=0,ownMode=0;
 static bool PE_parse_boot_argn(const char*k,void*v,size_t){
  if(!strcmp(k,"sweettouchpanel")){*(int*)v=touchPanelMode;return true;}
@@ -484,7 +567,7 @@ static void writeReg(uintptr_t b,uint32_t o,uint32_t v){trace.push_back({true,b+
 // header) so the same regs[] model records every write.
 /* A production wait is also when the machine gets to run. Null by default, so
 // every case that does not install one keeps a sleep that only moves time. */
-static void (*waitHook)()=nullptr;
+static std::function<void()> waitHook;
 static void IOSleep(unsigned ms){fakeTicks+=(uint64_t)ms*1000u;if(waitHook)waitHook();}
 static bool tlmmAbsent=false;static unsigned tlmmBusyPin=0;
 /* Pad interrupt, handle-only. Off by default: every existing case keeps the

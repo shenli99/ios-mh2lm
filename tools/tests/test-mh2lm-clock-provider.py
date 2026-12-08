@@ -58,98 +58,20 @@ struct IOLock {
  void unlock(){assert(holder.load()==std::this_thread::get_id());holder.store(std::thread::id());m.unlock();}
 };
 static IOLock *IOLockAlloc(){return new IOLock;}''')
-# Properties and names are the consumer side of the binding: the fixture must
-# store them for the life of the service, exactly as IOService does.
-prelude = prelude.replace('std::map<std::string,OSObject*>properties;',
-    'std::map<std::string,OSObject*>properties;std::string name;')
+# Properties are the consumer side of the binding: the fixture must store and
+# release them for the life of the service, exactly as IOService does.
 prelude = prelude.replace('void setProperty(const char*,OSObject*){}',
     'void setProperty(const char*k,OSObject*o){if(!o)return;o->retain();'
     'auto it=properties.find(k);if(it!=properties.end())it->second->release();properties[k]=o;}')
-prelude = prelude.replace('OSObject*getProperty(const char*k){return properties.count(k)?properties[k]:nullptr;}',
-    'OSObject*getProperty(const char*k){return properties.count(k)?properties[k]:nullptr;}\n'
-    ' const char*getName()const{return name.empty()?"IOService":name.c_str();}\n'
-    ' void setName(const char*n){name=n?n:"";}\n'
-    ' IOService*pmParent=nullptr;\n'
-    ' bool pmInited=false;\n'
-    ' static inline int pmInitCalls=0,pmJoinCalls=0,pmRegisterCalls=0,pmStopCalls=0;\n'
-    ' static inline IOReturn pmRegisterResult=kIOReturnSuccess;\n'
-    ' static inline bool pmRootEnabled=true;\n'
-    ' static inline IOService*pmRootCustom=nullptr;\n'
-    ' static IOService*getPMRootDomain();\n'
-    ' IOService*copyParentEntry(const void*plane)const{\n'
-    '  if(!plane||!pmParent)return nullptr;\n'
-    '  pmParent->retain();return pmParent;\n'
-    ' }\n'
-    ' void PMinit(){pmInited=true;++pmInitCalls;}\n'
-    ' void joinPMtree(IOService*driver);\n'
-    ' IOReturn registerPowerDriver(IOService*driver,void*states,unsigned long count){\n'
-    '  ++pmRegisterCalls;\n'
-    '  if(!pmInited||!driver||!states||count<2)return kIOReturnBadArgument;\n'
-    '  if(pmRegisterResult!=kIOReturnSuccess)return pmRegisterResult;\n'
-    '  (void)driver->setPowerState(1,driver);\n'
-    '  return kIOReturnSuccess;\n'
-    ' }\n'
-    ' void PMstop(){\n'
-    '  if(!pmInited)return;\n'
-    '  pmInited=false;++pmStopCalls;\n'
-    '  if(pmParent){pmParent->release();pmParent=nullptr;}\n'
-    ' }\n'
-    ' virtual IOReturn setPowerState(unsigned long,IOService*){return 0;}\n'
-    ' virtual IOReturn powerStateWillChangeTo(unsigned long,unsigned long,IOService*){return 0;}\n'
-    ' virtual IOReturn powerStateDidChangeTo(unsigned long,unsigned long,IOService*){return 0;}\n'
+prelude = prelude.replace(
     ' void free()override{\n'
     '  if(pmParent){pmParent->release();pmParent=nullptr;}\n'
-    '  for(auto&p:properties)p.second->release();properties.clear();OSObject::free();}')
-prelude += '''
-/* C8-04 IOKit Power Plane host fixture primitives (matches XNU IOServicePM). */
-using IORegistryEntry=IOService;
-using IOPMPowerFlags=unsigned long;
-enum : unsigned long {
- kIOPMPowerStateVersion1=1,
- kIOPMPowerOn=0x00000002,
- kIOPMDeviceUsable=0x00008000,
- kIOPMAckImplied=0
-};
-struct IOPMPowerState {
- unsigned long version;
- IOPMPowerFlags capabilityFlags;
- IOPMPowerFlags outputPowerCharacter;
- IOPMPowerFlags inputPowerRequirement;
- unsigned long staticPower;
- unsigned long stateOrder;
- unsigned long powerToAttain;
- unsigned long timeToAttain;
- unsigned long settleUpTime;
- unsigned long timeToLower;
- unsigned long settleDownTime;
- unsigned long powerDomainBudget;
-};
-struct IORegistryPlane {};
-static const IORegistryPlane gIOPowerPlaneObj{};
-static const IORegistryPlane *gIOPowerPlane=&gIOPowerPlaneObj;
-struct IOPMrootDomain : IOService {};
-static IOService*defaultPmRootSingleton(){
- static IOPMrootDomain *r=nullptr;
- if(!r){r=new IOPMrootDomain();r->setName("IOPMrootDomain");--live;}
- return r;
-}
-inline IOService*IOService::getPMRootDomain(){
- if(!pmRootEnabled)return nullptr;
- return pmRootCustom?pmRootCustom:defaultPmRootSingleton();
-}
-inline void IOService::joinPMtree(IOService*driver){
- ++pmJoinCalls;
- if(!driver)return;
- IOService*root=IOService::getPMRootDomain();
- if(!root)return;
- if(driver->pmParent){driver->pmParent->release();driver->pmParent=nullptr;}
- IOService*conn=fixtureAlloc<IOService>();
- conn->setName("IOPowerConnection");
- root->retain();
- conn->pmParent=root;
- driver->pmParent=conn;
-}
-'''
+    '  OSObject::free();\n'
+    ' }',
+    ' void free()override{\n'
+    '  if(pmParent){pmParent->release();pmParent=nullptr;}\n'
+    '  for(auto&p:properties)p.second->release();properties.clear();OSObject::free();\n'
+    ' }')
 prelude = prelude.replace('static bool PE_parse_boot_argn(const char*k,void*v,size_t){',
     'static int clockMode=0;\nstatic bool PE_parse_boot_argn(const char*k,void*v,size_t){\n'
     ' if(!strcmp(k,"sweetclock")){*(int*)v=clockMode;return true;}')

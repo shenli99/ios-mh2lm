@@ -38,7 +38,7 @@ static unsigned firmwareFault,sleepScale;
 static std::function<void(uintptr_t,uint32_t)> touchReadHook;
 static std::deque<std::vector<uint8_t>> wire;
 static std::vector<unsigned> commands;
-static std::function<void()>waitHook,busHook,armHook;
+static std::function<void()>busHook,armHook;
 static uint64_t sleepUntil;
 static std::vector<unsigned> hidIDs;
 extern "C" uint64_t touchTime(){return fakeTicks;}

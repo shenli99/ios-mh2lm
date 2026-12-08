@@ -61,6 +61,9 @@ void sweet_touch_init(void);
 
 #define TCM_CONTACTS    10u
 #define TCM_PAYLOAD_MAX 512u
+#define TCM_CMD_ENTER_DEEP_SLEEP 0x2cu
+#define TCM_CMD_EXIT_DEEP_SLEEP  0x2du
+#define TCM_STATUS_DEEP_SLEEP    0x0bu
 
 /* ---- TLMM (SM8150: four tile arrays, as sweet_touch_sec.c) ---- */
 
@@ -132,6 +135,10 @@ static unsigned ts_panel_live, ts_panel_cancel;
 static bool ts_panel_servicing;
 static uint64_t ts_panel_deadline;
 static uint32_t ts_panel_pin_cfg;
+/* L2-1: TCM hardware deep sleep (CMD_ENTER_DEEP_SLEEP 0x2c / CMD_EXIT_DEEP_SLEEP 0x2d).
+ * Enabled by default on real hardware; boot-arg sweettouchsleep=0 disables for A/B debug. */
+static unsigned ts_deep_sleep_mode = 1u;
+static unsigned ts_deep_sleep_active, ts_deep_sleep_enters, ts_deep_sleep_exits;
 #define TS_PANEL_LIMIT (~0ULL >> 4)
 static uint64_t ts_panel_now(void)
 {
@@ -190,6 +197,7 @@ int sweet_touch_panel_snapshot(uint64_t session,uint64_t token,struct sweet_touc
  if (token && token!=frame>>4) return ENOENT;
  out->token=frame>>4; out->state=(unsigned)(frame&15u);
  out->available=__atomic_load_n(&ts_panel_live,__ATOMIC_ACQUIRE);
+ out->deep_sleep=__atomic_load_n(&ts_deep_sleep_active,__ATOMIC_ACQUIRE);
  return 0;
 }
 
@@ -1372,6 +1380,51 @@ static bool ts_panel_mask(void)
 }
 static void ts_panel_publish(uint64_t frame,unsigned state)
 { __atomic_store_n(&ts_panel_frame,(frame&~15ULL)|state,__ATOMIC_RELEASE); }
+static int
+tcm_enter_deep_sleep(uint64_t token)
+{
+	if (__atomic_load_n(&ts_deep_sleep_active, __ATOMIC_ACQUIRE)) {
+		return 0;
+	}
+	uint8_t report = 0x11;
+	int rc = command(6, &report, 1); /* CMD_DISABLE_REPORT touch */
+	if (rc) {
+		if (rc != ECANCELED) tcm_fail(rc);
+		return rc;
+	}
+	rc = command(TCM_CMD_ENTER_DEEP_SLEEP, NULL, 0); /* 0x2c */
+	if (rc) {
+		if (rc != ECANCELED) tcm_fail(rc);
+		return rc;
+	}
+	__atomic_store_n(&ts_deep_sleep_active, 1u, __ATOMIC_RELEASE);
+	ts_deep_sleep_enters++;
+	SWEET_LOG_INFO("SWEET TOUCH SLEEP: planID=L2-1 op=enter-deep-sleep token=%llu result=0 enters=%u\n",
+	    token, ts_deep_sleep_enters);
+	return 0;
+}
+
+static int
+tcm_exit_deep_sleep(uint64_t token)
+{
+	if (!__atomic_load_n(&ts_deep_sleep_active, __ATOMIC_ACQUIRE)) {
+		return 0;
+	}
+	int rc = command(TCM_CMD_EXIT_DEEP_SLEEP, NULL, 0); /* 0x2d */
+	if (rc) {
+		if (rc != ECANCELED) tcm_fail(rc);
+		SWEET_LOG_ERROR("SWEET TOUCH SLEEP: planID=L2-1 op=exit-deep-sleep token=%llu result=%d code=%#x\n",
+		    token, rc, tcm.code);
+		return rc;
+	}
+	__atomic_store_n(&ts_deep_sleep_active, 0u, __ATOMIC_RELEASE);
+	ts_deep_sleep_exits++;
+	SWEET_LOG_INFO("SWEET TOUCH SLEEP: planID=L2-1 op=exit-deep-sleep token=%llu result=0 exits=%u\n",
+	    token, ts_deep_sleep_exits);
+	ts_wait(10);
+	return 0;
+}
+
 /* 0 run normal IRQ loop, 1 sleep with no GPIO/I2C/HID accesses, 2 exit. */
 static unsigned ts_panel_step(void)
 {
@@ -1391,16 +1444,28 @@ static unsigned ts_panel_step(void)
  if (!resume) {
   ok=ts_panel_mask();
   ts_release_all(); /* release every held HID contact before publication */
+  if (ok && ts_deep_sleep_mode && !ts_panel_interrupted()) {
+   int drc=tcm_enter_deep_sleep(frame>>4);
+   if (drc==ECANCELED) ok=false;
+   else if (drc!=0) {
+    SWEET_LOG_WARN("SWEET TOUCH SLEEP: planID=L2-1 op=enter-deep-sleep token=%llu result=%d code=%#x; keeping IRQ-masked quiesce\n",
+        frame>>4,drc,tcm.code);
+   }
+  }
  } else {
   /* The caller has restored panel/rails. Do not reset touch or cycle its GPIO
-   * supplies: re-identify app mode and revalidate report configuration in RAM.
-   * IRQ remains masked during all protocol I/O; no contacts are dispatched. */
+   * supplies: exit TCM deep sleep if active, then re-identify app mode and
+   * revalidate report configuration in RAM. IRQ stays masked during all I/O. */
   vm_offset_t tile=ts_tiles[ts_tile(TS_PIN_IRQ)];
+  (void)tile;
   unsigned old_x=tcm.max_x,old_y=tcm.max_y;
   ok=__atomic_load_n(&ts_irq_state,__ATOMIC_ACQUIRE)==5u &&
       ts_irq_pad_cfg()==ts_panel_pin_cfg &&
       (ts_irq_line_delegated || !(ts_gic_rd(0x100u+4u*TS_IRQ_WORD)&TS_IRQ_BIT));
-  if (ok) {
+  if (ok && __atomic_load_n(&ts_deep_sleep_active,__ATOMIC_ACQUIRE)) {
+   if (tcm_exit_deep_sleep(frame>>4)!=0) ok=false;
+  }
+  if (ok && !ts_panel_interrupted()) {
    int rc=tcm_start();
    ok=rc==0 && tcm.ready && tcm.max_x==old_x && tcm.max_y==old_y;
    if (rc) tcm_fail(rc);
@@ -1430,7 +1495,9 @@ static unsigned ts_panel_step(void)
   return 2;
  }
  ts_panel_publish(frame,resume ? SWEET_TOUCH_RUNNING : SWEET_TOUCH_QUIESCED);
- SWEET_LOG_INFO("SWEET TOUCH PANEL: token=%llu %s; no low-power/rail proof\n",frame>>4,resume ? "app/format verified, IRQ resumed" : "worker/IRQ/HID quiesced");
+ SWEET_LOG_INFO("SWEET TOUCH PANEL: token=%llu %s; deep-sleep=%u\n",frame>>4,
+     resume ? "app/format verified, IRQ resumed" : "worker/IRQ/HID quiesced",
+     __atomic_load_n(&ts_deep_sleep_active,__ATOMIC_ACQUIRE));
  return resume ? 0u : 1u;
 }
 static void ts_panel_wait(void)
@@ -1458,8 +1525,9 @@ ts_thread(void *arg __unused, wait_result_t wr __unused)
 	unsigned delay_s = 20;
 	(void)PE_parse_boot_argn("sweettouchdelay", &delay_s, sizeof(delay_s));
 	(void)PE_parse_boot_argn("sweettouchflip", &ts_flip, sizeof(ts_flip));
-	SWEET_LOG_INFO("SWEET TOUCH: worker thread %p; TouchComm driver starting in %u s (flip %#x)\n",
-	    current_thread(), delay_s, ts_flip);
+	(void)PE_parse_boot_argn("sweettouchsleep", &ts_deep_sleep_mode, sizeof(ts_deep_sleep_mode));
+	SWEET_LOG_INFO("SWEET TOUCH: worker thread %p; TouchComm driver starting in %u s (flip %#x sleep %u)\n",
+	    current_thread(), delay_s, ts_flip, ts_deep_sleep_mode ? 1u : 0u);
 	ts_wait(delay_s * 1000u);
 	/* The display lifecycle waits for this worker's token, so a boot that
 	 * never reaches this line is stuck before the panel comes up at all. */

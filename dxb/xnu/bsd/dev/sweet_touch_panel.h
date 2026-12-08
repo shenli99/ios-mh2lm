@@ -16,7 +16,7 @@ enum sweet_touch_panel_state {
  SWEET_TOUCH_PAUSING, SWEET_TOUCH_QUIESCED, SWEET_TOUCH_RESUME_REQUESTED,
  SWEET_TOUCH_RESUMING, SWEET_TOUCH_FAILED, SWEET_TOUCH_STOPPED
 };
-struct sweet_touch_panel_status { uint64_t token; unsigned state, available; };
+struct sweet_touch_panel_status { uint64_t token; unsigned state, available, deep_sleep; };
 /*
  * GIC top half registered by the IOService that matched the touch ADT node.
  * The service also installs ts_irq_mask_fn/ts_irq_unmask_fn (defined by the

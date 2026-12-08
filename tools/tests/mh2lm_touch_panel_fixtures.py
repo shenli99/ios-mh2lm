@@ -60,9 +60,17 @@ void sweet_hid_touch(int f,int d,int x,int y){touchHID(f,d,x,y);}
 #define SWEET_LOG_DEBUG touchLog
 '''
 C_HELPERS = r'''
+static unsigned tc_initial_deep_sleep_mode;
+static bool tc_initial_captured;
+unsigned tcFixtureDefaultDeepSleepMode(void){
+ if(!tc_initial_captured){tc_initial_deep_sleep_mode=ts_deep_sleep_mode;tc_initial_captured=true;}
+ return tc_initial_deep_sleep_mode;
+}
 void tcFixtureReboot(void){
+ if(!tc_initial_captured){tc_initial_deep_sleep_mode=ts_deep_sleep_mode;tc_initial_captured=true;}
  ts_panel_owner=ts_panel_serial=ts_panel_frame=0;ts_panel_live=ts_panel_cancel=0;
  ts_panel_servicing=false;ts_panel_deadline=0;ts_panel_pin_cfg=0;
+ ts_deep_sleep_mode=0u;ts_deep_sleep_active=0u;ts_deep_sleep_enters=0u;ts_deep_sleep_exits=0u;
  const uintptr_t b[]={0x03100000,0x03500000,0x03900000,0x03d00000};
  for(unsigned n=0;n<4;++n)ts_tiles[n]=b[n];ts_gicd=TS_GICD_PA;
  ts_irq_ready=true;ts_irq_hits=ts_irq_probe_hits=0;ts_irq_state=1;
@@ -70,10 +78,14 @@ void tcFixtureReboot(void){
  ts_irq_line_owned=ts_irq_line_delegated=false;
  ts_irq_mask_fn=ts_irq_unmask_fn=ts_irq_ack_fn=NULL;
  ts_irq_prepare_fn=NULL;ts_irq_probe_pending_fn=NULL;ts_irq_cfg_fn=NULL;
- memset(&tcm,0,sizeof(tcm));tcm.ready=1;tcm.max_x=1080;tcm.max_y=2340;
+ memset(&tcm,0,sizeof(tcm));tcm.ready=1;tcm.version=1;tcm.max_write=1024;tcm.max_x=1080;tcm.max_y=2340;
  memset(ts_now,0,sizeof(ts_now));memset(ts_prev,0,sizeof(ts_prev));
  ts_panel_publish(0,SWEET_TOUCH_RUNNING);ts_panel_live=1;
 }
+void tcFixtureDeepSleep(unsigned on){ts_deep_sleep_mode=on?1u:0u;}
+unsigned tcFixtureDeepSleepActive(void){return __atomic_load_n(&ts_deep_sleep_active,__ATOMIC_ACQUIRE);}
+unsigned tcFixtureDeepSleepEnters(void){return ts_deep_sleep_enters;}
+unsigned tcFixtureDeepSleepExits(void){return ts_deep_sleep_exits;}
 void tcFixtureOnline(unsigned online){__atomic_store_n(&ts_panel_live,online,__ATOMIC_RELEASE);}
 unsigned tcFixtureStep(void){return ts_panel_step();}
 void tcFixtureWait(void){ts_panel_wait();}
