@@ -134,7 +134,7 @@ bool SweetMDSS::corePreflight(void)
 bool SweetMDSS::coreReady(void)
 {
  SweetDispDomainQuery dq={};
- if (fCorePhase!=CoreReady || fCorePll1Parked || !coreCoordLeaseValid() || !coreConfigAccessible() ||
+ if (fCorePhase!=CoreReady || fCorePll1Parked || fCoreGdscCollapsed || !coreCoordLeaseValid() || !coreConfigAccessible() ||
      sweet_disp_domain_door_query(kSweetDispDomainMdssCoreGdsc,&dq)!=kIOReturnSuccess ||
      !dq.readable || !dq.poweredOn ||
      !corePLLReady(0) || !corePLLReady(1)) return false;
@@ -187,6 +187,7 @@ bool SweetMDSS::coreReadyQuiescent(void)
 {
  SweetDispDomainQuery dq={};
  if (fCoreProfile!=2 || fCorePhase!=CoreReady || !fCoreQuiescentParked || !fCorePll1Parked ||
+     fCoreGdscCollapsed ||
      !coreCoordLeaseValid() || !coreConfigAccessible() ||
      fManagedState!=ManagedParked || fManagedConfigBandwidth || fNoCClockToken ||
      fManagedClock || fManagedBandwidth || fManagedToken ||
@@ -200,6 +201,45 @@ bool SweetMDSS::coreReadyQuiescent(void)
  SweetDispRcgQuery rq={};
  /* When all child branches of AHB/MDP RCG are OFF, hardware may assert ROOT_OFF
   * (bit 31); verify no dirty/update bits (0xf1) and XO 19.2 MHz selected. */
+ if (sweet_disp_rcg_door_query(kSweetDispRcgAhb,&rq)!=kIOReturnSuccess || !rq.readable ||
+     (rq.cmd&0xf1u) || rq.sel!=kSweetDispRcgSelXo ||
+     !rq.rateKnown || rq.decodedHz!=19200000ULL) return false;
+ if (sweet_disp_rcg_door_query(kSweetDispRcgMdp,&rq)!=kIOReturnSuccess || !rq.readable ||
+     (rq.cmd&0xf1u) || rq.sel!=kSweetDispRcgSelXo ||
+     !rq.rateKnown || rq.decodedHz!=19200000ULL) return false;
+ static const uint32_t kQuiescentOffBranches[5]={0u,1u,2u,8u,9u};
+ for (unsigned i=0;i<5;++i) {
+  SweetDispBranchQuery bq={};
+  if (sweet_disp_branch_door_query(kQuiescentOffBranches[i],&bq)!=kIOReturnSuccess ||
+      !bq.readable || !bq.clockOff || (bq.cbcr&1u)) return false;
+ }
+ SweetDispBranchQuery vq={};
+ if (sweet_disp_branch_door_query(kSweetDispBranchNonGdscAhb,&vq)!=kIOReturnSuccess ||
+     !vq.readable || (vq.cbcr&1u)) return false;
+ return true;
+}
+/* L1-3: strict collapsed-core invariant while MDSS Core GDSC is collapsed
+ * (PWR_ON=0, SW_COLLAPSE=1), display ARC is lowered off Turbo, CN0=0,
+ * SweetMDSS-RSC released, MDP/AHB RCGs on XO, disp_cc_pll1 in STANDBY, and
+ * branches {0,1,2,8,9} halted + branch 7 vote cleared. DISPCC-only reads via
+ * single-writer doors: ZERO reads to MDSS/DSI/RSC while collapsed. */
+bool SweetMDSS::coreReadyCollapsed(void)
+{
+ SweetDispDomainQuery dq={};
+ if (fCoreProfile!=2 || fCorePhase!=CoreReady || !fCoreGdscCollapsed || !fCoreArcParked ||
+     !fCoreQuiescentParked || !fCorePll1Parked || fManagedARC ||
+     !coreCoordLeaseValid() || !coreConfigAccessible() ||
+     fManagedState!=ManagedParked || fManagedConfigBandwidth || fNoCClockToken ||
+     fManagedClock || fManagedBandwidth || fManagedToken ||
+     sweet_disp_domain_door_query(kSweetDispDomainMdssCoreGdsc,&dq)!=kIOReturnSuccess ||
+     !dq.readable || dq.powerOn || dq.hwControl || dq.swOverride || !dq.swCollapse ||
+     !corePLLReady(0)) return false;
+ SweetDispPllQuery pq={};
+ if (sweet_disp_pll_door_query(kSweetDispPll1,&pq)!=kIOReturnSuccess || !pq.readable ||
+     pq.locked || (pq.mode&0x80700081u) || !(pq.mode&0x4u) ||
+     pq.opmode!=0u || (pq.userCtl&0x7u)!=0u ||
+     pq.lVal!=0x1fu || pq.calVal!=0x44u || (pq.alphaVal&0xffffu)!=0x4000u) return false;
+ SweetDispRcgQuery rq={};
  if (sweet_disp_rcg_door_query(kSweetDispRcgAhb,&rq)!=kIOReturnSuccess || !rq.readable ||
      (rq.cmd&0xf1u) || rq.sel!=kSweetDispRcgSelXo ||
      !rq.rateKnown || rq.decodedHz!=19200000ULL) return false;
@@ -454,6 +494,71 @@ IOReturn SweetMDSS::unparkCoreQuiescentClocks(void)
      rop.afterMode,(unsigned long long)mdp.ownerWrites);
  return kIOReturnSuccess;
 }
+/* L1-3 / C5-03: collapse MDSS core GDSC through IOQcomDispCC single-writer
+ * door after all clocks, RCGs, PLL1, RSC and CN0 are quiescent. Resets the
+ * Display RSC init latch so wake re-runs v2 init after hardware POR (C8-07). */
+IOReturn SweetMDSS::collapseCoreGdsc(void)
+{
+ if (fCoreGdscCollapsed || fCoreArcParked || !coreReadyQuiescent()) return kIOReturnNotReady;
+ SweetDispDomainTransitionOp op={};
+ IOReturn rc=sweet_disp_domain_door_collapse(kSweetDispDomainMdssCoreGdsc,0xfu,0u,&op);
+ if (rc!=kIOReturnSuccess || !op.completed || op.stores!=1u || op.powerOn) {
+  SWEET_LOG_ERROR("SWEET MDSS CORE: gdsc-park op=collapse domain=%u result=%d stage=%s detail=%s before=%#x want=%#x after=%#x pwr-on=%u stores=%u polls=%u direct-writes=%u owner-writes=%llu\n",
+      (unsigned)kSweetDispDomainMdssCoreGdsc,(int)rc,op.stage?op.stage:"collapse",
+      op.detail?op.detail:"refused",op.before,op.want,op.after,op.powerOn?1u:0u,
+      op.stores,op.polls,fCoreDomainDirectWrites,(unsigned long long)op.ownerWrites);
+  return rc!=kIOReturnSuccess ? rc : kIOReturnIOError;
+ }
+ fCoreGdscCollapsed=true;
+ fNoCRSCInitialized=false;
+ fNoCRSCInitCursor=0;
+ fNoCSlotsOwned=0;
+ setProperty("SweetDisplayCoreGdscCollapsed",true);
+ SWEET_LOG_INFO("SWEET MDSS CORE: gdsc-park op=collapse domain=%u before=%#x want=%#x after=%#x pwr-on=0 stores=%u polls=%u direct-writes=%u owner-writes=%llu\n",
+     (unsigned)kSweetDispDomainMdssCoreGdsc,op.before,op.want,op.after,
+     op.stores,op.polls,fCoreDomainDirectWrites,(unsigned long long)op.ownerWrites);
+ return kIOReturnSuccess;
+}
+/* L1-3 / C5-02: cold power-on of MDSS core GDSC through IOQcomDispCC single-
+ * writer door AFTER display ARC has returned to Turbo and BEFORE core clocks
+ * are unparked. Latches fCoreColdRebuildPending so wake logs C8-07 lost-state
+ * and verifies Display RSC / pipeline cold rebuild. */
+IOReturn SweetMDSS::powerOnCoreGdsc(void)
+{
+ if (fCoreProfile!=2 || fCorePhase!=CoreReady || !fCoreGdscCollapsed || fCoreArcParked ||
+     !fManagedARC || !fCoreQuiescentParked || !fCorePll1Parked ||
+     !coreCoordLeaseValid() || !coreConfigAccessible()) return kIOReturnNotReady;
+ SweetDispDomainTransitionOp op={};
+ IOReturn rc=sweet_disp_domain_door_power_on(kSweetDispDomainMdssCoreGdsc,&op);
+ if (rc!=kIOReturnSuccess || !op.completed || op.stores!=1u || !op.powerOn) {
+  SWEET_LOG_ERROR("SWEET MDSS CORE: gdsc-park op=power-on domain=%u result=%d stage=%s detail=%s before=%#x want=%#x after=%#x pwr-on=%u stores=%u polls=%u direct-writes=%u owner-writes=%llu\n",
+      (unsigned)kSweetDispDomainMdssCoreGdsc,(int)rc,op.stage?op.stage:"power-on",
+      op.detail?op.detail:"refused",op.before,op.want,op.after,op.powerOn?1u:0u,
+      op.stores,op.polls,fCoreDomainDirectWrites,(unsigned long long)op.ownerWrites);
+  return rc!=kIOReturnSuccess ? rc : kIOReturnIOError;
+ }
+ fCoreGdscCollapsed=false;
+ fCoreColdRebuildPending=true;
+ setProperty("SweetDisplayCoreGdscCollapsed",false);
+ SWEET_LOG_INFO("SWEET MDSS CORE: gdsc-park op=power-on domain=%u before=%#x want=%#x after=%#x pwr-on=1 detail=%s stores=%u polls=%u direct-writes=%u owner-writes=%llu\n",
+     (unsigned)kSweetDispDomainMdssCoreGdsc,op.before,op.want,op.after,
+     op.detail?op.detail:"cold-transition",op.stores,op.polls,
+     fCoreDomainDirectWrites,(unsigned long long)op.ownerWrites);
+ return kIOReturnSuccess;
+}
+/* L1-3 / C8-07: read-only post-collapse hardware observation once core clocks,
+ * CN0 (300 MB/s) and Display RSC are restored and lifecycleLinkAccessible() is
+ * authorized. Records pre-collapse vs post-POR DISP_INTF_SEL and CTL0_TOP. */
+void SweetMDSS::observeColdRebuildState(void)
+{
+ if (!fCoreColdRebuildPending || !fMaps[9] || !dp_ctl) return;
+ uint32_t postIntfSel=dp_rd(fMaps[9]->getVirtualAddress(),0x1004);
+ uint32_t postCtlTop=dp_rd(dp_ctl,0x14);
+ SWEET_LOG_INFO("SWEET MDSS CORE: cold-rebuild domain=%u intf-sel=%#x->%#x ctl-top=%#x->%#x rsc-reinit=%u\n",
+     (unsigned)kSweetDispDomainMdssCoreGdsc,fCorePreCollapseIntfSel,postIntfSel,
+     fCorePreCollapseCtlTop,postCtlTop,fNoCRSCInitialized?1u:0u);
+ fCoreColdRebuildPending=false;
+}
 IOReturn SweetMDSS::beginCoreResources(SweetCoreStart kind)
 {
  /* Internal typed lifecycle entry; all callers run on the MDSS gate. Cold
@@ -503,6 +608,8 @@ IOReturn SweetMDSS::beginCoreResources(SweetCoreStart kind)
  if (!cold) captureClockLocal(fClockWarmLocal);
  fCoreCold=cold; fCorePll1Parked=false; fCorePll1StopCapable=sweet_disp_pll_door_can_stop();
  fCoreQuiescentParked=false; fCoreParkConfigToken=0; fCoreQuiescentSuspendedMask=0;
+ fCoreGdscCollapsed=false; fCoreArcParked=false; fCoreColdRebuildPending=false;
+ fCoreParkArcToken=0; fCorePreCollapseIntfSel=0; fCorePreCollapseCtlTop=0;
  fCorePhase=CoreConfigVote;
  fCoreDeadline=scanout_now()+500000000ULL; fCoreResult=kIOReturnSuccess;
  fCoreWait=0; fCorePLL=fCoreCursor=fCoreRoot=0;
@@ -937,6 +1044,8 @@ void SweetMDSS::stopCoreResources(void)
 {
  fCorePll1Parked=false; fCorePll1StopCapable=false;
  fCoreQuiescentParked=false; fCoreParkConfigToken=0; fCoreQuiescentSuspendedMask=0;
+ fCoreGdscCollapsed=false; fCoreArcParked=false; fCoreColdRebuildPending=false;
+ fCoreParkArcToken=0; fCorePreCollapseIntfSel=0; fCorePreCollapseCtlTop=0;
  if (fCorePhase!=CoreIdle && fCorePhase!=CoreFault && fCorePhase!=CoreStopped) {
   fCorePhase=CoreStopped; fCoreResult=kIOReturnAborted;
   setProperty("SweetDisplayCoreState",(unsigned long long)fCorePhase,32);

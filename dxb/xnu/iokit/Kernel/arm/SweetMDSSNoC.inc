@@ -388,6 +388,13 @@ IOReturn SweetMDSS::takeNoCRSC(void)
  if (fNoCRSCStage==4) {
   if (!noCAdmission()) return kIOReturnNotPermitted;
   if (!fNoCRSCInitialized) {
+   if (fCoreColdRebuildPending) {
+    uint32_t coldOverride=noCRd(kSweetDispRscWindowWrapper,4);
+    uint32_t coldPdc0=noCRd(kSweetDispRscWindowDrv,0x20);
+    if (fNoCDoorFault) return kIOReturnNotReady;
+    SWEET_LOG_INFO("SWEET MDSS RSC: cold-rebuild lost-state override=%#x pdc0=%#x; re-running v2 init\n",
+        coldOverride,coldPdc0);
+   }
    IOReturn result=initNoCRSC();
    if (result!=kIOReturnSuccess) return result;
   }

@@ -77,6 +77,9 @@ IOReturn SweetMDSS::advancePipeline(void)
  const vm_offset_t p=dp_sspp,c=dp_ctl,i=dp_intf1;
  const vm_offset_t lm=fMaps[16]->getVirtualAddress(),pp=fMaps[17]->getVirtualAddress();
  const uint32_t size=(2340u<<16)|1080u;
+ /* L1-3 / C8-07: restore MDP_TOP DISP_INTF_SEL (INTF1 = INTF_DSI) after any
+  * MDSS Core GDSC power-collapse reset (0xae01004 resets to 0 on POR). */
+ dp_wr(fMaps[9]->getVirtualAddress(),0x1004,1u<<8);
  /* Lineage format/rect/multirect/pixel-extension and scaler bypass. */
  dp_wr(fMaps[18]->getVirtualAddress(),0,dp_rd(fMaps[18]->getVirtualAddress(),0)&~3u);
  dp_wr(p,0xa04,0); /* QSEED3 disabled for 1:1 RGB. */

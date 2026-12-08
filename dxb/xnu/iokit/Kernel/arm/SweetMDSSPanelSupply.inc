@@ -17,6 +17,7 @@ bool SweetMDSS::lifecyclePanelRailsValid(void)
  /* Reduced rails are legal only AFTER DATA/link parking, before restore.
   * Do not weaken normal resource/link admission or the one-time takeover. */
  bool coreQuiescentPhase=fLifecycle.phase==SweetPanelCorePark || fLifecycle.phase==SweetPanelCoreUnpark ||
+     fLifecycle.phase==SweetPanelCoreArcPark || fLifecycle.phase==SweetPanelCoreArcUnpark ||
      (fCoreQuiescentParked && fLifecycle.phase==SweetPanelComplete && fLifecycleParked && fLifecycle.operation==SweetPanelDisplayOff);
  bool phase=fLifecycle.phase==SweetPanelSupplyPark || fLifecycle.phase==SweetPanelSupplyRestore ||
      fLifecycle.phase==SweetPanelSupplyActivate || coreQuiescentPhase ||
@@ -159,9 +160,14 @@ void SweetMDSS::advanceLifecycleSupply(void)
   if (on) lifecycleStartDataParking(true);
   else {
    if (fCoreProfile==2 && fCorePhase==CoreReady && fCorePll1StopCapable && managedConfigHeld()) {
-    /* L1-2: release CN0 (300 MB/s -> 0) and SweetMDSS-RSC (branch=7) first
-     * while branch=0 (AHB) is still running, then park MDP/AHB RCG -> XO,
-     * stop disp_cc_pll1 into STANDBY, and gate OFF branches {9,8,2,1,0}. */
+    /* L1-2/L1-3: capture pre-collapse MDP_TOP/CTL0 state while AHB and CN0 are
+     * still up, then release CN0 (300 MB/s -> 0) and SweetMDSS-RSC (branch=7),
+     * park MDP/AHB RCG -> XO, stop disp_cc_pll1, gate OFF branches {9,8,2,1,0},
+     * collapse MDSS Core GDSC and lower display ARC off Turbo. */
+    if (fMaps[9] && dp_ctl) {
+     fCorePreCollapseIntfSel=dp_rd(fMaps[9]->getVirtualAddress(),0x1004);
+     fCorePreCollapseCtlTop=dp_rd(dp_ctl,0x14);
+    }
     fLifecycle.phase=SweetPanelCorePark;
     fLifecycleStepDeadline=now+2000000000ULL;
     fCoreParkConfigToken=fManagedConfigBandwidth;

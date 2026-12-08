@@ -1531,6 +1531,24 @@ IOQcomDispCC::handoffDomainHoldThunk(void *context,uint32_t domain,
 	return self->holdHandoffDomain(domain,allowCold,op);
 }
 
+IOReturn
+IOQcomDispCC::handoffDomainCollapseThunk(void *context,uint32_t domain,
+ uint32_t stopped,uint32_t users,SweetDispDomainTransitionOp *op)
+{
+	IOQcomDispCC *self=(IOQcomDispCC *)context;
+	if (!self) return kIOReturnNotReady;
+	return self->collapseHandoffDomain(domain,stopped,users,op);
+}
+
+IOReturn
+IOQcomDispCC::handoffDomainPowerOnThunk(void *context,uint32_t domain,
+ SweetDispDomainTransitionOp *op)
+{
+	IOQcomDispCC *self=(IOQcomDispCC *)context;
+	if (!self) return kIOReturnNotReady;
+	return self->powerOnHandoffDomain(domain,op);
+}
+
 uint64_t
 IOQcomDispCC::handoffDomainWritesThunk(void *context)
 {
@@ -1545,6 +1563,8 @@ IOQcomDispCC::publishDomainHandoff(void)
 	fDomainDoor.context=this;
 	fDomainDoor.queryDomain=IOQcomDispCC::handoffDomainQueryThunk;
 	fDomainDoor.holdDomain=IOQcomDispCC::handoffDomainHoldThunk;
+	fDomainDoor.collapseDomain=IOQcomDispCC::handoffDomainCollapseThunk;
+	fDomainDoor.powerOnDomain=IOQcomDispCC::handoffDomainPowerOnThunk;
 	fDomainDoor.writes=IOQcomDispCC::handoffDomainWritesThunk;
 	if (!sweet_disp_domain_door_publish(&fDomainDoor)) {
 		memset(&fDomainDoor,0,sizeof fDomainDoor);
@@ -1680,6 +1700,281 @@ IOQcomDispCC::holdHandoffDomain(uint32_t domain,bool allowCold,
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C6 resource=%s consumer=SweetMDSS phase=gdsc-hold result=0 domain=%u gdscr=%#x cold=%u before=%#x want=%#x stores=1 writes=%llu\n",
 	 resource,domain,(unsigned)kIOQcomDispGdscrOffset,allowCold?1u:0u,
 	 before,want,(unsigned long long)fWrites);
+	return kIOReturnSuccess;
+}
+
+/* L1-3 / C5-03: single-writer MDSS core GDSC collapse (0x3000, cc2:0x3) after
+ * all display clocks, RCGs and PLL1 are quiescent and no live users remain.
+ * Delegates the single GDSCR store to powerDomainOff() (zero new store sites)
+ * and explicitly polls PWR_ON (bit 31) == 0 before returning success so the
+ * caller never lowers ARC while the GDSC headswitch is still closing. */
+IOReturn
+IOQcomDispCC::collapseHandoffDomain(uint32_t domain,uint32_t stopped,
+ uint32_t users,SweetDispDomainTransitionOp *op)
+{
+	if (!op) return kIOReturnBadArgument;
+	memset(op,0,sizeof *op);
+	op->domain=domain;
+	op->stopped=stopped;
+	op->users=users;
+	op->owner="IOQcomDispCC";
+	op->ownerWrites=fWrites;
+	char resource[kIOQcomLogBuf];
+	dispResource(resource,sizeof resource,kIOQcomDispMdssCoreGdsc);
+	if (domain!=kSweetDispDomainMdssCoreGdsc) {
+		op->stage="handoff";
+		op->detail="domain-not-owned";
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=SweetMDSS phase=gdsc-collapse result=%d stage=handoff detail=domain-not-owned domain=%u writes=%llu\n",
+		 resource,kIOReturnNotFound,domain,(unsigned long long)fWrites);
+		return kIOReturnNotFound;
+	}
+	op->offset=kIOQcomDispGdscrOffset;
+	if (!fRegistered||!fMapped||!fWindow.base) {
+		op->stage="handoff";
+		op->detail="window-absent";
+		SWEET_LOG_ERROR("SWEET CLOCK: planID=C5 resource=%s consumer=SweetMDSS phase=gdsc-collapse result=%d stage=handoff detail=window-absent domain=%u writes=%llu\n",
+		 resource,kIOReturnNotReady,domain,(unsigned long long)fWrites);
+		return kIOReturnNotReady;
+	}
+	if (stopped!=kIOQcomDomainQuiesceAll) {
+		op->stage="quiesce";
+		op->detail="quiesce-incomplete";
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=SweetMDSS phase=gdsc-collapse result=%d stage=quiesce detail=quiesce-incomplete domain=%u stopped=%#x users=%u writes=%llu\n",
+		 resource,kIOReturnBusy,domain,stopped,users,(unsigned long long)fWrites);
+		return kIOReturnBusy;
+	}
+	if (users!=0u) {
+		op->stage="quiesce";
+		op->detail="live-users";
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=SweetMDSS phase=gdsc-collapse result=%d stage=quiesce detail=live-users domain=%u stopped=%#x users=%u writes=%llu\n",
+		 resource,kIOReturnBusy,domain,stopped,users,(unsigned long long)fWrites);
+		return kIOReturnBusy;
+	}
+	/* Hardware-truth quiescence gate inside DISPCC before cutting domain power:
+	 * PLL1 must be unlocked with output disabled, AHB & MDP RCGs parked on XO
+	 * with no dirty/update pending, and all 10 display branches halted/unvoted. */
+	uint32_t pll1Mode=0;
+	if (!readRegister(kIOQcomDispPll1Offset+kIOQcomTrionModeOffset,&pll1Mode)) {
+		op->stage="quiesce";
+		op->detail="read-refused";
+		return kIOReturnNotReady;
+	}
+	if (pll1Mode&(kIOQcomTrionLockDet|kIOQcomTrionOutCtrl)) {
+		op->stage="quiesce";
+		op->detail="pll1-active";
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=SweetMDSS phase=gdsc-collapse result=%d stage=quiesce detail=pll1-active domain=%u mode=%#x writes=%llu\n",
+		 resource,kIOReturnBusy,domain,pll1Mode,(unsigned long long)fWrites);
+		return kIOReturnBusy;
+	}
+	static const uint32_t kCoreRcgs[2]={ kIOQcomDispAhbCmdOffset, kIOQcomDispMdpSrcCmdOffset };
+	for (unsigned i=0;i<2u;i++) {
+		uint32_t cmd=0,cfg=0;
+		if (!readRegister(kCoreRcgs[i],&cmd)||
+		 !readRegister(kCoreRcgs[i]+kIOQcomDispCfgRegOffset,&cfg)) {
+			op->stage="quiesce";
+			op->detail="read-refused";
+			return kIOReturnNotReady;
+		}
+		const uint32_t sel=(cfg>>kIOQcomDispCfgSrcSelShift)&kIOQcomDispCfgSrcSelMask;
+		if ((cmd&0xf1u)||sel!=0u) {
+			op->stage="quiesce";
+			op->detail="rcg-active";
+			SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=SweetMDSS phase=gdsc-collapse result=%d stage=quiesce detail=rcg-active domain=%u rcg=%#x cmd=%#x sel=%u writes=%llu\n",
+			 resource,kIOReturnBusy,domain,kCoreRcgs[i],cmd,sel,(unsigned long long)fWrites);
+			return kIOReturnBusy;
+		}
+	}
+	for (unsigned b=0;b<10u;b++) {
+		const DispHandoffBranch *br=findHandoffBranch(b);
+		uint32_t cbcr=0;
+		if (!br||!readRegister(br->offset,&cbcr)) {
+			op->stage="quiesce";
+			op->detail="read-refused";
+			return kIOReturnNotReady;
+		}
+		const bool bad=br->voted?((cbcr&kIOQcomDispBranchEnable)!=0u)
+		                        :((cbcr&(kIOQcomDispBranchClockOff|kIOQcomDispBranchEnable))!=kIOQcomDispBranchClockOff);
+		if (bad) {
+			op->stage="quiesce";
+			op->detail="branch-active";
+			SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=SweetMDSS phase=gdsc-collapse result=%d stage=quiesce detail=branch-active domain=%u branch=%u cbcr=%#x writes=%llu\n",
+			 resource,kIOReturnBusy,domain,b,cbcr,(unsigned long long)fWrites);
+			return kIOReturnBusy;
+		}
+	}
+	uint32_t before=0;
+	if (!readRegister(kIOQcomDispGdscrOffset,&before)) {
+		op->stage="collapse";
+		op->detail="read-refused";
+		return kIOReturnNotReady;
+	}
+	op->before=before;
+	op->after=before;
+	op->powerOn=(before&kSweetDispGdscPowerOn)!=0u;
+	if (before&kSweetDispGdscHwControl) {
+		op->stage="collapse";
+		op->detail="hw-control";
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=SweetMDSS phase=gdsc-collapse result=%d stage=collapse detail=hw-control domain=%u gdscr=%#x writes=%llu\n",
+		 resource,kIOReturnBusy,domain,before,(unsigned long long)fWrites);
+		return kIOReturnBusy;
+	}
+	if (before&kSweetDispGdscSwOverride) {
+		op->stage="collapse";
+		op->detail="sw-override";
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=SweetMDSS phase=gdsc-collapse result=%d stage=collapse detail=sw-override domain=%u gdscr=%#x writes=%llu\n",
+		 resource,kIOReturnBusy,domain,before,(unsigned long long)fWrites);
+		return kIOReturnBusy;
+	}
+	if (!(before&kSweetDispGdscPowerOn)) {
+		op->stage="collapse";
+		op->detail="already-off";
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=SweetMDSS phase=gdsc-collapse result=%d stage=collapse detail=already-off domain=%u gdscr=%#x writes=%llu\n",
+		 resource,kIOReturnNotReady,domain,before,(unsigned long long)fWrites);
+		return kIOReturnNotReady;
+	}
+	if (before&kSweetDispGdscSwCollapse) {
+		op->stage="collapse";
+		op->detail="collapse-pending";
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=SweetMDSS phase=gdsc-collapse result=%d stage=collapse detail=collapse-pending domain=%u gdscr=%#x writes=%llu\n",
+		 resource,kIOReturnBusy,domain,before,(unsigned long long)fWrites);
+		return kIOReturnBusy;
+	}
+	IOQcomDomainPower power={};
+	IOReturn rc=powerDomainOff(kIOQcomDispMdssCoreGdsc,&power);
+	op->stage="collapse";
+	op->before=power.before;
+	op->want=power.control;
+	op->after=power.after;
+	op->stores=power.stores;
+	op->polls=power.polls;
+	op->ownerWrites=fWrites;
+	op->transitioned=power.transitioned;
+	op->powerOn=(power.after&kSweetDispGdscPowerOn)!=0u;
+	if (rc!=kIOReturnSuccess||power.stores!=1u) {
+		op->completed=false;
+		op->timedOut=power.timedOut;
+		op->detail=power.detail?power.detail:"collapse-failed";
+		SWEET_LOG_ERROR("SWEET CLOCK: planID=C5 resource=%s consumer=SweetMDSS phase=gdsc-collapse result=%d stage=collapse detail=%s domain=%u before=%#x want=%#x after=%#x stores=%u polls=%u writes=%llu\n",
+		 resource,rc!=kIOReturnSuccess?rc:kIOReturnIOError,op->detail,domain,
+		 op->before,op->want,op->after,op->stores,op->polls,(unsigned long long)fWrites);
+		return rc!=kIOReturnSuccess?rc:kIOReturnIOError;
+	}
+	/* powerDomainOff() checks the off-test (PWR_ON|SW_COLLAPSE != PWR_ON),
+	 * which holds as soon as SW_COLLAPSE=1 is latched even before hardware
+	 * opens the headswitch. Poll explicitly until PWR_ON (bit 31) clears. */
+	uint32_t after=power.after;
+	if (after&kSweetDispGdscPowerOn) {
+		for (unsigned i=1;i<=500u;i++) {
+			IODelay(10);
+			uint32_t word=0;
+			if (!readRegister(kIOQcomDispGdscrOffset,&word)) break;
+			op->polls++;
+			after=word;
+			if (!(word&kSweetDispGdscPowerOn)) break;
+		}
+	}
+	op->after=after;
+	op->powerOn=(after&kSweetDispGdscPowerOn)!=0u;
+	if (op->powerOn) {
+		op->completed=false;
+		op->timedOut=true;
+		op->detail="pwr-on-stuck";
+		SWEET_LOG_ERROR("SWEET CLOCK: planID=C5 resource=%s consumer=SweetMDSS phase=gdsc-collapse result=%d stage=collapse detail=pwr-on-stuck domain=%u before=%#x want=%#x after=%#x pwr-on=1 stores=%u polls=%u writes=%llu\n",
+		 resource,kIOReturnNotReady,domain,op->before,op->want,op->after,
+		 op->stores,op->polls,(unsigned long long)fWrites);
+		return kIOReturnNotReady;
+	}
+	op->completed=true;
+	op->timedOut=false;
+	op->detail="cold-collapse";
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C5 resource=%s consumer=SweetMDSS phase=gdsc-collapse result=0 domain=%u gdscr=%#x stopped=%#x users=%u before=%#x want=%#x after=%#x pwr-on=0 stores=%u polls=%u writes=%llu\n",
+	 resource,domain,(unsigned)kIOQcomDispGdscrOffset,stopped,users,
+	 op->before,op->want,op->after,op->stores,op->polls,(unsigned long long)fWrites);
+	return kIOReturnSuccess;
+}
+
+/* L1-3 / C5-02: single-writer cold power-on of the collapsed MDSS core GDSC
+ * (0x3000, cc2:0x3). Refuses an already-powered domain with zero stores, then
+ * delegates the single store + PWR_ON completion poll to powerDomainOn(). */
+IOReturn
+IOQcomDispCC::powerOnHandoffDomain(uint32_t domain,SweetDispDomainTransitionOp *op)
+{
+	if (!op) return kIOReturnBadArgument;
+	memset(op,0,sizeof *op);
+	op->domain=domain;
+	op->owner="IOQcomDispCC";
+	op->ownerWrites=fWrites;
+	char resource[kIOQcomLogBuf];
+	dispResource(resource,sizeof resource,kIOQcomDispMdssCoreGdsc);
+	if (domain!=kSweetDispDomainMdssCoreGdsc) {
+		op->stage="handoff";
+		op->detail="domain-not-owned";
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=SweetMDSS phase=gdsc-power-on result=%d stage=handoff detail=domain-not-owned domain=%u writes=%llu\n",
+		 resource,kIOReturnNotFound,domain,(unsigned long long)fWrites);
+		return kIOReturnNotFound;
+	}
+	op->offset=kIOQcomDispGdscrOffset;
+	if (!fRegistered||!fMapped||!fWindow.base) {
+		op->stage="handoff";
+		op->detail="window-absent";
+		SWEET_LOG_ERROR("SWEET CLOCK: planID=C5 resource=%s consumer=SweetMDSS phase=gdsc-power-on result=%d stage=handoff detail=window-absent domain=%u writes=%llu\n",
+		 resource,kIOReturnNotReady,domain,(unsigned long long)fWrites);
+		return kIOReturnNotReady;
+	}
+	uint32_t before=0;
+	if (!readRegister(kIOQcomDispGdscrOffset,&before)) {
+		op->stage="power-on";
+		op->detail="read-refused";
+		return kIOReturnNotReady;
+	}
+	op->before=before;
+	op->after=before;
+	op->powerOn=(before&kSweetDispGdscPowerOn)!=0u;
+	if (before&kSweetDispGdscHwControl) {
+		op->stage="power-on";
+		op->detail="hw-control";
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=SweetMDSS phase=gdsc-power-on result=%d stage=power-on detail=hw-control domain=%u gdscr=%#x writes=%llu\n",
+		 resource,kIOReturnBusy,domain,before,(unsigned long long)fWrites);
+		return kIOReturnBusy;
+	}
+	if (before&kSweetDispGdscSwOverride) {
+		op->stage="power-on";
+		op->detail="sw-override";
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=SweetMDSS phase=gdsc-power-on result=%d stage=power-on detail=sw-override domain=%u gdscr=%#x writes=%llu\n",
+		 resource,kIOReturnBusy,domain,before,(unsigned long long)fWrites);
+		return kIOReturnBusy;
+	}
+	if (before&kSweetDispGdscPowerOn) {
+		op->stage="power-on";
+		op->detail="already-on";
+		SWEET_LOG_WARN("SWEET CLOCK: planID=C5 resource=%s consumer=SweetMDSS phase=gdsc-power-on result=%d stage=power-on detail=already-on domain=%u gdscr=%#x writes=%llu\n",
+		 resource,kIOReturnBusy,domain,before,(unsigned long long)fWrites);
+		return kIOReturnBusy;
+	}
+	IOQcomDomainPower power={};
+	IOReturn rc=powerDomainOn(kIOQcomDispMdssCoreGdsc,&power);
+	op->stage="power-on";
+	op->before=power.before;
+	op->want=power.control;
+	op->after=power.after;
+	op->stores=power.stores;
+	op->polls=power.polls;
+	op->ownerWrites=fWrites;
+	op->transitioned=power.transitioned;
+	op->completed=power.completed;
+	op->timedOut=power.timedOut;
+	op->powerOn=(power.after&kSweetDispGdscPowerOn)!=0u;
+	op->detail=power.detail?power.detail:"cold-transition";
+	if (rc!=kIOReturnSuccess||!power.completed||power.stores!=1u||!op->powerOn) {
+		SWEET_LOG_ERROR("SWEET CLOCK: planID=C5 resource=%s consumer=SweetMDSS phase=gdsc-power-on result=%d stage=power-on detail=%s domain=%u before=%#x want=%#x after=%#x pwr-on=%u stores=%u polls=%u writes=%llu\n",
+		 resource,rc!=kIOReturnSuccess?rc:kIOReturnNotReady,op->detail,domain,
+		 op->before,op->want,op->after,op->powerOn?1u:0u,op->stores,op->polls,
+		 (unsigned long long)fWrites);
+		return rc!=kIOReturnSuccess?rc:kIOReturnNotReady;
+	}
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C5 resource=%s consumer=SweetMDSS phase=gdsc-power-on result=0 domain=%u gdscr=%#x before=%#x want=%#x after=%#x pwr-on=1 detail=%s stores=%u polls=%u writes=%llu\n",
+	 resource,domain,(unsigned)kIOQcomDispGdscrOffset,op->before,op->want,op->after,
+	 op->detail,op->stores,op->polls,(unsigned long long)fWrites);
 	return kIOReturnSuccess;
 }
 

@@ -27,7 +27,8 @@ enum SweetPanelPhase { SweetPanelIdle, SweetPanelTouchPause, SweetPanelDrain,
  SweetPanelLinkPowerDown, SweetPanelLinkRebuild,
  SweetPanelPinParkActivate, SweetPanelPinParkWait, SweetPanelPinPark,
  SweetPanelSupplyActivate, SweetPanelSupplyPark, SweetPanelSupplyRestore, SweetPanelPipelineRestore,
- SweetPanelBrightnessDrain, SweetPanelColorRestore, SweetPanelCorePark, SweetPanelCoreUnpark };
+ SweetPanelBrightnessDrain, SweetPanelColorRestore, SweetPanelCorePark, SweetPanelCoreUnpark,
+ SweetPanelCoreArcPark, SweetPanelCoreArcUnpark };
 struct SweetPanelLifecycleStatus {
  uint64_t token, touchToken, commandToken, pinToken;
  unsigned operation, phase, rails, profile;
@@ -37,6 +38,7 @@ struct SweetPanelLifecycleStatus {
  /* Data parking releases only managed data/clock leases; power/config and
   * the boot clock lease stay held. Neither field implies physical rail-off. */
  bool resourcesParked, resourcesRestored, retainedPower, configHeld, coreQuiescentParked;
+ bool coreGdscCollapsed, coreArcParked;
  bool linkPoweredDown, linkRebuilt;
  uint64_t configToken, dataToken, clockToken;
  /* This consumer's ACKed withdrawals, NOT physical rail-off. Shared L3/L5

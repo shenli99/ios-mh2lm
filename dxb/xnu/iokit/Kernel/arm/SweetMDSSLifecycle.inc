@@ -77,7 +77,8 @@ bool SweetMDSS::lifecycleBusy(void) const
  case SweetPanelPinParkActivate:case SweetPanelPinParkWait:case SweetPanelPinPark:
  case SweetPanelSupplyActivate:case SweetPanelSupplyPark:case SweetPanelSupplyRestore:
  case SweetPanelPipelineRestore:case SweetPanelBrightnessDrain:case SweetPanelColorRestore:
- case SweetPanelCorePark:case SweetPanelCoreUnpark: return true;
+ case SweetPanelCorePark:case SweetPanelCoreUnpark:
+ case SweetPanelCoreArcPark:case SweetPanelCoreArcUnpark: return true;
  default: return false;
  }
 }
@@ -110,10 +111,14 @@ void SweetMDSS::publishLifecycle(void)
  setProperty("SweetPanelLifecyclePanelVotesRestored",fLifecycle.panelVotesRestored);
  fLifecycle.configToken=fManagedConfigBandwidth;fLifecycle.dataToken=fManagedBandwidth;fLifecycle.clockToken=fManagedClock;
  fLifecycle.coreQuiescentParked=fCoreQuiescentParked;
+ fLifecycle.coreGdscCollapsed=fCoreGdscCollapsed;
+ fLifecycle.coreArcParked=fCoreArcParked;
  setProperty("SweetPanelLifecycleDataParked",fLifecycle.resourcesParked);
  setProperty("SweetPanelLifecycleRetainedPower",fLifecycle.retainedPower);
  setProperty("SweetPanelLifecycleConfigHeld",fLifecycle.configHeld);
  setProperty("SweetPanelLifecycleCoreQuiescentParked",fLifecycle.coreQuiescentParked);
+ setProperty("SweetPanelLifecycleCoreGdscCollapsed",fLifecycle.coreGdscCollapsed);
+ setProperty("SweetPanelLifecycleCoreArcParked",fLifecycle.coreArcParked);
  setProperty("SweetPanelLifecycleLinkPoweredDown",fLifecycle.linkPoweredDown);
  setProperty("SweetPanelLifecycleLinkRebuilt",fLifecycle.linkRebuilt);
  setProperty("SweetPanelLifecycleDataRestored",fLifecycle.resourcesRestored);
@@ -238,8 +243,17 @@ IOReturn SweetMDSS::beginLifecycle(unsigned op,SweetScanoutPool *pool,uint64_t *
   if (fLifecycleLinkCycle && op==SweetPanelDisplayOff && !lifecycleLinkResourcesHeld()) return kIOReturnNotReady;
   bool poweredDown=fLifecycleLinkCycle && op==SweetPanelDisplayOn;
   bool parked=fLifecycleDataParking && op==SweetPanelDisplayOn;
-  bool quiescentWake=poweredDown && parked && fLifecycleSupplyCycle && fCoreQuiescentParked;
-  if (quiescentWake) {
+  bool collapsedWake=poweredDown && parked && fLifecycleSupplyCycle && fCoreGdscCollapsed && fCoreArcParked && fCoreQuiescentParked;
+  bool quiescentWake=!collapsedWake && poweredDown && parked && fLifecycleSupplyCycle && fCoreQuiescentParked;
+  if (collapsedWake) {
+   /* L1-3 wake admission: MDSS Core GDSC is collapsed, ARC is lowered, branch=0
+    * is OFF and CN0=0, so verify DISPCC-only coreReadyCollapsed() and software
+    * state with ZERO 0xae00000 (MDSS/DSI) reads. */
+   if (fScanoutState!=SweetScanoutActive || fManagedState!=ManagedParked ||
+       fManagedClock || fManagedBandwidth || fManagedConfigBandwidth || fManagedARC || fNoCClockToken || fManagedToken ||
+       fLinkPhase!=LinkDormant || fHostPhase!=HostDormant || fLinkSuspendedMask!=linkParkedMask() ||
+       !displayClientsValid() || !lifecyclePanelRailsValid() || !coreReadyCollapsed()) return kIOReturnNotReady;
+  } else if (quiescentWake) {
    /* L1-2 wake admission: branch=0 (AHB) is OFF and CN0=0, so verify DISPCC-only
     * coreReadyQuiescent() and software state with ZERO 0xae00000 (MDSS/DSI) reads. */
    if (fScanoutState!=SweetScanoutActive || fManagedState!=ManagedParked ||
@@ -293,7 +307,20 @@ IOReturn SweetMDSS::beginLifecycle(unsigned op,SweetScanoutPool *pool,uint64_t *
  }
  if (fLifecycleSupplyCycle && op==SweetPanelDisplayOn) {
   fLifecycle.displayDrained=true;fLifecycle.retainedPower=false;
-  if (fCoreQuiescentParked) {
+  if (fCoreGdscCollapsed) {
+   /* L1-3 wake: raise display ARC back to Turbo first (ZERO 0xae00000 reads),
+    * then cold power-on MDSS Core GDSC, unpark core clocks/PLL1/RCG, and
+    * restore CN0 + Display RSC (with C8-07 v2 re-init) before touching MDSS/DSI. */
+   fLifecycle.phase=SweetPanelCoreArcUnpark;
+   fLifecycle.configHeld=false;
+   fLifecycleStepDeadline=scanout_now()+2000000000ULL;
+   fCoreParkArcToken=0;
+   IOReturn arcRc=fRPMh->requestDisplayPower(fRPMhConsumer,SweetDisplayTurbo,&fCoreParkArcToken);
+   if (arcRc!=kIOReturnSuccess || !fCoreParkArcToken) {
+    fCoreParkArcToken=0;
+    finishLifecycle(arcRc ? arcRc : kIOReturnIOError,"core ARC wake raise admission failed");*token=fLifecycle.token;return kIOReturnSuccess;
+   }
+  } else if (fCoreQuiescentParked) {
    /* L1-2 wake: restore DISPCC branches {0,1,2,8,9}, PLL1, AHB/MDP RCG first
     * (DISPCC-only, ZERO 0xae00000 reads), then asynchronously restore CN0 (300 MB/s)
     * and SweetMDSS-RSC (branch=7) in SweetPanelCoreUnpark before touching MDSS/DSI. */
@@ -509,7 +536,68 @@ void SweetMDSS::advanceLifecycle(void)
   if (prc!=kIOReturnSuccess) {
    finishLifecycle(prc,"core quiescent clock park failed");publishLifecycle();return;
   }
-  finishLifecycle(kIOReturnSuccess,"core clocks/PLL1/RSC/CN0 parked; GDSC/ARC held");
+  IOReturn grc=collapseCoreGdsc();
+  if (grc!=kIOReturnSuccess) {
+   finishLifecycle(grc,"core GDSC collapse failed");publishLifecycle();return;
+  }
+  fCoreParkArcToken=0;
+  IOReturn arcRc=fRPMh->requestDisplayPower(fRPMhConsumer,SweetDisplayOff,&fCoreParkArcToken);
+  if (arcRc!=kIOReturnSuccess || !fCoreParkArcToken) {
+   fCoreParkArcToken=0;
+   finishLifecycle(arcRc ? arcRc : kIOReturnIOError,"core ARC park lower admission failed");publishLifecycle();return;
+  }
+  fLifecycle.phase=SweetPanelCoreArcPark;
+  fLifecycleStepDeadline=now+2000000000ULL;
+  publishLifecycle();return;
+ }
+ if (fLifecycle.phase==SweetPanelCoreArcPark) {
+  SweetDisplayPowerStatus st={};
+  IOReturn rc=fRPMh->copyDisplayPowerStatus(fRPMhConsumer,fCoreParkArcToken,&st);
+  if (rc!=kIOReturnSuccess || st.uncertain || st.state==SweetRPMhFailed) {
+   finishLifecycle(rc ? rc : kIOReturnIOError,"core ARC park lower failed");return;
+  }
+  if (st.state!=SweetRPMhComplete) return;
+  if (st.result!=kIOReturnSuccess || st.corner>=SweetDisplayTurbo) {
+   finishLifecycle(st.result ? st.result : kIOReturnIOError,"core ARC park lower proof absent");return;
+  }
+  fManagedARC=0;fCoreParkArcToken=0;fCoreArcParked=true;
+  setProperty("SweetDisplayCoreArcParked",true);
+  SWEET_LOG_INFO("SWEET MDSS CORE: arc-park op=lower own=0 agg=%u applied=%u/%u/%u known=%#x token=%llu\n",
+      (unsigned)st.corner,st.appliedLevels[0],st.appliedLevels[1],st.appliedLevels[2],
+      st.known,(unsigned long long)st.token);
+  finishLifecycle(kIOReturnSuccess,"core GDSC/ARC/clocks/PLL1/RSC/CN0 parked");
+  publishLifecycle();return;
+ }
+ if (fLifecycle.phase==SweetPanelCoreArcUnpark) {
+  SweetDisplayPowerStatus st={};
+  IOReturn rc=fRPMh->copyDisplayPowerStatus(fRPMhConsumer,fCoreParkArcToken,&st);
+  if (rc!=kIOReturnSuccess || st.uncertain || st.state==SweetRPMhFailed) {
+   finishLifecycle(rc ? rc : kIOReturnIOError,"core ARC wake raise failed");return;
+  }
+  if (st.state!=SweetRPMhComplete) return;
+  if (st.result!=kIOReturnSuccess || st.corner!=SweetDisplayTurbo || st.known!=7u) {
+   finishLifecycle(st.result ? st.result : kIOReturnIOError,"core ARC wake raise proof absent");return;
+  }
+  fManagedARC=fCoreParkArcToken;fCoreParkArcToken=0;fCoreArcParked=false;
+  setProperty("SweetDisplayCoreArcParked",false);
+  SWEET_LOG_INFO("SWEET MDSS CORE: arc-park op=raise own=4 agg=%u applied=%u/%u/%u known=%#x token=%llu\n",
+      (unsigned)st.corner,st.appliedLevels[0],st.appliedLevels[1],st.appliedLevels[2],
+      st.known,(unsigned long long)st.token);
+  IOReturn grc=powerOnCoreGdsc();
+  if (grc!=kIOReturnSuccess) {
+   finishLifecycle(grc,"core GDSC cold power-on failed");publishLifecycle();return;
+  }
+  IOReturn qrc=unparkCoreQuiescentClocks();
+  if (qrc!=kIOReturnSuccess) {
+   finishLifecycle(qrc,"core quiescent clock wake restore failed");publishLifecycle();return;
+  }
+  fLifecycle.phase=SweetPanelCoreUnpark;
+  fLifecycle.configHeld=false;
+  fLifecycleStepDeadline=now+2000000000ULL;
+  IOReturn crc=lifecycleConfigBandwidth(false);
+  if (crc!=kIOReturnSuccess) {
+   finishLifecycle(crc,"core unpark CN0/RSC restore admission failed");
+  }
   publishLifecycle();return;
  }
  if (fLifecycle.phase==SweetPanelCoreUnpark) {
@@ -534,6 +622,7 @@ void SweetMDSS::advanceLifecycle(void)
    * so lifecycleLinkAccessible() authorizes the read-only MDP/SMMU domain check now that
    * core clocks, CN0 (300 MB/s), and SweetMDSS-RSC are fully restored. */
   fLifecycle.phase=SweetPanelSupplyActivate;
+  observeColdRebuildState();
   bool okScan=scanoutConfiguration(false),okRes=managedRetainedResources(),okLink=linkDormantConfiguration();
   if (!okScan || !okRes || !okLink) {
    SWEET_LOG_ERROR("SWEET MDSS CORE: quiescent-park op=unpark-verify scanout=%u retained=%u link=%u\n",
@@ -889,7 +978,7 @@ bool SweetMDSS::lifecycleResourceStepAllowed(void)
  * link transaction. The wrapper masks PHY reset propagation into that domain. */
 bool SweetMDSS::lifecycleLinkAccessible(void) const
 {
- return fLifecycleLinkCycle && !fLifecycle.uncertain && !fCoreQuiescentParked &&
+ return fLifecycleLinkCycle && !fLifecycle.uncertain && !fCoreQuiescentParked && !fCoreGdscCollapsed &&
      fLinkPhase!=LinkFault && fLinkPhase!=LinkStopped && fHostPhase!=HostFault && fHostPhase!=HostStopped &&
      (fLifecycle.phase==SweetPanelLinkPowerDown || fLifecycle.phase==SweetPanelLinkRebuild ||
       (fLifecycleSupplyCycle && (fLifecycle.phase==SweetPanelSupplyPark || fLifecycle.phase==SweetPanelSupplyRestore || fLifecycle.phase==SweetPanelSupplyActivate)) ||

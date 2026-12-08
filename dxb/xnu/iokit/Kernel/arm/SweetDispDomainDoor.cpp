@@ -132,4 +132,57 @@ sweet_disp_domain_door_hold(uint32_t domain,bool allowCold,SweetDispDomainOp *op
 	IOLockUnlock(lock);
 	return rc;
 }
+
+IOReturn
+sweet_disp_domain_door_collapse(uint32_t domain,uint32_t stopped,uint32_t users,
+ SweetDispDomainTransitionOp *op)
+{
+	if (!op) return kIOReturnBadArgument;
+	memset(op,0,sizeof *op);
+	op->domain=domain;
+	op->stopped=stopped;
+	op->users=users;
+	op->owner="none";
+	op->stage="handoff";
+	op->detail="owner-absent";
+	IOLock *lock=disp_domain_door_lock();
+	if (!lock) {
+		op->detail="lock-absent";
+		return kIOReturnNoMemory;
+	}
+	IOLockLock(lock);
+	const SweetDispDomainDoor *door=__atomic_load_n(&dispDomainDoorOwner,__ATOMIC_ACQUIRE);
+	if (!door || !door->collapseDomain) {
+		IOLockUnlock(lock);
+		return kIOReturnNotReady;
+	}
+	IOReturn rc=door->collapseDomain(door->context,domain,stopped,users,op);
+	IOLockUnlock(lock);
+	return rc;
+}
+
+IOReturn
+sweet_disp_domain_door_power_on(uint32_t domain,SweetDispDomainTransitionOp *op)
+{
+	if (!op) return kIOReturnBadArgument;
+	memset(op,0,sizeof *op);
+	op->domain=domain;
+	op->owner="none";
+	op->stage="handoff";
+	op->detail="owner-absent";
+	IOLock *lock=disp_domain_door_lock();
+	if (!lock) {
+		op->detail="lock-absent";
+		return kIOReturnNoMemory;
+	}
+	IOLockLock(lock);
+	const SweetDispDomainDoor *door=__atomic_load_n(&dispDomainDoorOwner,__ATOMIC_ACQUIRE);
+	if (!door || !door->powerOnDomain) {
+		IOLockUnlock(lock);
+		return kIOReturnNotReady;
+	}
+	IOReturn rc=door->powerOnDomain(door->context,domain,op);
+	IOLockUnlock(lock);
+	return rc;
+}
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

@@ -56,6 +56,26 @@ struct SweetDispDomainOp {
 	const char *detail;   /* static reason word */
 };
 
+struct SweetDispDomainTransitionOp {
+	uint32_t domain;
+	uint32_t offset;      /* DISPCC-relative register offset (0x3000) */
+	uint32_t before;      /* GDSCR read before write */
+	uint32_t want;        /* GDSCR written */
+	uint32_t after;       /* GDSCR read after poll completion */
+	uint32_t stores;      /* 1 iff hardware store executed; 0 on refusal */
+	uint32_t polls;       /* bounded status poll count */
+	uint32_t stopped;     /* quiesce contract mask (0xf on collapse) */
+	uint32_t users;       /* live user count declared by caller (0 on collapse) */
+	uint64_t ownerWrites; /* owner's cumulative write tally after call */
+	bool powerOn;         /* final PWR_ON bit 31 observed */
+	bool transitioned;    /* true iff store transitioned domain */
+	bool completed;       /* true iff hardware reached target PWR_ON state */
+	bool timedOut;        /* true iff poll exhausted after store */
+	const char *owner;    /* published owner name ("IOQcomDispCC" / "none") */
+	const char *stage;    /* "handoff", "quiesce", "collapse", or "power-on" */
+	const char *detail;   /* static reason word */
+};
+
 struct SweetDispDomainDoor {
 	const char *name;
 	void *context;
@@ -63,6 +83,11 @@ struct SweetDispDomainDoor {
 	                        SweetDispDomainQuery *out);
 	IOReturn (*holdDomain)(void *context, uint32_t domain, bool allowCold,
 	                       SweetDispDomainOp *op);
+	IOReturn (*collapseDomain)(void *context, uint32_t domain,
+	                           uint32_t stopped, uint32_t users,
+	                           SweetDispDomainTransitionOp *op);
+	IOReturn (*powerOnDomain)(void *context, uint32_t domain,
+	                          SweetDispDomainTransitionOp *op);
 	uint64_t (*writes)(void *context);
 };
 
@@ -73,6 +98,11 @@ const SweetDispDomainDoor *sweet_disp_domain_door(void);
 IOReturn sweet_disp_domain_door_query(uint32_t domain, SweetDispDomainQuery *out);
 IOReturn sweet_disp_domain_door_hold(uint32_t domain, bool allowCold,
                                      SweetDispDomainOp *op);
+IOReturn sweet_disp_domain_door_collapse(uint32_t domain, uint32_t stopped,
+                                         uint32_t users,
+                                         SweetDispDomainTransitionOp *op);
+IOReturn sweet_disp_domain_door_power_on(uint32_t domain,
+                                         SweetDispDomainTransitionOp *op);
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */
 #endif /* SWEET_DISP_DOMAIN_DOOR_H */

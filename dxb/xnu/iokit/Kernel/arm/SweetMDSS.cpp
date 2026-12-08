@@ -418,8 +418,9 @@ class SweetMDSS : public SweetDisplayBackend {
  uint64_t fCoreCN0, fCoreDeadline, fCoreStepDeadline, fCoreWait;
  uint32_t fCoreRootCFG;
  bool fCoreCold, fCorePll1Parked, fCorePll1StopCapable, fCoreQuiescentParked;
- uint64_t fCoreParkConfigToken;
- uint32_t fCoreQuiescentSuspendedMask;
+ bool fCoreGdscCollapsed, fCoreArcParked, fCoreColdRebuildPending;
+ uint64_t fCoreParkConfigToken, fCoreParkArcToken;
+ uint32_t fCoreQuiescentSuspendedMask, fCorePreCollapseIntfSel, fCorePreCollapseCtlTop;
  IOReturn fCoreResult;
  IOReturn ensureCoreCoordBinding(void);
  bool coreCoordLeaseValid(void) const;
@@ -432,6 +433,7 @@ class SweetMDSS : public SweetDisplayBackend {
  bool coreReady(void);
  bool coreReadyParked(void);
  bool coreReadyQuiescent(void);
+ bool coreReadyCollapsed(void);
  IOReturn switchAhbRcgSync(uint32_t parentSel,uint64_t targetHz,SweetDispRcgQuery *postOut);
  IOReturn switchMdpRcgSync(uint32_t parentSel,uint64_t targetHz,SweetDispRcgQuery *postOut);
  IOReturn setCoreBranchSync(uint32_t branch,bool enable,SweetDispBranchQuery *postOut);
@@ -439,6 +441,9 @@ class SweetMDSS : public SweetDisplayBackend {
  IOReturn unparkCorePll1(void);
  IOReturn parkCoreQuiescentClocks(void);
  IOReturn unparkCoreQuiescentClocks(void);
+ IOReturn collapseCoreGdsc(void);
+ IOReturn powerOnCoreGdsc(void);
+ void observeColdRebuildState(void);
  IOReturn beginCoreResources(SweetCoreStart);
  void advanceCoreResources(void);
  void finishCoreResources(IOReturn);

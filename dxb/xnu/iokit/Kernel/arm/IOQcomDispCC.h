@@ -394,6 +394,10 @@ class IOQcomDispCC : public IOQcomClockController {
 	 SweetDispDomainQuery *out);
 	static IOReturn handoffDomainHoldThunk(void *context,uint32_t domain,
 	 bool allowCold,SweetDispDomainOp *op);
+	static IOReturn handoffDomainCollapseThunk(void *context,uint32_t domain,
+	 uint32_t stopped,uint32_t users,SweetDispDomainTransitionOp *op);
+	static IOReturn handoffDomainPowerOnThunk(void *context,uint32_t domain,
+	 SweetDispDomainTransitionOp *op);
 	static uint64_t handoffDomainWritesThunk(void *context);
 public:
 	uint32_t clockControllerID(void) const APPLE_KEXT_OVERRIDE;
@@ -441,6 +445,12 @@ public:
 	IOReturn queryHandoffDomain(uint32_t domain,SweetDispDomainQuery *out);
 	IOReturn holdHandoffDomain(uint32_t domain,bool allowCold,
 	 SweetDispDomainOp *op);
+	/* L1-3 / C5-03 / C5-02: gated single-writer GDSC collapse and cold
+	 * power-on delegating to powerDomainOff()/powerDomainOn(). */
+	IOReturn collapseHandoffDomain(uint32_t domain,uint32_t stopped,
+	 uint32_t users,SweetDispDomainTransitionOp *op);
+	IOReturn powerOnHandoffDomain(uint32_t domain,
+	 SweetDispDomainTransitionOp *op);
 	/* The decode's own tally, so a ring reader can tell "no clock was read"
 	 * from "a clock was read and reported Unknown". */
 	unsigned registerReads(void) const { return fReads; }
