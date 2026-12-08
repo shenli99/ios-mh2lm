@@ -1,6 +1,6 @@
 # MH2LM 当前状态
 
-更新：2026-12-08。具体证据见版本记录，操作见[构建指南](BUILD-GUIDE.md)，交接见[NOTES](../NOTES.md)。
+更新：2026-12-08。具体证据见版本记录，操作见[构建指南](BUILD-GUIDE.md)，交接见[NOTES](../NOTES.md)，下一阶段平台低功耗与核心子系统（L2 / PDC / SMMU / QUPv3 / GPI DMA）路线见[平台低功耗与核心子系统演进计划](PLATFORM-POWER-AND-SUBSYSTEM-PLAN.md)。
 
 ## 挂起（缺真实场景）
 

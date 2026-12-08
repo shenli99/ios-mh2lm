@@ -1,0 +1,138 @@
+# MH2LM 平台低功耗与核心子系统驱动演进计划（L2 / PDC / SMMU / QUPv3 / GPI DMA）
+
+> 创建日期：2026-12-08（基于 `0206` 真机基线：`L1-1`～`L1-4` 第一层真实息屏、`C0`–`C6`/`C9` 及 `C8-01`/`02`/`04`/`07` 均已实机闭环）。  
+> 相关文档：[当前状态](STATUS.md) · [时钟系统实施计划](CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md) · [C8 状态集与 PM](clock-plan/08-pm-and-restore.md) · [C9-05 交付清单](clock-plan/C9-05-DELIVERY.md)。
+
+---
+
+## 1. 背景与全局依赖关系
+
+截至 `0206`，显示侧（第一层真实息屏：核心时钟停泊、`disp_cc_pll1` STANDBY、`MDSS Core GDSC` 真断电、显示 `ARC` 降压及亮屏冷重建）与 RPMh 时钟侧 `C8` 软件/PM-Plane 基础（`C8-01` SLEEP、`C8-02` WAKE、`C8-04` `IOQcomRPMhCC` 挂入 `gIOPowerPlane`）已全部实机闭环。
+
+但要真正降低息屏与亮屏日常功耗、并逐步补齐 SM8150 平台核心底座驱动，当前源码审计确认存在以下 **5 条关键缺口**：
+
+1. **第二层息屏外围耗电与后台空转（Track L2）**：
+   - 触控 `SweetTouchPanel` / `sweet_touch_tcm.c` 息屏仅屏蔽 `GPIO122` 中断并挂起 worker（`no low-power/rail proof`），未让 Synaptics TCM IC 进入低功耗/断电态；
+   - `sweet_usb.c`（USB30_PRIM GDSC / QUSB2 PHY / DWC3）与 `sweet_ufs.c` 无空闲停泊或链路休眠（H8/AH8），亦未接入 IOKit Power Plane；
+   - `0206` 真机日志显示息屏窗口内 `xpcproxy` → `fairplayd.H2` / `bluetoothd` 反复拉起并伴随 `SWEET AKS` 调用，持续阻止 CPU 进入长空闲。
+2. **PDC 中断唤醒控制器缺失（Track P）**：
+   - `SweetSpmiInterruptMux.cpp`（`0x0b220000`）与 `sweet_keys.c` 仅硬编码操作 **PDC pin 1**（SPMI SPI 513，`0x10` bit1、`0x114` 极性 `4`），尚无统一 `IOQcomPDC` 单写者服务管理多唤醒源与极性/屏蔽。
+3. **SMMU / IOMMU 驱动缺失（Track S）**：
+   - `apps_smmu`（`0x15000000`，SMMU-500，`ID1=0x60000038`，4K 页）仅在 `SweetMDSS` / `sweet_display_probe.c` 中做 MDSS `SID=0x0800` / `CB2` 只读探测，`gpu_smmu`（`0x02ca0000`）仅在 `sweet_gpu.c` 做只读探测。
+   - 缺少统一 `IOQcomSMMU` 驱动意味着任何新增 DMA 主设备（尤其是 **GPI DMA / QUPv3 SE17**、后续 GPU/USB/UFS）无法安全申请受控 IOVA/Bypass 域，且有误伤既有 CB2/固件槽位风险。
+4. **QUPv3 / Serial Engine 总线驱动缺失（Track Q）**：
+   - MH2LM Synaptics TCM 触控位于 `QUPv3_2` `SE17`（`0x00c80000`，`gpio55`/`gpio56`，I2C `0x20` 400 kHz）。
+   - `SE17` 的 FIFO 接口在 SM8150 上已被硬件熔断关闭，当前 `sweet_touch_tcm.c` 只能用 CPU 软件 bit-bang I2C，每次触摸均占用 CPU 忙等。
+5. **QUPv3 GPI DMA (GSI) 驱动缺失（Track G）**：
+   - 若实机探测确认 `SE17` 禁用 FIFO 且仅支持 GSI/GPI DMA（或优先走标准 GPI DMA），则需先具备 `IOQcomSMMU` 提供的 DMA/IOVA 能力与 `IOQcomGCC` 的 `QUPv3_2` 时钟，再由 `IOQcomGPIDMA` 驱动 GSI 通道/事件环承载 `SE17` 硬件 I2C。
+
+### 全局架构依赖图
+
+```mermaid
+flowchart TD
+    L2_1["Track L2: 息屏外围止血<br/>L2-1 触控真休眠 · L2-2 后台止血 · L2-3 USB · L2-4 UFS"]
+    P["Track P: IOQcomPDC (0x0b220000)<br/>统一唤醒中断单写者，淘汰 pin1 硬编码"]
+    S["Track S: IOQcomSMMU (0x15000000)<br/>SMMU-500 单写者、CB 保护与 IOVA 域"]
+    Q["Track Q: IOQcomQUPv3 / GeniSE (SE17 0x00c80000)<br/>QUPv3 时钟 + SE 总线 + 触控脱离 CPU bit-bang"]
+    G["Track G: IOQcomGPIDMA (QUPv3_2 GSI)<br/>TRE/EV 环 + 中断 + 硬件 DMA 传输"]
+    L3["第三层: 整机深度睡眠<br/>C8-03/05/06 + SweetCPU PSCI CPU_SUSPEND"]
+
+    P --> L2_3
+    P --> L3
+    S --> G
+    Q --> G
+    G --> Q_TOUCH["触控切换硬件 SE17 DMA I2C"]
+    L2_1 --> L3
+    Q_TOUCH --> L3
+```
+
+---
+
+## 2. 所有分卡共享的硬约束
+
+沿用时钟计划验证过的工程纪律：
+1. **单写者与零隐式回退**：每个 MMIO 硬件块（PDC、apps_smmu、QUPv3_2/SE17、GSI）只允许一个内核服务写寄存器；迁移完成后旧直写路径彻底退场。
+2. **先只读勘测、后受控写**：任何新硬件块的第一张卡（`P0`/`S0`/`Q0`/`G0`）必须是 **0 写入的真机只读探测卡**，绝不凭其他机型的猜测值直接写寄存器。
+3. **宿主 ASan/UBSan + 变异全杀 + ARM64 交叉编译 + 真机审计**：每张卡必须具备独立宿主测试、变异测试、CircleCI `require_marker`（禁止 `<<`）及真机日志双向门禁审计，所有控制台日志行严格 ≤ 254 B。
+4. **不破坏既有实机闭环**：严守 `L1-1`～`L1-4`、`C0`–`C6`/`C9`、`C8-01`/`02`/`04`/`07` 全链零回归；绝不执行 `fastboot flash`，仅使用 `fastboot boot`。
+
+---
+
+## 3. 分轨道卡片清单
+
+### Track L2：第二层息屏降功耗（最快见效，可率先启动）
+
+| 卡号 | 标题 | 核心目标与边界 | 验收标准 |
+|---|---|---|---|
+| **L2-1** | 触控息屏真低功耗与 Power Plane | 在 `SweetTouchPanel::quiesce()`/`resume()` 上实证 Synaptics TCM 硬件休眠/下电（先核验 TCM `CMD_ENTER_DEEP_SLEEP` vs `gpio54`/`59`/`152` 断电重启恢复稳定性），并按 `C8-04` 模式将 `SweetTouchPanel` 接入 `gIOPowerPlane`。 | 息屏确认触控 IC 进入低功耗/下电态、零误报中断；连续 3 轮息屏→亮屏触控坐标与多指完全正常；L1-3 全链零回归。 |
+| **L2-2** | 息屏后台守护进程空转止血 | 定量统计真机息屏窗口内 `xpcproxy`/`fairplayd.H2`/`bluetoothd`/`SWEET AKS` 等异常崩溃重试频率与唤醒源，定位可安全抑制或修复的空转循环。 | 形成定量基线报告，并将可治理的无效高频拉起压至零或低频退避。 |
+| **L2-3** | USB DWC3 无连接/息屏停泊 | 为 `sweet_usb.c` 补齐无主机连接/息屏时的控制器/PHY 安全停泊与 `gIOPowerPlane` 接入；后续结合 `P3` 支持连接唤醒。 | 无连接息屏时 USB 控制器与 PHY 退出高功耗态；插拔 PC USB 与充电器正常恢复无反复弹窗。 |
+| **L2-4** | UFS 链路休眠（H8 / AH8） | 只读探测 SM8150 UFS 控制器当前 `AH8` / `PA_HIBERN8` 能力；若固件/PHY 就绪，启用空闲自动链路休眠并接入 `gIOPowerPlane`。 | 读写负载正常、空闲进入 H8 链路低功耗、零 I/O 超时或文件系统异常。 |
+
+---
+
+### Track P：PDC 中断唤醒控制器（`IOQcomPDC`，`0x0b220000`）
+
+| 卡号 | 标题 | 核心目标与边界 | 验收标准 |
+|---|---|---|---|
+| **P0** | SM8150 PDC 只读硬件基线探测 | 新增只读探测（0 写入），在真机快照 `0x0b220000` 全部 `IRQ_ENABLE_BANK` 与已知 pin（含 pin 1 SPMI、TLMM wakeup 候选 pin、USB/PMIC 唤醒 pin）的 `IRQ_i_CFG` 到达态，核对 SM8150 PDC→GIC SPI 映射表。 | 真环读回完整 bank/pin 现状，0 写入、0 错误、`SweetSpmiInterruptMux` 功能零扰动。 |
+| **P1** | `IOQcomPDC` 单写者框架与门控接口 | 建立 `IOQcomPDC` IOKit 服务与单写者门（按 pin 认领/释放、冲突拒绝、极性/边沿编码校验、mask/unmask、ADT 节点匹配），本卡仅完成注册与静态/宿主验证，不抢占 pin 1。 | 宿主 ASan/UBSan + 变异全杀；真机启动 `IOQcomPDC` 注册成功且 0 写入。 |
+| **P2** | 迁移 `SweetSpmiInterruptMux`（pin 1 / SPI 513）至 `IOQcomPDC` | 将 `SweetSpmiInterruptMux.cpp` 对 `0x0b220000` 的直接映射与 `0x10`/`0x114` 读写全部委托给 `IOQcomPDC`，同步移除 `sweet_keys.c` 的私有 PDC 映射。 | `SweetSpmiInterruptMux.cpp` 与 `sweet_keys.c` 零 `0x0b220000` 直写；真机按键/电量/充电中断 100% 正常。 |
+| **P3** | 扩展通用 PDC 唤醒 pin（TLMM Wakeup / 外围唤醒源） | 在 `IOQcomPDC` 上开放已核实 SM8150 PDC pin 表（TLMM direct-connect/wakeup GPIO 及外围唤醒线），供 `TLMMGPIOController` 与 USB/触控登记唤醒能力与屏蔽控制。 | 多消费者独立认领不同 PDC pin 互不干扰；非法/未映射 pin 明确拒绝。 |
+| **P4** | `IOQcomPDC` 接入 IOKit Power Plane | 按 `C8-04` 模板挂入 `gIOPowerPlane`，保留唤醒源白名单查询，为未来 `C8-05`/`C8-06` 整机睡眠提供唤醒源审计依据。 | 真机 `gIOPowerPlane` 拓扑验证通过，唤醒源统计可读。 |
+
+---
+
+### Track S：SMMU / IOMMU 驱动（`IOQcomSMMU`，`apps_smmu 0x15000000`）
+
+| 卡号 | 标题 | 核心目标与边界 | 验收标准 |
+|---|---|---|---|
+| **S0** | `apps_smmu (0x15000000)` 全表只读快照 | 0 写入扫描 `apps_smmu`：`ID0..ID7`、`sCR0`、`sGFSR`、全部 `SMR[n]`/`S2CR[n]`、全部已用 `CB[k]`（含 MDSS `SID=0x0800`/`CB2`），并明确标注 **QUPv3_2 (GSI/SE17)**、**USB**、**UFS** 的 Stream ID 在 ABL 移交后的真实状态（bypass / fault / 已绑定 CB）。 | 真环完整产出 `apps_smmu` 占用地图，确认哪些 SMR/CB 被固件与 MDSS 占用、哪些槽位真正空闲可用，0 写入。 |
+| **S1** | `IOQcomSMMU` 单写者框架与预留槽位保护 | 实现 `IOQcomSMMU` 服务与保留槽位表：启动时锁保护所有固件/MDSS 已占 SMR/CB（禁止任何写或覆盖），建立空闲 SMR/CB 分配器、Fault 中断/状态诊断接口；本卡仅只读初始化与宿主测试。 | 宿主测试证明绝不碰保留 CB2/MDSS 槽位、重复认领同一 SID 拒绝、耗尽拒绝。 |
+| **S2** | ARMv8 4K Stage-1 页表引擎（`IOQcomIommuDomain`） | 实现 4K 粒度 ARMv8 Stage-1 页表构建（L1/L2/L3 分配、Normal/Device 内存属性、map/unmap、页表清理、TLBI + `dsb` 同步）及可选显式 Bypass/Identity 域。 | 宿主 ASan/UBSan 全覆盖页表边界、重叠映射拒绝、释放零泄漏；真机无硬件写副作用。 |
+| **S3** | 首个受控客户端绑定与 Fault 隔离验证 | 在 `S0` 确认完全空闲的 CB/SMR 上执行受控上下文配置、回读校验与安全解绑（含 `sGFSR`/`CB_FSR` 故障监测），证明不干扰显示/UFS/USB 既有 DMA。 | 真机成功绑定/解绑空闲 CB，显示扫描与 UFS 读写零故障、零 `sGFSR`。 |
+| **S4** | 为 `QUPv3_2 / GPI DMA` 提供受控 SMMU 域 | 绑定 `QUPv3_2` 对应 Stream ID 到 `IOQcomSMMU` 域，导出 DMA 缓冲 IOVA 分配/映射/同步/回收接口，作为 **Track G (`G2`)** 的直接前置。 | `QUPv3_2` DMA 环形缓冲可通过 `IOQcomSMMU` 映射并被硬件正常访存，零 SMMU Fault。 |
+| **S5** | `gpu_smmu (0x02ca0000)` 与其他 DMA 主设备扩展 | 将同一 `IOQcomSMMU` 实例模型扩展至 `gpu_smmu`（服务 Adreno 640 / GMU 低 IOVA）并视需要逐步纳管 USB/UFS/MDSS。 | 多 SMMU 实例独立运行，按需扩展。 |
+
+---
+
+### Track Q：QUPv3 Wrapper 与 Serial Engine 核心驱动（`IOQcomQUPv3` / `IOQcomGeniSE`）
+
+| 卡号 | 标题 | 核心目标与边界 | 验收标准 |
+|---|---|---|---|
+| **Q0** | `QUPv3_2 (0x00c00000)` 与 `SE17 (0x00c80000)` 只读硬件勘测 | 0 写入核查 `QUPv3_2` 及 `SE17`：读取对应 GCC 时钟状态（确认可读前提）、`QUPV3_HW_VER`、`SE_GENI_FW_REVISION`、`GENI_FW_REVISION_RO`、`SE_GENI_IOS`、`SE_HW_PARAM_0/1`（核实 FIFO 是否熔断、是否支持 `SE_DMA` 还是仅支持 `GPI/GSI`）、`GENI_DMA_MODE_EN` 及 `GSI` 版本。 | 真环得出权威硅片事实（决定 `SE17` 走 `GPI DMA` 还是支持轻量 `SE_DMA`），0 写入。 |
+| **Q1** | GCC `QUPv3_2` 时钟接入 `IOQcomGCC` | 按 `C2` 单写者规范将 `gcc_qupv3_wrap_2_m_ahb_clk`、`gcc_qupv3_wrap_2_s_ahb_clk` 及 `SE17` 对应 `gcc_qupv3_wrap2_s*` RCG/CBCR 纳入 `IOQcomGCC`（通过 `IOQcomClockProvider` 句柄控制开关与设频）。 | 宿主测试 + 真机通过公共时钟句柄受控启停/设频 `QUPv3_2` 时钟，零私有 GCC 直写。 |
+| **Q2** | `IOQcomQUPv3` + `IOQcomGeniSE` 总线核心框架 | 建立 Wrapper + SE 驱动框架：经 `IOQcomClockProvider` 申请时钟、经 `TLMMGPIOController` 切入 `gpio55`/`gpio56` SE17 I2C pinmux、配置 I2C 400 kHz 分频与打包参数、抽象统一传输后端接口（支持 FIFO / SE_DMA / GPI DMA）。 | 宿主全测状态机与错误路径；真机完成 `SE17` 资源绑定与 pinmux 切换验证。 |
+| **Q3** | `SE17` 硬件 I2C 传输实现（对接 `G3` GPI DMA 或 `SE_DMA`） | 依据 `Q0` 实测结果实现 `SE17` 硬件 I2C 读写（SM8150 `SE17` 预期直接对接 **Track G `IOQcomGPIDMA`**）；提供超时、NACK、总线恢复处理。 | 真机经 `SE17` 硬件引擎稳定完成 Synaptics TCM `IDENTIFY` 与连续读包，零丢包。 |
+| **Q4** | 触控切换 `IOQcomGeniSE(SE17)` 并下线 CPU bit-bang | `SweetTouchPanel` / `sweet_touch_tcm.c` 默认切至 `SE17` 硬件 I2C（初期可保留 boot-arg 回退开关用于 A/B 对比，稳态后清理），并结合 `L2-1` 在息屏时一并关闭 `SE17` 时钟与 GPI 通道。 | 真机多指滑动/息屏唤醒全绿，触摸 CPU 忙等彻底消除。 |
+
+---
+
+### Track G：QUPv3 GPI DMA (GSI) 驱动（`IOQcomGPIDMA`）
+
+| 卡号 | 标题 | 核心目标与边界 | 验收标准 |
+|---|---|---|---|
+| **G0** | `QUPv3_2` GSI 只读硬件勘测（可与 `Q0` 合并观测） | 0 写入读取 `QUPv3_2` GSI 窗口（`EE` 寄存器、硬件版本、通道数、事件环数、门铃偏移、GIC SPI、TZ/ABL 固件就绪标志）。 | 真环确认 `QUPv3_2` GSI 物理参数与固件已加载，0 写入。 |
+| **G1** | GSI TRE / Event 环与协议状态机（纯软件宿主） | 实现标准 Qualcomm GPI DMA 编码器（`CONFIG0` / `GO` / `DMA` / `STOP` TRE）、事件环解析、通道状态机（Reset → Allocated → Started → Stopped → Error）与严格边界校验。 | 宿主 ASan/UBSan + 变异全杀，覆盖环回卷、满环拒绝、错误事件与取消。 |
+| **G2** | `IOQcomGPIDMA` 硬件通道引擎（依赖 `S4` + `Q1`） | 接入 `IOQcomSMMU (S4)` 申请一致 DMA/IOVA 环内存、注册 GSI GIC SPI 中断、实现单通道 `Allocate → Start → Doorbell → IRQ Completion → Stop → Reset`。 | 真机完成单通道初始化、安全停机与干净清理，零 SMMU Fault、零中断风暴。 |
+| **G3** | `IOQcomGPIDMA` 承载 `SE17` I2C 实机事务 | 与 `Q2`/`Q3` 联调，通过 GPI TX/RX 双通道向 `SE17` (`0x20`) 发起真实 I2C 读写事务。 | 真机稳定读出 Synaptics TCM `IDENTIFY` 与触摸报告，吞吐与延迟达标。 |
+| **G4** | GPI 通道异常恢复与息屏停泊 | 补齐传输超时 cancel/channel reset、息屏安全停通道退时钟与 `gIOPowerPlane` 接入。 | 故障注入可自愈；息屏期间 GSI 通道与 `QUPv3_2` 时钟完全静默。 |
+
+---
+
+## 4. 推荐分期执行顺序（兼顾“立刻降功耗”与“稳步搭底座”）
+
+建议按 **四期** 稳步推进，每期均有可实机验证的明确收益：
+
+1. **第一期（立刻降低息屏功耗 + 摸清硬件底牌）**：
+   - **`L2-1`（触控息屏真休眠/下电 + Power Plane）** + **`L2-2`（息屏后台空转止血）**；
+   - 同步完成三张 **0 写入只读勘测卡** **`P0`（PDC）** + **`S0`（apps_smmu）** + **`Q0/G0`（QUPv3_2 / SE17 / GSI）**（零风险，把后续所有硬件事实一次性从真机摸清！）。
+2. **第二期（打通唤醒中断与外围息屏）**：
+   - **`P1 → P2 → P3`**（`IOQcomPDC` 单写者落地并接管 `SweetSpmiInterruptMux` pin 1 与唤醒 GPIO）；
+   - **`L2-3`（USB 息屏/未连接停泊）** + **`L2-4`（UFS H8 休眠）**。
+3. **第三期（打通 SMMU + QUPv3 + GPI DMA 硬件触控总线）**：
+   - **`S1 → S2 → S3 → S4`**（`IOQcomSMMU` 落地并为 `QUPv3_2` 分配受控 IOVA 域）；
+   - **`Q1 → Q2`** + **`G1 → G2 → G3`** + **`Q3 → Q4`**（触控 `SE17` 彻底告别 CPU bit-bang，切入硬件 GPI DMA I2C，亮屏触摸与息屏关时钟双降功耗）。
+4. **第四期（冲刺第三层整机深度睡眠与 GPU SMMU）**：
+   - 衔接 **`C8-03`（低功耗 TCS 编程）→ `C8-05`（PM prepare veto）→ `SweetCPU` `PSCI CPU_SUSPEND` → `C8-06`（真实深度睡眠周期观测）**；
+   - 按需推进 **`S5`（`gpu_smmu`）** 服务后续 Adreno 640 加速。
