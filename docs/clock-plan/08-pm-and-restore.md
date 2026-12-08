@@ -1,6 +1,6 @@
 # C8：状态集、PM 连接与局部恢复
 
-[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：**`C8-07`（MDSS Core GDSC 硬件 POR 观测与冷重建）已于 `0202` 实机闭环**；**`C8-01`（软件 SLEEP 需求状态集模型）已于 `0204` 实机闭环**（`logs/sweetlog-0204-0.bin` `dbf7e556…`，`L554..L560` 7/7 行 `planID=C8` 零交错、`ao-refused=1`、`active-unchanged=1`、`tcs-writes=0`，`--c8-01` 全链审计 `rc=0` 且含 2/2 轮完整 L1-3 息屏真断电→冷上电零回归）；**`C8-02`（软件 WAKE 需求状态集与显式 `kIOQcomWakePolicyActiveFloor` 关联策略）已完成代码实现与本地全检（待 `0205` 真机验收）**；下一步推进 **`C8-04`（连接 IOKit Power Plane）**，`C8-03`/`05`/`06`/`08`/`09` 保持前置门控。
+[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：**`C8-07`（MDSS Core GDSC 硬件 POR 观测与冷重建）已于 `0202` 实机闭环**；**`C8-01`（软件 SLEEP 需求状态集模型）已于 `0204` 实机闭环**（`logs/sweetlog-0204-0.bin` `dbf7e556…`）；**`C8-02`（软件 WAKE 需求状态集与显式 `kIOQcomWakePolicyActiveFloor` 关联策略）已于 `0205` 实机闭环**（`logs/sweetlog-0205-0.bin` `3fb40227…`，`L561..L567` 7/7 行 `phase=wake-*` 零交错、`ao-ok=1`、`ovw-ref=1`、`sleep-ok=1`、`active-ok=1`、`tcs-writes=0`，`--c8-02` 全链审计 `rc=0` 且含 `C8-01` 与 1/1 轮完整 L1-3 息屏真断电→冷上电零回归）；下一步推进 **`C8-04`（连接一个控制器的 IOKit Power Plane）**，`C8-03`/`05`/`06`/`08`/`09` 保持前置门控。
 
 ## 阶段目标与退出条件
 
