@@ -78,6 +78,8 @@ enum : uint32_t {
 
 	/* Context Bank page offsets (relative to CB_k base) */
 	kIOQcomSmmuCbSctlr      = 0x0000u,
+	kIOQcomSmmuCbActlr      = 0x0004u,
+	kIOQcomSmmuCbResume     = 0x0008u,
 	kIOQcomSmmuCbTtbcr2     = 0x0010u,
 	kIOQcomSmmuCbTtbr0      = 0x0020u,
 	kIOQcomSmmuCbTtbr1      = 0x0028u,
@@ -92,6 +94,11 @@ enum : uint32_t {
 	kIOQcomSmmuCbTlbstatus  = 0x07f4u,
 	kIOQcomSmmuTlbActive    = 0x00000001u,
 	kIOQcomSmmuTlbSyncTries = 500u,
+
+	/* CB_FSR / CB_RESUME encodings (arm-smmu-regs.h) */
+	kIOQcomSmmuCbResumeTerminate = 0x00000001u,
+	kIOQcomSmmuFsrSs             = 0x40000000u,
+	kIOQcomSmmuFsrFaultMask      = 0xc00001feu,
 
 	/* sCR0 fields */
 	kIOQcomSmmuScr0ClientPd = 0x00000001u,

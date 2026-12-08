@@ -51,6 +51,8 @@ def build_and_run(tu_cpp, label, expect_pass=True):
     tu = strip_includes(tu_cpp)
     tu = replace_fn(tu, 'smmuRead32', 'return hwRead(base, off);')
     tu = replace_fn(tu, 'smmuWrite32', '(void)base; (void)off; (void)v; assert(false && "S1 test must perform 0 MMIO writes");')
+    tu = replace_fn(tu, 'smmuRead64', 'return ((uint64_t)hwRead(base, off + 4u) << 32) | (uint64_t)hwRead(base, off);')
+    tu = replace_fn(tu, 'smmuWrite64', '(void)base; (void)off; (void)v; assert(false && "S1 test must perform 0 MMIO writes");')
     tu = replace_fn(tu, 'smmuCleanRange', '(void)va; (void)len;')
 
     prelude = r'''

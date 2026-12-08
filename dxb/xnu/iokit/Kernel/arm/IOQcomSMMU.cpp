@@ -96,6 +96,22 @@ smmuWrite32(vm_offset_t base, uint32_t off, uint32_t v)
 	__asm__ volatile("dsb osh" ::: "memory");
 }
 
+static uint64_t
+smmuRead64(vm_offset_t base, uint32_t off)
+{
+	uint64_t v = *(const volatile uint64_t *)(base + off);
+	__asm__ volatile("dmb oshld" ::: "memory");
+	return v;
+}
+
+static void
+smmuWrite64(vm_offset_t base, uint32_t off, uint64_t v)
+{
+	__asm__ volatile("dmb oshst" ::: "memory");
+	*(volatile uint64_t *)(base + off) = v;
+	__asm__ volatile("dsb osh" ::: "memory");
+}
+
 static void
 smmuCleanRange(void *, const void *va, size_t len)
 {
@@ -251,10 +267,10 @@ IOQcomSMMU::readCb32Locked(uint32_t cb, uint32_t off) const
 uint64_t
 IOQcomSMMU::readCb64Locked(uint32_t cb, uint32_t off) const
 {
-	if (cb >= fNumCb || !fCbSlots[cb].cbBase || off + 4u >= fPageSize) return 0ULL;
-	uint32_t lo = smmuRead32(fCbSlots[cb].cbBase, off);
-	uint32_t hi = smmuRead32(fCbSlots[cb].cbBase, off + 4u);
-	return ((uint64_t)hi << 32) | (uint64_t)lo;
+	if (cb >= fNumCb || !fCbSlots[cb].cbBase || (off & 7u) != 0u || off + 8u > fPageSize) {
+		return 0ULL;
+	}
+	return smmuRead64(fCbSlots[cb].cbBase, off);
 }
 
 void
@@ -272,8 +288,13 @@ IOQcomSMMU::writeCb32Locked(uint32_t cb, uint32_t off, uint32_t val)
 void
 IOQcomSMMU::writeCb64Locked(uint32_t cb, uint32_t off, uint64_t val)
 {
-	writeCb32Locked(cb, off, (uint32_t)(val & 0xffffffffULL));
-	writeCb32Locked(cb, off + 4u, (uint32_t)(val >> 32));
+	if (cb >= fNumCb || fCbSlots[cb].firmwareOwned ||
+	    fCbSlots[cb].state != kIOQcomSmmuSlotAllocated ||
+	    !fCbSlots[cb].cbBase || (off & 7u) != 0u || off + 8u > fPageSize) {
+		return;
+	}
+	smmuWrite64(fCbSlots[cb].cbBase, off, val);
+	fWriteCount++;
 }
 
 IOReturn
@@ -762,11 +783,15 @@ IOQcomSMMU::programContextBank(uint32_t cb, uint64_t cbToken,
 	writeCb64Locked(cb, kIOQcomSmmuCbTtbr1, 0ULL);
 	writeCb32Locked(cb, kIOQcomSmmuCbMair0, regs.mair0);
 	writeCb32Locked(cb, kIOQcomSmmuCbMair1, regs.mair1);
+	writeCb32Locked(cb, kIOQcomSmmuCbActlr, 0u);
 
-	/* Clear any stale arrival CB_FSR before enabling SCTLR. */
+	/* Clear any stale arrival CB_FSR fault bits (and stalled SS via CB_RESUME). */
 	uint32_t staleFsr = readCb32Locked(cb, kIOQcomSmmuCbFsr);
-	if (staleFsr != 0u) {
-		writeCb32Locked(cb, kIOQcomSmmuCbFsr, staleFsr);
+	if ((staleFsr & kIOQcomSmmuFsrFaultMask) != 0u) {
+		writeCb32Locked(cb, kIOQcomSmmuCbFsr, staleFsr & kIOQcomSmmuFsrFaultMask);
+		if ((staleFsr & kIOQcomSmmuFsrSs) != 0u) {
+			writeCb32Locked(cb, kIOQcomSmmuCbResume, kIOQcomSmmuCbResumeTerminate);
+		}
 	}
 	writeCb32Locked(cb, kIOQcomSmmuCbSctlr, regs.sctlr);
 
@@ -782,8 +807,13 @@ IOQcomSMMU::programContextBank(uint32_t cb, uint64_t cbToken,
 	    ((rbCbar & 0x00030000u) == (1u << 16)) &&
 	    (rbTtbr0 == regs.ttbr0) &&
 	    ((rbSctlr & 1u) == (regs.sctlr & 1u)) &&
-	    (rbFsr == 0u);
+	    ((rbFsr & kIOQcomSmmuFsrFaultMask) == 0u);
 	if (!ok) {
+		SWEET_LOG_WARN(
+		    "SWEET SMMU: planID=S3S4 phase=cb-diag cb=%u sync=%d cba2r=%#x cbar=%#x ttbr0=%#llx/%#llx sctlr=%#x/%#x fsr=%#x/%#x\n",
+		    cb, syncRc, rbCba2r, rbCbar,
+		    (unsigned long long)rbTtbr0, (unsigned long long)regs.ttbr0,
+		    rbSctlr, regs.sctlr, staleFsr, rbFsr);
 		writeCb32Locked(cb, kIOQcomSmmuCbSctlr, 0u);
 		writeGr1CbLocked(cb, kIOQcomSmmuGr1CbarBase + cb * 4u, 0u);
 		writeGr1CbLocked(cb, kIOQcomSmmuGr1Cba2rBase + cb * 4u, 0u);
@@ -837,7 +867,8 @@ IOQcomSMMU::unprogramContextBank(uint32_t cb, uint64_t cbToken)
 	}
 	fCbSlots[cb].hwProgrammed = false;
 	IOLockUnlock(fLock);
-	return (rbSctlr == 0u && rbCbar == 0u) ? kIOReturnSuccess : kIOReturnIOError;
+	return ((rbSctlr & 1u) == 0u && (rbCbar & 0x00030000u) == 0u) ?
+	    kIOReturnSuccess : kIOReturnIOError;
 }
 
 IOReturn
@@ -883,6 +914,9 @@ IOQcomSMMU::programSmr(uint32_t smr, uint64_t smrToken)
 	uint32_t rbS2cr = readRegister(kIOQcomSmmuGr0S2crBase + smr * 4u);
 	uint32_t rbSmr  = readRegister(kIOQcomSmmuGr0SmrBase + smr * 4u);
 	if (rbS2cr != s2crVal || rbSmr != smrVal) {
+		SWEET_LOG_WARN(
+		    "SWEET SMMU: planID=S3S4 phase=smr-diag smr=%u cb=%u s2cr=%#x/%#x smrval=%#x/%#x\n",
+		    smr, cb, rbS2cr, s2crVal, rbSmr, smrVal);
 		writeGrSmrOrS2crLocked(smr, kIOQcomSmmuGr0SmrBase + smr * 4u, 0u);
 		writeGrSmrOrS2crLocked(smr, kIOQcomSmmuGr0S2crBase + smr * 4u, 0u);
 		IOLockUnlock(fLock);
@@ -1004,7 +1038,7 @@ IOQcomSMMU::runS3S4Qup2Verification(IOQcomSmmuS3S4Report *out)
 	IOQcomSmmuDmaBuffer dmaBuf;
 	memset(&dmaBuf, 0, sizeof(dmaBuf));
 	bool cbAlloc = false, cbProg = false, gpiAlloc = false, gpiProg = false;
-	bool seAlloc = false, seProg = false, domInit = false;
+	bool seAlloc = false, seProg = false, domInit = false, ablMidOk = true;
 
 	do {
 		rc = allocateContextBank("qup2-s3s4", &cb, &cbTok);
@@ -1064,7 +1098,8 @@ IOQcomSMMU::runS3S4Qup2Verification(IOQcomSmmuS3S4Report *out)
 		rep.ttbr0Readback = readCb64Locked(cb, kIOQcomSmmuCbTtbr0);
 		rep.sctlrReadback = readCb32Locked(cb, kIOQcomSmmuCbSctlr);
 		rep.cbFsr         = readCb32Locked(cb, kIOQcomSmmuCbFsr);
-		rep.ablIntact     = verifyAblSlotsIntactLocked();
+		ablMidOk          = verifyAblSlotsIntactLocked();
+		rep.ablIntact     = ablMidOk;
 		IOLockUnlock(fLock);
 
 		IOQcomSmmuFaultStatus fsMid;
@@ -1076,7 +1111,7 @@ IOQcomSMMU::runS3S4Qup2Verification(IOQcomSmmuS3S4Report *out)
 		    (unsigned long long)rep.ttbr0Readback, rep.sctlrReadback,
 		    rep.cbFsr, fsMid.gfsr);
 
-		if (!rep.ablIntact || rep.cbFsr != 0u || fsMid.gfsr != 0u) {
+		if (!ablMidOk || (rep.cbFsr & kIOQcomSmmuFsrFaultMask) != 0u || fsMid.gfsr != 0u) {
 			rc = kIOReturnIOError;
 		}
 	} while (false);
@@ -1101,7 +1136,7 @@ IOQcomSMMU::runS3S4Qup2Verification(IOQcomSmmuS3S4Report *out)
 	IOLockUnlock(fLock);
 
 	rep.gfsrAfter = fsAfter.gfsr;
-	rep.ablIntact = rep.ablIntact && intactAfter;
+	rep.ablIntact = ablMidOk && intactAfter;
 	IOReturn finalRc = (rc != kIOReturnSuccess) ? rc : tearRc;
 	if (finalRc == kIOReturnSuccess && (!rep.ablIntact || rep.gfsrAfter != 0u)) {
 		finalRc = kIOReturnIOError;
@@ -1157,7 +1192,7 @@ IOQcomSMMU::queryContextFault(uint32_t cb, IOQcomSmmuCbFaultStatus *out)
 	out->far         = readCb64Locked(cb, kIOQcomSmmuCbFar);
 	out->fsynr0      = readCb32Locked(cb, kIOQcomSmmuCbFsynr0);
 	out->sctlr       = readCb32Locked(cb, kIOQcomSmmuCbSctlr);
-	out->faultActive = (out->fsr != 0u);
+	out->faultActive = ((out->fsr & kIOQcomSmmuFsrFaultMask) != 0u);
 	IOLockUnlock(fLock);
 	return kIOReturnSuccess;
 }

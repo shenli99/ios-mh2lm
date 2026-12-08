@@ -196,8 +196,8 @@ mutations = [
      'if (!isMappedPage(iova + (p << kIOQcomIommuPageShift))) {\n\t\t\treturn kIOReturnNotFound;\n\t\t}',
      'if (false) { return kIOReturnNotFound; }'),
     ('M6_wrong_t0sz',
-     'out->tcr   = (1u << 23) | (3u << 12) | (1u << 10) | (1u << 8) | 25u;',
-     'out->tcr   = (1u << 23) | (3u << 12) | (1u << 10) | (1u << 8) | 16u;'),
+     'out->tcr   = (1u << 23) | (2u << 12) | 25u;',
+     'out->tcr   = (1u << 23) | (2u << 12) | 16u;'),
 ]
 for mname, old, new in mutations:
     assert old in dom_cpp, f'missing anchor for {mname}'

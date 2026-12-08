@@ -402,14 +402,14 @@ IOQcomIommuDomain::buildContextRegs(IOQcomIommuContextRegs *out) const
 		return kIOReturnSuccess;
 	}
 	/*
-	 * ARM SMMU-500 AArch64 Stage-1 4KB 39-bit (T0SZ = 25), verbatim arm-smmu-regs.h:
+	 * ARM SMMU-500 AArch64 Stage-1 4KB 39-bit (T0SZ = 25), verbatim io-pgtable-arm.c:
 	 *   TTBR0: ASID[63:48] | BADDR[47:12]
-	 *   TCR:   EPD1=1 (23) | TG0=0 (4K) | SH0=3 (12) | ORGN0=1 (10) | IRGN0=1 (8) | T0SZ=25
+	 *   TCR:   EPD1=1 (23) | TG0=0 (4K) | SH0=2 (OS, non-coherent walk) | ORGN0=0 (NC) | IRGN0=0 (NC) | T0SZ=25
 	 *   TCR2:  SEP_UPSTREAM=7 (15) | AS=1 (4, 16-bit ASID) | PASize=5 (48-bit)
 	 *   SCTLR: SHCFG_NSH (22) | S1_ASIDPNE (12) | HUPCF (8) | CFIE (6) | CFRE (5) | AFE (2) | TRE (1) | M (0)
 	 */
 	out->ttbr0 = ((uint64_t)fAsid << 48) | (fRoot->pa & kIOQcomPteAddrMask);
-	out->tcr   = (1u << 23) | (3u << 12) | (1u << 10) | (1u << 8) | 25u;
+	out->tcr   = (1u << 23) | (2u << 12) | 25u;
 	out->tcr2  = (7u << 15) | (1u << 4) | 5u;
 	out->mair0 = kIOQcomIommuMair0Value;
 	out->mair1 = kIOQcomIommuMair1Value;

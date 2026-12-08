@@ -41,6 +41,8 @@ def run_test(tu_smmu, label, expect_pass=True):
     tu = strip_includes(tu_smmu)
     tu = replace_fn(tu, 'smmuRead32', 'return hwRead(base, off);')
     tu = replace_fn(tu, 'smmuWrite32', 'hwWrite(base, off, v);')
+    tu = replace_fn(tu, 'smmuRead64', 'return hwRead64(base, off);')
+    tu = replace_fn(tu, 'smmuWrite64', 'hwWrite64(base, off, v);')
     tu = replace_fn(tu, 'smmuCleanRange', '(void)va; (void)len; gCleans++;')
 
     prelude = r'''
@@ -189,6 +191,8 @@ static std::map<uint64_t, uint32_t> gRegs;
 static std::vector<std::pair<uint64_t, uint32_t>> gWrites;
 static bool gForceTlbHang = false;
 static bool gInjectCbFault = false;
+static uint32_t gStaleCbFsr = 0u;
+static bool gCbResumeHit = false;
 
 extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys, vm_size_t size, unsigned int) {
     /* CRITICAL HARDWARE ISOLATION: ABL CB0..CB3 (0x15080000..0x15083fff) MUST NEVER BE MAPPED! */
@@ -204,11 +208,17 @@ static uint32_t hwRead(vm_offset_t base, uint32_t off) {
     if ((off == 0x7f4u) && base >= 0x15084000u) {
         return gForceTlbHang ? 1u : 0u;
     }
-    if ((off == 0x58u) && base >= 0x15084000u && gInjectCbFault) {
-        return 0x40000002u; /* simulated TF */
+    if ((off == 0x58u) && base >= 0x15084000u) {
+        if (gInjectCbFault) return 0x40000002u; /* simulated TF */
+        return gStaleCbFsr;
     }
     auto it = gRegs.find(pa);
     return it == gRegs.end() ? 0u : it->second;
+}
+
+static uint64_t hwRead64(vm_offset_t base, uint32_t off) {
+    assert((off & 7u) == 0u);
+    return ((uint64_t)hwRead(base, off + 4u) << 32) | (uint64_t)hwRead(base, off);
 }
 
 static void hwWrite(vm_offset_t base, uint32_t off, uint32_t val) {
@@ -221,7 +231,23 @@ static void hwWrite(vm_offset_t base, uint32_t off, uint32_t val) {
     assert(!(pa >= 0x15001800u && pa < 0x15001810u));
     assert(!(pa >= 0x15080000u && pa < 0x15084000u));
     gWrites.push_back({pa, val});
+    if (base >= 0x15084000u && off == 0x58u) {
+        /* W1C fault bits except SS (bit 30, cleared only by CB_RESUME). */
+        gStaleCbFsr &= ~(val & 0x800001feu);
+        return;
+    }
+    if (base >= 0x15084000u && off == 0x08u && (val & 1u)) {
+        gCbResumeHit = true;
+        gStaleCbFsr &= ~0x40000000u;
+        return;
+    }
     gRegs[pa] = val;
+}
+
+static void hwWrite64(vm_offset_t base, uint32_t off, uint64_t val) {
+    assert((off & 7u) == 0u);
+    hwWrite(base, off, (uint32_t)(val & 0xffffffffULL));
+    hwWrite(base, off + 4u, (uint32_t)(val >> 32));
 }
 '''
 
@@ -351,14 +377,22 @@ int main() {
     assert(ctrl->releaseContextBank(cb, cbTok) == kIOReturnSuccess);
     gForceTlbHang = false;
 
-    /* T4: CB fault detection fails BOTH programContextBank() directly AND S3+S4 verification without leaks */
+    /* T4: CB fault detection fails BOTH programContextBank() directly AND S3+S4 verification without leaks;
+     * ablIntact MUST still report true when ABL slots are untouched during early CB failure. */
     gInjectCbFault = true;
     assert(ctrl->allocateContextBank("fault-cb", &cb, &cbTok) == kIOReturnSuccess);
     assert(ctrl->programContextBank(cb, cbTok, dummyRegs) == kIOReturnIOError);
     assert(ctrl->releaseContextBank(cb, cbTok) == kIOReturnSuccess);
     assert(ctrl->runS3S4Qup2Verification(&rep) != kIOReturnSuccess);
-    assert(!rep.passed && gBmdAllocs == gBmdFrees && gHeapAllocs == gHeapFrees);
+    assert(!rep.passed && rep.ablIntact && gBmdAllocs == gBmdFrees && gHeapAllocs == gHeapFrees);
     gInjectCbFault = false;
+
+    /* T5: Stale arrival CB_FSR with non-fault RES0 bits + FSR_SS|FSR_TF clears via W1C + CB_RESUME */
+    gStaleCbFsr = 0x40001002u; /* SS | non-fault bit 12 | TF */
+    gCbResumeHit = false;
+    assert(ctrl->runS3S4Qup2Verification(&rep) == kIOReturnSuccess);
+    assert(rep.passed && rep.ablIntact && gCbResumeHit && (gStaleCbFsr & 0xc00001feu) == 0u);
+    gStaleCbFsr = 0u;
 
     /* Console row length budget (<= 254 bytes) */
     for (const auto &row : gLogs) {
@@ -415,7 +449,7 @@ mutations = [
      '(syncRc == kIOReturnSuccess) &&',
      'true &&'),
     ('M6_ignore_cb_fsr',
-     '(rbFsr == 0u);',
+     '((rbFsr & kIOQcomSmmuFsrFaultMask) == 0u);',
      'true;'),
 ]
 for mname, old, new in mutations:
