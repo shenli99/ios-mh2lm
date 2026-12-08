@@ -101,10 +101,10 @@ flowchart TD
 | 卡号 | 标题 | 核心目标与边界 | 验收标准 |
 |---|---|---|---|
 | **P0** *(0207 已闭环)* | SM8150 PDC 只读硬件基线探测 | 新增只读探测（0 写入），在真机快照 `0x0b220000` 全部 `IRQ_ENABLE_BANK` 与已知 pin（含 pin 1 SPMI、pin 6/7 USB3 LFPS RXTERM）的 `IRQ_i_CFG` 到达态。 | **0207 实机闭环**：`banks=0,0,0,0 enabled=0 cfg p1/6/7=0x4`，0 写入、0 扰动。 |
-| **P1** | `IOQcomPDC` 单写者框架与门控接口 | 建立 `IOQcomPDC` IOKit 服务与单写者门（按 pin 认领/释放、冲突拒绝、极性/边沿编码校验、mask/unmask、ADT 节点匹配），本卡仅完成注册与静态/宿主验证，不抢占 pin 1。 | 宿主 ASan/UBSan + 变异全杀；真机启动 `IOQcomPDC` 注册成功且 0 写入。 |
-| **P2** | 迁移 `SweetSpmiInterruptMux`（pin 1 / SPI 513）至 `IOQcomPDC` | 将 `SweetSpmiInterruptMux.cpp` 对 `0x0b220000` 的直接映射与 `0x10`/`0x114` 读写全部委托给 `IOQcomPDC`，同步移除 `sweet_keys.c` 的私有 PDC 映射。 | `SweetSpmiInterruptMux.cpp` 与 `sweet_keys.c` 零 `0x0b220000` 直写；真机按键/电量/充电中断 100% 正常。 |
+| **P1** *(0209 已闭环)* | `IOQcomPDC` 单写者框架与门控接口 | 建立 `IOQcomPDC` IOKit 服务与单写者门（全 126-pin SM8150 表、保留脚拒绝、按 SPI/pin 认领释放、5 档极性校验、200 次写后回读、0 写入启动）。 | **0209 实机闭环**：`L617` `SWEET PDC: planID=P1P2 phase=start result=0 base=0xb220000 pins=126 banks=0,0,0,0 enabled=0 reg-conn=1 parent=IOPMrootDomain writes=0`。 |
+| **P2** *(0209 已闭环)* | 迁移 `SweetSpmiInterruptMux`（pin 1 / SPI 513）至 `IOQcomPDC` | 将 `SweetSpmiInterruptMux.cpp` 对 `0x0b220000` 的直接映射与 `0x10`/`0x114` 读写全部委托给 `IOQcomPDC`，同步移除 `sweet_keys.c` 的私有 PDC 映射。 | **0209 实机闭环**：`L625..L626` 委托 `spi=513 pin=1 owner=IOQcomPDC`，两文件零 `0x0b220000` 残留；真机实测 1,315 次按键/电池/充电/Type-C SPMI 中断全绿。 |
 | **P3** | 扩展通用 PDC 唤醒 pin（TLMM Wakeup / 外围唤醒源） | 在 `IOQcomPDC` 上开放已核实 SM8150 PDC pin 表（TLMM direct-connect/wakeup GPIO 及外围唤醒线），供 `TLMMGPIOController` 与 USB/触控登记唤醒能力与屏蔽控制。 | 多消费者独立认领不同 PDC pin 互不干扰；非法/未映射 pin 明确拒绝。 |
-| **P4** | `IOQcomPDC` 接入 IOKit Power Plane | 按 `C8-04` 模板挂入 `gIOPowerPlane`，保留唤醒源白名单查询，为未来 `C8-05`/`C8-06` 整机睡眠提供唤醒源审计依据。 | 真机 `gIOPowerPlane` 拓扑验证通过，唤醒源统计可读。 |
+| **P4** *(0209 已闭环)* | `IOQcomPDC` 接入 IOKit Power Plane | 按 `C8-04` 模板挂入 `gIOPowerPlane`，保留唤醒源白名单查询，为未来 `C8-05`/`C8-06` 整机睡眠提供唤醒源审计依据。 | **0209 实机闭环**：`L617` 实证 `reg-conn=1 parent=IOPMrootDomain`，拒绝外部 OFF，`--c8-04` 全链审计 `rc=0`。 |
 
 ---
 
@@ -154,8 +154,9 @@ flowchart TD
    - ~~**`L2-1`（触控息屏真休眠 + `SweetTouchPanel` Power Plane）**~~ —— **已于 `0208` 实机闭环**；
    - **`L2-2`（息屏后台空转止血）**（或顺势启动第二期 **`P1 → P2` `IOQcomPDC`**）。
 2. **第二期（打通唤醒中断与外围息屏）**：
-   - **`P1 → P2 → P3`**（`IOQcomPDC` 单写者落地并接管 `SweetSpmiInterruptMux` pin 1 与唤醒 GPIO）；
-   - **`L2-3`（USB 息屏/未连接停泊）** + **`L2-4`（UFS H8 休眠）**。
+   - ~~**`P1 + P2 + P4`（`IOQcomPDC` 单写者 + `gIOPowerPlane` + 接管 `SweetSpmiInterruptMux` & `sweet_keys`）**~~ —— **已于 `0209` 实机闭环**；
+   - **`P3`**（按需对接 `TLMMGPIOController` / USB3 LFPS 唤醒 GPIO）；
+   - **`L2-2`（息屏后台空转止血）** + **`L2-3`（USB 息屏/未连接停泊）** + **`L2-4`（UFS H8 休眠）**。
 3. **第三期（打通 SMMU + QUPv3 + GPI DMA 硬件触控总线）**：
    - **`S1 → S2 → S3 → S4`**（`IOQcomSMMU` 落地并为 `QUPv3_2` 分配受控 IOVA 域）；
    - **`Q1 → Q2`** + **`G1 → G2 → G3`** + **`Q3 → Q4`**（触控 `SE17` 彻底告别 CPU bit-bang，切入硬件 GPI DMA I2C，亮屏触摸与息屏关时钟双降功耗）。
