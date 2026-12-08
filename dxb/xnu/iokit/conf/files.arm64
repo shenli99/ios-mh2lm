@@ -13,6 +13,9 @@ iokit/Kernel/arm/SweetCPU.cpp                                    optional iokitc
 iokit/Kernel/arm/GenericInterruptController.cpp                   optional iokitcpp
 iokit/Kernel/arm/IOQcomPDC.cpp                                   optional iokitcpp
 iokit/Kernel/arm/IOQcomSMMU.cpp                                  optional iokitcpp
+iokit/Kernel/arm/IOQcomIommuDomain.cpp                           optional iokitcpp
+iokit/Kernel/arm/IOQcomGpiRing.cpp                               optional iokitcpp
+iokit/Kernel/arm/IOQcomQupClock.cpp                              optional iokitcpp
 iokit/Kernel/arm/TLMMGPIOController.cpp                          optional iokitcpp
 iokit/Kernel/arm/SweetSpmiInterruptMux.cpp                       optional iokitcpp
 iokit/Kernel/arm/SweetSpmiMuxClient.cpp                          optional iokitcpp

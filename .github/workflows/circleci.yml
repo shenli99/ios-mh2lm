@@ -497,6 +497,26 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomSMMU.cpp 'IOQcomSMMU::allocateContextBank(const char *owner, uint32_t *cbOut, uint64_t *tokenOut)'
             require_marker xnu/iokit/Kernel/arm/IOQcomSMMU.cpp 'IOQcomSMMU::allocateSmr(uint32_t sid, uint32_t mask, uint32_t cb, uint64_t cbToken,'
             require_marker xnu/bsd/dev/sweet_board.c 'if (sweet_smmu_start() != 0)'
+            # S2: IOQcomIommuDomain ARMv8-A 4K Stage-1 page-table engine (pure software).
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomIommuDomain.cpp'
+            require_marker xnu/iokit/Kernel/arm/IOQcomIommuDomain.h 'class IOQcomIommuDomain'
+            require_marker xnu/iokit/Kernel/arm/IOQcomIommuDomain.cpp 'IOQcomIommuDomain::encodeLeafPte(uint64_t phys, uint32_t flags)'
+            require_marker xnu/iokit/Kernel/arm/IOQcomIommuDomain.cpp 'IOQcomIommuDomain::buildContextRegs(IOQcomIommuContextRegs *out) const'
+            # G1: IOQcomGpiRing GSI/GPI DMA TRE & Event Ring + channel FSM (pure software).
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomGpiRing.cpp'
+            require_marker xnu/iokit/Kernel/arm/IOQcomGpiRing.h 'class IOQcomGpiTreRing'
+            require_marker xnu/iokit/Kernel/arm/IOQcomGpiRing.cpp 'ioQcomGpiEncodeI2cConfig0(const IOQcomGpiI2cConfig0 &cfg,'
+            require_marker xnu/iokit/Kernel/arm/IOQcomGpiRing.cpp 'ioQcomGpiDecodeEvent(const IOQcomGpiTre &ere, IOQcomGpiDecodedEvent *out)'
+            # Q1 + Q0b/G0b: IOQcomQupClock single-writer GCC QUPv3_2 clock controller + clocked SE17/GPII 1 read-only probe.
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomQupClock.cpp'
+            require_marker xnu/iokit/KernelConfigTables.cpp "'IOClass'         = IOQcomQupClock;"
+            require_marker xnu/iokit/Kernel/arm/IOQcomQupClock.h 'class IOQcomQupClock : public IOService'
+            require_marker xnu/iokit/Kernel/arm/IOQcomQupClock.cpp 'SWEET QUPV3 CLK: planID=Q1 phase=start result=0 m-ahb=%#x s-ahb=%#x s0=%#x cmd=%#x cfg=%#x vote2=%#x reg-conn=%u parent=%s writes=0'
+            require_marker xnu/iokit/Kernel/arm/IOQcomQupClock.cpp 'SWEET QUPV3 Q0B: wrap2 ver=%#x se17=0xc80000 st=%#x mclk=%#x fw=%#x proto=%u dma=%#x hwp0=%#x hwp1=%#x'
+            require_marker xnu/iokit/Kernel/arm/IOQcomQupClock.cpp 'SWEET GSI G0B: gpi2=0xc00000 gpii=1 ch0=%#x ch1=%#x ev0=%#x irq=%#x msk=%#x glob=%#x err=%#x'
+            require_marker xnu/iokit/Kernel/arm/IOQcomQupClock.cpp 'SWEET QUPV3 CLK: planID=Q1 phase=q0b-done result=%d se17=%u gsi=%u vote2=%#x restored=%u writes=%u'
+            require_marker xnu/bsd/dev/sweet_board.c 'if (sweet_qup2_clock_start() != 0)'
+            require_marker xnu/bsd/dev/sweet_board.c '(void)sweet_qup2_probe_clocked();'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=executor result=0 channel=display drv=%u owner=%s intid=%u epoch=%u windows=%u ranges=%u stores=0 writes-at-start=0 workloop=own'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=line result=0 channel=display drv=%u intid=%u epoch=%u owner=channel; ACTIVE completion on own workloop, no status polling'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=install result=0 channel=display drv=%u epoch=%u detail=completion-client'

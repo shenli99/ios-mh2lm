@@ -16,6 +16,8 @@ extern void sweet_sample_start(void);
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 extern int sweet_pdc_start(void);
 extern int sweet_smmu_start(void);
+extern int sweet_qup2_clock_start(void);
+extern int sweet_qup2_probe_clocked(void);
 extern void sweet_display_probe_init(void);
 extern void sweet_platform_probe_run(void);
 extern int sweet_adc5_init(void);
@@ -52,6 +54,10 @@ sweet_board_init(void)
 	if (sweet_smmu_start() != 0) {
 		SWEET_LOG_ERROR("SWEET BOARD: IOQcomSMMU unavailable; continuing independent devices\n");
 	}
+	/* Publish IOQcomQupClock single-writer (0 writes at start; gates QUPv3_2 clocks). */
+	if (sweet_qup2_clock_start() != 0) {
+		SWEET_LOG_ERROR("SWEET BOARD: IOQcomQupClock unavailable; continuing independent devices\n");
+	}
 	/* Publish the late nub and synchronously match its mux IOService.
 	 * Consumers own only their routes; sweetkeys=0 does not suppress it. */
 	if (sweet_spmi_mux_start() != 0) {
@@ -71,6 +77,7 @@ sweet_board_init(void)
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 	sweet_display_probe_init();
 	sweet_platform_probe_run();
+	(void)sweet_qup2_probe_clocked();
 #endif
 	SWEET_LOG_INFO("SWEET BOARD: device init dispatched; storage remains root-owned\n");
 	/* Live SPI inventory for the staged interrupt migration. */
