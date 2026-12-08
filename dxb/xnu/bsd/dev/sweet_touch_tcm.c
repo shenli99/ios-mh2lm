@@ -42,7 +42,14 @@ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern kern_return_t thread_terminate(thread_t);
 extern void sweet_hid_touch(int finger, int down, int x, int y);
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
-extern int sweet_geni_i2c_probe_s3618(void);
+extern bool sweet_geni_i2c_available(uint32_t wrap, uint32_t se);
+extern int  sweet_geni_i2c_open(uint32_t wrap, uint32_t se);
+extern void sweet_geni_i2c_close(uint32_t wrap, uint32_t se, bool *clocks_restored, bool *pins_restored);
+extern int  sweet_geni_i2c_write(uint32_t wrap, uint32_t se, uint8_t addr7, const uint8_t *tx, uint32_t len);
+extern int  sweet_geni_i2c_read(uint32_t wrap, uint32_t se, uint8_t addr7, uint8_t *rx, uint32_t len);
+extern int  sweet_geni_i2c_recover(uint32_t wrap, uint32_t se);
+#define TS_GENI_WRAP_ID 2u
+#define TS_GENI_SE_ID   0u
 #endif
 void sweet_touch_init(void);
 
@@ -671,6 +678,13 @@ ts_gpio(unsigned pin, unsigned mux, unsigned pull, unsigned drive, bool out, boo
 
 static unsigned bb_sda_pin = TS_PIN_I2C_A, bb_scl_pin = TS_PIN_I2C_B;
 static unsigned ts_i2c_errors;
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+static unsigned ts_hw_i2c_mode = 1u; /* boot-arg sweettouchi2c=0 forces bit-bang A/B fallback */
+static bool     ts_hw_i2c_selected;
+static bool     ts_hw_i2c_active;
+static unsigned ts_hw_i2c_parks;
+static unsigned ts_hw_i2c_unparks;
+#endif
 
 /* "low" drives 0, "release" is an input (the external pull-up sets the level). */
 static void
@@ -782,6 +796,16 @@ static int
 ts_i2c_write(const uint8_t *tx, size_t n)
 {
  if (ts_panel_interrupted()) return ECANCELED;
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	if (ts_hw_i2c_active) {
+		int hw_err = sweet_geni_i2c_write(TS_GENI_WRAP_ID, TS_GENI_SE_ID,
+		    (uint8_t)TS_ADDR, tx, (uint32_t)n);
+		if (hw_err) {
+			ts_i2c_errors++;
+		}
+		return hw_err;
+	}
+#endif
 	int err;
 	bb_start();
 	bb_tx_byte((uint8_t)(TS_ADDR << 1));
@@ -802,6 +826,16 @@ static int
 ts_i2c_read(uint8_t *rx, size_t n)
 {
  if (ts_panel_interrupted()) return ECANCELED;
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	if (ts_hw_i2c_active) {
+		int hw_err = sweet_geni_i2c_read(TS_GENI_WRAP_ID, TS_GENI_SE_ID,
+		    (uint8_t)TS_ADDR, rx, (uint32_t)n);
+		if (hw_err) {
+			ts_i2c_errors++;
+		}
+		return hw_err;
+	}
+#endif
 	int err;
 	bb_start();
 	bb_tx_byte((uint8_t)((TS_ADDR << 1) | 1u));
@@ -1455,6 +1489,16 @@ static unsigned ts_panel_step(void)
         frame>>4,drc,tcm.code);
    }
   }
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+  if (ok && ts_hw_i2c_active) {
+   bool clk_rest=false,pin_rest=false;
+   sweet_geni_i2c_close(TS_GENI_WRAP_ID,TS_GENI_SE_ID,&clk_rest,&pin_rest);
+   ts_hw_i2c_active=false;
+   ts_hw_i2c_parks++;
+   SWEET_LOG_INFO("SWEET TOUCH I2C: planID=Q4G4 phase=park token=%llu result=0 clk=%u pin=%u parks=%u\n",
+       frame>>4,clk_rest ? 1u : 0u,pin_rest ? 1u : 0u,ts_hw_i2c_parks);
+  }
+#endif
  } else {
   /* The caller has restored panel/rails. Do not reset touch or cycle its GPIO
    * supplies: exit TCM deep sleep if active, then re-identify app mode and
@@ -1465,6 +1509,21 @@ static unsigned ts_panel_step(void)
   ok=__atomic_load_n(&ts_irq_state,__ATOMIC_ACQUIRE)==5u &&
       ts_irq_pad_cfg()==ts_panel_pin_cfg &&
       (ts_irq_line_delegated || !(ts_gic_rd(0x100u+4u*TS_IRQ_WORD)&TS_IRQ_BIT));
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+  if (ok && ts_hw_i2c_selected && !ts_hw_i2c_active && !ts_panel_interrupted()) {
+   int orc=sweet_geni_i2c_open(TS_GENI_WRAP_ID,TS_GENI_SE_ID);
+   if (orc==0) {
+    ts_hw_i2c_active=true;
+    ts_hw_i2c_unparks++;
+    SWEET_LOG_INFO("SWEET TOUCH I2C: planID=Q4G4 phase=unpark token=%llu result=0 unparks=%u\n",
+        frame>>4,ts_hw_i2c_unparks);
+   } else {
+    SWEET_LOG_ERROR("SWEET TOUCH I2C: planID=Q4G4 phase=unpark token=%llu result=%d\n",
+        frame>>4,orc);
+    ok=false;
+   }
+  }
+#endif
   if (ok && __atomic_load_n(&ts_deep_sleep_active,__ATOMIC_ACQUIRE)) {
    if (tcm_exit_deep_sleep(frame>>4)!=0) ok=false;
   }
@@ -1529,6 +1588,9 @@ ts_thread(void *arg __unused, wait_result_t wr __unused)
 	(void)PE_parse_boot_argn("sweettouchdelay", &delay_s, sizeof(delay_s));
 	(void)PE_parse_boot_argn("sweettouchflip", &ts_flip, sizeof(ts_flip));
 	(void)PE_parse_boot_argn("sweettouchsleep", &ts_deep_sleep_mode, sizeof(ts_deep_sleep_mode));
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	(void)PE_parse_boot_argn("sweettouchi2c", &ts_hw_i2c_mode, sizeof(ts_hw_i2c_mode));
+#endif
 	SWEET_LOG_INFO("SWEET TOUCH: worker thread %p; TouchComm driver starting in %u s (flip %#x sleep %u)\n",
 	    current_thread(), delay_s, ts_flip, ts_deep_sleep_mode ? 1u : 0u);
 	ts_wait(delay_s * 1000u);
@@ -1561,18 +1623,37 @@ ts_thread(void *arg __unused, wait_result_t wr __unused)
 	ts_pins("after");
 
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
-	/* Q3/G3 non-invasive real-silicon verification: run hardware GPI DMA I2C
-	 * IDENTIFY against S3618 (0x20) at 400 kHz, then restore gpio55/56 and
-	 * release clocks/GPI so bit-bang tcm_start() runs identically below. */
-	(void)sweet_geni_i2c_probe_s3618();
-	bb_level(TS_PIN_I2C_A, false);
-	bb_level(TS_PIN_I2C_B, false);
-	bb_recover();
+	/* Q4+G4: switch default touch transport to hardware 400 kHz GENI I2C + GPI DMA.
+	 * Boot-arg sweettouchi2c=0 preserves bit-bang for A/B comparison. */
+	if (ts_hw_i2c_mode && sweet_geni_i2c_available(TS_GENI_WRAP_ID, TS_GENI_SE_ID)) {
+		int orc = sweet_geni_i2c_open(TS_GENI_WRAP_ID, TS_GENI_SE_ID);
+		if (orc == 0) {
+			ts_hw_i2c_selected = true;
+			ts_hw_i2c_active = true;
+			SWEET_LOG_INFO("SWEET TOUCH I2C: planID=Q4G4 phase=transport mode=geni-gpi-dma wrap=%u se=%u freq=400000 result=0\n",
+			    TS_GENI_WRAP_ID, TS_GENI_SE_ID);
+		} else {
+			SWEET_LOG_WARN("SWEET TOUCH I2C: planID=Q4G4 phase=transport mode=fallback-bitbang wrap=%u se=%u result=%d\n",
+			    TS_GENI_WRAP_ID, TS_GENI_SE_ID, orc);
+		}
+	} else {
+		SWEET_LOG_INFO("SWEET TOUCH I2C: planID=Q4G4 phase=transport mode=bitbang reason=%s\n",
+		    ts_hw_i2c_mode ? "no-adt-node" : "boot-arg");
+	}
 #endif
 
 	int rc = -1;
 	for (unsigned attempt = 0; attempt < 2 && rc; ++attempt) {
 		rc = tcm_start();
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+		if (ts_hw_i2c_active) {
+			if (rc && attempt == 0) {
+				(void)sweet_geni_i2c_recover(TS_GENI_WRAP_ID, TS_GENI_SE_ID);
+				continue;
+			}
+			break;
+		}
+#endif
 		if (rc == ENXIO && tcm.version == 0 && attempt == 0) {
 			/* Nothing acknowledged 0x20: the device tree does not say which pin is SDA. */
 			SWEET_LOG_WARN("SWEET TOUCH: no ack with sda=%u scl=%u; swapping\n", bb_sda_pin, bb_scl_pin);
@@ -1651,7 +1732,15 @@ ts_thread(void *arg __unused, wait_result_t wr __unused)
 					tcm_fail(rc);
 				}
 				if (errors == 10u) {
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+					if (ts_hw_i2c_active) {
+						(void)sweet_geni_i2c_recover(TS_GENI_WRAP_ID, TS_GENI_SE_ID);
+					} else {
+						bb_recover();
+					}
+#else
 					bb_recover();
+#endif
 					ts_irq_fail("10 I2C errors");
 					goto irq_stop;
 				}
@@ -1705,6 +1794,13 @@ irq_stop:
 	ts_release_all();
 
 out:
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+ if (ts_hw_i2c_active) {
+  bool clk_rest=false,pin_rest=false;
+  sweet_geni_i2c_close(TS_GENI_WRAP_ID,TS_GENI_SE_ID,&clk_rest,&pin_rest);
+  ts_hw_i2c_active=false;
+ }
+#endif
  if (ts_irq_line_delegated) ts_irq_mask();
  __atomic_store_n(&ts_panel_live,0u,__ATOMIC_RELEASE);
  uint64_t frame=__atomic_load_n(&ts_panel_frame,__ATOMIC_ACQUIRE);

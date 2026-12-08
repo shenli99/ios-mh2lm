@@ -30,6 +30,14 @@ extern "C" {
  */
 int sweet_geni_i2c_probe_s3618(void);
 
+/* Q4+G4 C facade for BSD consumers (e.g. sweet_touch_tcm.c -> wrap=2, se=0). */
+bool sweet_geni_i2c_available(uint32_t wrap, uint32_t se);
+int  sweet_geni_i2c_open(uint32_t wrap, uint32_t se);
+void sweet_geni_i2c_close(uint32_t wrap, uint32_t se, bool *clocks_restored, bool *pins_restored);
+int  sweet_geni_i2c_write(uint32_t wrap, uint32_t se, uint8_t addr7, const uint8_t *tx, uint32_t len);
+int  sweet_geni_i2c_read(uint32_t wrap, uint32_t se, uint8_t addr7, uint8_t *rx, uint32_t len);
+int  sweet_geni_i2c_recover(uint32_t wrap, uint32_t se);
+
 #ifdef __cplusplus
 }
 
@@ -104,6 +112,15 @@ struct IOQcomGeniI2cProbeReport {
 	bool     passed;
 };
 
+struct IOQcomGeniI2cStats {
+	uint32_t txCount;
+	uint32_t rxCount;
+	uint32_t recoveryCount;
+	uint32_t timeoutCount;
+	uint32_t nackCount;
+	bool     sessionOpen;
+};
+
 struct IOQcomGeniI2cPowerPlaneState {
 	uint32_t attachState;
 	uint32_t powerStates;
@@ -146,6 +163,8 @@ public:
 	IOReturn readBytes(uint8_t addr7, uint8_t *rx, uint32_t rxLen, bool stretch = false);
 	IOReturn transfer(uint8_t addr7, const uint8_t *tx, uint32_t txLen,
 	    uint8_t *rx, uint32_t rxLen);
+	IOReturn recoverBus(void);
+	void     copyStats(IOQcomGeniI2cStats *out) const;
 
 	/* Non-invasive S3618 TouchComm v1 hardware I2C Write+Read verification. */
 	IOReturn probeS3618Touch(IOQcomGeniI2cProbeReport *out = NULL);
@@ -181,6 +200,9 @@ private:
 	IOQcomGeniI2cClkTiming   fTiming;
 	uint32_t                 fTxCount;
 	uint32_t                 fRxCount;
+	uint32_t                 fRecoveryCount;
+	uint32_t                 fTimeoutCount;
+	uint32_t                 fNackCount;
 	uint32_t                 fPmAttachState;
 	uint32_t                 fPmCurrentState;
 	uint32_t                 fPmOnCallbacks;

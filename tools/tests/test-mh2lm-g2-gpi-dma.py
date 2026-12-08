@@ -122,6 +122,7 @@ static void IOSimpleLockFree(IOSimpleLock *p) { delete p; }
 static IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *p) { p->lock(); return false; }
 static void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *p, IOInterruptState) { p->unlock(); }
 static void delay(unsigned) {}
+static void IOSleep(unsigned) {}
 static size_t gHeapAllocs = 0, gHeapFrees = 0, gBmdAllocs = 0, gBmdFrees = 0;
 static uint64_t gNextDmaPa = 0x88000000ULL;
 static void *IOMalloc(size_t sz) { gHeapAllocs++; return std::malloc(sz); }

@@ -551,7 +551,14 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomGeniI2C.cpp 'SWEET GENI-I2C: planID=Q3 phase=start result=0 wrap=%u se=%u base=%#llx freq=%u sda=%u scl=%u fn=%u gpii=%u reg-conn=%u writes=0'
             require_marker xnu/iokit/Kernel/arm/IOQcomGeniI2C.cpp 'SWEET GENI-I2C: planID=Q3G3 phase=probe result=%d addr=0x20 wrap=%#x proto=%u tx=%u rx=%u mode=%u'
             require_marker xnu/iokit/Kernel/arm/IOQcomGPIDMA.h 'kIOQcomGpi2DataIova'
-            require_marker xnu/bsd/dev/sweet_touch_tcm.c '(void)sweet_geni_i2c_probe_s3618();'
+            require_marker xnu/bsd/dev/sweet_touch_tcm.c 'sweettouchi2c'
+            require_marker xnu/bsd/dev/sweet_touch_tcm.c 'SWEET TOUCH I2C: planID=Q4G4 phase=transport mode=geni-gpi-dma'
+            require_marker xnu/bsd/dev/sweet_touch_tcm.c 'SWEET TOUCH I2C: planID=Q4G4 phase=park token=%llu result=0 clk=%u pin=%u parks=%u'
+            require_marker xnu/bsd/dev/sweet_touch_tcm.c 'SWEET TOUCH I2C: planID=Q4G4 phase=unpark token=%llu result=0 unparks=%u'
+            require_marker xnu/iokit/Kernel/arm/IOQcomGeniI2C.cpp 'sweet_geni_i2c_open(uint32_t wrap, uint32_t se)'
+            require_marker xnu/iokit/Kernel/arm/IOQcomGeniI2C.cpp 'IOQcomGeniI2C::recoverBus(void)'
+            require_marker xnu/iokit/Kernel/arm/IOQcomGPIDMA.cpp 'IOQcomGPIDMA::programChannelContextLocked(uint32_t ch)'
+            require_marker xnu/iokit/Kernel/arm/IOQcomGPIDMA.cpp 'IOQcomGPIDMA::drainStaleEventsLocked(void)'
             # Fix 32-bit ppnum_t shift truncation on PAs >= 4 GiB under non-coherent ARM64 I/O.
             require_marker xnu/osfmk/arm/pmap/pmap.c 'flush_dcache(ptoa(pp), PAGE_SIZE, TRUE);'
             # Bind both QUPv3_2 GPI (0x07b6) and SE data-path (0x07a3) SIDs + UFS log flush breadcrumb.

@@ -47,7 +47,7 @@ for sym in ('IOQcomQUPv3', 'qcom,qupv3-geni-se', 'IOQcomGeniI2C', 'IOQcomGeniSED
     assert sym in kct, f'missing {sym} in KernelConfigTables.cpp'
 for sym in ('IOQcomQUPv3.cpp', 'IOQcomGeniI2C.cpp'):
     assert sym in files_arm64, f'missing {sym} in files.arm64'
-assert 'sweet_geni_i2c_probe_s3618();' in tcm_c, 'missing probe hook in sweet_touch_tcm.c'
+assert 'sweet_geni_i2c_open(' in tcm_c, 'missing Q4G4 GENI I2C hook in sweet_touch_tcm.c'
 
 # ---- ADT --qupv3-2 derivation check ----
 sys.path.insert(0, str(tools_dir))

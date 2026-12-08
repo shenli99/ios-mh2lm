@@ -213,6 +213,7 @@ public:
 	IOReturn submitRxTres(const IOQcomGpiTre *tres, uint32_t count);
 	IOReturn pollEvent(IOQcomGpiDecodedEvent *out, uint32_t timeoutUs);
 	IOReturn resetChannels(void);
+	uint32_t resetCount(void) const { return fResetCount; }
 
 	/* Controlled G2 real-silicon verification (open -> verify states/faults -> clean close). */
 	IOReturn runG2LifecycleVerification(IOQcomGpiDmaG2Report *out = NULL);
@@ -242,6 +243,9 @@ private:
 	uint64_t           fSmrToken;
 	uint32_t           fSmrSe;
 	uint64_t           fSmrSeToken;
+	uint32_t           fSeId;
+	uint32_t           fProto;
+	uint32_t           fResetCount;
 	uint32_t           fWriteCount;
 	uint32_t           fPmAttachState;
 	uint32_t           fPmCurrentState;
@@ -273,6 +277,8 @@ private:
 	void     writeGpii(uint32_t off, uint32_t val);
 	IOReturn sendEvCmdLocked(uint32_t opcode, uint32_t expectedState, bool checkState, uint32_t *stateOut);
 	IOReturn sendChCmdLocked(uint32_t chid, uint32_t opcode, uint32_t expectedState, bool checkState, uint32_t *stateOut);
+	void     programChannelContextLocked(uint32_t ch);
+	void     drainStaleEventsLocked(void);
 	void     configureInterruptsLocked(void);
 	void     disableInterruptsLocked(void);
 	IOReturn closeLocked(bool *clocksRestoredOut);

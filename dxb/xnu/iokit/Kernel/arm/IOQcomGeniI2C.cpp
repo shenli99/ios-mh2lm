@@ -14,6 +14,11 @@
 #include <mach/vm_param.h>
 #include <vm/memory_types.h>
 #include <string.h>
+#if defined(KERNEL)
+#include <sys/errno.h>
+#else
+#include <errno.h>
+#endif
 #define SWEET_LOG_SINK IOLog
 #include "../../../bsd/dev/sweet_log_level.h"
 
@@ -135,6 +140,9 @@ IOQcomGeniI2C::init(OSDictionary *dictionary)
 	memset(&fTiming, 0, sizeof(fTiming));
 	fTxCount = 0u;
 	fRxCount = 0u;
+	fRecoveryCount = 0u;
+	fTimeoutCount = 0u;
+	fNackCount = 0u;
 	fPmAttachState = kIOQcomGeniI2cPmDetached;
 	fPmCurrentState = (uint32_t)kIOQcomGeniI2cPowerStateOn;
 	fPmOnCallbacks = 0u;
@@ -542,7 +550,10 @@ IOQcomGeniI2C::writeLocked(uint8_t addr7, const uint8_t *tx, uint32_t txLen, boo
 	if (rc == kIOReturnSuccess && !gotTx) rc = kIOReturnTimeout;
 
 	if (rc != kIOReturnSuccess) {
+		if (rc == kIOReturnTimeout) fTimeoutCount++;
+		else if (rc == kIOReturnNotResponding) fNackCount++;
 		(void)fDma->resetChannels();
+		fRecoveryCount++;
 		fCfgSent = false;
 	} else {
 		fTxCount++;
@@ -643,7 +654,10 @@ IOQcomGeniI2C::readLocked(uint8_t addr7, uint8_t *rx, uint32_t rxLen, bool stret
 		rc = fDma->readDataBuffer(rx, rxLen);
 	}
 	if (rc != kIOReturnSuccess) {
+		if (rc == kIOReturnTimeout) fTimeoutCount++;
+		else if (rc == kIOReturnNotResponding) fNackCount++;
 		(void)fDma->resetChannels();
+		fRecoveryCount++;
 		fCfgSent = false;
 	} else {
 		fRxCount++;
@@ -687,6 +701,35 @@ IOQcomGeniI2C::transfer(uint8_t addr7, const uint8_t *tx, uint32_t txLen,
 	}
 	IOLockUnlock(fLock);
 	return rc;
+}
+
+IOReturn
+IOQcomGeniI2C::recoverBus(void)
+{
+	if (!fLock) return kIOReturnNotReady;
+	IOLockLock(fLock);
+	if (!fSessionOpen || !fDma || !fDmaOpen) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotOpen;
+	}
+	IOReturn rc = fDma->resetChannels();
+	fRecoveryCount++;
+	fCfgSent = false;
+	IOLockUnlock(fLock);
+	return rc;
+}
+
+void
+IOQcomGeniI2C::copyStats(IOQcomGeniI2cStats *out) const
+{
+	if (!out) return;
+	memset(out, 0, sizeof(*out));
+	out->txCount       = fTxCount;
+	out->rxCount       = fRxCount;
+	out->recoveryCount = fRecoveryCount;
+	out->timeoutCount  = fTimeoutCount;
+	out->nackCount     = fNackCount;
+	out->sessionOpen   = fSessionOpen;
 }
 
 IOReturn
@@ -1063,6 +1106,82 @@ IOQcomGeniI2C::free(void)
 	IOService::free();
 }
 
+static int
+geniI2cReturnToErrno(IOReturn rc)
+{
+	switch (rc) {
+	case kIOReturnSuccess:       return 0;
+	case kIOReturnNotResponding: return ENXIO;
+	case kIOReturnTimeout:       return ETIMEDOUT;
+	case kIOReturnBadArgument:   return EINVAL;
+	case kIOReturnBusy:          return EBUSY;
+	case kIOReturnNotReady:
+	case kIOReturnNotOpen:       return ENODEV;
+	default:                     return EIO;
+	}
+}
+
+extern "C" bool
+sweet_geni_i2c_available(uint32_t wrap, uint32_t se)
+{
+	IOQcomGeniI2C *ctrl = IOQcomGeniI2C::copyController(wrap, se);
+	if (!ctrl) return false;
+	ctrl->release();
+	return true;
+}
+
+extern "C" int
+sweet_geni_i2c_open(uint32_t wrap, uint32_t se)
+{
+	IOQcomGeniI2C *ctrl = IOQcomGeniI2C::copyController(wrap, se);
+	if (!ctrl) return ENODEV;
+	IOQcomGeniI2cSessionInfo info;
+	IOReturn rc = ctrl->openSession(&info);
+	ctrl->release();
+	return geniI2cReturnToErrno(rc);
+}
+
+extern "C" void
+sweet_geni_i2c_close(uint32_t wrap, uint32_t se, bool *clocks_restored, bool *pins_restored)
+{
+	if (clocks_restored) *clocks_restored = false;
+	if (pins_restored) *pins_restored = false;
+	IOQcomGeniI2C *ctrl = IOQcomGeniI2C::copyController(wrap, se);
+	if (!ctrl) return;
+	(void)ctrl->closeSession(clocks_restored, pins_restored);
+	ctrl->release();
+}
+
+extern "C" int
+sweet_geni_i2c_write(uint32_t wrap, uint32_t se, uint8_t addr7, const uint8_t *tx, uint32_t len)
+{
+	IOQcomGeniI2C *ctrl = IOQcomGeniI2C::copyController(wrap, se);
+	if (!ctrl) return ENODEV;
+	IOReturn rc = ctrl->writeBytes(addr7, tx, len, false);
+	ctrl->release();
+	return geniI2cReturnToErrno(rc);
+}
+
+extern "C" int
+sweet_geni_i2c_read(uint32_t wrap, uint32_t se, uint8_t addr7, uint8_t *rx, uint32_t len)
+{
+	IOQcomGeniI2C *ctrl = IOQcomGeniI2C::copyController(wrap, se);
+	if (!ctrl) return ENODEV;
+	IOReturn rc = ctrl->readBytes(addr7, rx, len, false);
+	ctrl->release();
+	return geniI2cReturnToErrno(rc);
+}
+
+extern "C" int
+sweet_geni_i2c_recover(uint32_t wrap, uint32_t se)
+{
+	IOQcomGeniI2C *ctrl = IOQcomGeniI2C::copyController(wrap, se);
+	if (!ctrl) return ENODEV;
+	IOReturn rc = ctrl->recoverBus();
+	ctrl->release();
+	return geniI2cReturnToErrno(rc);
+}
+
 extern "C" int
 sweet_geni_i2c_probe_s3618(void)
 {
@@ -1078,5 +1197,11 @@ sweet_geni_i2c_probe_s3618(void)
 
 #else /* !ARM64_BOARD_CONFIG_MH2LM */
 #include "IOQcomGeniI2C.h"
-extern "C" int sweet_geni_i2c_probe_s3618(void) { return 0; }
+extern "C" bool sweet_geni_i2c_available(uint32_t, uint32_t) { return false; }
+extern "C" int  sweet_geni_i2c_open(uint32_t, uint32_t) { return 19; }
+extern "C" void sweet_geni_i2c_close(uint32_t, uint32_t, bool *c, bool *p) { if (c) *c = false; if (p) *p = false; }
+extern "C" int  sweet_geni_i2c_write(uint32_t, uint32_t, uint8_t, const uint8_t *, uint32_t) { return 19; }
+extern "C" int  sweet_geni_i2c_read(uint32_t, uint32_t, uint8_t, uint8_t *, uint32_t) { return 19; }
+extern "C" int  sweet_geni_i2c_recover(uint32_t, uint32_t) { return 19; }
+extern "C" int  sweet_geni_i2c_probe_s3618(void) { return 0; }
 #endif /* ARM64_BOARD_CONFIG_MH2LM */
