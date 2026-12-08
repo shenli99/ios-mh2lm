@@ -332,6 +332,22 @@ IOReturn IOQcomClockController::copySleepState(uint32_t,uint64_t,
 	return kIOReturnUnsupported;
 }
 
+/* C8-02: controllers without RPMh WAKE state-set semantics refuse WAKE
+ * demand mutations and queries instead of silently accepting them. */
+IOReturn IOQcomClockController::setWakeDemand(uint32_t,uint64_t,bool,
+ uint32_t,IOQcomClockWakeState *state)
+{
+	if (state) memset(state,0,sizeof *state);
+	return kIOReturnUnsupported;
+}
+
+IOReturn IOQcomClockController::copyWakeState(uint32_t,uint64_t,
+ IOQcomClockWakeState *state)
+{
+	if (state) memset(state,0,sizeof *state);
+	return kIOReturnUnsupported;
+}
+
 bool IOQcomClockController::copyClockName(uint32_t,char *,unsigned)
 {
 	return false;
@@ -580,6 +596,34 @@ IOReturn IOQcomClockHandle::copySleepState(IOQcomClockSleepState *state)
 	IOReturn result=fProvider->retainController(fController,fGeneration,&controller,NULL);
 	if (result!=kIOReturnSuccess) return result;
 	result=controller->copySleepState(fLocalID,fToken,state);
+	controller->release();
+	return result;
+}
+
+/* C8-02: software-only WAKE demand mutation/query through a bound handle.
+ * Never touches hardware or ACTIVE triggers; withdrawn controller returns
+ * NotReady via retainController(). */
+IOReturn IOQcomClockHandle::setWakeDemand(bool demand,uint32_t requestedLevel,
+ IOQcomClockWakeState *state)
+{
+	if (state) memset(state,0,sizeof *state);
+	if (!fProvider) return kIOReturnBadArgument;
+	IOQcomClockController *controller=NULL;
+	IOReturn result=fProvider->retainController(fController,fGeneration,&controller,NULL);
+	if (result!=kIOReturnSuccess) return result;
+	result=controller->setWakeDemand(fLocalID,fToken,demand,requestedLevel,state);
+	controller->release();
+	return result;
+}
+
+IOReturn IOQcomClockHandle::copyWakeState(IOQcomClockWakeState *state)
+{
+	if (!state||!fProvider) return kIOReturnBadArgument;
+	memset(state,0,sizeof *state);
+	IOQcomClockController *controller=NULL;
+	IOReturn result=fProvider->retainController(fController,fGeneration,&controller,NULL);
+	if (result!=kIOReturnSuccess) return result;
+	result=controller->copyWakeState(fLocalID,fToken,state);
 	controller->release();
 	return result;
 }
@@ -5337,6 +5381,73 @@ void IOQcomClockProvider::diagnoseSleepDemand(IOService *consumer)
 	owner->release();
 }
 
+/* C8-02: software-only WAKE demand & ACTIVE-floor policy diagnostic over RPMhCC
+ * (cc3:0x1 xo.lvl & cc3:0x2 xo.lvl.ao). Never issues a TCS write, never
+ * triggers ACTIVE hardware, never mutates SLEEP state, and proves cross-alias
+ * overwrite refusal plus explicit withdrawal leaving the ACTIVE floor intact. */
+void IOQcomClockProvider::diagnoseWakeDemand(IOService *consumer)
+{
+	IOQcomClockController *owner=NULL;
+	if (retainController(kIOQcomCCRPMh,0,&owner,NULL)!=kIOReturnSuccess)
+		return;
+	const char *consumerName=consumer&&consumer->getName()?consumer->getName():"sweetclock-diag";
+	const uint32_t primaryID=1u, aliasID=2u;
+	const uint64_t tokA=1ULL, tokB=2ULL;
+	IOQcomClockWakeState w0, w1, w2, wovw, w3, w4;
+	memset(&w0,0,sizeof w0); memset(&w1,0,sizeof w1);
+	memset(&w2,0,sizeof w2); memset(&wovw,0,sizeof wovw);
+	memset(&w3,0,sizeof w3); memset(&w4,0,sizeof w4);
+	IOReturn r0=owner->copyWakeState(primaryID,tokA,&w0);
+	if (r0!=kIOReturnSuccess) {
+		owner->release();
+		return;
+	}
+	uint64_t activeTokBefore=w0.activeToken, activeGenBefore=w0.activeGeneration;
+	uint32_t activeHoldersBefore=w0.activeHolders, activeLevelBefore=w0.activeLevel;
+	uint32_t sleepHoldersBefore=w0.sleepHolders, sleepDesiredBefore=w0.sleepDesiredLevel;
+	bool sleepDirtyBefore=w0.sleepDirty;
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C8 resource=cc3:0x1 consumer=%s phase=wake-query result=%d supported=%u policy=active-floor active-linked=%u exp-holders=%u exp-desired=%#x desired=%#x confirmed=%u/%#x dirty=%u active-tok=%llu active-gen=%llu\n",
+	 consumerName,r0,w0.supported?1u:0u,w0.activeLinked?1u:0u,w0.explicitHolders,
+	 w0.explicitDesiredLevel,w0.desiredLevel,w0.confirmedValid?1u:0u,
+	 w0.confirmedLevel,w0.dirty?1u:0u,(unsigned long long)w0.activeToken,
+	 (unsigned long long)w0.activeGeneration);
+	IOReturn r1=owner->setWakeDemand(primaryID,tokA,true,0u,&w1);
+	IOReturn r2=owner->setWakeDemand(aliasID,tokB,true,0u,&w2);
+	IOReturn rovw=owner->setWakeDemand(aliasID,tokA,true,0u,&wovw);
+	IOReturn r3=owner->setWakeDemand(primaryID,tokA,false,0u,&w3);
+	IOReturn r4=owner->setWakeDemand(aliasID,tokB,false,0u,&w4);
+	bool aoSupported=(r2==kIOReturnSuccess)&&w2.supported&&w2.aliasHeld&&
+	                 w2.explicitHolders==2u&&w2.explicitDesiredLevel==w1.explicitDesiredLevel;
+	bool ovwRefused=(rovw==kIOReturnNotPermitted)&&wovw.explicitHolders==2u&&
+	                wovw.revisions==w2.revisions;
+	bool sleepUnchanged=(w4.sleepHolders==sleepHoldersBefore)&&
+	                    (w4.sleepDesiredLevel==sleepDesiredBefore)&&
+	                    (w4.sleepDirty==sleepDirtyBefore);
+	bool activeUnchanged=(w4.activeToken==activeTokBefore)&&
+	                     (w4.activeGeneration==activeGenBefore)&&
+	                     (w4.activeHolders==activeHoldersBefore)&&
+	                     (w4.activeLevel==activeLevelBefore);
+	bool ok=(r1==kIOReturnSuccess)&&aoSupported&&ovwRefused&&
+	        (r3==kIOReturnSuccess)&&(r4==kIOReturnSuccess)&&
+	        w0.supported&&w0.policy==kIOQcomWakePolicyActiveFloor&&
+	        w0.explicitHolders==0u&&w0.explicitDesiredLevel==0u&&
+	        !w0.confirmedValid&&
+	        w1.explicitHolders==1u&&w1.explicitDesiredLevel!=0u&&
+	        w1.desiredLevel==w1.explicitDesiredLevel&&!w1.confirmedValid&&w1.dirty&&
+	        w3.explicitHolders==1u&&w3.explicitDesiredLevel==w1.explicitDesiredLevel&&
+	        w4.explicitHolders==0u&&w4.explicitDesiredLevel==0u&&!w4.confirmedValid&&
+	        (w4.activeLinked ? (w4.desiredLevel==w1.explicitDesiredLevel&&w4.dirty)
+	                         : (w4.desiredLevel==0u&&!w4.dirty))&&
+	        sleepUnchanged&&activeUnchanged;
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C8 resource=cc3:0x1 consumer=%s phase=wake-done result=%d detail=%s policy=active-floor peak-exp=%#x final-exp=%#x final-eff=%#x ao-ok=%u ovw-ref=%u sleep-ok=%u active-ok=%u tcs-writes=0\n",
+	 consumerName,ok?kIOReturnSuccess:kIOReturnIOError,
+	 ok?"wake-demand-saved":"wake-demand-mismatch",
+	 w1.explicitDesiredLevel,w4.explicitDesiredLevel,w4.desiredLevel,
+	 aoSupported?1u:0u,ovwRefused?1u:0u,sleepUnchanged?1u:0u,
+	 activeUnchanged?1u:0u);
+	owner->release();
+}
+
 void IOQcomClockProvider::runDiagnostics(void)
 {
 	bool live=false;
@@ -5592,6 +5703,7 @@ void IOQcomClockProvider::runDiagnostics(void)
 	uint64_t scaleDownStores=0;
 	(void)diagnoseRateScaleDown(consumer,&scaleDownStores);
 	diagnoseSleepDemand(consumer);
+	diagnoseWakeDemand(consumer);
 	consumer->release();
 	/* Outcomes: any rate, arbitration, scale or PLL store keeps the row off zero-writes. */
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C1 consumer=sweetclock-diag phase=diag-done result=0 detail=%s votes=%u writes=%llu withdrawals=%u controllers=%u probes=%u repeats=%u invalidations=%u reattempts=%u rates=%u\n",

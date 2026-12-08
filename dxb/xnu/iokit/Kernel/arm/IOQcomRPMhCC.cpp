@@ -355,6 +355,7 @@ IOQcomRPMhCC::releaseResources(void)
 	fAppliedLevel=0;
 	fApplied=false;
 	resetSleepState();
+	resetWakeState();
 	OSSafeReleaseNULL(fCornerBridge);
 }
 
@@ -790,6 +791,7 @@ IOQcomRPMhCC::enableClock(uint32_t localID,uint64_t token)
 	if (fApplied&&otherHeld(index)) {
 		bool wasHeld=alias.held;
 		alias.held=true; alias.token=token;
+		recomputeWakeAggregate(vendor->onValue,vendor->offValue);
 		if (!wasHeld) aggregateRow((unsigned)index,"enable","none","shares-held-vote");
 		return kIOReturnSuccess;
 	}
@@ -883,6 +885,7 @@ IOQcomRPMhCC::enableClock(uint32_t localID,uint64_t token)
 		 (unsigned long long)status.sourceToken,status.address,status.level);
 		{bool wasHeld=alias.held;
 		 alias.held=true; alias.token=token;
+		 recomputeWakeAggregate(vendor->onValue,vendor->offValue);
 		 if (!wasHeld) aggregateRow((unsigned)index,"enable","none","confirmed-state");}
 		return kIOReturnSuccess;
 	}
@@ -895,6 +898,7 @@ IOQcomRPMhCC::enableClock(uint32_t localID,uint64_t token)
 	 * is the repair - either way the count did not move, so no aggregate row. */
 	{bool wasHeld=alias.held;
 	 alias.held=true; alias.token=token;
+	 recomputeWakeAggregate(vendor->onValue,vendor->offValue);
 	 if (!wasHeld) aggregateRow((unsigned)index,"enable","vote","first-holder");}
 	return kIOReturnSuccess;
 }
@@ -953,6 +957,7 @@ IOQcomRPMhCC::disableClock(uint32_t localID,uint64_t token)
 	 * the clock's vote, which is the resource's and not this name's, stays. */
 	if (activeHolders()>1) {
 		alias.held=false; alias.token=0;
+		recomputeWakeAggregate(vendor->onValue,vendor->offValue);
 		aggregateRow((unsigned)index,"disable","none","still-held");
 		return kIOReturnSuccess;
 	}
@@ -1009,6 +1014,7 @@ IOQcomRPMhCC::disableClock(uint32_t localID,uint64_t token)
 	fAppliedLevel=0;
 	fVoteToken=status.token;
 	fVoteGeneration=status.generation;
+	recomputeWakeAggregate(vendor->onValue,vendor->offValue);
 	/* C4-05: a withdrawal can only be answered from the cache while the page
 	 * still holds the vote it retires - and the completion that confirmed the
 	 * off rung is the same completion that cleared that record, so the ordinary
@@ -1216,6 +1222,213 @@ IOQcomRPMhCC::copySleepState(uint32_t localID,uint64_t token,
 		return kIOReturnNotFound;
 	}
 	fillSleepState(index,token,state);
+	return kIOReturnSuccess;
+}
+
+/* C8-02: software-only WAKE state-set demand ledger with explicit
+ * kIOQcomWakePolicyActiveFloor policy owned strictly by IOQcomRPMhCC.
+ * Never writes TCS hardware, never triggers ACTIVE doorbells, and never
+ * mutates SLEEP or ACTIVE ledgers. */
+void
+IOQcomRPMhCC::resetWakeState(void)
+{
+	memset(fWakeHolders,0,sizeof fWakeHolders);
+	fWakeExplicitDesiredLevel=0;
+	fWakeDesiredLevel=0;
+	fWakeConfirmedValid=false;
+	fWakeConfirmedLevel=0;
+	fWakeDirty=false;
+	fWakeRevisions=0;
+}
+
+uint32_t
+IOQcomRPMhCC::wakeHolderCount(void) const
+{
+	uint32_t total=0;
+	for (unsigned i=0;i<kIOQcomRpmWakeSlots;i++)
+		if (fWakeHolders[i].active) total++;
+	return total;
+}
+
+int
+IOQcomRPMhCC::findWakeHolder(uint32_t localID,uint64_t token) const
+{
+	if (!token) return -1;
+	for (unsigned i=0;i<kIOQcomRpmWakeSlots;i++)
+		if (fWakeHolders[i].active&&fWakeHolders[i].localID==localID&&
+		    fWakeHolders[i].token==token)
+			return (int)i;
+	return -1;
+}
+
+int
+IOQcomRPMhCC::findWakeTokenConflict(uint32_t localID,uint64_t token) const
+{
+	if (!token) return -1;
+	for (unsigned i=0;i<kIOQcomRpmWakeSlots;i++)
+		if (fWakeHolders[i].active&&fWakeHolders[i].token==token&&
+		    fWakeHolders[i].localID!=localID)
+			return (int)i;
+	return -1;
+}
+
+void
+IOQcomRPMhCC::recomputeWakeAggregate(uint32_t onValue,uint32_t offValue)
+{
+	uint32_t expDesired=offValue;
+	for (unsigned i=0;i<kIOQcomRpmWakeSlots;i++)
+		if (fWakeHolders[i].active&&fWakeHolders[i].level>expDesired)
+			expDesired=fWakeHolders[i].level;
+	fWakeExplicitDesiredLevel=expDesired;
+	uint32_t activeFloor=activeHolders()>0u?onValue:offValue;
+	fWakeDesiredLevel=expDesired>activeFloor?expDesired:activeFloor;
+	fWakeDirty=fWakeConfirmedValid
+	    ? (fWakeDesiredLevel!=fWakeConfirmedLevel)
+	    : (fWakeDesiredLevel!=offValue);
+}
+
+void
+IOQcomRPMhCC::fillWakeState(int aliasIdx,uint64_t token,
+ IOQcomClockWakeState *out) const
+{
+	if (!out) return;
+	memset(out,0,sizeof *out);
+	if (aliasIdx<0||aliasIdx>=(int)kIOQcomRpmClockCount||!fAlias[aliasIdx].resolved)
+		return;
+	const IOQcomRpmAlias &alias=fAlias[aliasIdx];
+	const IOQcomRpmClock *vendor=alias.vendor;
+	out->controller=kIOQcomCCRPMh;
+	out->localID=alias.localID;
+	out->address=fDesc.address;
+	out->stateMask=vendor->states;
+	out->policy=kIOQcomWakePolicyActiveFloor;
+	out->supported=(vendor->states&kIOQcomRpmStateWakeOnly)!=0;
+	if (token) {
+		out->aliasHeld=findWakeHolder(alias.localID,token)>=0;
+	} else {
+		bool any=false;
+		for (unsigned i=0;i<kIOQcomRpmWakeSlots;i++)
+			if (fWakeHolders[i].active&&fWakeHolders[i].localID==alias.localID) {
+				any=true; break;
+			}
+		out->aliasHeld=any;
+	}
+	out->explicitHolders=wakeHolderCount();
+	out->explicitDesiredLevel=fWakeExplicitDesiredLevel;
+	out->activeLinked=activeHolders()>0u;
+	out->desiredLevel=fWakeDesiredLevel;
+	out->confirmedValid=fWakeConfirmedValid;
+	out->confirmedLevel=fWakeConfirmedLevel;
+	out->dirty=fWakeDirty;
+	out->sleepHolders=sleepHolderCount();
+	out->sleepDesiredLevel=fSleepDesiredLevel;
+	out->sleepDirty=fSleepDirty;
+	out->activeHolders=activeHolders();
+	out->activeLevel=fAppliedLevel;
+	out->activeApplied=fApplied;
+	out->activeToken=fVoteToken;
+	out->activeGeneration=fVoteGeneration;
+	out->revisions=fWakeRevisions;
+}
+
+IOReturn
+IOQcomRPMhCC::setWakeDemand(uint32_t localID,uint64_t token,bool demand,
+ uint32_t requestedLevel,IOQcomClockWakeState *state)
+{
+	if (state) memset(state,0,sizeof *state);
+	int index=aliasIndex(localID);
+	if (index<0||!fResolved) return kIOReturnNotFound;
+	const IOQcomRpmClock *vendor=fAlias[index].vendor;
+	char resource[kIOQcomLogBuf];
+	rpmResource(resource,sizeof resource,localID);
+	if (!(vendor->states&kIOQcomRpmStateWakeOnly)) {
+		char statesBuf[32];
+		rpmStatesName(statesBuf,sizeof statesBuf,vendor->states);
+		fillWakeState(index,token,state);
+		SWEET_LOG_INFO("SWEET CLOCK: planID=C8 resource=%s clock=%s phase=wake-set result=%d detail=wake-unsupported states=%s dirty=%u; software-only, no TCS write\n",
+		 resource,vendor->name,kIOReturnUnsupported,statesBuf,fWakeDirty?1u:0u);
+		return kIOReturnUnsupported;
+	}
+	if (!token) {
+		fillWakeState(index,token,state);
+		return kIOReturnBadArgument;
+	}
+	/* Refuse unintended cross-alias overwrite: a token already bound under one
+	 * alias cannot be silently overwritten or withdrawn under the peer alias. */
+	int conflict=findWakeTokenConflict(localID,token);
+	if (conflict>=0) {
+		fillWakeState(index,token,state);
+		SWEET_LOG_INFO("SWEET CLOCK: planID=C8 resource=%s clock=%s phase=wake-set result=%d detail=cross-alias-overwrite handle=%llu owner-id=%u holders=%u rev=%u; software-only, no TCS write\n",
+		 resource,vendor->name,kIOReturnNotPermitted,(unsigned long long)token,
+		 fWakeHolders[conflict].localID,wakeHolderCount(),fWakeRevisions);
+		return kIOReturnNotPermitted;
+	}
+	if (demand&&requestedLevel!=0u&&requestedLevel!=vendor->onValue) {
+		fillWakeState(index,token,state);
+		SWEET_LOG_INFO("SWEET CLOCK: planID=C8 resource=%s clock=%s phase=wake-set result=%d detail=unsupported-level handle=%llu level=%#x want=%#x rev=%u; software-only, no TCS write\n",
+		 resource,vendor->name,kIOReturnBadArgument,(unsigned long long)token,
+		 requestedLevel,vendor->onValue,fWakeRevisions);
+		return kIOReturnBadArgument;
+	}
+	int slot=findWakeHolder(localID,token);
+	if (demand) {
+		uint32_t level=requestedLevel?requestedLevel:vendor->onValue;
+		if (slot<0) {
+			unsigned freeSlot=kIOQcomRpmWakeSlots;
+			for (unsigned i=0;i<kIOQcomRpmWakeSlots;i++)
+				if (!fWakeHolders[i].active) { freeSlot=i; break; }
+			if (freeSlot>=kIOQcomRpmWakeSlots) {
+				fillWakeState(index,token,state);
+				return kIOReturnNoResources;
+			}
+			fWakeHolders[freeSlot].active=true;
+			fWakeHolders[freeSlot].localID=localID;
+			fWakeHolders[freeSlot].token=token;
+			fWakeHolders[freeSlot].level=level;
+			fWakeRevisions++;
+			recomputeWakeAggregate(vendor->onValue,vendor->offValue);
+		}
+		fillWakeState(index,token,state);
+		SWEET_LOG_INFO("SWEET CLOCK: planID=C8 resource=%s clock=%s phase=wake-set result=0 action=demand handle=%llu holders=%u exp=%#x desired=%#x linked=%u confirmed=%u/%#x dirty=%u sleep=%#x rev=%u; software-only, no TCS write\n",
+		 resource,vendor->name,(unsigned long long)token,wakeHolderCount(),
+		 fWakeExplicitDesiredLevel,fWakeDesiredLevel,
+		 activeHolders()>0u?1u:0u,fWakeConfirmedValid?1u:0u,
+		 fWakeConfirmedLevel,fWakeDirty?1u:0u,fSleepDesiredLevel,fWakeRevisions);
+		return kIOReturnSuccess;
+	}
+	if (slot<0) {
+		fillWakeState(index,token,state);
+		SWEET_LOG_INFO("SWEET CLOCK: planID=C8 resource=%s clock=%s phase=wake-set result=%d detail=no-wake-demand handle=%llu desired=%#x linked=%u dirty=%u; software-only, no TCS write\n",
+		 resource,vendor->name,kIOReturnNotPermitted,(unsigned long long)token,
+		 fWakeDesiredLevel,activeHolders()>0u?1u:0u,fWakeDirty?1u:0u);
+		return kIOReturnNotPermitted;
+	}
+	fWakeHolders[slot].active=false;
+	fWakeHolders[slot].localID=0;
+	fWakeHolders[slot].token=0;
+	fWakeHolders[slot].level=0;
+	fWakeRevisions++;
+	recomputeWakeAggregate(vendor->onValue,vendor->offValue);
+	fillWakeState(index,token,state);
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C8 resource=%s clock=%s phase=wake-set result=0 action=withdraw handle=%llu holders=%u exp=%#x desired=%#x linked=%u confirmed=%u/%#x dirty=%u sleep=%#x rev=%u; software-only, no TCS write\n",
+	 resource,vendor->name,(unsigned long long)token,wakeHolderCount(),
+	 fWakeExplicitDesiredLevel,fWakeDesiredLevel,
+	 activeHolders()>0u?1u:0u,fWakeConfirmedValid?1u:0u,
+	 fWakeConfirmedLevel,fWakeDirty?1u:0u,fSleepDesiredLevel,fWakeRevisions);
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IOQcomRPMhCC::copyWakeState(uint32_t localID,uint64_t token,
+ IOQcomClockWakeState *state)
+{
+	if (!state) return kIOReturnBadArgument;
+	int index=aliasIndex(localID);
+	if (index<0||!fResolved) {
+		memset(state,0,sizeof *state);
+		return kIOReturnNotFound;
+	}
+	fillWakeState(index,token,state);
 	return kIOReturnSuccess;
 }
 

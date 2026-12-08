@@ -172,9 +172,9 @@ code = re.sub(r'//[^\n]*', '', code)
 assert '19200000' not in code and '19200000ULL' in rpmhcc_header
 assert code.count('kIOQcomRpmXoHz') == 2	# one table entry per vendor name, nothing re-derives it
 assert rpmhcc_header.count('kIOQcomRpmClockCount=2') == 1
-# Ten of these are C4-01..C4-06; the eleventh and twelfth are C8-01's
-# software-only setSleepDemand() and copySleepState().
-assert rpmhcc_header.count('APPLE_KEXT_OVERRIDE') == 12
+# Ten of these are C4-01..C4-06; 11-12 are C8-01's software-only setSleepDemand()
+# and copySleepState(); 13-14 are C8-02's setWakeDemand() and copyWakeState().
+assert rpmhcc_header.count('APPLE_KEXT_OVERRIDE') == 14
 assert 'bool pinned;' in rpmhcc_header
 assert raw.count('#if defined(ARM64_BOARD_CONFIG_MH2LM)') == 1
 assert raw.count('#endif /* ARM64_BOARD_CONFIG_MH2LM */') == 1

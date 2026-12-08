@@ -444,6 +444,48 @@ struct IOQcomClockSleepState {
 	uint32_t revisions;
 };
 
+/* C8-02: explicit ACTIVE<->WAKE linkage policy owned by the RPMh controller.
+ * Never copied implicitly from another kernel; callers and diagnostics inspect
+ * the active policy directly. */
+enum IOQcomWakePolicy : uint32_t {
+	kIOQcomWakePolicyNone=0,
+	/* Effective WAKE desired = max(explicit WAKE holders, activeHolders > 0 ? onValue : offValue).
+	 * Explicit WAKE mutations never trigger ACTIVE or touch SLEEP; ACTIVE updates
+	 * only the linked floor and never erases explicit WAKE holders. */
+	kIOQcomWakePolicyActiveFloor=1
+};
+
+/* C8-02: software-only WAKE state-set demand snapshot for one RPMh resource.
+ * Separates explicit WAKE demand, ACTIVE-linked wake floor, effective desired
+ * state, and hardware-confirmed state (confirmedValid=false in C8-02). Never
+ * writes a TCS, never triggers an ACTIVE doorbell, and never claims SLEEP/WAKE
+ * hardware execution. */
+struct IOQcomClockWakeState {
+	uint32_t controller;
+	uint32_t localID;
+	uint32_t address;
+	uint32_t stateMask;
+	uint32_t policy;
+	bool supported;
+	bool aliasHeld;
+	uint32_t explicitHolders;
+	uint32_t explicitDesiredLevel;
+	bool activeLinked;
+	uint32_t desiredLevel;
+	bool confirmedValid;
+	uint32_t confirmedLevel;
+	bool dirty;
+	uint32_t sleepHolders;
+	uint32_t sleepDesiredLevel;
+	bool sleepDirty;
+	uint32_t activeHolders;
+	uint32_t activeLevel;
+	bool activeApplied;
+	uint64_t activeToken;
+	uint64_t activeGeneration;
+	uint32_t revisions;
+};
+
 class IOQcomClockController : public IOService {
  OSDeclareAbstractStructors(IOQcomClockController);
 public:
@@ -474,6 +516,13 @@ public:
   IOQcomClockSleepState *state);
  virtual IOReturn copySleepState(uint32_t localID,uint64_t token,
   IOQcomClockSleepState *state);
+ /* C8-02: software-only WAKE demand state-set management with explicit
+  * ACTIVE-linked floor policy and unintended-overwrite refusal. Default refuses
+  * with Unsupported so non-RPMh controllers never accept WAKE votes. */
+ virtual IOReturn setWakeDemand(uint32_t localID,uint64_t token,bool demand,
+  uint32_t requestedLevel,IOQcomClockWakeState *state);
+ virtual IOReturn copyWakeState(uint32_t localID,uint64_t token,
+  IOQcomClockWakeState *state);
  virtual uint64_t registerWrites(void) const { return 0; }
  /* Optional human-readable name for a local ID. The diagnostics use it so a
   * device log identifies a resource without a second name table; false means
@@ -542,6 +591,11 @@ public:
   * Software-only: zero hardware writes, zero ACTIVE triggers, zero sleep entry. */
  IOReturn setSleepDemand(bool demand,IOQcomClockSleepState *state=NULL);
  IOReturn copySleepState(IOQcomClockSleepState *state);
+ /* C8-02: set/withdraw or query this handle's software WAKE demand.
+  * Software-only: zero hardware writes, zero ACTIVE triggers, zero TCS flush. */
+ IOReturn setWakeDemand(bool demand,uint32_t requestedLevel=0,
+  IOQcomClockWakeState *state=NULL);
+ IOReturn copyWakeState(IOQcomClockWakeState *state);
 };
 
 /* C5-01: a reference a power layer can hold to one published domain. It is
@@ -749,6 +803,9 @@ class IOQcomClockProvider : public IOService {
 	/* C8-01: software-only SLEEP state-set diagnostic over RPMhCC (zero TCS writes,
 	 * zero ACTIVE triggers, zero low-power entry). */
 	void diagnoseSleepDemand(IOService *consumer);
+	/* C8-02: software-only WAKE state-set & ACTIVE-floor policy diagnostic over
+	 * RPMhCC (zero TCS writes, zero ACTIVE triggers, zero SLEEP mutation). */
+	void diagnoseWakeDemand(IOService *consumer);
 	/* C6-04: consumer clock-group handle binding and provider-issued lease
 	 * ledger exposed through SweetClockLeaseDoor. fLock protects the tables;
 	 * retained IOQcomClockHandle pointers are always released outside fLock. */

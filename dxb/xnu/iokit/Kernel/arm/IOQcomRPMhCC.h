@@ -92,7 +92,7 @@ enum : uint32_t { kIOQcomRpmAbi=1, kIOQcomRpmVariantSm8150=0x8150 };
  * different card, not a quiet downgrade. */
 enum : uint32_t { kIOQcomRpmXoLocalID=1, kIOQcomRpmXoAliasLocalID=2 };
 enum : unsigned { kIOQcomRpmClockCount=2, kIOQcomRpmNameMax=10,
- kIOQcomRpmSleepSlots=8,
+ kIOQcomRpmSleepSlots=8, kIOQcomRpmWakeSlots=8,
  kIOQcomRpmBackendWaitTries=200, kIOQcomRpmBackendWaitMs=5 };
 /* One vote's bounded wait for the channel. The channel answers within its own
  * 100 ms transaction deadline or names a failure, so 200 polls of 3 ms cover a
@@ -145,6 +145,14 @@ struct IOQcomRpmSleepHolder {
 	uint32_t level;
 };
 
+/* C8-02: one software WAKE demand holder on a WAKE-capable RPMh alias. */
+struct IOQcomRpmWakeHolder {
+	bool active;
+	uint32_t localID;
+	uint64_t token;
+	uint32_t level;
+};
+
 class IOQcomRPMhCC : public IOQcomClockController {
 	OSDeclareDefaultStructors(IOQcomRPMhCC);
 	IOQcomRpmAlias fAlias[kIOQcomRpmClockCount];
@@ -177,6 +185,22 @@ class IOQcomRPMhCC : public IOQcomClockController {
 	int findSleepHolder(uint32_t localID,uint64_t token) const;
 	void recomputeSleepAggregate(uint32_t offValue);
 	void fillSleepState(int aliasIdx,uint64_t token,IOQcomClockSleepState *out) const;
+	/* C8-02: software-only WAKE demand state-set ledger with explicit
+	 * kIOQcomWakePolicyActiveFloor policy owned strictly by IOQcomRPMhCC.
+	 * Never writes TCS hardware and never mutates ACTIVE or SLEEP ledgers. */
+	IOQcomRpmWakeHolder fWakeHolders[kIOQcomRpmWakeSlots];
+	uint32_t fWakeExplicitDesiredLevel;
+	uint32_t fWakeDesiredLevel;
+	bool fWakeConfirmedValid;
+	uint32_t fWakeConfirmedLevel;
+	bool fWakeDirty;
+	uint32_t fWakeRevisions;
+	void resetWakeState(void);
+	uint32_t wakeHolderCount(void) const;
+	int findWakeHolder(uint32_t localID,uint64_t token) const;
+	int findWakeTokenConflict(uint32_t localID,uint64_t token) const;
+	void recomputeWakeAggregate(uint32_t onValue,uint32_t offValue);
+	void fillWakeState(int aliasIdx,uint64_t token,IOQcomClockWakeState *out) const;
 	/* C5-11: asynchronous CX power-corner bridge over SweetRPMh's C4-08 ARC
 	 * chain, registered with IOQcomClockProvider while this backend is active. */
 	IOQcomPowerCornerProvider *fCornerBridge;
@@ -210,6 +234,14 @@ public:
 	 IOQcomClockSleepState *state) APPLE_KEXT_OVERRIDE;
 	IOReturn copySleepState(uint32_t localID,uint64_t token,
 	 IOQcomClockSleepState *state) APPLE_KEXT_OVERRIDE;
+	/* C8-02: software-only WAKE state-set demand mutation and query.
+	 * Supported on both xo.lvl and xo.lvl.ao (both carry kIOQcomRpmStateWakeOnly),
+	 * enforces kIOQcomWakePolicyActiveFloor and cross-alias/level overwrite
+	 * refusal, with zero TCS writes and zero ACTIVE/SLEEP side effects. */
+	IOReturn setWakeDemand(uint32_t localID,uint64_t token,bool demand,
+	 uint32_t requestedLevel,IOQcomClockWakeState *state) APPLE_KEXT_OVERRIDE;
+	IOReturn copyWakeState(uint32_t localID,uint64_t token,
+	 IOQcomClockWakeState *state) APPLE_KEXT_OVERRIDE;
 	IOReturn copyClockState(uint32_t localID,IOQcomClockState *state) APPLE_KEXT_OVERRIDE;
 	bool copyClockName(uint32_t localID,char *buffer,unsigned size) APPLE_KEXT_OVERRIDE;
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
