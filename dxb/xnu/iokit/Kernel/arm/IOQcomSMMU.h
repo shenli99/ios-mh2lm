@@ -1,29 +1,39 @@
 /*
  * Qualcomm SM8150 apps_smmu (ARM SMMU-500 @ 0x15000000) single-writer IOKit driver.
  *
- * S1 milestone contract:
+ * S1 + S3 + S4 contract:
  *   - Exclusive hardware owner of apps_smmu (0x15000000); competing instances refused.
- *   - 0 MMIO writes in S1: start() maps GR0+GR1 (0x2000) read-only, snapshots
- *     hardware geometry (ID0..ID2, sCR0, sGFSR) and all arrival SMR/S2CR/CBAR/CBA2R
- *     entries, and permanently locks every firmware/ABL-occupied SMR and CB
- *     (on mh2lm real silicon: SMR[0..5] and CB0..CB3, including MDSS CB2 & USB CB3).
- *   - Provides free CB (CB4..CB55) and SMR (SMR[6..93]) allocators with exact
- *     ARM SMMU-500 masked Stream-ID overlap rejection and token ownership.
- *   - Provides live read-only global fault diagnostics (sCR0/sGFSR/sGFSYNR0/1).
- *   - Attaches to gIOPowerPlane under IOPMrootDomain (refuses unsolicited OFF).
+ *   - 0 MMIO writes at start(): maps GR0+GR1 (0x2000) read-only, snapshots
+ *     hardware geometry and permanently locks every firmware/ABL-occupied SMR
+ *     and CB (on mh2lm real silicon: SMR[0..5] and CB0..CB3, incl. MDSS CB2/USB CB3).
+ *   - S3/S4 controlled hardware programming:
+ *       * Physically maps ONLY HLOS-allocated CB_k (0x15080000 + k*0x1000);
+ *         ABL CB0..CB3 are never mapped and all GR0/GR1 writes reject firmware slots.
+ *       * Strict ARM SMMU-500 programming order (CBA2R -> CBAR -> TTBCR2 -> TTBCR
+ *         -> TTBR0/1 -> MAIR0/1 -> clear FSR -> SCTLR -> TLBIASID/TLBSYNC) with
+ *         hardware readback verification.
+ *       * Strict SMR bind/unbind order (S2CR before SMR VALID on bind; SMR=0 before
+ *         S2CR=0 + TLBI on unbind) with hardware readback verification.
+ *       * Coherent 4K DMA/IOVA buffer allocator + IOQcomIommuDomain kernel page ops
+ *         ready for QUPv3_2 / GPI DMA (G2/Q2).
+ *   - Attached to gIOPowerPlane under IOPMrootDomain (refuses unsolicited OFF).
  */
 #ifndef IOQCOM_SMMU_H
 #define IOQCOM_SMMU_H
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Board publication (late IOService nub attached to IOPlatformExpert). */
+/* Board publication (late IOService nub attached to IOPlatformExpert, 0 writes). */
 int sweet_smmu_start(void);
+
+/* Controlled S3+S4 free CB/SMR QUPv3_2 Stage-1 bind -> readback -> unbind verification. */
+int sweet_smmu_verify_s3_s4(void);
 
 /* Read-only C fault diagnostic facade (0 writes). */
 int sweet_smmu_query_fault(uint32_t *scr0_out, uint32_t *gfsr_out,
@@ -35,6 +45,9 @@ int sweet_smmu_query_fault(uint32_t *scr0_out, uint32_t *gfsr_out,
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 #include <IOKit/IOService.h>
 #include <IOKit/IOLocks.h>
+#include "IOQcomIommuDomain.h"
+
+class IOBufferMemoryDescriptor;
 
 enum : uint32_t {
 	kIOQcomSmmuPa          = 0x15000000u,
@@ -59,6 +72,27 @@ enum : uint32_t {
 	kIOQcomSmmuGr1CbarBase  = 0x1000u,
 	kIOQcomSmmuGr1Cba2rBase = 0x1800u,
 
+	/* GR1 encodings (arm-smmu-regs.h) */
+	kIOQcomSmmuCba2rRw64    = 0x00000001u,
+	kIOQcomSmmuCbarS1Bypass = (1u << 16) | (0xfu << 12) | (3u << 8), /* 0x0001f300 */
+
+	/* Context Bank page offsets (relative to CB_k base) */
+	kIOQcomSmmuCbSctlr      = 0x0000u,
+	kIOQcomSmmuCbTtbcr2     = 0x0010u,
+	kIOQcomSmmuCbTtbr0      = 0x0020u,
+	kIOQcomSmmuCbTtbr1      = 0x0028u,
+	kIOQcomSmmuCbTtbcr      = 0x0030u,
+	kIOQcomSmmuCbMair0      = 0x0038u,
+	kIOQcomSmmuCbMair1      = 0x003cu,
+	kIOQcomSmmuCbFsr        = 0x0058u,
+	kIOQcomSmmuCbFar        = 0x0060u,
+	kIOQcomSmmuCbFsynr0     = 0x0068u,
+	kIOQcomSmmuCbTlbiasid   = 0x0610u,
+	kIOQcomSmmuCbTlbsync    = 0x07f0u,
+	kIOQcomSmmuCbTlbstatus  = 0x07f4u,
+	kIOQcomSmmuTlbActive    = 0x00000001u,
+	kIOQcomSmmuTlbSyncTries = 500u,
+
 	/* sCR0 fields */
 	kIOQcomSmmuScr0ClientPd = 0x00000001u,
 	kIOQcomSmmuScr0Usfcfg   = 0x00000400u,
@@ -67,6 +101,11 @@ enum : uint32_t {
 	kIOQcomSmmuS2crTrans   = 0u,
 	kIOQcomSmmuS2crBypass  = 1u,
 	kIOQcomSmmuS2crFault   = 2u,
+
+	/* SM8150 QUPv3_2 Stream IDs & gpi_dma2 DT IOVA window */
+	kIOQcomSmmuSidQup2Se   = 0x07a3u,
+	kIOQcomSmmuSidQup2Gpi  = 0x07b6u,
+	kIOQcomSmmuQup2IovaBase = 0x00100000u,
 };
 
 enum IOQcomSmmuSlotState : uint32_t {
@@ -87,12 +126,15 @@ struct IOQcomSmmuSmrSlot {
 	uint32_t    state;
 	uint32_t    sid;
 	uint32_t    mask;
+	uint32_t    arrivalSmr;
+	uint32_t    arrivalS2cr;
 	uint32_t    s2cr;
 	uint32_t    type;
 	uint32_t    cb;
 	uint64_t    token;
 	const char *owner;
 	bool        firmwareOwned;
+	bool        hwProgrammed;
 };
 
 struct IOQcomSmmuCbSlot {
@@ -100,9 +142,13 @@ struct IOQcomSmmuCbSlot {
 	uint32_t    arrivalCbar;
 	uint32_t    arrivalCba2r;
 	uint32_t    smrRefCount;
+	uint32_t    hwSmrRefCount;
+	uint16_t    asid;
 	uint64_t    token;
+	vm_offset_t cbBase;
 	const char *owner;
 	bool        firmwareOwned;
+	bool        hwProgrammed;
 };
 
 struct IOQcomSmmuFaultStatus {
@@ -112,6 +158,14 @@ struct IOQcomSmmuFaultStatus {
 	uint32_t gfsynr1;
 	bool     clientPortDisabled;
 	bool     unidentifiedFault;
+	bool     faultActive;
+};
+
+struct IOQcomSmmuCbFaultStatus {
+	uint32_t fsr;
+	uint64_t far;
+	uint32_t fsynr0;
+	uint32_t sctlr;
 	bool     faultActive;
 };
 
@@ -125,6 +179,7 @@ struct IOQcomSmmuSmrInfo {
 	uint32_t    cb;
 	const char *owner;
 	bool        firmwareOwned;
+	bool        hwProgrammed;
 };
 
 struct IOQcomSmmuCbInfo {
@@ -133,8 +188,10 @@ struct IOQcomSmmuCbInfo {
 	uint32_t    arrivalCbar;
 	uint32_t    arrivalCba2r;
 	uint32_t    smrRefCount;
+	uint32_t    hwSmrRefCount;
 	const char *owner;
 	bool        firmwareOwned;
+	bool        hwProgrammed;
 };
 
 struct IOQcomSmmuStreamLookup {
@@ -186,6 +243,32 @@ struct IOQcomSmmuPowerPlaneState {
 	char     parentName[32];
 };
 
+struct IOQcomSmmuDmaBuffer {
+	void     *va;
+	uint64_t  pa;
+	uint64_t  iova;
+	size_t    size;
+	void     *cookie;
+	bool      mapped;
+};
+
+struct IOQcomSmmuS3S4Report {
+	uint32_t cb;
+	uint16_t asid;
+	uint32_t smrGpi;
+	uint32_t smrSe;
+	uint64_t iova;
+	uint64_t dmaPa;
+	uint64_t ttbr0Readback;
+	uint32_t sctlrReadback;
+	uint32_t cbFsr;
+	uint32_t gfsrBefore;
+	uint32_t gfsrAfter;
+	uint32_t writes;
+	bool     ablIntact;
+	bool     passed;
+};
+
 class IOQcomSMMU : public IOService {
 	OSDeclareDefaultStructors(IOQcomSMMU);
 
@@ -203,20 +286,43 @@ public:
 	/* Retained singleton accessor; caller must release() when non-NULL. */
 	static IOQcomSMMU *copyController(void);
 
+	/* Kernel 4K DMA-safe page-table allocator ops for IOQcomIommuDomain (S4). */
+	static const IOQcomIommuPageOps *kernelPageOps(void);
+
 	/* Pure ARM SMMU-500 stream-matching helpers (no MMIO). */
 	static bool streamsOverlap(uint32_t idA, uint32_t maskA, uint32_t idB, uint32_t maskB);
 	static bool streamMatches(uint32_t sid, uint32_t smrId, uint32_t smrMask);
 	static uint32_t decodeAddrSizeBits(uint32_t enc);
 
-	/* Free CB / SMR reservation-aware allocators (S1: software ledger, 0 MMIO writes). */
+	/* Free CB / SMR reservation-aware allocators (0 MMIO writes). */
 	IOReturn allocateContextBank(const char *owner, uint32_t *cbOut, uint64_t *tokenOut);
 	IOReturn releaseContextBank(uint32_t cb, uint64_t token);
 	IOReturn allocateSmr(uint32_t sid, uint32_t mask, uint32_t cb, uint64_t cbToken,
 	    const char *owner, uint32_t *smrOut, uint64_t *smrTokenOut);
 	IOReturn releaseSmr(uint32_t smr, uint64_t smrToken);
 
+	/* S3/S4 controlled hardware programming (strictly rejects firmware/ABL slots). */
+	IOReturn programContextBank(uint32_t cb, uint64_t cbToken,
+	    const IOQcomIommuContextRegs &regs);
+	IOReturn unprogramContextBank(uint32_t cb, uint64_t cbToken);
+	IOReturn programSmr(uint32_t smr, uint64_t smrToken);
+	IOReturn unprogramSmr(uint32_t smr, uint64_t smrToken);
+	IOReturn tlbSyncContextBank(uint32_t cb, uint64_t cbToken);
+
+	/* S4 coherent DMA buffer allocate/map/unmap/free helpers. */
+	static IOReturn allocDmaBuffer(size_t size, IOQcomSmmuDmaBuffer *out);
+	static void     freeDmaBuffer(IOQcomSmmuDmaBuffer *buf);
+	IOReturn mapDmaBuffer(IOQcomIommuDomain *domain, uint32_t cb, uint64_t cbToken,
+	    uint64_t iova, uint32_t flags, IOQcomSmmuDmaBuffer *buf);
+	IOReturn unmapDmaBuffer(IOQcomIommuDomain *domain, uint32_t cb, uint64_t cbToken,
+	    IOQcomSmmuDmaBuffer *buf);
+
+	/* Controlled S3+S4 QUPv3_2 verification: bind CB4 + SMR[6..7] -> verify -> unbind. */
+	IOReturn runS3S4Qup2Verification(IOQcomSmmuS3S4Report *out = NULL);
+
 	/* Read-only diagnostics & IOKit Power Plane state. */
 	IOReturn queryGlobalFault(IOQcomSmmuFaultStatus *out);
+	IOReturn queryContextFault(uint32_t cb, IOQcomSmmuCbFaultStatus *out);
 	IOReturn querySmr(uint32_t smr, IOQcomSmmuSmrInfo *out);
 	IOReturn queryContextBank(uint32_t cb, IOQcomSmmuCbInfo *out);
 	IOReturn lookupStream(uint32_t sid, IOQcomSmmuStreamLookup *out);
@@ -226,7 +332,7 @@ public:
 
 private:
 	vm_offset_t  fBase;
-	IOSimpleLock *fLock;
+	IOLock       *fLock;
 	IOLock       *fPmLock;
 	IOService    *fPmProvider;
 	uint64_t     fNextToken;
@@ -260,6 +366,14 @@ private:
 	IOQcomSmmuCbSlot  fCbSlots[kIOQcomSmmuMaxCb];
 
 	uint32_t readRegister(uint32_t off) const;
+	void     writeGrSmrOrS2crLocked(uint32_t smr, uint32_t off, uint32_t val);
+	void     writeGr1CbLocked(uint32_t cb, uint32_t off, uint32_t val);
+	uint32_t readCb32Locked(uint32_t cb, uint32_t off) const;
+	uint64_t readCb64Locked(uint32_t cb, uint32_t off) const;
+	void     writeCb32Locked(uint32_t cb, uint32_t off, uint32_t val);
+	void     writeCb64Locked(uint32_t cb, uint32_t off, uint64_t val);
+	IOReturn tlbSyncLocked(uint32_t cb);
+	bool     verifyAblSlotsIntactLocked(void) const;
 	void     shutdown(void);
 	void     releaseResources(void);
 	bool     attachPowerPlane(IOService *provider);

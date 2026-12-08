@@ -19,6 +19,8 @@ if len(sys.argv) != 2:
 root = Path(sys.argv[1]).resolve()
 smmu_h = (root / 'iokit/Kernel/arm/IOQcomSMMU.h').read_text()
 smmu_cpp = (root / 'iokit/Kernel/arm/IOQcomSMMU.cpp').read_text()
+dom_h = (root / 'iokit/Kernel/arm/IOQcomIommuDomain.h').read_text()
+dom_cpp = (root / 'iokit/Kernel/arm/IOQcomIommuDomain.cpp').read_text()
 board_c = (root / 'bsd/dev/sweet_board.c').read_text()
 files_arm64 = (root / 'iokit/conf/files.arm64').read_text()
 cfg_tables = (root / 'iokit/KernelConfigTables.cpp').read_text()
@@ -30,10 +32,6 @@ assert "'IOProviderClass' = IOQcomSMMUDevice;" in cfg_tables
 assert 'sweet_smmu_start()' in board_c
 assert board_c.index('sweet_pdc_start()') < board_c.index('sweet_smmu_start()')
 assert board_c.index('sweet_smmu_start()') < board_c.index('sweet_platform_probe_run()')
-
-# S1 must have zero MMIO write path in IOQcomSMMU.cpp.
-for banned in ('*(volatile ', 'writeRegister', 'smmuWrite'):
-    assert banned not in smmu_cpp, f'S1 IOQcomSMMU.cpp must remain 0-write; found {banned!r}'
 assert '*(const volatile uint32_t *)' in smmu_cpp
 
 def strip_includes(txt):
@@ -52,6 +50,8 @@ def replace_fn(txt, name, new_body):
 def build_and_run(tu_cpp, label, expect_pass=True):
     tu = strip_includes(tu_cpp)
     tu = replace_fn(tu, 'smmuRead32', 'return hwRead(base, off);')
+    tu = replace_fn(tu, 'smmuWrite32', '(void)base; (void)off; (void)v; assert(false && "S1 test must perform 0 MMIO writes");')
+    tu = replace_fn(tu, 'smmuCleanRange', '(void)va; (void)len;')
 
     prelude = r'''
 #include <atomic>
@@ -72,12 +72,34 @@ def build_and_run(tu_cpp, label, expect_pass=True):
 #define VM_WIMG_IO 7u
 using vm_offset_t = uintptr_t;
 using vm_size_t = size_t;
+using mach_vm_size_t = size_t;
+using IOByteCount = size_t;
+using IOPhysicalAddress = uint64_t;
 using IOReturn = int;
 using IOOptionBits = unsigned;
 using IOPMPowerFlags = unsigned long;
 static constexpr int kIOReturnSuccess=0, kIOReturnNotReady=1, kIOReturnNotPermitted=2,
     kIOReturnIOError=3, kIOReturnBadArgument=4, kIOReturnNoMemory=5, kIOReturnBusy=6,
-    kIOReturnNotFound=7, kIOReturnUnsupported=8, kIOReturnNoResources=9;
+    kIOReturnNotFound=7, kIOReturnUnsupported=8, kIOReturnNoResources=9, kIOReturnTimeout=10;
+enum : unsigned {
+    kIODirectionInOut=3, kIOMemoryPhysicallyContiguous=0x10,
+    kIOMemoryMapperNone=0x20, kIOMapWriteCombineCache=0x40
+};
+static void *kernel_task = (void *)0x1;
+static void *IOMalloc(size_t sz) { return std::malloc(sz); }
+static void IOFree(void *p, size_t) { std::free(p); }
+static void delay(unsigned) {}
+extern "C" void flush_dcache(vm_offset_t, unsigned, int) {}
+class IOBufferMemoryDescriptor {
+public:
+    static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(void *, unsigned, mach_vm_size_t, uint64_t) { return nullptr; }
+    void *getBytesNoCopy() { return nullptr; }
+    size_t getLength() { return 0; }
+    IOReturn prepare(unsigned) { return kIOReturnNoMemory; }
+    IOReturn complete(unsigned) { return kIOReturnSuccess; }
+    IOPhysicalAddress getPhysicalSegment(size_t, IOByteCount *, unsigned) { return 0; }
+    void release() { delete this; }
+};
 enum : unsigned long {
     kIOPMPowerStateVersion1=1, kIOPMPowerOn=0x00000002, kIOPMDeviceUsable=0x00008000, kIOPMAckImplied=0
 };
@@ -430,7 +452,8 @@ int main() {
     with tempfile.TemporaryDirectory(prefix='mh2lm-s1-smmu-') as d:
         src = Path(d) / 'test.cpp'
         binp = Path(d) / 'test'
-        src.write_text(prelude + strip_includes(smmu_h) + '\n' + tu + '\n' + harness)
+        src.write_text(prelude + strip_includes(dom_h) + '\n' + strip_includes(dom_cpp) + '\n' +
+                       strip_includes(smmu_h) + '\n' + tu + '\n' + harness)
         subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O1', '-g',
                         '-fsanitize=address,undefined', str(src), '-o', str(binp)], check=True)
         res = subprocess.run([str(binp)], env=dict(os.environ, ASAN_OPTIONS='detect_leaks=0'),
@@ -458,7 +481,7 @@ mutations = [
      'if (streamsOverlap(sid, mask, fSmrSlots[i].sid, fSmrSlots[i].mask))',
      'if (sid == fSmrSlots[i].sid && mask == fSmrSlots[i].mask)'),
     ('M4_allow_release_busy_cb',
-     'if (fCbSlots[cb].smrRefCount != 0u)',
+     'if (fCbSlots[cb].smrRefCount != 0u || fCbSlots[cb].hwProgrammed)',
      'if (false && fCbSlots[cb].smrRefCount != 0u)'),
     ('M5_allow_competing_instance',
      'bool taken = (gSmmuController != NULL);',

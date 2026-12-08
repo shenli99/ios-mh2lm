@@ -1,16 +1,18 @@
 /*
  * Qualcomm SM8150 apps_smmu (ARM SMMU-500 @ 0x15000000) single-writer IOKit driver.
  *
- * S1 contract:
- *   - Zero MMIO write helper in this translation unit (strictly read-only hardware access).
- *   - Permanently reserves all firmware/ABL-occupied SMR and CB slots discovered at arrival.
- *   - Provides token-owned free CB and SMR allocators with exact SMMU-500 Stream-ID
- *     overlap rejection so HLOS consumers can never collide with ABL/MDSS/USB or each other.
- *   - Attached to gIOPowerPlane under IOPMrootDomain (refuses unsolicited OFF).
+ * S1 + S3 + S4 contract:
+ *   - 0 MMIO writes at start(): maps GR0+GR1 (0x2000), snapshots geometry and
+ *     permanently reserves every firmware/ABL-occupied SMR and CB (CB0..CB3, SMR[0..5]).
+ *   - Hardware write helpers physically reject any firmware-owned or unallocated
+ *     SMR/CB slot; ABL CB0..CB3 pages are never mapped.
+ *   - S3/S4 controlled programming of free CB + SMR with ARM SMMU-500 readback
+ *     verification, ASID TLBI sync, sGFSR/CB_FSR fault checks, and coherent 4K DMA/IOVA.
  */
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 #include "IOQcomSMMU.h"
 #include <IOKit/IOLib.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
@@ -23,6 +25,7 @@
 
 extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
 extern "C" void ml_io_unmap(vm_offset_t, vm_size_t);
+extern "C" void flush_dcache(vm_offset_t addr, unsigned count, int phys);
 
 enum : unsigned long {
 	kIOQcomSmmuPowerStateOff   = 0,
@@ -85,10 +88,231 @@ smmuRead32(vm_offset_t base, uint32_t off)
 	return v;
 }
 
+static void
+smmuWrite32(vm_offset_t base, uint32_t off, uint32_t v)
+{
+	__asm__ volatile("dmb oshst" ::: "memory");
+	*(volatile uint32_t *)(base + off) = v;
+	__asm__ volatile("dsb osh" ::: "memory");
+}
+
+static void
+smmuCleanRange(void *, const void *va, size_t len)
+{
+	if (!va || !len) return;
+	flush_dcache((vm_offset_t)va, (unsigned)len, 0);
+	__asm__ volatile("dsb osh" ::: "memory");
+}
+
+static bool
+smmuKernelAllocPage(void *, uint64_t **vaOut, uint64_t *paOut, void **cookieOut)
+{
+	if (!vaOut || !paOut || !cookieOut) return false;
+	*vaOut = NULL;
+	*paOut = 0;
+	*cookieOut = NULL;
+	IOBufferMemoryDescriptor *bmd = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+	    kernel_task,
+	    kIODirectionInOut | kIOMemoryPhysicallyContiguous |
+	    kIOMemoryMapperNone | kIOMapWriteCombineCache,
+	    (mach_vm_size_t)kIOQcomIommuPageSize, 0xffffffffULL);
+	if (!bmd) return false;
+	if (!bmd->getBytesNoCopy() || bmd->getLength() < kIOQcomIommuPageSize ||
+	    bmd->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+		bmd->release();
+		return false;
+	}
+	IOByteCount segLen = 0;
+	IOPhysicalAddress pa = bmd->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+	if (!pa || segLen < kIOQcomIommuPageSize || (pa & kIOQcomIommuPageMask) != 0ULL) {
+		bmd->complete(kIODirectionInOut);
+		bmd->release();
+		return false;
+	}
+	*vaOut = (uint64_t *)bmd->getBytesNoCopy();
+	*paOut = (uint64_t)pa;
+	*cookieOut = (void *)bmd;
+	return true;
+}
+
+static void
+smmuKernelFreePage(void *, uint64_t *, uint64_t, void *cookie)
+{
+	if (!cookie) return;
+	IOBufferMemoryDescriptor *bmd = (IOBufferMemoryDescriptor *)cookie;
+	bmd->complete(kIODirectionInOut);
+	bmd->release();
+}
+
+static const IOQcomIommuPageOps kSmmuKernelPageOps = {
+	NULL,
+	smmuKernelAllocPage,
+	smmuKernelFreePage,
+	smmuCleanRange,
+};
+
+const IOQcomIommuPageOps *
+IOQcomSMMU::kernelPageOps(void)
+{
+	return &kSmmuKernelPageOps;
+}
+
+IOReturn
+IOQcomSMMU::allocDmaBuffer(size_t size, IOQcomSmmuDmaBuffer *out)
+{
+	if (!out || size == 0u || (size & (size_t)kIOQcomIommuPageMask) != 0u) {
+		return kIOReturnBadArgument;
+	}
+	memset(out, 0, sizeof(*out));
+	IOBufferMemoryDescriptor *bmd = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+	    kernel_task,
+	    kIODirectionInOut | kIOMemoryPhysicallyContiguous |
+	    kIOMemoryMapperNone | kIOMapWriteCombineCache,
+	    (mach_vm_size_t)size, 0xffffffffULL);
+	if (!bmd) return kIOReturnNoMemory;
+	if (!bmd->getBytesNoCopy() || bmd->getLength() < size ||
+	    bmd->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+		bmd->release();
+		return kIOReturnNoMemory;
+	}
+	IOByteCount segLen = 0;
+	IOPhysicalAddress pa = bmd->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+	if (!pa || segLen < size || (pa & kIOQcomIommuPageMask) != 0ULL) {
+		bmd->complete(kIODirectionInOut);
+		bmd->release();
+		return kIOReturnNoMemory;
+	}
+	memset(bmd->getBytesNoCopy(), 0, size);
+	smmuCleanRange(NULL, bmd->getBytesNoCopy(), size);
+	out->va     = bmd->getBytesNoCopy();
+	out->pa     = (uint64_t)pa;
+	out->size   = size;
+	out->cookie = (void *)bmd;
+	return kIOReturnSuccess;
+}
+
+void
+IOQcomSMMU::freeDmaBuffer(IOQcomSmmuDmaBuffer *buf)
+{
+	if (!buf) return;
+	if (buf->cookie) {
+		IOBufferMemoryDescriptor *bmd = (IOBufferMemoryDescriptor *)buf->cookie;
+		bmd->complete(kIODirectionInOut);
+		bmd->release();
+	}
+	memset(buf, 0, sizeof(*buf));
+}
+
 uint32_t
 IOQcomSMMU::readRegister(uint32_t off) const
 {
 	return smmuRead32(fBase, off);
+}
+
+void
+IOQcomSMMU::writeGrSmrOrS2crLocked(uint32_t smr, uint32_t off, uint32_t val)
+{
+	/* Hard guard: NEVER write firmware/ABL SMR[0..5] or S2CR[0..5]. */
+	if (smr >= fNumSmr || fSmrSlots[smr].firmwareOwned ||
+	    fSmrSlots[smr].state != kIOQcomSmmuSlotAllocated) {
+		return;
+	}
+	if (off != (kIOQcomSmmuGr0SmrBase + smr * 4u) &&
+	    off != (kIOQcomSmmuGr0S2crBase + smr * 4u)) {
+		return;
+	}
+	smmuWrite32(fBase, off, val);
+	fWriteCount++;
+}
+
+void
+IOQcomSMMU::writeGr1CbLocked(uint32_t cb, uint32_t off, uint32_t val)
+{
+	/* Hard guard: NEVER write firmware/ABL CB0..CB3 CBAR/CBA2R. */
+	if (cb >= fNumCb || fCbSlots[cb].firmwareOwned ||
+	    fCbSlots[cb].state != kIOQcomSmmuSlotAllocated) {
+		return;
+	}
+	if (off != (kIOQcomSmmuGr1CbarBase + cb * 4u) &&
+	    off != (kIOQcomSmmuGr1Cba2rBase + cb * 4u)) {
+		return;
+	}
+	smmuWrite32(fBase, off, val);
+	fWriteCount++;
+}
+
+uint32_t
+IOQcomSMMU::readCb32Locked(uint32_t cb, uint32_t off) const
+{
+	if (cb >= fNumCb || !fCbSlots[cb].cbBase || off >= fPageSize) return 0u;
+	return smmuRead32(fCbSlots[cb].cbBase, off);
+}
+
+uint64_t
+IOQcomSMMU::readCb64Locked(uint32_t cb, uint32_t off) const
+{
+	if (cb >= fNumCb || !fCbSlots[cb].cbBase || off + 4u >= fPageSize) return 0ULL;
+	uint32_t lo = smmuRead32(fCbSlots[cb].cbBase, off);
+	uint32_t hi = smmuRead32(fCbSlots[cb].cbBase, off + 4u);
+	return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+
+void
+IOQcomSMMU::writeCb32Locked(uint32_t cb, uint32_t off, uint32_t val)
+{
+	if (cb >= fNumCb || fCbSlots[cb].firmwareOwned ||
+	    fCbSlots[cb].state != kIOQcomSmmuSlotAllocated ||
+	    !fCbSlots[cb].cbBase || off >= fPageSize) {
+		return;
+	}
+	smmuWrite32(fCbSlots[cb].cbBase, off, val);
+	fWriteCount++;
+}
+
+void
+IOQcomSMMU::writeCb64Locked(uint32_t cb, uint32_t off, uint64_t val)
+{
+	writeCb32Locked(cb, off, (uint32_t)(val & 0xffffffffULL));
+	writeCb32Locked(cb, off + 4u, (uint32_t)(val >> 32));
+}
+
+IOReturn
+IOQcomSMMU::tlbSyncLocked(uint32_t cb)
+{
+	if (cb >= fNumCb || fCbSlots[cb].firmwareOwned || !fCbSlots[cb].cbBase) {
+		return kIOReturnNotPermitted;
+	}
+	writeCb32Locked(cb, kIOQcomSmmuCbTlbiasid, (uint32_t)fCbSlots[cb].asid);
+	writeCb32Locked(cb, kIOQcomSmmuCbTlbsync, 0u);
+	for (uint32_t i = 0; i < kIOQcomSmmuTlbSyncTries; ++i) {
+		if ((readCb32Locked(cb, kIOQcomSmmuCbTlbstatus) & kIOQcomSmmuTlbActive) == 0u) {
+			return kIOReturnSuccess;
+		}
+		delay(1);
+	}
+	return kIOReturnTimeout;
+}
+
+bool
+IOQcomSMMU::verifyAblSlotsIntactLocked(void) const
+{
+	for (uint32_t i = 0; i < fNumSmr; ++i) {
+		if (!fSmrSlots[i].firmwareOwned) continue;
+		uint32_t smr = readRegister(kIOQcomSmmuGr0SmrBase + i * 4u);
+		uint32_t s2cr = readRegister(kIOQcomSmmuGr0S2crBase + i * 4u);
+		if (smr != fSmrSlots[i].arrivalSmr || s2cr != fSmrSlots[i].arrivalS2cr) {
+			return false;
+		}
+	}
+	for (uint32_t k = 0; k < fNumCb; ++k) {
+		if (!fCbSlots[k].firmwareOwned) continue;
+		uint32_t cbar = readRegister(kIOQcomSmmuGr1CbarBase + k * 4u);
+		uint32_t cba2r = readRegister(kIOQcomSmmuGr1Cba2rBase + k * 4u);
+		if (cbar != fCbSlots[k].arrivalCbar || cba2r != fCbSlots[k].arrivalCba2r) {
+			return false;
+		}
+	}
+	return true;
 }
 
 bool
@@ -172,7 +396,7 @@ IOQcomSMMU::start(IOService *provider)
 	if (!provider || !IOService::start(provider)) return false;
 	fSuperStarted = true;
 
-	fLock = IOSimpleLockAlloc();
+	fLock = IOLockAlloc();
 	if (!fLock) {
 		IOService::stop(provider);
 		fSuperStarted = false;
@@ -187,7 +411,6 @@ IOQcomSMMU::start(IOService *provider)
 		return false;
 	}
 
-	/* Single hardware owner: refuse a competing instance before mapping MMIO. */
 	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
 	bool taken = (gSmmuController != NULL);
 	if (!taken) {
@@ -216,7 +439,7 @@ IOQcomSMMU::start(IOService *provider)
 		return false;
 	}
 
-	/* Strictly read-only arrival scan (0 writes). */
+	/* Strictly read-only arrival scan (0 writes at start). */
 	uint32_t scr0 = readRegister(kIOQcomSmmuGr0Scr0);
 	uint32_t id0  = readRegister(kIOQcomSmmuGr0Id0);
 	uint32_t id1  = readRegister(kIOQcomSmmuGr0Id1);
@@ -266,6 +489,8 @@ IOQcomSMMU::start(IOService *provider)
 		fSmrSlots[i].state = kIOQcomSmmuSlotReserved;
 		fSmrSlots[i].sid = smr & kIOQcomSmmuSidMask;
 		fSmrSlots[i].mask = (smr >> 16) & kIOQcomSmmuSidMask;
+		fSmrSlots[i].arrivalSmr = smr;
+		fSmrSlots[i].arrivalS2cr = s2cr;
 		fSmrSlots[i].s2cr = s2cr;
 		fSmrSlots[i].type = type;
 		fSmrSlots[i].cb = cb;
@@ -297,9 +522,9 @@ IOQcomSMMU::start(IOService *provider)
 		}
 	}
 
-	saved = IOSimpleLockLockDisableInterrupt(fLock);
+	IOLockLock(fLock);
 	fReady = true;
-	IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+	IOLockUnlock(fLock);
 
 	attachPowerPlane(provider);
 	IOQcomSmmuPowerPlaneState pmState;
@@ -323,9 +548,9 @@ IOQcomSMMU::allocateContextBank(const char *owner, uint32_t *cbOut, uint64_t *to
 	*tokenOut = 0;
 	if (!fLock) return kIOReturnNotReady;
 
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fLock);
+	IOLockLock(fLock);
 	if (!fReady || fStopping || !fBase) {
-		IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+		IOLockUnlock(fLock);
 		return kIOReturnNotReady;
 	}
 	uint32_t chosen = fNumCb;
@@ -336,19 +561,23 @@ IOQcomSMMU::allocateContextBank(const char *owner, uint32_t *cbOut, uint64_t *to
 		}
 	}
 	if (chosen >= fNumCb) {
-		IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+		IOLockUnlock(fLock);
 		return kIOReturnNoResources;
 	}
 	uint64_t token = ++fNextToken;
 	if (!token) token = ++fNextToken;
 	fCbSlots[chosen].state = kIOQcomSmmuSlotAllocated;
 	fCbSlots[chosen].smrRefCount = 0;
+	fCbSlots[chosen].hwSmrRefCount = 0;
+	fCbSlots[chosen].asid = (uint16_t)(chosen + 1u);
 	fCbSlots[chosen].token = token;
+	fCbSlots[chosen].cbBase = 0;
 	fCbSlots[chosen].owner = owner;
 	fCbSlots[chosen].firmwareOwned = false;
+	fCbSlots[chosen].hwProgrammed = false;
 	*cbOut = chosen;
 	*tokenOut = token;
-	IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+	IOLockUnlock(fLock);
 	return kIOReturnSuccess;
 }
 
@@ -358,27 +587,28 @@ IOQcomSMMU::releaseContextBank(uint32_t cb, uint64_t token)
 	if (!token) return kIOReturnBadArgument;
 	if (!fLock) return kIOReturnNotReady;
 
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fLock);
+	IOLockLock(fLock);
 	if (cb >= fNumCb) {
-		IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+		IOLockUnlock(fLock);
 		return kIOReturnBadArgument;
 	}
 	if (fCbSlots[cb].state == kIOQcomSmmuSlotReserved || fCbSlots[cb].firmwareOwned) {
-		IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+		IOLockUnlock(fLock);
 		return kIOReturnNotPermitted;
 	}
 	if (fCbSlots[cb].state != kIOQcomSmmuSlotAllocated || fCbSlots[cb].token != token) {
-		IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+		IOLockUnlock(fLock);
 		return kIOReturnNotPermitted;
 	}
-	if (fCbSlots[cb].smrRefCount != 0u) {
-		IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+	if (fCbSlots[cb].smrRefCount != 0u || fCbSlots[cb].hwProgrammed) {
+		IOLockUnlock(fLock);
 		return kIOReturnBusy;
 	}
 	fCbSlots[cb].state = kIOQcomSmmuSlotFree;
 	fCbSlots[cb].token = 0;
+	fCbSlots[cb].asid = 0;
 	fCbSlots[cb].owner = NULL;
-	IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+	IOLockUnlock(fLock);
 	return kIOReturnSuccess;
 }
 
@@ -391,33 +621,28 @@ IOQcomSMMU::allocateSmr(uint32_t sid, uint32_t mask, uint32_t cb, uint64_t cbTok
 	}
 	*smrOut = 0;
 	*smrTokenOut = 0;
-	if ((sid & ~kIOQcomSmmuSidMask) != 0u || (mask & ~kIOQcomSmmuSidMask) != 0u) {
-		return kIOReturnBadArgument;
-	}
-	/* Require canonical masked Stream ID: masked don't-care bits in sid must be zero. */
-	if ((sid & mask) != 0u) {
+	if ((sid & ~kIOQcomSmmuSidMask) != 0u || (mask & ~kIOQcomSmmuSidMask) != 0u ||
+	    (sid & mask) != 0u) {
 		return kIOReturnBadArgument;
 	}
 	if (!fLock) return kIOReturnNotReady;
 
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fLock);
+	IOLockLock(fLock);
 	if (!fReady || fStopping || !fBase) {
-		IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+		IOLockUnlock(fLock);
 		return kIOReturnNotReady;
 	}
 	if (cb >= fNumCb) {
-		IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+		IOLockUnlock(fLock);
 		return kIOReturnBadArgument;
 	}
-	/* Unconditionally protect firmware/ABL CBs (e.g., CB0..CB3, MDSS CB2) and unowned CBs. */
 	if (fCbSlots[cb].state != kIOQcomSmmuSlotAllocated ||
 	    fCbSlots[cb].firmwareOwned ||
 	    fCbSlots[cb].token != cbToken) {
-		IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+		IOLockUnlock(fLock);
 		return kIOReturnNotPermitted;
 	}
 
-	/* Reject any masked Stream-ID overlap against reserved or already-allocated SMRs. */
 	uint32_t chosen = fNumSmr;
 	for (uint32_t i = 0; i < fNumSmr; ++i) {
 		if (fSmrSlots[i].state == kIOQcomSmmuSlotFree) {
@@ -426,12 +651,12 @@ IOQcomSMMU::allocateSmr(uint32_t sid, uint32_t mask, uint32_t cb, uint64_t cbTok
 		}
 		if (streamsOverlap(sid, mask, fSmrSlots[i].sid, fSmrSlots[i].mask)) {
 			IOReturn err = fSmrSlots[i].firmwareOwned ? kIOReturnNotPermitted : kIOReturnBusy;
-			IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+			IOLockUnlock(fLock);
 			return err;
 		}
 	}
 	if (chosen >= fNumSmr) {
-		IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+		IOLockUnlock(fLock);
 		return kIOReturnNoResources;
 	}
 
@@ -440,17 +665,18 @@ IOQcomSMMU::allocateSmr(uint32_t sid, uint32_t mask, uint32_t cb, uint64_t cbTok
 	fSmrSlots[chosen].state = kIOQcomSmmuSlotAllocated;
 	fSmrSlots[chosen].sid = sid;
 	fSmrSlots[chosen].mask = mask;
-	fSmrSlots[chosen].s2cr = cb & 0xffu; /* planned TRANS -> cb; 0 MMIO writes in S1 */
+	fSmrSlots[chosen].s2cr = cb & 0xffu;
 	fSmrSlots[chosen].type = kIOQcomSmmuS2crTrans;
 	fSmrSlots[chosen].cb = cb;
 	fSmrSlots[chosen].token = token;
 	fSmrSlots[chosen].owner = owner;
 	fSmrSlots[chosen].firmwareOwned = false;
+	fSmrSlots[chosen].hwProgrammed = false;
 	fCbSlots[cb].smrRefCount++;
 
 	*smrOut = chosen;
 	*smrTokenOut = token;
-	IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+	IOLockUnlock(fLock);
 	return kIOReturnSuccess;
 }
 
@@ -460,27 +686,437 @@ IOQcomSMMU::releaseSmr(uint32_t smr, uint64_t smrToken)
 	if (!smrToken) return kIOReturnBadArgument;
 	if (!fLock) return kIOReturnNotReady;
 
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fLock);
+	IOLockLock(fLock);
 	if (smr >= fNumSmr) {
-		IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+		IOLockUnlock(fLock);
 		return kIOReturnBadArgument;
 	}
 	if (fSmrSlots[smr].state == kIOQcomSmmuSlotReserved || fSmrSlots[smr].firmwareOwned) {
-		IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+		IOLockUnlock(fLock);
 		return kIOReturnNotPermitted;
 	}
 	if (fSmrSlots[smr].state != kIOQcomSmmuSlotAllocated || fSmrSlots[smr].token != smrToken) {
-		IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+		IOLockUnlock(fLock);
 		return kIOReturnNotPermitted;
+	}
+	if (fSmrSlots[smr].hwProgrammed) {
+		IOLockUnlock(fLock);
+		return kIOReturnBusy;
 	}
 	uint32_t cb = fSmrSlots[smr].cb;
 	if (cb < fNumCb && fCbSlots[cb].smrRefCount > 0u) {
 		fCbSlots[cb].smrRefCount--;
 	}
 	memset(&fSmrSlots[smr], 0, sizeof(fSmrSlots[smr]));
-	IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+	IOLockUnlock(fLock);
 	return kIOReturnSuccess;
 }
+
+/* ---- S3 / S4 Controlled Hardware Programming ---- */
+
+IOReturn
+IOQcomSMMU::programContextBank(uint32_t cb, uint64_t cbToken,
+    const IOQcomIommuContextRegs &regs)
+{
+	if (!cbToken) return kIOReturnBadArgument;
+	if (!fLock) return kIOReturnNotReady;
+
+	IOLockLock(fLock);
+	if (!fReady || fStopping || !fBase) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotReady;
+	}
+	if (cb >= fNumCb) {
+		IOLockUnlock(fLock);
+		return kIOReturnBadArgument;
+	}
+	if (fCbSlots[cb].state != kIOQcomSmmuSlotAllocated ||
+	    fCbSlots[cb].firmwareOwned ||
+	    fCbSlots[cb].token != cbToken) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotPermitted;
+	}
+	if (fCbSlots[cb].hwProgrammed) {
+		IOLockUnlock(fLock);
+		return kIOReturnBusy;
+	}
+
+	vm_offset_t cbPa = (vm_offset_t)kIOQcomSmmuPa + (vm_offset_t)fGrHalfSize +
+	    (vm_offset_t)cb * (vm_offset_t)fPageSize;
+	vm_offset_t cbBase = smmuMapMMIO(cbPa, fPageSize);
+	if (!cbBase) {
+		IOLockUnlock(fLock);
+		return kIOReturnNoMemory;
+	}
+	fCbSlots[cb].cbBase = cbBase;
+	fCbSlots[cb].asid = regs.asid;
+
+	/* Exact ARM SMMU-500 programming sequence (vendor arm-smmu.c:1933-2019). */
+	writeGr1CbLocked(cb, kIOQcomSmmuGr1Cba2rBase + cb * 4u, kIOQcomSmmuCba2rRw64);
+	writeGr1CbLocked(cb, kIOQcomSmmuGr1CbarBase + cb * 4u, kIOQcomSmmuCbarS1Bypass);
+
+	/* TTBCR2 and TTBCR MUST be written before TTBR0/TTBR1. */
+	writeCb32Locked(cb, kIOQcomSmmuCbTtbcr2, regs.tcr2);
+	writeCb32Locked(cb, kIOQcomSmmuCbTtbcr, regs.tcr);
+	writeCb64Locked(cb, kIOQcomSmmuCbTtbr0, regs.ttbr0);
+	writeCb64Locked(cb, kIOQcomSmmuCbTtbr1, 0ULL);
+	writeCb32Locked(cb, kIOQcomSmmuCbMair0, regs.mair0);
+	writeCb32Locked(cb, kIOQcomSmmuCbMair1, regs.mair1);
+
+	/* Clear any stale arrival CB_FSR before enabling SCTLR. */
+	uint32_t staleFsr = readCb32Locked(cb, kIOQcomSmmuCbFsr);
+	if (staleFsr != 0u) {
+		writeCb32Locked(cb, kIOQcomSmmuCbFsr, staleFsr);
+	}
+	writeCb32Locked(cb, kIOQcomSmmuCbSctlr, regs.sctlr);
+
+	IOReturn syncRc = tlbSyncLocked(cb);
+	uint32_t rbCba2r = readRegister(kIOQcomSmmuGr1Cba2rBase + cb * 4u);
+	uint32_t rbCbar  = readRegister(kIOQcomSmmuGr1CbarBase + cb * 4u);
+	uint64_t rbTtbr0 = readCb64Locked(cb, kIOQcomSmmuCbTtbr0);
+	uint32_t rbSctlr = readCb32Locked(cb, kIOQcomSmmuCbSctlr);
+	uint32_t rbFsr   = readCb32Locked(cb, kIOQcomSmmuCbFsr);
+
+	bool ok = (syncRc == kIOReturnSuccess) &&
+	    ((rbCba2r & 1u) == 1u) &&
+	    ((rbCbar & 0x00030000u) == (1u << 16)) &&
+	    (rbTtbr0 == regs.ttbr0) &&
+	    ((rbSctlr & 1u) == (regs.sctlr & 1u)) &&
+	    (rbFsr == 0u);
+	if (!ok) {
+		writeCb32Locked(cb, kIOQcomSmmuCbSctlr, 0u);
+		writeGr1CbLocked(cb, kIOQcomSmmuGr1CbarBase + cb * 4u, 0u);
+		writeGr1CbLocked(cb, kIOQcomSmmuGr1Cba2rBase + cb * 4u, 0u);
+		smmuUnmapMMIO(cbBase, fPageSize);
+		fCbSlots[cb].cbBase = 0;
+		IOLockUnlock(fLock);
+		return (syncRc != kIOReturnSuccess) ? syncRc : kIOReturnIOError;
+	}
+
+	fCbSlots[cb].hwProgrammed = true;
+	IOLockUnlock(fLock);
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IOQcomSMMU::unprogramContextBank(uint32_t cb, uint64_t cbToken)
+{
+	if (!cbToken) return kIOReturnBadArgument;
+	if (!fLock) return kIOReturnNotReady;
+
+	IOLockLock(fLock);
+	if (cb >= fNumCb) {
+		IOLockUnlock(fLock);
+		return kIOReturnBadArgument;
+	}
+	if (fCbSlots[cb].state != kIOQcomSmmuSlotAllocated ||
+	    fCbSlots[cb].firmwareOwned ||
+	    fCbSlots[cb].token != cbToken) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotPermitted;
+	}
+	if (!fCbSlots[cb].hwProgrammed) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotReady;
+	}
+	if (fCbSlots[cb].hwSmrRefCount != 0u) {
+		IOLockUnlock(fLock);
+		return kIOReturnBusy;
+	}
+
+	writeCb32Locked(cb, kIOQcomSmmuCbSctlr, 0u);
+	(void)tlbSyncLocked(cb);
+	writeGr1CbLocked(cb, kIOQcomSmmuGr1CbarBase + cb * 4u, 0u);
+	writeGr1CbLocked(cb, kIOQcomSmmuGr1Cba2rBase + cb * 4u, 0u);
+
+	uint32_t rbSctlr = readCb32Locked(cb, kIOQcomSmmuCbSctlr);
+	uint32_t rbCbar  = readRegister(kIOQcomSmmuGr1CbarBase + cb * 4u);
+	if (fCbSlots[cb].cbBase) {
+		smmuUnmapMMIO(fCbSlots[cb].cbBase, fPageSize);
+		fCbSlots[cb].cbBase = 0;
+	}
+	fCbSlots[cb].hwProgrammed = false;
+	IOLockUnlock(fLock);
+	return (rbSctlr == 0u && rbCbar == 0u) ? kIOReturnSuccess : kIOReturnIOError;
+}
+
+IOReturn
+IOQcomSMMU::programSmr(uint32_t smr, uint64_t smrToken)
+{
+	if (!smrToken) return kIOReturnBadArgument;
+	if (!fLock) return kIOReturnNotReady;
+
+	IOLockLock(fLock);
+	if (!fReady || fStopping || !fBase) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotReady;
+	}
+	if (smr >= fNumSmr) {
+		IOLockUnlock(fLock);
+		return kIOReturnBadArgument;
+	}
+	if (fSmrSlots[smr].state != kIOQcomSmmuSlotAllocated ||
+	    fSmrSlots[smr].firmwareOwned ||
+	    fSmrSlots[smr].token != smrToken) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotPermitted;
+	}
+	if (fSmrSlots[smr].hwProgrammed) {
+		IOLockUnlock(fLock);
+		return kIOReturnBusy;
+	}
+	uint32_t cb = fSmrSlots[smr].cb;
+	if (cb >= fNumCb || fCbSlots[cb].firmwareOwned || !fCbSlots[cb].hwProgrammed) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotReady;
+	}
+
+	uint32_t s2crVal = ((fSmrSlots[smr].type & 0x3u) << 16) | (cb & 0xffu);
+	uint32_t smrVal  = kIOQcomSmmuSmrValid |
+	    ((fSmrSlots[smr].mask & kIOQcomSmmuSidMask) << 16) |
+	    (fSmrSlots[smr].sid & kIOQcomSmmuSidMask);
+
+	/* Write S2CR BEFORE setting SMR VALID so stream never transiently hits CB0! */
+	writeGrSmrOrS2crLocked(smr, kIOQcomSmmuGr0S2crBase + smr * 4u, s2crVal);
+	writeGrSmrOrS2crLocked(smr, kIOQcomSmmuGr0SmrBase + smr * 4u, smrVal);
+
+	uint32_t rbS2cr = readRegister(kIOQcomSmmuGr0S2crBase + smr * 4u);
+	uint32_t rbSmr  = readRegister(kIOQcomSmmuGr0SmrBase + smr * 4u);
+	if (rbS2cr != s2crVal || rbSmr != smrVal) {
+		writeGrSmrOrS2crLocked(smr, kIOQcomSmmuGr0SmrBase + smr * 4u, 0u);
+		writeGrSmrOrS2crLocked(smr, kIOQcomSmmuGr0S2crBase + smr * 4u, 0u);
+		IOLockUnlock(fLock);
+		return kIOReturnIOError;
+	}
+
+	fSmrSlots[smr].s2cr = s2crVal;
+	fSmrSlots[smr].hwProgrammed = true;
+	fCbSlots[cb].hwSmrRefCount++;
+	IOLockUnlock(fLock);
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IOQcomSMMU::unprogramSmr(uint32_t smr, uint64_t smrToken)
+{
+	if (!smrToken) return kIOReturnBadArgument;
+	if (!fLock) return kIOReturnNotReady;
+
+	IOLockLock(fLock);
+	if (smr >= fNumSmr) {
+		IOLockUnlock(fLock);
+		return kIOReturnBadArgument;
+	}
+	if (fSmrSlots[smr].state != kIOQcomSmmuSlotAllocated ||
+	    fSmrSlots[smr].firmwareOwned ||
+	    fSmrSlots[smr].token != smrToken) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotPermitted;
+	}
+	if (!fSmrSlots[smr].hwProgrammed) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotReady;
+	}
+
+	/* Clear SMR VALID FIRST, verify readback, then clear S2CR and TLBI sync. */
+	writeGrSmrOrS2crLocked(smr, kIOQcomSmmuGr0SmrBase + smr * 4u, 0u);
+	uint32_t rbSmr = readRegister(kIOQcomSmmuGr0SmrBase + smr * 4u);
+	writeGrSmrOrS2crLocked(smr, kIOQcomSmmuGr0S2crBase + smr * 4u, 0u);
+	uint32_t cb = fSmrSlots[smr].cb;
+	if (cb < fNumCb && fCbSlots[cb].hwProgrammed) {
+		(void)tlbSyncLocked(cb);
+	}
+	if (cb < fNumCb && fCbSlots[cb].hwSmrRefCount > 0u) {
+		fCbSlots[cb].hwSmrRefCount--;
+	}
+	fSmrSlots[smr].hwProgrammed = false;
+	IOLockUnlock(fLock);
+	return (rbSmr == 0u) ? kIOReturnSuccess : kIOReturnIOError;
+}
+
+IOReturn
+IOQcomSMMU::tlbSyncContextBank(uint32_t cb, uint64_t cbToken)
+{
+	if (!cbToken) return kIOReturnBadArgument;
+	if (!fLock) return kIOReturnNotReady;
+	IOLockLock(fLock);
+	if (!fReady || fStopping || cb >= fNumCb || fCbSlots[cb].firmwareOwned ||
+	    fCbSlots[cb].state != kIOQcomSmmuSlotAllocated ||
+	    fCbSlots[cb].token != cbToken || !fCbSlots[cb].hwProgrammed) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotPermitted;
+	}
+	IOReturn rc = tlbSyncLocked(cb);
+	IOLockUnlock(fLock);
+	return rc;
+}
+
+IOReturn
+IOQcomSMMU::mapDmaBuffer(IOQcomIommuDomain *domain, uint32_t cb, uint64_t cbToken,
+    uint64_t iova, uint32_t flags, IOQcomSmmuDmaBuffer *buf)
+{
+	if (!domain || !buf || !buf->va || !buf->pa || !buf->size || buf->mapped) {
+		return kIOReturnBadArgument;
+	}
+	IOReturn rc = domain->map(iova, buf->pa, (uint64_t)buf->size, flags);
+	if (rc != kIOReturnSuccess) return rc;
+	buf->iova = iova;
+	buf->mapped = true;
+	if (cbToken) {
+		/* Best-effort TLBI if CB is already programmed on hardware. */
+		(void)tlbSyncContextBank(cb, cbToken);
+	}
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IOQcomSMMU::unmapDmaBuffer(IOQcomIommuDomain *domain, uint32_t cb, uint64_t cbToken,
+    IOQcomSmmuDmaBuffer *buf)
+{
+	if (!domain || !buf || !buf->mapped) return kIOReturnBadArgument;
+	IOReturn rc = domain->unmap(buf->iova, (uint64_t)buf->size);
+	if (rc != kIOReturnSuccess) return rc;
+	buf->iova = 0;
+	buf->mapped = false;
+	if (cbToken) {
+		(void)tlbSyncContextBank(cb, cbToken);
+	}
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IOQcomSMMU::runS3S4Qup2Verification(IOQcomSmmuS3S4Report *out)
+{
+	IOQcomSmmuS3S4Report rep;
+	memset(&rep, 0, sizeof(rep));
+
+	IOQcomSmmuFaultStatus fsBefore;
+	IOReturn rc = queryGlobalFault(&fsBefore);
+	if (rc != kIOReturnSuccess) {
+		if (out) *out = rep;
+		return rc;
+	}
+	rep.gfsrBefore = fsBefore.gfsr;
+
+	uint32_t cb = 0, smrGpi = 0, smrSe = 0;
+	uint64_t cbTok = 0, smrGpiTok = 0, smrSeTok = 0;
+	IOQcomIommuDomain domain;
+	IOQcomSmmuDmaBuffer dmaBuf;
+	memset(&dmaBuf, 0, sizeof(dmaBuf));
+	bool cbAlloc = false, cbProg = false, gpiAlloc = false, gpiProg = false;
+	bool seAlloc = false, seProg = false, domInit = false;
+
+	do {
+		rc = allocateContextBank("qup2-s3s4", &cb, &cbTok);
+		if (rc != kIOReturnSuccess) break;
+		cbAlloc = true;
+		rep.cb = cb;
+		rep.asid = (uint16_t)(cb + 1u);
+
+		rc = domain.init(kIOQcomIommuDomainStage1, rep.asid, kernelPageOps());
+		if (rc != kIOReturnSuccess) break;
+		domInit = true;
+
+		rc = allocDmaBuffer((size_t)kIOQcomIommuPageSize, &dmaBuf);
+		if (rc != kIOReturnSuccess) break;
+		rep.dmaPa = dmaBuf.pa;
+		rep.iova  = (uint64_t)kIOQcomSmmuQup2IovaBase;
+
+		rc = mapDmaBuffer(&domain, cb, 0, rep.iova,
+		    kIOQcomIommuProtRead | kIOQcomIommuProtWrite, &dmaBuf);
+		if (rc != kIOReturnSuccess) break;
+
+		uint64_t walkPa = 0;
+		rc = domain.translate(rep.iova, &walkPa);
+		if (rc != kIOReturnSuccess || walkPa != rep.dmaPa) {
+			rc = kIOReturnIOError;
+			break;
+		}
+
+		IOQcomIommuContextRegs regs;
+		rc = domain.buildContextRegs(&regs);
+		if (rc != kIOReturnSuccess) break;
+
+		rc = programContextBank(cb, cbTok, regs);
+		if (rc != kIOReturnSuccess) break;
+		cbProg = true;
+
+		rc = allocateSmr(kIOQcomSmmuSidQup2Gpi, 0u, cb, cbTok, "qup2-gpi", &smrGpi, &smrGpiTok);
+		if (rc != kIOReturnSuccess) break;
+		gpiAlloc = true;
+		rep.smrGpi = smrGpi;
+
+		rc = programSmr(smrGpi, smrGpiTok);
+		if (rc != kIOReturnSuccess) break;
+		gpiProg = true;
+
+		rc = allocateSmr(kIOQcomSmmuSidQup2Se, 0u, cb, cbTok, "qup2-se", &smrSe, &smrSeTok);
+		if (rc != kIOReturnSuccess) break;
+		seAlloc = true;
+		rep.smrSe = smrSe;
+
+		rc = programSmr(smrSe, smrSeTok);
+		if (rc != kIOReturnSuccess) break;
+		seProg = true;
+
+		/* Read back programmed CB + fault state + verify ABL SMR[0..5]/CB0..CB3 intact. */
+		IOLockLock(fLock);
+		rep.ttbr0Readback = readCb64Locked(cb, kIOQcomSmmuCbTtbr0);
+		rep.sctlrReadback = readCb32Locked(cb, kIOQcomSmmuCbSctlr);
+		rep.cbFsr         = readCb32Locked(cb, kIOQcomSmmuCbFsr);
+		rep.ablIntact     = verifyAblSlotsIntactLocked();
+		IOLockUnlock(fLock);
+
+		IOQcomSmmuFaultStatus fsMid;
+		(void)queryGlobalFault(&fsMid);
+		SWEET_LOG_INFO(
+		    "SWEET SMMU: planID=S3S4 phase=bind result=0 cb=%u asid=%u smr=%u,%u iova=%#llx pa=%#llx ttbr0=%#llx sctlr=%#x cbfsr=%#x gfsr=%#x\n",
+		    rep.cb, (unsigned)rep.asid, rep.smrGpi, rep.smrSe,
+		    (unsigned long long)rep.iova, (unsigned long long)rep.dmaPa,
+		    (unsigned long long)rep.ttbr0Readback, rep.sctlrReadback,
+		    rep.cbFsr, fsMid.gfsr);
+
+		if (!rep.ablIntact || rep.cbFsr != 0u || fsMid.gfsr != 0u) {
+			rc = kIOReturnIOError;
+		}
+	} while (false);
+
+	/* Strict reverse teardown: unprogram SMRs -> unprogram CB -> release slots -> free DMA & PT. */
+	IOReturn tearRc = kIOReturnSuccess;
+	if (seProg)  { IOReturn r = unprogramSmr(smrSe, smrSeTok);   if (tearRc == kIOReturnSuccess) tearRc = r; }
+	if (seAlloc) { IOReturn r = releaseSmr(smrSe, smrSeTok);     if (tearRc == kIOReturnSuccess) tearRc = r; }
+	if (gpiProg) { IOReturn r = unprogramSmr(smrGpi, smrGpiTok); if (tearRc == kIOReturnSuccess) tearRc = r; }
+	if (gpiAlloc){ IOReturn r = releaseSmr(smrGpi, smrGpiTok);   if (tearRc == kIOReturnSuccess) tearRc = r; }
+	if (cbProg)  { IOReturn r = unprogramContextBank(cb, cbTok); if (tearRc == kIOReturnSuccess) tearRc = r; }
+	if (cbAlloc) { IOReturn r = releaseContextBank(cb, cbTok);   if (tearRc == kIOReturnSuccess) tearRc = r; }
+	if (dmaBuf.mapped && domInit) (void)unmapDmaBuffer(&domain, cb, 0, &dmaBuf);
+	freeDmaBuffer(&dmaBuf);
+	if (domInit) domain.destroy();
+
+	IOQcomSmmuFaultStatus fsAfter;
+	(void)queryGlobalFault(&fsAfter);
+	IOLockLock(fLock);
+	bool intactAfter = verifyAblSlotsIntactLocked();
+	rep.writes = fWriteCount;
+	IOLockUnlock(fLock);
+
+	rep.gfsrAfter = fsAfter.gfsr;
+	rep.ablIntact = rep.ablIntact && intactAfter;
+	IOReturn finalRc = (rc != kIOReturnSuccess) ? rc : tearRc;
+	if (finalRc == kIOReturnSuccess && (!rep.ablIntact || rep.gfsrAfter != 0u)) {
+		finalRc = kIOReturnIOError;
+	}
+	rep.passed = (finalRc == kIOReturnSuccess);
+
+	SWEET_LOG_INFO(
+	    "SWEET SMMU: planID=S3S4 phase=verify-unbind result=%d abl-intact=%u cb=%u gfsr=%#x writes=%u\n",
+	    finalRc, rep.ablIntact ? 1u : 0u, rep.cb, rep.gfsrAfter, rep.writes);
+
+	if (out) *out = rep;
+	return finalRc;
+}
+
+/* ---- Read-only Diagnostics ---- */
 
 IOReturn
 IOQcomSMMU::queryGlobalFault(IOQcomSmmuFaultStatus *out)
@@ -489,9 +1125,9 @@ IOQcomSMMU::queryGlobalFault(IOQcomSmmuFaultStatus *out)
 	memset(out, 0, sizeof(*out));
 	if (!fLock) return kIOReturnNotReady;
 
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fLock);
+	IOLockLock(fLock);
 	if (!fReady || fStopping || !fBase) {
-		IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+		IOLockUnlock(fLock);
 		return kIOReturnNotReady;
 	}
 	out->scr0    = readRegister(kIOQcomSmmuGr0Scr0);
@@ -501,7 +1137,28 @@ IOQcomSMMU::queryGlobalFault(IOQcomSmmuFaultStatus *out)
 	out->clientPortDisabled = (out->scr0 & kIOQcomSmmuScr0ClientPd) != 0u;
 	out->unidentifiedFault  = (out->scr0 & kIOQcomSmmuScr0Usfcfg) != 0u;
 	out->faultActive        = (out->gfsr != 0u);
-	IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+	IOLockUnlock(fLock);
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IOQcomSMMU::queryContextFault(uint32_t cb, IOQcomSmmuCbFaultStatus *out)
+{
+	if (!out) return kIOReturnBadArgument;
+	memset(out, 0, sizeof(*out));
+	if (!fLock) return kIOReturnNotReady;
+
+	IOLockLock(fLock);
+	if (!fReady || fStopping || cb >= fNumCb || !fCbSlots[cb].hwProgrammed || !fCbSlots[cb].cbBase) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotReady;
+	}
+	out->fsr         = readCb32Locked(cb, kIOQcomSmmuCbFsr);
+	out->far         = readCb64Locked(cb, kIOQcomSmmuCbFar);
+	out->fsynr0      = readCb32Locked(cb, kIOQcomSmmuCbFsynr0);
+	out->sctlr       = readCb32Locked(cb, kIOQcomSmmuCbSctlr);
+	out->faultActive = (out->fsr != 0u);
+	IOLockUnlock(fLock);
 	return kIOReturnSuccess;
 }
 
@@ -512,13 +1169,13 @@ IOQcomSMMU::querySmr(uint32_t smr, IOQcomSmmuSmrInfo *out)
 	memset(out, 0, sizeof(*out));
 	if (!fLock) return kIOReturnNotReady;
 
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fLock);
+	IOLockLock(fLock);
 	if (!fReady || fStopping || !fBase) {
-		IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+		IOLockUnlock(fLock);
 		return kIOReturnNotReady;
 	}
 	if (smr >= fNumSmr) {
-		IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+		IOLockUnlock(fLock);
 		return kIOReturnBadArgument;
 	}
 	out->index         = smr;
@@ -530,7 +1187,8 @@ IOQcomSMMU::querySmr(uint32_t smr, IOQcomSmmuSmrInfo *out)
 	out->cb            = fSmrSlots[smr].cb;
 	out->owner         = fSmrSlots[smr].owner;
 	out->firmwareOwned = fSmrSlots[smr].firmwareOwned;
-	IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+	out->hwProgrammed  = fSmrSlots[smr].hwProgrammed;
+	IOLockUnlock(fLock);
 	return kIOReturnSuccess;
 }
 
@@ -541,13 +1199,13 @@ IOQcomSMMU::queryContextBank(uint32_t cb, IOQcomSmmuCbInfo *out)
 	memset(out, 0, sizeof(*out));
 	if (!fLock) return kIOReturnNotReady;
 
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fLock);
+	IOLockLock(fLock);
 	if (!fReady || fStopping || !fBase) {
-		IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+		IOLockUnlock(fLock);
 		return kIOReturnNotReady;
 	}
 	if (cb >= fNumCb) {
-		IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+		IOLockUnlock(fLock);
 		return kIOReturnBadArgument;
 	}
 	out->index         = cb;
@@ -555,9 +1213,11 @@ IOQcomSMMU::queryContextBank(uint32_t cb, IOQcomSmmuCbInfo *out)
 	out->arrivalCbar   = fCbSlots[cb].arrivalCbar;
 	out->arrivalCba2r  = fCbSlots[cb].arrivalCba2r;
 	out->smrRefCount   = fCbSlots[cb].smrRefCount;
+	out->hwSmrRefCount = fCbSlots[cb].hwSmrRefCount;
 	out->owner         = fCbSlots[cb].owner;
 	out->firmwareOwned = fCbSlots[cb].firmwareOwned;
-	IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+	out->hwProgrammed  = fCbSlots[cb].hwProgrammed;
+	IOLockUnlock(fLock);
 	return kIOReturnSuccess;
 }
 
@@ -568,9 +1228,9 @@ IOQcomSMMU::lookupStream(uint32_t sid, IOQcomSmmuStreamLookup *out)
 	memset(out, 0, sizeof(*out));
 	if (!fLock) return kIOReturnNotReady;
 
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fLock);
+	IOLockLock(fLock);
 	if (!fReady || fStopping || !fBase) {
-		IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+		IOLockUnlock(fLock);
 		return kIOReturnNotReady;
 	}
 	for (uint32_t i = 0; i < fNumSmr; ++i) {
@@ -587,7 +1247,7 @@ IOQcomSMMU::lookupStream(uint32_t sid, IOQcomSmmuStreamLookup *out)
 			break;
 		}
 	}
-	IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+	IOLockUnlock(fLock);
 	return kIOReturnSuccess;
 }
 
@@ -598,9 +1258,9 @@ IOQcomSMMU::copySnapshot(IOQcomSmmuSnapshot *out)
 	memset(out, 0, sizeof(*out));
 	if (!fLock) return kIOReturnNotReady;
 
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fLock);
+	IOLockLock(fLock);
 	if (!fReady || fStopping || !fBase) {
-		IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+		IOLockUnlock(fLock);
 		return kIOReturnNotReady;
 	}
 	out->basePa      = kIOQcomSmmuPa;
@@ -627,7 +1287,7 @@ IOQcomSMMU::copySnapshot(IOQcomSmmuSnapshot *out)
 	}
 	out->writeCount = fWriteCount;
 	out->ready = true;
-	IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+	IOLockUnlock(fLock);
 	return kIOReturnSuccess;
 }
 
@@ -869,23 +1529,42 @@ IOQcomSMMU::shutdown(void)
 	}
 
 	if (!fLock) return;
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fLock);
+	IOLockLock(fLock);
 	fStopping = true;
 	fReady = false;
+	/* Unprogram any remaining HLOS-owned SMRs before CBs; never touch firmware slots. */
 	for (uint32_t i = 0; i < fNumSmr; ++i) {
-		if (fSmrSlots[i].state == kIOQcomSmmuSlotAllocated) {
+		if (fSmrSlots[i].state == kIOQcomSmmuSlotAllocated && !fSmrSlots[i].firmwareOwned) {
+			if (fSmrSlots[i].hwProgrammed && fBase) {
+				writeGrSmrOrS2crLocked(i, kIOQcomSmmuGr0SmrBase + i * 4u, 0u);
+				writeGrSmrOrS2crLocked(i, kIOQcomSmmuGr0S2crBase + i * 4u, 0u);
+			}
 			memset(&fSmrSlots[i], 0, sizeof(fSmrSlots[i]));
 		}
 	}
 	for (uint32_t k = 0; k < fNumCb; ++k) {
-		if (fCbSlots[k].state == kIOQcomSmmuSlotAllocated) {
+		if (fCbSlots[k].state == kIOQcomSmmuSlotAllocated && !fCbSlots[k].firmwareOwned) {
+			if (fCbSlots[k].hwProgrammed && fCbSlots[k].cbBase) {
+				writeCb32Locked(k, kIOQcomSmmuCbSctlr, 0u);
+				(void)tlbSyncLocked(k);
+				if (fBase) {
+					writeGr1CbLocked(k, kIOQcomSmmuGr1CbarBase + k * 4u, 0u);
+					writeGr1CbLocked(k, kIOQcomSmmuGr1Cba2rBase + k * 4u, 0u);
+				}
+			}
+			if (fCbSlots[k].cbBase) {
+				smmuUnmapMMIO(fCbSlots[k].cbBase, fPageSize);
+				fCbSlots[k].cbBase = 0;
+			}
 			fCbSlots[k].state = kIOQcomSmmuSlotFree;
 			fCbSlots[k].smrRefCount = 0;
+			fCbSlots[k].hwSmrRefCount = 0;
 			fCbSlots[k].token = 0;
 			fCbSlots[k].owner = NULL;
+			fCbSlots[k].hwProgrammed = false;
 		}
 	}
-	IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+	IOLockUnlock(fLock);
 }
 
 void
@@ -896,7 +1575,7 @@ IOQcomSMMU::releaseResources(void)
 		fBase = 0;
 	}
 	if (fLock) {
-		IOSimpleLockFree(fLock);
+		IOLockFree(fLock);
 		fLock = NULL;
 	}
 	if (fPmLock) {
@@ -930,7 +1609,7 @@ IOQcomSMMU::free(void)
 	IOService::free();
 }
 
-/* ---- C board startup & read-only fault facade ---- */
+/* ---- C board startup & verification / fault facades ---- */
 
 extern "C" int
 sweet_smmu_start(void)
@@ -959,6 +1638,16 @@ sweet_smmu_start(void)
 }
 
 extern "C" int
+sweet_smmu_verify_s3_s4(void)
+{
+	IOQcomSMMU *ctrl = IOQcomSMMU::copyController();
+	if (!ctrl) return -1;
+	IOReturn rc = ctrl->runS3S4Qup2Verification(NULL);
+	ctrl->release();
+	return (rc == kIOReturnSuccess) ? 0 : -1;
+}
+
+extern "C" int
 sweet_smmu_query_fault(uint32_t *scr0_out, uint32_t *gfsr_out,
     uint32_t *gfsynr0_out, uint32_t *gfsynr1_out)
 {
@@ -979,6 +1668,7 @@ sweet_smmu_query_fault(uint32_t *scr0_out, uint32_t *gfsr_out,
 #else
 #include <stdint.h>
 extern "C" int sweet_smmu_start(void) { return -1; }
+extern "C" int sweet_smmu_verify_s3_s4(void) { return -1; }
 extern "C" int sweet_smmu_query_fault(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d)
 {
 	(void)a; (void)b; (void)c; (void)d;

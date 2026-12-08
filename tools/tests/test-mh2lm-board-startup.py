@@ -72,6 +72,7 @@ int gic_install() { return 0; }
 void gic_log_enabled(const char *) {}
 int sweet_pdc_start() { calls.push_back(0); return pdcFail ? -1 : 0; }
 int sweet_smmu_start() { calls.push_back(9); return smmuFail ? -1 : 0; }
+int sweet_smmu_verify_s3_s4() { calls.push_back(12); return smmuFail ? -1 : 0; }
 int sweet_qup2_clock_start() { calls.push_back(10); return qupClkFail ? -1 : 0; }
 int sweet_qup2_probe_clocked() { calls.push_back(11); return qupClkFail ? -1 : 0; }
 int sweet_spmi_mux_start() { calls.push_back(1); return muxFail ? -1 : 0; }
@@ -98,9 +99,9 @@ int main(int argc, char **argv) {
         keyFail=!std::strcmp(argv[1],"keys-fail");
     }
     sweet_board_init();
-    assert((calls==std::vector<int>{0,9,10,1,7,2,3,4,5,6,8,11}));
+    assert((calls==std::vector<int>{0,9,10,1,7,2,3,4,5,6,8,11,12}));
     sweet_board_init(); // root mount retries must not duplicate drivers
-    assert(calls.size()==12);
+    assert(calls.size()==13);
     std::printf("PASS: board startup %s; independent fan-out, one-shot\n",argc>1?argv[1]:"normal");
 }
 '''

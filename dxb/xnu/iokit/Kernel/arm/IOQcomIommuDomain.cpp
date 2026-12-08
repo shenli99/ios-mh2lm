@@ -395,23 +395,26 @@ IOQcomIommuDomain::buildContextRegs(IOQcomIommuContextRegs *out) const
 	out->asid = fAsid;
 	out->bypass = (fMode == kIOQcomIommuDomainBypass);
 	if (out->bypass) {
-		/* Bypass mode: M=0 (translation disabled), CFCFG=1, CFIE=1 */
-		out->sctlr = (1u << 6) | (1u << 5);
+		/* Bypass mode: M=0, HUPCF=1 (bit 8), CFIE=1 (bit 6), CFRE=1 (bit 5),
+		 * AFE=1 (bit 2), TRE=1 (bit 1), SHCFG_NSH (3<<22). */
+		out->sctlr = (3u << 22) | (1u << 8) | (1u << 6) | (1u << 5) |
+		             (1u << 2) | (1u << 1);
 		return kIOReturnSuccess;
 	}
 	/*
-	 * ARM SMMU-500 AArch64 Stage-1 4KB 39-bit (T0SZ = 25):
+	 * ARM SMMU-500 AArch64 Stage-1 4KB 39-bit (T0SZ = 25), verbatim arm-smmu-regs.h:
 	 *   TTBR0: ASID[63:48] | BADDR[47:12]
-	 *   TCR:   TG0=0 (4K) | SH0=3 (IS) | ORGN0=1 (WBWA) | IRGN0=1 (WBWA) | EPD1=1 | T0SZ=25
-	 *   TCR2:  SEP=7 (39-bit -> 0x7 downstream) | PASize=5 (48-bit) | AS=1 (16-bit ASID)
-	 *   SCTLR: CFIE=1 (bit 6) | CFCFG=1 (bit 5) | M=1 (bit 0)
+	 *   TCR:   EPD1=1 (23) | TG0=0 (4K) | SH0=3 (12) | ORGN0=1 (10) | IRGN0=1 (8) | T0SZ=25
+	 *   TCR2:  SEP_UPSTREAM=7 (15) | AS=1 (4, 16-bit ASID) | PASize=5 (48-bit)
+	 *   SCTLR: SHCFG_NSH (22) | S1_ASIDPNE (12) | HUPCF (8) | CFIE (6) | CFRE (5) | AFE (2) | TRE (1) | M (0)
 	 */
 	out->ttbr0 = ((uint64_t)fAsid << 48) | (fRoot->pa & kIOQcomPteAddrMask);
 	out->tcr   = (1u << 23) | (3u << 12) | (1u << 10) | (1u << 8) | 25u;
-	out->tcr2  = (1u << 4) | (7u << 5) | 5u;
+	out->tcr2  = (7u << 15) | (1u << 4) | 5u;
 	out->mair0 = kIOQcomIommuMair0Value;
 	out->mair1 = kIOQcomIommuMair1Value;
-	out->sctlr = (1u << 6) | (1u << 5) | (1u << 0);
+	out->sctlr = (3u << 22) | (1u << 12) | (1u << 8) | (1u << 6) |
+	             (1u << 5) | (1u << 2) | (1u << 1) | (1u << 0);
 	return kIOReturnSuccess;
 }
 

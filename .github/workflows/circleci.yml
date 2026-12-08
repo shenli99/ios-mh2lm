@@ -517,6 +517,13 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomQupClock.cpp 'SWEET QUPV3 CLK: planID=Q1 phase=q0b-done result=%d se17=%u gsi=%u vote2=%#x restored=%u writes=%u'
             require_marker xnu/bsd/dev/sweet_board.c 'if (sweet_qup2_clock_start() != 0)'
             require_marker xnu/bsd/dev/sweet_board.c '(void)sweet_qup2_probe_clocked();'
+            # S3 + S4: IOQcomSMMU controlled hardware CB/SMR programming + QUPv3_2 coherent DMA/IOVA verification.
+            require_marker xnu/iokit/Kernel/arm/IOQcomSMMU.h 'int sweet_smmu_verify_s3_s4(void);'
+            require_marker xnu/iokit/Kernel/arm/IOQcomSMMU.h 'IOReturn programContextBank(uint32_t cb, uint64_t cbToken,'
+            require_marker xnu/iokit/Kernel/arm/IOQcomSMMU.h 'IOReturn programSmr(uint32_t smr, uint64_t smrToken);'
+            require_marker xnu/iokit/Kernel/arm/IOQcomSMMU.cpp 'SWEET SMMU: planID=S3S4 phase=bind result=0 cb=%u asid=%u smr=%u,%u iova=%#llx pa=%#llx ttbr0=%#llx sctlr=%#x cbfsr=%#x gfsr=%#x'
+            require_marker xnu/iokit/Kernel/arm/IOQcomSMMU.cpp 'SWEET SMMU: planID=S3S4 phase=verify-unbind result=%d abl-intact=%u cb=%u gfsr=%#x writes=%u'
+            require_marker xnu/bsd/dev/sweet_board.c '(void)sweet_smmu_verify_s3_s4();'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=executor result=0 channel=display drv=%u owner=%s intid=%u epoch=%u windows=%u ranges=%u stores=0 writes-at-start=0 workloop=own'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=line result=0 channel=display drv=%u intid=%u epoch=%u owner=channel; ACTIVE completion on own workloop, no status polling'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=install result=0 channel=display drv=%u epoch=%u detail=completion-client'

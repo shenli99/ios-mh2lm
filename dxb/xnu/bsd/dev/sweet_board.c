@@ -16,6 +16,7 @@ extern void sweet_sample_start(void);
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 extern int sweet_pdc_start(void);
 extern int sweet_smmu_start(void);
+extern int sweet_smmu_verify_s3_s4(void);
 extern int sweet_qup2_clock_start(void);
 extern int sweet_qup2_probe_clocked(void);
 extern void sweet_display_probe_init(void);
@@ -78,6 +79,7 @@ sweet_board_init(void)
 	sweet_display_probe_init();
 	sweet_platform_probe_run();
 	(void)sweet_qup2_probe_clocked();
+	(void)sweet_smmu_verify_s3_s4();
 #endif
 	SWEET_LOG_INFO("SWEET BOARD: device init dispatched; storage remains root-owned\n");
 	/* Live SPI inventory for the staged interrupt migration. */
