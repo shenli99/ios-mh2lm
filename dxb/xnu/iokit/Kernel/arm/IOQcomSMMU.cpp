@@ -854,21 +854,30 @@ IOQcomSMMU::unprogramContextBank(uint32_t cb, uint64_t cbToken)
 		return kIOReturnBusy;
 	}
 
+	/*
+	 * Disable translation (SCTLR=0) and flush ASID TLB; on Stage-1-only NS
+	 * views (ID0.S2TS==0 on SM8150 apps_smmu), CBAR.TYPE cannot be forced to
+	 * S2_TRANS (0b00), so matching vendor arm-smmu.c:1926 we clear SCTLR=0,
+	 * clear CBA2R=0, and verify SCTLR.M == 0 on readback.
+	 */
 	writeCb32Locked(cb, kIOQcomSmmuCbSctlr, 0u);
 	(void)tlbSyncLocked(cb);
-	writeGr1CbLocked(cb, kIOQcomSmmuGr1CbarBase + cb * 4u, 0u);
 	writeGr1CbLocked(cb, kIOQcomSmmuGr1Cba2rBase + cb * 4u, 0u);
 
 	uint32_t rbSctlr = readCb32Locked(cb, kIOQcomSmmuCbSctlr);
 	uint32_t rbCbar  = readRegister(kIOQcomSmmuGr1CbarBase + cb * 4u);
+	if ((rbSctlr & 1u) != 0u) {
+		SWEET_LOG_WARN(
+		    "SWEET SMMU: planID=S3S4 phase=unbind-diag kind=cb cb=%u sctlr=%#x cbar=%#x\n",
+		    cb, rbSctlr, rbCbar);
+	}
 	if (fCbSlots[cb].cbBase) {
 		smmuUnmapMMIO(fCbSlots[cb].cbBase, fPageSize);
 		fCbSlots[cb].cbBase = 0;
 	}
 	fCbSlots[cb].hwProgrammed = false;
 	IOLockUnlock(fLock);
-	return ((rbSctlr & 1u) == 0u && (rbCbar & 0x00030000u) == 0u) ?
-	    kIOReturnSuccess : kIOReturnIOError;
+	return ((rbSctlr & 1u) == 0u) ? kIOReturnSuccess : kIOReturnIOError;
 }
 
 IOReturn
@@ -955,6 +964,11 @@ IOQcomSMMU::unprogramSmr(uint32_t smr, uint64_t smrToken)
 	/* Clear SMR VALID FIRST, verify readback, then clear S2CR and TLBI sync. */
 	writeGrSmrOrS2crLocked(smr, kIOQcomSmmuGr0SmrBase + smr * 4u, 0u);
 	uint32_t rbSmr = readRegister(kIOQcomSmmuGr0SmrBase + smr * 4u);
+	if ((rbSmr & kIOQcomSmmuSmrValid) != 0u) {
+		SWEET_LOG_WARN(
+		    "SWEET SMMU: planID=S3S4 phase=unbind-diag kind=smr smr=%u val=%#x\n",
+		    smr, rbSmr);
+	}
 	writeGrSmrOrS2crLocked(smr, kIOQcomSmmuGr0S2crBase + smr * 4u, 0u);
 	uint32_t cb = fSmrSlots[smr].cb;
 	if (cb < fNumCb && fCbSlots[cb].hwProgrammed) {
@@ -965,7 +979,7 @@ IOQcomSMMU::unprogramSmr(uint32_t smr, uint64_t smrToken)
 	}
 	fSmrSlots[smr].hwProgrammed = false;
 	IOLockUnlock(fLock);
-	return (rbSmr == 0u) ? kIOReturnSuccess : kIOReturnIOError;
+	return ((rbSmr & kIOQcomSmmuSmrValid) == 0u) ? kIOReturnSuccess : kIOReturnIOError;
 }
 
 IOReturn

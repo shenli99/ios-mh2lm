@@ -66,7 +66,7 @@ prelude = r'''
 #define SWEET_LOG_INFO(...) ((void)0)
 #define SWEET_LOG_ERROR(...) ((void)0)
 static std::vector<int> calls;
-static bool pdcFail, smmuFail, qupClkFail, muxFail, keysDisabled, keyFail, adcFail;
+static bool pdcFail, smmuFail, qupClkFail, gpiDmaFail, muxFail, keysDisabled, keyFail, adcFail;
 /* GIC controller entry points the board calls before the children. */
 int gic_install() { return 0; }
 void gic_log_enabled(const char *) {}
@@ -75,6 +75,8 @@ int sweet_smmu_start() { calls.push_back(9); return smmuFail ? -1 : 0; }
 int sweet_smmu_verify_s3_s4() { calls.push_back(12); return smmuFail ? -1 : 0; }
 int sweet_qup2_clock_start() { calls.push_back(10); return qupClkFail ? -1 : 0; }
 int sweet_qup2_probe_clocked() { calls.push_back(11); return qupClkFail ? -1 : 0; }
+int sweet_gpi_dma_start() { calls.push_back(13); return gpiDmaFail ? -1 : 0; }
+int sweet_gpi_verify_g2() { calls.push_back(14); return gpiDmaFail ? -1 : 0; }
 int sweet_spmi_mux_start() { calls.push_back(1); return muxFail ? -1 : 0; }
 int sweet_adc5_init() { calls.push_back(7); return adcFail ? -1 : 0; }
 void sweet_keys_init() {
@@ -93,15 +95,19 @@ int main(int argc, char **argv) {
         pdcFail=!std::strcmp(argv[1],"pdc-fail");
         smmuFail=!std::strcmp(argv[1],"smmu-fail");
         qupClkFail=!std::strcmp(argv[1],"qupclk-fail");
+        gpiDmaFail=!std::strcmp(argv[1],"gpidma-fail");
         muxFail=!std::strcmp(argv[1],"mux-fail");
         adcFail=!std::strcmp(argv[1],"adc-fail");
         keysDisabled=!std::strcmp(argv[1],"keys-disabled");
         keyFail=!std::strcmp(argv[1],"keys-fail");
     }
     sweet_board_init();
-    assert((calls==std::vector<int>{0,9,10,1,7,2,3,4,5,6,8,11,12}));
+    std::vector<int> expected = smmuFail
+        ? std::vector<int>{0,9,10,13,1,7,2,3,4,5,6,8,11,12}
+        : std::vector<int>{0,9,10,13,1,7,2,3,4,5,6,8,11,12,14};
+    assert(calls == expected);
     sweet_board_init(); // root mount retries must not duplicate drivers
-    assert(calls.size()==13);
+    assert(calls.size() == expected.size());
     std::printf("PASS: board startup %s; independent fan-out, one-shot\n",argc>1?argv[1]:"normal");
 }
 '''
@@ -111,7 +117,7 @@ with tempfile.TemporaryDirectory(prefix='mh2lm-board-start-') as d:
     src.write_text(prelude+body+checks)
     subprocess.run([os.environ.get('CXX','c++'), '-std=c++17', '-O1', '-g',
                     '-fsanitize=address,undefined', str(src), '-o', str(binary)], check=True)
-    for scenario in ['normal','pdc-fail','smmu-fail','qupclk-fail','keys-disabled','keys-fail','mux-fail','adc-fail']:
+    for scenario in ['normal','pdc-fail','smmu-fail','qupclk-fail','gpidma-fail','keys-disabled','keys-fail','mux-fail','adc-fail']:
         subprocess.run([str(binary),scenario],
                        env=dict(os.environ, ASAN_OPTIONS='detect_leaks=0'), check=True)
 print('PASS: BSD phase, UFS storage-only startup, key consumer ownership')

@@ -337,9 +337,9 @@ int main() {
     int idxS2cr6Unbind = findLast(0x15000c18u);
     assert(idxSmr6Unbind > idxSmr6Bind && idxSmr6Unbind < idxS2cr6Unbind);
 
-    /* Post-unbind: CB4 and SMR[6..7] cleared in hardware & free in ledger */
+    /* Post-unbind: CB4 SCTLR/CBA2R and SMR[6..7] cleared in hardware & free in ledger */
     assert(gRegs[0x15000818u] == 0u && gRegs[0x1500081cu] == 0u);
-    assert(gRegs[0x15001010u] == 0u && gRegs[0x15084000u] == 0u);
+    assert(gRegs[0x15001810u] == 0u && gRegs[0x15084000u] == 0u);
     IOQcomSmmuSnapshot snap{};
     assert(ctrl->copySnapshot(&snap) == kIOReturnSuccess);
     assert(snap.reservedSmrCount == 6u && snap.freeSmrCount == 88u);
@@ -440,7 +440,7 @@ mutations = [
      'writeGrSmrOrS2crLocked(smr, kIOQcomSmmuGr0S2crBase + smr * 4u, s2crVal);\n\twriteGrSmrOrS2crLocked(smr, kIOQcomSmmuGr0SmrBase + smr * 4u, smrVal);',
      'writeGrSmrOrS2crLocked(smr, kIOQcomSmmuGr0SmrBase + smr * 4u, smrVal);\n\twriteGrSmrOrS2crLocked(smr, kIOQcomSmmuGr0S2crBase + smr * 4u, s2crVal);'),
     ('M3_s2cr_before_smr_unbind',
-     'writeGrSmrOrS2crLocked(smr, kIOQcomSmmuGr0SmrBase + smr * 4u, 0u);\n\tuint32_t rbSmr = readRegister(kIOQcomSmmuGr0SmrBase + smr * 4u);\n\twriteGrSmrOrS2crLocked(smr, kIOQcomSmmuGr0S2crBase + smr * 4u, 0u);',
+     'writeGrSmrOrS2crLocked(smr, kIOQcomSmmuGr0SmrBase + smr * 4u, 0u);\n\tuint32_t rbSmr = readRegister(kIOQcomSmmuGr0SmrBase + smr * 4u);\n\tif ((rbSmr & kIOQcomSmmuSmrValid) != 0u) {\n\t\tSWEET_LOG_WARN(\n\t\t    "SWEET SMMU: planID=S3S4 phase=unbind-diag kind=smr smr=%u val=%#x\\n",\n\t\t    smr, rbSmr);\n\t}\n\twriteGrSmrOrS2crLocked(smr, kIOQcomSmmuGr0S2crBase + smr * 4u, 0u);',
      'writeGrSmrOrS2crLocked(smr, kIOQcomSmmuGr0S2crBase + smr * 4u, 0u);\n\twriteGrSmrOrS2crLocked(smr, kIOQcomSmmuGr0SmrBase + smr * 4u, 0u);\n\tuint32_t rbSmr = readRegister(kIOQcomSmmuGr0SmrBase + smr * 4u);'),
     ('M4_allow_unprogram_cb_with_active_smr',
      'if (fCbSlots[cb].hwSmrRefCount != 0u)',
