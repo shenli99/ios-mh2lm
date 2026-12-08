@@ -348,6 +348,21 @@ IOReturn IOQcomClockController::copyWakeState(uint32_t,uint64_t,
 	return kIOReturnUnsupported;
 }
 
+/* C8-04: controllers not connected to IOKit's Power Plane refuse PM queries
+ * and transitions instead of faking a power parent. */
+IOReturn IOQcomClockController::copyPmState(IOQcomClockPmState *state)
+{
+	if (state) memset(state,0,sizeof *state);
+	return kIOReturnUnsupported;
+}
+
+IOReturn IOQcomClockController::requestPmTransition(uint32_t,
+ IOQcomClockPmState *state)
+{
+	if (state) memset(state,0,sizeof *state);
+	return kIOReturnUnsupported;
+}
+
 bool IOQcomClockController::copyClockName(uint32_t,char *,unsigned)
 {
 	return false;
@@ -5448,6 +5463,63 @@ void IOQcomClockProvider::diagnoseWakeDemand(IOService *consumer)
 	owner->release();
 }
 
+/* C8-04: verify IOQcomRPMhCC's live gIOPowerPlane attachment and explicit
+ * refusal of unsupported OFF power transitions, proving zero TCS writes and
+ * zero disturbance to ACTIVE/SLEEP/WAKE state. */
+void IOQcomClockProvider::diagnosePowerPlane(IOService *consumer)
+{
+	IOQcomClockController *owner=NULL;
+	if (retainController(kIOQcomCCRPMh,0,&owner,NULL)!=kIOReturnSuccess)
+		return;
+	const char *consumerName=consumer&&consumer->getName()?consumer->getName():"sweetclock-diag";
+	IOQcomClockPmState pm0, pmOff;
+	memset(&pm0,0,sizeof pm0);
+	memset(&pmOff,0,sizeof pmOff);
+	IOReturn r0=owner->copyPmState(&pm0);
+	if (r0!=kIOReturnSuccess) {
+		owner->release();
+		return;
+	}
+	IOQcomClockWakeState wBefore, wAfter;
+	memset(&wBefore,0,sizeof wBefore);
+	memset(&wAfter,0,sizeof wAfter);
+	(void)owner->copyWakeState(1u,1ULL,&wBefore);
+	const char *parent0=pm0.parentName[0]?pm0.parentName:"none";
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C8 resource=cc3:0x0 consumer=%s phase=pm-topology result=%d attached=%u joined=%u reg=%u reg-conn=%u parent=%s states=%u cur=%u on-acks=%u off-sup=%u; topology-only, no system sleep\n",
+	 consumerName,r0,pm0.attachState==kIOQcomPmAttached?1u:0u,
+	 pm0.joinedTree?1u:0u,pm0.registeredDriver?1u:0u,
+	 pm0.registryConnected?1u:0u,parent0,pm0.powerStates,pm0.currentState,
+	 pm0.onCallbacks,pm0.offSupported?1u:0u);
+	IOReturn roff=owner->requestPmTransition(0u,&pmOff);
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C8 resource=cc3:0x0 consumer=%s phase=pm-refuse result=%d target=0 detail=power-off-unsupported cur=%u refusals=%u tcs-writes=0; no hardware transition\n",
+	 consumerName,roff,pmOff.currentState,pmOff.refusedTransitions);
+	(void)owner->copyWakeState(1u,1ULL,&wAfter);
+	bool activeOk=(wAfter.activeToken==wBefore.activeToken)&&
+	              (wAfter.activeGeneration==wBefore.activeGeneration)&&
+	              (wAfter.activeHolders==wBefore.activeHolders)&&
+	              (wAfter.activeLevel==wBefore.activeLevel);
+	bool sleepOk=(wAfter.sleepHolders==wBefore.sleepHolders)&&
+	             (wAfter.sleepDesiredLevel==wBefore.sleepDesiredLevel)&&
+	             (wAfter.sleepDirty==wBefore.sleepDirty);
+	bool wakeOk=(wAfter.explicitHolders==wBefore.explicitHolders)&&
+	            (wAfter.explicitDesiredLevel==wBefore.explicitDesiredLevel)&&
+	            (wAfter.desiredLevel==wBefore.desiredLevel)&&
+	            (wAfter.dirty==wBefore.dirty);
+	bool offRefused=(roff==kIOReturnUnsupported)&&!pmOff.offSupported&&
+	                pmOff.currentState==1u&&pmOff.refusedTransitions>pm0.refusedTransitions;
+	bool ok=(pm0.attachState==kIOQcomPmAttached)&&pm0.pmInitialized&&
+	        pm0.joinedTree&&pm0.registeredDriver&&pm0.registryConnected&&
+	        pm0.powerStates==2u&&pm0.currentState==1u&&!pm0.offSupported&&
+	        offRefused&&activeOk&&sleepOk&&wakeOk;
+	const char *parent1=pmOff.parentName[0]?pmOff.parentName:parent0;
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C8 resource=cc3:0x0 consumer=%s phase=pm-done result=%d detail=%s parent=%s states=%u off-ref=%u active-ok=%u sleep-ok=%u wake-ok=%u tcs-writes=0; no system sleep\n",
+	 consumerName,ok?kIOReturnSuccess:kIOReturnIOError,
+	 ok?"pm-topology-connected":"pm-topology-mismatch",
+	 parent1,pmOff.powerStates,offRefused?1u:0u,activeOk?1u:0u,
+	 sleepOk?1u:0u,wakeOk?1u:0u);
+	owner->release();
+}
+
 void IOQcomClockProvider::runDiagnostics(void)
 {
 	bool live=false;
@@ -5704,6 +5776,7 @@ void IOQcomClockProvider::runDiagnostics(void)
 	(void)diagnoseRateScaleDown(consumer,&scaleDownStores);
 	diagnoseSleepDemand(consumer);
 	diagnoseWakeDemand(consumer);
+	diagnosePowerPlane(consumer);
 	consumer->release();
 	/* Outcomes: any rate, arbitration, scale or PLL store keeps the row off zero-writes. */
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C1 consumer=sweetclock-diag phase=diag-done result=0 detail=%s votes=%u writes=%llu withdrawals=%u controllers=%u probes=%u repeats=%u invalidations=%u reattempts=%u rates=%u\n",

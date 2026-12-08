@@ -201,6 +201,25 @@ class IOQcomRPMhCC : public IOQcomClockController {
 	int findWakeTokenConflict(uint32_t localID,uint64_t token) const;
 	void recomputeWakeAggregate(uint32_t onValue,uint32_t offValue);
 	void fillWakeState(int aliasIdx,uint64_t token,IOQcomClockWakeState *out) const;
+	/* C8-04: IOKit Power Plane attachment state for IOQcomRPMhCC alone.
+	 * Leaf lock fPmLock guards only the small PM metadata fields below and is
+	 * NEVER held across PMinit/joinPMtree/registerPowerDriver/PMstop, Registry
+	 * walks, or calls into SweetRPMh/IOQcomClockProvider. */
+	IOLock *fPmLock;
+	IOService *fPmProvider;
+	uint32_t fPmAttachState;
+	uint32_t fPmCurrentState;
+	uint32_t fPmOnCallbacks;
+	uint32_t fPmRefusedTransitions;
+	IOReturn fPmLastRefusal;
+	bool fPmInitialized;
+	bool fPmJoined;
+	bool fPmRegistered;
+	bool fPmStopping;
+	bool attachPowerPlane(IOService *provider);
+	void detachPowerPlane(void);
+	bool probePowerParent(char *nameBuf,unsigned nameSize) const;
+	void fillPmState(IOQcomClockPmState *out) const;
 	/* C5-11: asynchronous CX power-corner bridge over SweetRPMh's C4-08 ARC
 	 * chain, registered with IOQcomClockProvider while this backend is active. */
 	IOQcomPowerCornerProvider *fCornerBridge;
@@ -242,6 +261,19 @@ public:
 	 uint32_t requestedLevel,IOQcomClockWakeState *state) APPLE_KEXT_OVERRIDE;
 	IOReturn copyWakeState(uint32_t localID,uint64_t token,
 	 IOQcomClockWakeState *state) APPLE_KEXT_OVERRIDE;
+	/* C8-04: IOKit Power Plane inspection, controlled transition check,
+	 * late-parent retry, and real IOKit PM callbacks (zero cross-provider lock). */
+	IOReturn copyPmState(IOQcomClockPmState *state) APPLE_KEXT_OVERRIDE;
+	IOReturn requestPmTransition(uint32_t targetState,
+	 IOQcomClockPmState *state) APPLE_KEXT_OVERRIDE;
+	bool retryPowerPlaneAttach(void);
+	IOReturn setPowerState(unsigned long powerStateOrdinal,
+	 IOService *whatDevice) APPLE_KEXT_OVERRIDE;
+	IOReturn powerStateWillChangeTo(IOPMPowerFlags capabilities,
+	 unsigned long stateNumber,IOService *whatDevice) APPLE_KEXT_OVERRIDE;
+	IOReturn powerStateDidChangeTo(IOPMPowerFlags capabilities,
+	 unsigned long stateNumber,IOService *whatDevice) APPLE_KEXT_OVERRIDE;
+	bool willTerminate(IOService *provider,IOOptionBits options) APPLE_KEXT_OVERRIDE;
 	IOReturn copyClockState(uint32_t localID,IOQcomClockState *state) APPLE_KEXT_OVERRIDE;
 	bool copyClockName(uint32_t localID,char *buffer,unsigned size) APPLE_KEXT_OVERRIDE;
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;

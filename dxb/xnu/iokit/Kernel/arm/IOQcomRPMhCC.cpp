@@ -28,6 +28,8 @@
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 #include "IOQcomRPMhCC.h"
 #include <IOKit/IOLib.h>
+#include <IOKit/pwr_mgt/IOPM.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/c++/OSData.h>
 #include <string.h>
 #define SWEET_LOG_SINK IOLog
@@ -584,12 +586,24 @@ IOQcomRPMhCC::start(IOService *provider)
 	 * not this driver's opinion of itself. */
 	SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=rpmh phase=register result=0 controller=cc%u:0x0 clocks=%u writes=%llu\n",
 	 (unsigned)kIOQcomCCRPMh,(unsigned)kIOQcomRpmClockCount,(unsigned long long)entry->registeredWrites());
+	/* C8-04: attach this single controller to IOKit's Power Plane after C4
+	 * registration completes so boot log ordering and resource-level ledgers
+	 * stay intact; defers cleanly if IOPMrootDomain is not yet live. */
+	(void)attachPowerPlane(provider);
 	return true;
+}
+
+bool
+IOQcomRPMhCC::willTerminate(IOService *provider,IOOptionBits options)
+{
+	detachPowerPlane();
+	return super::willTerminate(provider,options);
 }
 
 void
 IOQcomRPMhCC::stop(IOService *provider)
 {
+	detachPowerPlane();
 	unsigned withdrawn=0;
 	if (fRegistered) {
 		IOQcomClockProvider *entry=IOQcomClockProvider::publishedProvider();
@@ -619,6 +633,11 @@ IOQcomRPMhCC::stop(IOService *provider)
 void
 IOQcomRPMhCC::free(void)
 {
+	detachPowerPlane();
+	if (fPmLock) {
+		IOLockFree(fPmLock);
+		fPmLock=NULL;
+	}
 	releaseResources();
 	super::free();
 }
@@ -1430,6 +1449,217 @@ IOQcomRPMhCC::copyWakeState(uint32_t localID,uint64_t token,
 	}
 	fillWakeState(index,token,state);
 	return kIOReturnSuccess;
+}
+
+/* C8-04: IOKit Power Plane lifecycle & state declaration for IOQcomRPMhCC.
+ * Two states satisfy registerPowerDriver()'s minimum:
+ *   0 = OFF (declared, NOT hardware-supported yet -> explicitly refused)
+ *   1 = ON  (kIOPMPowerOn | kIOPMDeviceUsable)
+ * Leaf lock fPmLock is never held across PMinit/joinPMtree/registerPowerDriver/
+ * PMstop or external provider calls; PM callbacks never call back into
+ * IOQcomClockProvider or SweetRPMh. */
+enum : unsigned long {
+	kIOQcomRpmPowerStateOff=0,
+	kIOQcomRpmPowerStateOn=1,
+	kIOQcomRpmPowerStateCount=2
+};
+
+static IOPMPowerState kIOQcomRpmPowerStates[kIOQcomRpmPowerStateCount]={
+	{ kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+	{ kIOPMPowerStateVersion1, kIOPMPowerOn|kIOPMDeviceUsable,
+	  kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }
+};
+
+bool
+IOQcomRPMhCC::attachPowerPlane(IOService *provider)
+{
+	if (!fPmLock) fPmLock=IOLockAlloc();
+	if (!fPmLock) return false;
+	IOLockLock(fPmLock);
+	if (fPmRegistered&&!fPmStopping) {
+		IOLockUnlock(fPmLock);
+		return true;
+	}
+	fPmProvider=provider;
+	fPmStopping=false;
+	if (!provider||!IOService::getPMRootDomain()) {
+		fPmAttachState=kIOQcomPmDeferred;
+		IOLockUnlock(fPmLock);
+		return false;
+	}
+	IOLockUnlock(fPmLock);
+
+	PMinit();
+	IOLockLock(fPmLock);
+	fPmInitialized=true;
+	IOLockUnlock(fPmLock);
+
+	provider->joinPMtree(this);
+	IOLockLock(fPmLock);
+	fPmJoined=true;
+	IOLockUnlock(fPmLock);
+
+	IOReturn rc=registerPowerDriver(this,kIOQcomRpmPowerStates,kIOQcomRpmPowerStateCount);
+	if (rc!=kIOReturnSuccess) {
+		PMstop();
+		IOLockLock(fPmLock);
+		fPmInitialized=false;
+		fPmJoined=false;
+		fPmRegistered=false;
+		fPmAttachState=kIOQcomPmFailed;
+		fPmLastRefusal=rc;
+		IOLockUnlock(fPmLock);
+		return false;
+	}
+	IOLockLock(fPmLock);
+	fPmRegistered=true;
+	fPmCurrentState=(uint32_t)kIOQcomRpmPowerStateOn;
+	fPmAttachState=kIOQcomPmAttached;
+	IOLockUnlock(fPmLock);
+	return true;
+}
+
+bool
+IOQcomRPMhCC::retryPowerPlaneAttach(void)
+{
+	IOService *provider=NULL;
+	if (!fPmLock) return false;
+	IOLockLock(fPmLock);
+	bool canRetry=(fPmAttachState==kIOQcomPmDeferred)&&!fPmStopping&&
+	              !fPmRegistered&&(fPmProvider!=NULL);
+	if (canRetry) provider=fPmProvider;
+	IOLockUnlock(fPmLock);
+	if (!canRetry) return false;
+	return attachPowerPlane(provider);
+}
+
+void
+IOQcomRPMhCC::detachPowerPlane(void)
+{
+	bool needStop=false;
+	if (fPmLock) {
+		IOLockLock(fPmLock);
+		fPmStopping=true;
+		fPmProvider=NULL;
+		needStop=fPmInitialized;
+		fPmInitialized=false;
+		fPmJoined=false;
+		fPmRegistered=false;
+		if (needStop||fPmAttachState!=kIOQcomPmDetached)
+			fPmAttachState=kIOQcomPmStopped;
+		IOLockUnlock(fPmLock);
+	} else {
+		needStop=fPmInitialized;
+		fPmStopping=true;
+		fPmProvider=NULL;
+		fPmInitialized=false;
+		fPmJoined=false;
+		fPmRegistered=false;
+		if (needStop) fPmAttachState=kIOQcomPmStopped;
+	}
+	if (needStop) PMstop();
+}
+
+bool
+IOQcomRPMhCC::probePowerParent(char *nameBuf,unsigned nameSize) const
+{
+	if (nameBuf&&nameSize) nameBuf[0]='\0';
+	if (!gIOPowerPlane) return false;
+	IORegistryEntry *hop1=copyParentEntry(gIOPowerPlane);
+	if (!hop1) return false;
+	IORegistryEntry *hop2=hop1->copyParentEntry(gIOPowerPlane);
+	IORegistryEntry *target=hop2?hop2:hop1;
+	IORegistryEntry *root=(IORegistryEntry *)IOService::getPMRootDomain();
+	const char *nm=target->getName();
+	bool matched=(root&&target==root)||(nm&&strcmp(nm,"IOPMrootDomain")==0);
+	if (nameBuf&&nameSize&&nm) snprintf(nameBuf,nameSize,"%s",nm);
+	if (hop2) hop2->release();
+	hop1->release();
+	return matched;
+}
+
+void
+IOQcomRPMhCC::fillPmState(IOQcomClockPmState *out) const
+{
+	if (!out) return;
+	memset(out,0,sizeof *out);
+	out->controller=kIOQcomCCRPMh;
+	out->powerStates=(uint32_t)kIOQcomRpmPowerStateCount;
+	out->offSupported=false;
+	if (fPmLock) IOLockLock(fPmLock);
+	out->attachState=fPmAttachState;
+	out->currentState=fPmCurrentState;
+	out->pmInitialized=fPmInitialized;
+	out->joinedTree=fPmJoined;
+	out->registeredDriver=fPmRegistered;
+	out->onCallbacks=fPmOnCallbacks;
+	out->refusedTransitions=fPmRefusedTransitions;
+	out->lastRefusal=fPmLastRefusal;
+	bool live=fPmRegistered&&!fPmStopping;
+	if (fPmLock) IOLockUnlock(fPmLock);
+	if (live)
+		out->registryConnected=probePowerParent(out->parentName,sizeof out->parentName);
+}
+
+IOReturn
+IOQcomRPMhCC::copyPmState(IOQcomClockPmState *state)
+{
+	if (!state) return kIOReturnBadArgument;
+	fillPmState(state);
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IOQcomRPMhCC::requestPmTransition(uint32_t targetState,IOQcomClockPmState *state)
+{
+	if (state) memset(state,0,sizeof *state);
+	bool live=false;
+	if (fPmLock) {
+		IOLockLock(fPmLock);
+		live=fPmRegistered&&!fPmStopping;
+		IOLockUnlock(fPmLock);
+	}
+	if (!live) {
+		fillPmState(state);
+		return kIOReturnNotReady;
+	}
+	IOReturn rc=setPowerState((unsigned long)targetState,this);
+	fillPmState(state);
+	return rc;
+}
+
+IOReturn
+IOQcomRPMhCC::setPowerState(unsigned long powerStateOrdinal,IOService *whatDevice)
+{
+	if (whatDevice!=this) return kIOPMAckImplied;
+	if (!fPmLock) return kIOReturnNotReady;
+	IOLockLock(fPmLock);
+	if (fPmStopping||!fPmInitialized) {
+		IOLockUnlock(fPmLock);
+		return kIOPMAckImplied;
+	}
+	if (powerStateOrdinal==kIOQcomRpmPowerStateOn) {
+		fPmCurrentState=(uint32_t)kIOQcomRpmPowerStateOn;
+		fPmOnCallbacks++;
+		IOLockUnlock(fPmLock);
+		return kIOPMAckImplied;
+	}
+	fPmRefusedTransitions++;
+	fPmLastRefusal=kIOReturnUnsupported;
+	IOLockUnlock(fPmLock);
+	return kIOReturnUnsupported;
+}
+
+IOReturn
+IOQcomRPMhCC::powerStateWillChangeTo(IOPMPowerFlags,unsigned long,IOService *)
+{
+	return kIOPMAckImplied;
+}
+
+IOReturn
+IOQcomRPMhCC::powerStateDidChangeTo(IOPMPowerFlags,unsigned long,IOService *)
+{
+	return kIOPMAckImplied;
 }
 
 bool

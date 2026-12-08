@@ -486,6 +486,34 @@ struct IOQcomClockWakeState {
 	uint32_t revisions;
 };
 
+/* C8-04: IOKit Power Plane attachment state for a single clock controller.
+ * Topology-only registration on gIOPowerPlane; per-resource dependencies stay
+ * in the controller/provider ledgers, and unsupported off transitions are
+ * explicitly refused rather than faked. */
+enum IOQcomPmAttachState : uint32_t {
+	kIOQcomPmDetached=0,
+	kIOQcomPmDeferred=1,
+	kIOQcomPmAttached=2,
+	kIOQcomPmFailed=3,
+	kIOQcomPmStopped=4
+};
+
+struct IOQcomClockPmState {
+	uint32_t controller;
+	uint32_t attachState;
+	uint32_t powerStates;
+	uint32_t currentState;
+	bool pmInitialized;
+	bool joinedTree;
+	bool registeredDriver;
+	bool registryConnected;
+	bool offSupported;
+	uint32_t onCallbacks;
+	uint32_t refusedTransitions;
+	IOReturn lastRefusal;
+	char parentName[32];
+};
+
 class IOQcomClockController : public IOService {
  OSDeclareAbstractStructors(IOQcomClockController);
 public:
@@ -523,6 +551,11 @@ public:
   uint32_t requestedLevel,IOQcomClockWakeState *state);
  virtual IOReturn copyWakeState(uint32_t localID,uint64_t token,
   IOQcomClockWakeState *state);
+ /* C8-04: inspect one controller's IOKit Power Plane attachment and test
+  * controlled power-transition refusal. Default refuses with Unsupported so
+  * controllers not joined to gIOPowerPlane never fake a power parent. */
+ virtual IOReturn copyPmState(IOQcomClockPmState *state);
+ virtual IOReturn requestPmTransition(uint32_t targetState,IOQcomClockPmState *state);
  virtual uint64_t registerWrites(void) const { return 0; }
  /* Optional human-readable name for a local ID. The diagnostics use it so a
   * device log identifies a resource without a second name table; false means
@@ -806,6 +839,9 @@ class IOQcomClockProvider : public IOService {
 	/* C8-02: software-only WAKE state-set & ACTIVE-floor policy diagnostic over
 	 * RPMhCC (zero TCS writes, zero ACTIVE triggers, zero SLEEP mutation). */
 	void diagnoseWakeDemand(IOService *consumer);
+	/* C8-04: IOKit Power Plane topology & unsupported-transition refusal
+	 * diagnostic over RPMhCC (zero hardware transitions, no system sleep). */
+	void diagnosePowerPlane(IOService *consumer);
 	/* C6-04: consumer clock-group handle binding and provider-issued lease
 	 * ledger exposed through SweetClockLeaseDoor. fLock protects the tables;
 	 * retained IOQcomClockHandle pointers are always released outside fLock. */
