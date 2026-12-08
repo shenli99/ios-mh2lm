@@ -1,6 +1,6 @@
 # C8：状态集、PM 连接与局部恢复
 
-[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：**`C8-07`（MDSS Core GDSC 硬件 POR 观测与冷重建）已于 `0202` 实机闭环**；**`C8-01`（软件 SLEEP 需求状态集模型）已于 `0204` 实机闭环**（`logs/sweetlog-0204-0.bin` `dbf7e556…`）；**`C8-02`（软件 WAKE 需求状态集与显式 `kIOQcomWakePolicyActiveFloor` 关联策略）已于 `0205` 实机闭环**（`logs/sweetlog-0205-0.bin` `3fb40227…`）；**`C8-04`（将 `IOQcomRPMhCC` 接入 IOKit Power Plane `gIOPowerPlane`：`PMinit`/`joinPMtree`/`registerPowerDriver`/`PMstop` 与不支持 OFF 转换显式拒绝）已完成代码实现与本地全检（待 `0206` 真机验收）**；`C8-03`/`05`/`06`/`08`/`09` 保持前置门控。
+[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：**`C8-07`（`0202`）、`C8-01`（`0204`）、`C8-02`（`0205`）、`C8-04`（`0206`）四张卡全部实机闭环**（`logs/sweetlog-0206-0.bin` `726829a3…`，`L568..L570` 3/3 行 `phase=pm-*` 零交错、`reg-conn=1`/`parent=IOPMrootDomain`/`on-acks=1`/`off-ref=1`/`tcs-writes=0`，`--c8-04` 全链审计 `rc=0` 且含 `C8-01`/`C8-02` 与 2/2 轮完整 L1-3 息屏真断电→冷上电零回归）；`C8-03`/`05`/`06`/`08`/`09` 按前置门控待低功耗 TCS 独占权、可控 PM prepare/enter 入口及 CPU suspend 路径就绪后推进。
 
 ## 阶段目标与退出条件
 
