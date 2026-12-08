@@ -4,7 +4,7 @@
 
 - **日期**：2026-12-08
 - **代码基线**：`/home/shenli/work1/ref/ios-mh2lm` `full-source`（已含 `C0–C6`、`L1-1 / C5-08` `0198`、`L1-2` `0201`、`L1-3 / C5-03 / C5-02 / C8-07` `0202` 实机闭环，以及 `L1-4 / C9-04 + C9-05` 收口）
-- **验收等级**：**逐资源对账持续更新（`0122`～`0202` 实机闭环，正式交付见 [C9-05 交付结论](C9-05-DELIVERY.md)）**
+- **验收等级**：**逐资源对账与实机闭环完成（`0122`～`0203` 实机闭环，正式交付见 [C9-05 交付结论](C9-05-DELIVERY.md)）**
 - **前置来源**：[C0-02 所有权表](C0-02-OWNERSHIP.md)、[C0-04 需求清单](C0-04-DEMAND.md)、[C0-05 控制器范围](C0-05-SCOPE.md)、[C2](02-gcc.md)、[C3](03-rsc.md)、[C4](04-rpmh-clients.md)、[C5](05-rate-and-power.md)、[C6](06-display.md)、[STATUS](../STATUS.md)
 
 > **纪律说明**：本表按单资源／单能力粒度登记，**不以控制器“Ready”代替未实现能力**；源码存在但真机未执行过写转换的能力，显式标为「本地已验／真机未触发」或「受阻」，严禁写成实机通过。
@@ -134,12 +134,12 @@
 | **L1-1** | **`C5-08`（已完成：`0198` 实机闭环）** | 为 `IOQcomDispCC` 增加 `disp_cc_pll1`（`cc2:0x4`, `0x1000`）受控停机能力（`caps=0x301`），息屏（`operation=2` 尾部）切 `AHB RCG` 至 `XO 19.2 MHz` → 核查 4 候选 RCG 零选中 `PLL1` → 3-store 停 `PLL1` 进入 STANDBY（`0xd0800005->0x800004`, `polls=1`）→ 亮屏（`operation=3` 首部）3-store 重启锁相 600 MHz（`polls=2`）并切回 `AHB 75 MHz` | 零触碰 `GDSC`/`PLL0`/`CN0`/`ARC`；`0198` 实机 4/4 完整循环、`direct-writes=0`、`--c5-08` 审计 `rc=0` | **已闭环 `C5-08`**，并已补齐 **`C5-07` 真机从已配置停止态启动的实机证据** |
 | **L1-2** | **显示核心静默停泊与唤醒恢复（已完成：`0201` 实机闭环）** | 息屏 `operation=2` 释放 `fManagedConfigBandwidth`（`CN0 → 0`、`data=0x40000000`）→ 释放 `SweetMDSS-RSC`（`branch=7` OFF、`holders=0`）→ `MDP RCG` 切 `XO 19.2 MHz` → `AHB RCG` 切 `XO` → `disp_cc_pll1` 停入 STANDBY → 核心 `branch={9,8,2,1,0}` 依叶到根关断（10/10 显示 branch 全停）；亮屏严格逆序恢复 | `0201` 实机 3/3 完整循环、`+26` 笔 DISPCC 写/轮、`zero_mdss_mmio_while_quiescent=true`、`direct-writes=0`、`--l1-2` 审计 `rc=0` | 已补齐 `branch=0/1/2/7/8/9` 真实关/开与 `CN0` 归零的实机覆盖，为 **`L1-3`（`C5-03`）** 扫清全部域内时钟/总线阻塞 |
 | **L1-3** | **`C5-03` 真塌缩 + `C5-02` 真冷上电 + display ARC 降票 + `C8-07` 冷重建（已完成：`0202` 实机闭环）** | 息屏 `operation=2` 在 `L1-2` 全部核心时钟/PLL1/RCG/RSC/CN0 静默后，经 `IOQcomDispCC::collapseHandoffDomain()` 真塌缩 `MDSS Core GDSC (0x3000)` 至 `PWR_ON=0`（`0xf822f000→0x7022f001→0x22f001`）并经 `IOQcomRPMhARC` 降低 `fManagedARC`（脱离 Turbo，`64/128/64`）；亮屏 `operation=3` 逆序重抬 ARC 回 Turbo（`64/384/384`）→ `powerOnHandoffDomain()` 真冷上电（`0x22f001→0xf822f000`, `cold-transition`, `polls=2`）→ 恢复核心时钟/PLL1/RCG/CN0/RSC → 观测硬件 POR 丢状态（`DISP_INTF_SEL 0x100→0`, `CTL0_TOP 0x20000→0x1f00`）并重跑 Display RSC v2 init + `SweetMDSSPipeline.inc` 补写 `DISP_INTF_SEL` 与完整 mode7 冷重建 | `0202` 实机 3/3 完整循环、`+28` 笔 DISPCC 写/轮（全环 131 笔连续对账）、`zero_mdss_mmio_while_collapsed=true`、`direct-writes=0`、`--l1-3` 审计 `rc=0` | **已同时实机闭环 `C5-03`（真塌缩）、`C5-02`（真冷上电）与 `C8-07`（硬件 POR 观测与冷重建）** |
-| **L1-4** | **`C9-04` + `C9-05`（已实现并本地闭环，待 `0203` 回归）** | 彻底删除 `SweetMDSSNoC.inc` 与 `SweetDispRscDoor.{h,cpp}` 中退役的非委派直写 display RSC/GIC 路径与 `[MM1, MM0]` 旧双账本回退分支（`SweetMDSSCore/Clock/NoC` 全部 `dp_wr=0`），并发布 [C9-05 正式时钟能力交付清单](C9-05-DELIVERY.md) | 仅删除不可达旧路径，保留未迁 `MC0`/`SH0`/`ACV` 与 `SweetMDSSLink.inc`；31/31 宿主机套件＋16/16 ARM64 交叉编译全绿；待 `0203` 一轮自然启动＋息屏／亮屏回归最终收口 | **完成 `C9` 收口**，随后可无缝转入低功耗第二层（USB/触控/UFS/后台止血）或 `C8-01/02/04` |
+| **L1-4** | **`C9-04` + `C9-05`（已完成：`0203` 实机闭环）** | 彻底删除 `SweetMDSSNoC.inc` 与 `SweetDispRscDoor.{h,cpp}` 中退役的非委派直写 display RSC/GIC 路径与 `[MM1, MM0]` 旧双账本回退分支（`SweetMDSSCore/Clock/NoC` 全部 `dp_wr=0`），并发布 [C9-05 正式时钟能力交付清单](C9-05-DELIVERY.md) | 仅删除不可达旧路径，保留未迁 `MC0`/`SH0`/`ACV` 与 `SweetMDSSLink.inc`；31/31 宿主机套件＋16/16 ARM64 交叉编译全绿；`0203` 实机 3/3 轮唯一路径闭环、`--l1-3` 审计 `rc=0`、零双 owner 诊断 | **已完成 `C9` 全部收口**，现可无缝转入低功耗第二层（USB/触控/UFS/后台止血）或 `C8-01/02/04` |
 
 ---
 
 ## 四、明确结论
 
-1. **当前时钟能力已全面清晰封口（详见 [C9-05-DELIVERY.md](C9-05-DELIVERY.md)）**：
-   - `GCC`（C2 8/8）、`apps RSC`（C3 8/8）、`RPMhCC/VRM/ARC/CN0`（C4 9/9）、`DISPCC + display RSC + [MM1,MM0]`（C6 14/14）、`L1-1 / C5-08 + C5-07 STANDBY 重启`（`0198`）、`L1-2` 显示核心静默停泊与唤醒恢复（`0201`）及 **`L1-3`（`C5-03`/`C5-02`/`C8-07` `MDSS Core GDSC` 真塌缩 + 降 ARC + 真冷上电与冷重建，`0202`）**已全部单写者归口并实机闭环。
-   - **`L1-4`（`C9-04` 清理退役路径 + `C9-05` 能力清单发布）**已完成本地全检，待 `0203` 真机一轮回归后即可正式转入**低功耗第二层（USB / 触控 / UFS / 后台止血）**或 **`C8` 系统休眠**。
+1. **当前时钟能力已全面实机闭环封口（详见 [C9-05-DELIVERY.md](C9-05-DELIVERY.md)）**：
+   - `GCC`（C2 8/8）、`apps RSC`（C3 8/8）、`RPMhCC/VRM/ARC/CN0`（C4 9/9）、`DISPCC + display RSC + [MM1,MM0]`（C6 14/14）、`L1-1 / C5-08 + C5-07 STANDBY 重启`（`0198`）、`L1-2` 显示核心静默停泊与唤醒恢复（`0201`）、`L1-3`（`C5-03`/`C5-02`/`C8-07` `MDSS Core GDSC` 真塌缩 + 降 ARC + 真冷上电与冷重建，`0202`）及 **`L1-4`（`C9-04` 清理退役路径 + `C9-05` 交付封口，`0203`）**均已单写者归口并实机闭环。
+   - 后续可按需进入**低功耗第二层（USB / 触控 / UFS / 后台止血）**、**`C8` 系统休眠**或 **冷插座 C-to-C PD 充电角色诊断**。

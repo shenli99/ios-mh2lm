@@ -5,7 +5,7 @@
 - **日期**：2026-12-08
 - **目标设备**：LG G8X ThinQ（`mh2lm` / Qualcomm SM8150），iOS 16.7.16 XNU（`full-source`）
 - **ADT 基线**：`0194` `ADT_DISPCC`（`25,160 B`，`sha256=25601842...`，`L1-1`～`L1-4` 零 ADT 改动）
-- **实机证据基线**：`0122`～`0202`（逐卡实机日志环经 `audit-clock-log.py` 全链审计 `rc=0`；`C9-04` 清理后待 `0203` 一轮自然启动＋息屏／亮屏回归最终收口）
+- **实机证据基线**：`0122`～`0203`（逐卡实机日志环经 `audit-clock-log.py` 全链审计 `rc=0`；`0203` 已实机闭环 `C9-04` 唯一生产路径回归，连续 3/3 轮息屏真断电与冷上电重建全绿）
 
 > **纪律声明（C9-05）**：本清单严格区分**实机已验能力**、**仅宿主机（host-only）故障覆盖**、**继承保护不接管项**与**未实现／未验证项**；不以控制器 Ready 替代未实现能力，不越界宣称整机 CPU/CX 睡眠。
 
@@ -46,12 +46,12 @@
 
 ### 1.4 `RSC` 通道与 `RPMh` 资源客户端（`C3` 8/8 + `C4` 9/9 + `C6-11..14`）
 - **`IOQcomRSCChannel(apps)`**（`DRV2`, `0x18220000`, `INTID 37`）：ACTIVE 唯一物理写者与中断拥有者（`0140`～`0202`）。
-- **`IOQcomRSCChannel(display)`**（`DRV0`, `0x0af20000`, `INTID 161`）：display RSC/TCS/wrapper 唯一物理写者与 `INTID 161` 唯一拥有者；`C9-04` 已彻底删除 `SweetMDSS` 的退役直写与旧 IRQ 兼容路径（`0192`～`0202`，`C9-04` 回归待 `0203`）。
+- **`IOQcomRSCChannel(display)`**（`DRV0`, `0x0af20000`, `INTID 161`）：display RSC/TCS/wrapper 唯一物理写者与 `INTID 161` 唯一拥有者；`C9-04` 已彻底删除 `SweetMDSS` 的退役直写与旧 IRQ 兼容路径并经 `0203` 实机 3/3 轮回归闭环（`0192`～`0203`）。
 - **`IOQcomRPMhCC`（`cc3:0x1/0x2`, `xo.lvl`/`xo.lvl.ao`）**：ACTIVE 投票、别名聚合、confirmed 去重、epoch 失效（`0158`～`0164`）。
 - **`IOQcomRPMhVRM`（`ldoc3`）**：共享 rail 保护（末票按 `lastDisableRequiresHandoff` 拒绝，`0165`～`0202`）。
 - **`IOQcomRPMhARC`（`cx.lvl`/`mx.lvl`/`mmcx.lvl`）**：5 段升票至 Turbo（`64/384/384`）＋真实息屏两段降档（`mmcx 6→2`, `mx 6→2`, `64/128/64` 保留同行 `LOW_SVS`）＋亮屏逆序升回 Turbo（`0166`～`0202`）。
 - **`IOQcomRPMhBCM`（`CN0`）**：`300 MB/s` ↔ `0`（`0x40000000`）真机息屏归零与亮屏恢复、`no-write` 去重（`0168`/`0201`/`0202`）。
-- **`IOQcomDispBCM`（`[MM1, MM0]`, `vcd=4`）**：原子双成员 VCD 组四态闭环（抬票 / `no-write` / 归零 / 重取）；`C9-04` 已删除 `SweetMDSSNoC.inc` 的退役双账本回退分支（`0195`～`0202`，`C9-04` 回归待 `0203`）。
+- **`IOQcomDispBCM`（`[MM1, MM0]`, `vcd=4`）**：原子双成员 VCD 组四态闭环（抬票 / `no-write` / 归零 / 重取）；`C9-04` 已删除 `SweetMDSSNoC.inc` 的退役双账本回退分支并经 `0203` 实机回归闭环（`0195`～`0203`）。
 
 ---
 
