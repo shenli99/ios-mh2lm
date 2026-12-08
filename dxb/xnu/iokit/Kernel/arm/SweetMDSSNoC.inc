@@ -12,54 +12,38 @@ struct SweetNoCRequest {
 };
 
 /* LG G8X display RSC: DTS SPI129 -> GIC INTID161, level high.
- * INTID 161 dispatch lock and sweet_mdss_noc_irq() live in SweetDispRscDoor.cpp
- * so delegated IOQcomRSCChannel and legacy SweetMDSS share one exclusive slot. */
-bool SweetMDSS::noCLegacyIRQThunk(void *context)
-{
- SweetMDSS *s=(SweetMDSS *)context;
- return s ? s->handleNoCIRQ() : false;
-}
+ * C9-04: display IOQcomRSCChannel is the sole physical writer of display
+ * DRV/TCS/wrapper and the sole INTID 161 owner via SweetDispRscDoor;
+ * SweetMDSS never maps display RSC/GIC windows or claims INTID 161. */
 bool SweetMDSS::noCCompletionThunk(void *context)
 {
  /* Runs on IOQcomRSCChannel's own workloop. Never take SweetMDSS::fGate here;
   * only wake SweetMDSS's own workloop event source. */
  SweetMDSS *s=(SweetMDSS *)context;
- if (!s || !s->fNoCDelegated || !s->fAccepting || s->isInactive() || !s->fNoCIRQEventAdded) return false;
+ if (!s || !s->fAccepting || s->isInactive() || !s->fNoCIRQEventAdded) return false;
  __atomic_store_n(&s->fNoCIRQPosted,1u,__ATOMIC_RELEASE);
  s->fNoCIRQEvent->interruptOccurred(NULL,NULL,0);
  return true;
 }
 uint32_t SweetMDSS::noCRd(uint32_t win,uint32_t off)
 {
- if (fNoCDelegated) {
-  uint32_t value=~0u;
-  if (sweet_disp_rsc_door_read(fRscClockBinding,fNoCClockToken,win,off,&value)!=kIOReturnSuccess) {
-   fNoCDoorFault=true;
-   return ~0u;
-  }
-  return value;
+ uint32_t value=~0u;
+ if (sweet_disp_rsc_door_read(fRscClockBinding,fNoCClockToken,win,off,&value)!=kIOReturnSuccess) {
+  fNoCDoorFault=true;
+  return ~0u;
  }
- vm_offset_t base=win==kSweetDispRscWindowDrv ? fNoCRSC :
-     (win==kSweetDispRscWindowTCS ? fNoCTCSBase : fNoCWrapper);
- return dp_rd(base,off);
+ return value;
 }
 bool SweetMDSS::noCWr(uint32_t win,uint32_t off,uint32_t val)
 {
- if (fNoCDelegated) {
-  if (sweet_disp_rsc_door_write(fRscClockBinding,fNoCClockToken,win,off,val)!=kIOReturnSuccess) {
-   fNoCDoorFault=true;
-   return false;
-  }
-  return true;
+ if (sweet_disp_rsc_door_write(fRscClockBinding,fNoCClockToken,win,off,val)!=kIOReturnSuccess) {
+  fNoCDoorFault=true;
+  return false;
  }
- vm_offset_t base=win==kSweetDispRscWindowDrv ? fNoCRSC :
-     (win==kSweetDispRscWindowTCS ? fNoCTCSBase : fNoCWrapper);
- dp_wr(base,off,val);
  return true;
 }
 IOReturn SweetMDSS::installNoCDelegated(void)
 {
- if (!fNoCDelegated) return kIOReturnSuccess;
  const SweetDispRscDoor *door=sweet_disp_rsc_door();
  if (!door) {
   if (!fNoCDelegateWarned) {
@@ -95,64 +79,14 @@ bool SweetMDSS::setupNoCIRQ(IOService *provider)
  fNoCIRQEvent=IOInterruptEventSource::interruptEventSource(this,noCIRQAction);
  if (!fNoCIRQEvent || fLoop->addEventSource(fNoCIRQEvent)!=kIOReturnSuccess) return false;
  fNoCIRQEventAdded=true;
- if (fNoCDelegated) {
-  /* C6-13: IOQcomRSCChannel owns the GIC window and INTID 161 handler.
-   * SweetMDSS only keeps its workloop event source for software wakeups. */
-  fNoCIRQClaimed=false;
-  return true;
- }
- if (!fMaps[11]) fMaps[11]=provider->mapDeviceMemoryWithIndex(11);
- if (!fMaps[11] || fMaps[11]->getPhysicalAddress()!=0x17a00000 || fMaps[11]->getLength()!=0x10000) return false;
- vm_offset_t gic=fMaps[11]->getVirtualAddress();
- if ((dp_rd(gic,0xffe8)&0xf0u)!=0x30u || ((dp_rd(gic,4)&31u)+1u)*32u<=161u ||
-     !(dp_rd(gic,0)&2u) || ((dp_rd(gic,0x114)|dp_rd(gic,0x214)|dp_rd(gic,0x314))&2u)) return false;
- fNoCIRQClaimed=sweet_disp_rsc_irq_claim_legacy(this,noCLegacyIRQThunk);
- return fNoCIRQClaimed;
+ /* C6-13 / C9-04: IOQcomRSCChannel owns the GIC window and INTID 161 handler.
+  * SweetMDSS only keeps its workloop event source for software wakeups. */
+ return true;
 }
 IOReturn SweetMDSS::prepareNoCIRQ(void)
 {
- if (fNoCDelegated) {
-  if (!noCClocksReady()) return kIOReturnNotPermitted;
-  return sweet_disp_rsc_door_prepare_line(fRscClockBinding,fNoCClockToken);
- }
- vm_offset_t gic=fMaps[11]->getVirtualAddress();
- if (!fNoCIRQTouched) {
-  if (!noCClocksReady()) return kIOReturnNotPermitted;
-  uint32_t irq=dp_rd(fNoCTCSBase,NIRQStatus), enabled=dp_rd(fNoCTCSBase,NIRQEnable);
-  if (irq==~0u || enabled==~0u || (irq&enabled) ||
-      ((dp_rd(gic,0x114)|dp_rd(gic,0x214)|dp_rd(gic,0x314))&2u)) return kIOReturnBusy;
-  fNoCIRQTouched=true;
-  dp_wr(gic,0x194,2);
-  dp_wr(gic,0x94,dp_rd(gic,0x94)|2u);
-  dp_wr(gic,0xc28,dp_rd(gic,0xc28)&~0xcu);
-  dp_wr(gic,0x4a0,(dp_rd(gic,0x4a0)&~0xff00u)|0xa000u);
-  dp_wr64(gic,0x6508,0);
-  fNoCIRQDeadline=scanout_now()+1000000ULL;
- }
- if (!fNoCIRQConfigured && (dp_rd(gic,0)&(1u<<31)))
-  return scanout_now()<fNoCIRQDeadline ? kIOReturnNotReady : kIOReturnIOError;
- if (!fNoCIRQConfigured) {
-  observeLineage("gic-trigger",gic,0xc28,0,0xcu,true);
-  observeLineage("gic-priority",gic,0x4a0,0xa000u,0xff00u,true);
-  observeLineage("gic-route-lo",gic,0x6508,0,~0u,true);
-  observeLineage("gic-route-hi",gic,0x650c,0,~0u,true);
- }
- if (!fNoCIRQConfigured) {
-  fNoCIRQConfigured=true; __atomic_store_n(&fNoCIRQOnline,1u,__ATOMIC_RELEASE);
-  SWEET_LOG_INFO("SWEET MDSS NOC IRQ: INTID161 configured; workloop completion, timer watchdog only\n");
- }
- return kIOReturnSuccess;
-}
-bool SweetMDSS::handleNoCIRQ(void)
-{
- /* Dispatch lock held; no peripheral access, workloop wait or ACK here. */
- if (fNoCDelegated || !__atomic_load_n(&fNoCIRQOnline,__ATOMIC_ACQUIRE)) return true;
- dp_wr(fMaps[11]->getVirtualAddress(),0x194,2);
- __atomic_add_fetch(&fNoCIRQEntries,1u,__ATOMIC_RELAXED);
- if (!__atomic_exchange_n(&fNoCIRQArmed,0u,__ATOMIC_ACQ_REL)) return true;
- __atomic_store_n(&fNoCIRQPosted,1u,__ATOMIC_RELEASE);
- fNoCIRQEvent->interruptOccurred(NULL,NULL,0);
- return true;
+ if (!noCClocksReady()) return kIOReturnNotPermitted;
+ return sweet_disp_rsc_door_prepare_line(fRscClockBinding,fNoCClockToken);
 }
 void SweetMDSS::noCIRQAction(OSObject *owner,IOInterruptEventSource *,int)
 {
@@ -177,22 +111,10 @@ void SweetMDSS::noCIRQAction(OSObject *owner,IOInterruptEventSource *,int)
 }
 void SweetMDSS::quietNoCIRQ(void)
 {
- __atomic_store_n(&fNoCIRQArmed,0u,__ATOMIC_RELEASE);
- if (fNoCDelegated) {
-  sweet_disp_rsc_door_quiet_line();
-  return;
- }
- /* GIC is independent of the display domain. Never read/clear a possibly
-  * inaccessible RSC source on failure/stop; retain its outstanding payload. */
- if (fNoCIRQTouched) dp_wr(fMaps[11]->getVirtualAddress(),0x194,2);
+ sweet_disp_rsc_door_quiet_line();
 }
 void SweetMDSS::stopNoCIRQ(void)
 {
- __atomic_store_n(&fNoCIRQOnline,0u,__ATOMIC_RELEASE);
- if (fNoCIRQClaimed) {
-  sweet_disp_rsc_irq_release_legacy(this);
-  fNoCIRQClaimed=false;
- }
  fNoCInstalled=false;
  if (fNoCIRQEventAdded) { fNoCIRQEvent->disable(); fLoop->removeEventSource(fNoCIRQEvent); fNoCIRQEventAdded=false; }
 }
@@ -300,13 +222,11 @@ IOReturn SweetMDSS::initNoCRSC(void)
 }
 IOReturn SweetMDSS::takeNoCRSC(void)
 {
- if (fNoCDelegated) {
-  if (!noCClocksReady()) return kIOReturnNotPermitted;
-  if (!fNoCInstalled || sweet_disp_rsc_door_epoch()!=fNoCDelegatedEpoch) {
-   fNoCInstalled=false;
-   IOReturn irc=installNoCDelegated();
-   if (irc!=kIOReturnSuccess) return irc;
-  }
+ if (!noCClocksReady()) return kIOReturnNotPermitted;
+ if (!fNoCInstalled || sweet_disp_rsc_door_epoch()!=fNoCDelegatedEpoch) {
+  fNoCInstalled=false;
+  IOReturn irc=installNoCDelegated();
+  if (irc!=kIOReturnSuccess) return irc;
  }
  if (!noCAdmission(true)) return kIOReturnNotPermitted;
  if (!fNoCDispRscObserved && sweet_disp_rsc_door()) {
@@ -411,28 +331,18 @@ bool SweetMDSS::setupNoC(IOService *provider)
  OSData *abi=OSDynamicCast(OSData,property);
  if (!abi || abi->getLength()!=4 || memcmp(abi->getBytesNoCopy(),"\1\0\0\0",4) || fDisplayResourceMode!=2 || !fClockEnabled)
   return false;
- fNoCDelegated=false;
  fNoCInstalled=false;
  fNoCDoorFault=false;
  fNoCDelegateWarned=false;
  fNoCDelegatedEpoch=0;
- if (OSObject *del=provider->getProperty("sweet,display-noc-delegated")) {
-  OSData *d=OSDynamicCast(OSData,del);
-  if (!d || d->getLength()!=4 || memcmp(d->getBytesNoCopy(),"\1\0\0\0",4)) return false;
-  fNoCDelegated=true;
- }
- if (!fNoCDelegated) {
-  const uint64_t pa[]={0x0af20000,0x0af21c00,0x0af30000}, size[]={0x1c00,0x3000,0x3fd4};
-  for (unsigned n=0;n<3;++n) {
-   fMaps[13+n]=provider->mapDeviceMemoryWithIndex(13+n);
-   if (!fMaps[13+n] || fMaps[13+n]->getPhysicalAddress()!=pa[n] || fMaps[13+n]->getLength()!=size[n]) return false;
-  }
-  fNoCRSC=fMaps[13]->getVirtualAddress(); fNoCTCSBase=fMaps[14]->getVirtualAddress();
-  fNoCWrapper=fMaps[15]->getVirtualAddress();
- } else {
-  /* C6-13: do not map display RSC/TCS/wrapper windows here; IOQcomRSCChannel
-   * is the sole physical writer and INTID 161 owner on this tree. */
-  fNoCRSC=0; fNoCTCSBase=0; fNoCWrapper=0;
+ /* C9-04: retired non-delegated display RSC/GIC direct-write path removed.
+  * sweet,display-noc-delegated=1 is mandatory; IOQcomRSCChannel is the sole
+  * physical writer and INTID 161 owner. */
+ OSObject *del=provider->getProperty("sweet,display-noc-delegated");
+ OSData *d=OSDynamicCast(OSData,del);
+ if (!d || d->getLength()!=4 || memcmp(d->getBytesNoCopy(),"\1\0\0\0",4)) {
+  SWEET_LOG_ERROR("SWEET MDSS NOC: sweet,display-noc-delegated=1 required; legacy display RSC path retired, no fallback\n");
+  return false;
  }
  fNoCTimer=IOTimerEventSource::timerEventSource(this,noCTimerAction);
  if (!fNoCTimer || fLoop->addEventSource(fNoCTimer)!=kIOReturnSuccess) return false;
@@ -441,11 +351,9 @@ bool SweetMDSS::setupNoC(IOService *provider)
  fNoCEnabled=true;
  fNoCDispRscObserved=false;
  fNoCExecutorReported=false;
- setProperty("SweetDisplayNoCOwnership",fNoCDelegated ?
-     "delegated to IOQcomRSCChannel; RPMh apps CN0; explicit warm requests only" :
-     "MDSS display RSC; RPMh apps CN0; explicit warm requests only");
- if (fNoCDelegated)
-  SWEET_LOG_INFO("SWEET MDSS NOC: disp-exec=delegated maps=none; no rsc/tcs/wrapper/gic window here, no irq handler here\n");
+ setProperty("SweetDisplayNoCOwnership",
+     "delegated to IOQcomRSCChannel; RPMh apps CN0; explicit warm requests only");
+ SWEET_LOG_INFO("SWEET MDSS NOC: disp-exec=delegated maps=none; no rsc/tcs/wrapper/gic window here, no irq handler here\n");
  return true; /* Mapping never reads RSC, enables clocks or sends a vote. */
 }
 bool SweetMDSS::noCBusy(void) const { return fNoCPhase!=NIdle; }
@@ -493,13 +401,11 @@ bool SweetMDSS::noCClocksReady(void)
 bool SweetMDSS::noCAdmission(bool takeover)
 {
  if (!noCClocksReady()) return false; /* No RSC access before clock/domain lease. */
- if (fNoCDelegated) {
-  const SweetDispRscDoor *door=sweet_disp_rsc_door();
-  if (!fNoCInstalled || !door || !door->executor || !door->epoch || door->epoch!=fNoCDelegatedEpoch) {
-   SWEET_LOG_ERROR("SWEET MDSS NOC ADMIT: gate=disp-door-owner installed=%u epoch=%u live-epoch=%u\n",
-       (unsigned)fNoCInstalled,fNoCDelegatedEpoch,door ? door->epoch : 0u);
-   return false;
-  }
+ const SweetDispRscDoor *door=sweet_disp_rsc_door();
+ if (!fNoCInstalled || !door || !door->executor || !door->epoch || door->epoch!=fNoCDelegatedEpoch) {
+  SWEET_LOG_ERROR("SWEET MDSS NOC ADMIT: gate=disp-door-owner installed=%u epoch=%u live-epoch=%u\n",
+      (unsigned)fNoCInstalled,fNoCDelegatedEpoch,door ? door->epoch : 0u);
+  return false;
  }
  uint32_t id=noCRd(kSweetDispRscWindowDrv,0), config=noCRd(kSweetDispRscWindowDrv,12);
  if (fNoCDoorFault) return false;
@@ -598,32 +504,17 @@ IOReturn SweetMDSS::noCAction(OSObject *owner,void *arg,void *,void *,void *)
 
 bool SweetMDSS::noCPlan(const SweetDisplayBandwidth &v)
 {
- if (v.port[0].average>~0ULL-v.port[1].average) return false;
- uint64_t average=v.port[0].average+v.port[1].average;
- uint64_t peak=v.port[0].peak>v.port[1].peak ? v.port[0].peak : v.port[1].peak;
- if (!fDispBCMActive) {
-  unsigned x=0,y=0,a=0,b=0;
-  if (!fNoCInfo[SweetBCMMM1].scale(v.port[0].average,32,1,&x) ||
-      !fNoCInfo[SweetBCMMM1].scale(v.port[1].average,32,1,&a) ||
-      !fNoCInfo[SweetBCMMM1].scale(v.port[0].peak,32,1,&y) ||
-      !fNoCInfo[SweetBCMMM1].scale(v.port[1].peak,32,1,&b)) return false;
-  if (a>x) x=a;
-  if (b>y) y=b;
-  fNoCValues[SweetBCMMM1]=(x||y ? 1u<<29 : 0u)|(x<<14)|y;
- }
- unsigned firstLegacy=fDispBCMActive ? SweetBCMSH0 : SweetBCMMM0;
- for (unsigned r=firstLegacy;r<SweetDisplayBCMCount;++r) {
-  unsigned width=r==SweetBCMMM0 ? 32 : (r==SweetBCMSH0 ? 16 : 4);
-  unsigned ports=r==SweetBCMMM0 ? 2 : 4;
-  SweetBandwidth bandwidth=r==SweetBCMMM0 ? SweetBandwidth{average,peak} :
-      (r==SweetBCMSH0 ? v.llcc : v.ebi);
+ /* C9-04: [MM1, MM0] belong exclusively to IOQcomDispBCM; SweetMDSS only
+  * encodes the unmigrated single-member compat BCMs (SH0, MC0, ACV). */
+ for (unsigned r=SweetBCMSH0;r<SweetDisplayBCMCount;++r) {
+  unsigned width=r==SweetBCMSH0 ? 16 : 4;
+  SweetBandwidth bandwidth=r==SweetBCMSH0 ? v.llcc : v.ebi;
   /* Ordinary BCMs retain bandwidth scaling; ACV's typed resource policy
    * encodes the aggregate EBI demand as an enable mask, including width=0. */
-  if (!fNoCInfo[r].encode(bandwidth.average,bandwidth.peak,width,ports,&fNoCValues[r])) return false;
+  if (!fNoCInfo[r].encode(bandwidth.average,bandwidth.peak,width,4,&fNoCValues[r])) return false;
  }
  fNoCCount=0;
- unsigned firstOrder=fDispBCMActive ? SweetBCMSH0 : SweetBCMMM1;
- for (unsigned r=firstOrder;r<SweetDisplayBCMCount;++r)
+ for (unsigned r=SweetBCMSH0;r<SweetDisplayBCMCount;++r)
   if (((fNoCOwned&(1u<<r)) && fNoCApplied[r]!=fNoCValues[r]) ||
       (!(fNoCOwned&(1u<<r)) && fNoCValues[r])) fNoCOrder[fNoCCount++]=r;
  for (unsigned i=1;i<fNoCCount;++i) {
@@ -633,7 +524,7 @@ bool SweetMDSS::noCPlan(const SweetDisplayBandwidth &v)
   }
   fNoCOrder[j]=value;
  }
- if (fDispBCMActive && fDispBCMPlan.count==IOQcomDispBCM::kMembers) {
+ if (fDispBCMPlan.count==IOQcomDispBCM::kMembers) {
   /* Insert the indivisible [MM1, MM0] group atomically at its shared VCD. */
   unsigned pos=0;
   uint32_t gvcd=fDispBCM.vcd();
@@ -690,21 +581,15 @@ IOReturn SweetMDSS::beginBandwidth(unsigned slot,const SweetDisplayBandwidth &pr
  bool mmVcdExclusive=fNoCInfo[SweetBCMMM1].vcd==fNoCInfo[SweetBCMMM0].vcd;
  for (unsigned r=SweetBCMSH0;mmVcdExclusive && r<SweetDisplayBCMCount;++r)
   if (fNoCInfo[r].vcd==fNoCInfo[SweetBCMMM1].vcd) mmVcdExclusive=false;
- if (mmVcdExclusive) {
-  if (!fDispBCM.bound() && !fDispBCM.init(&fNoCInfo[SweetBCMMM1],&fNoCInfo[SweetBCMMM0]))
-   return kIOReturnUnsupported;
-  fDispBCMActive=true;
-  IOReturn brc=fDispBCM.plan(slot,proposal.port,release,&fDispBCMPlan);
-  if (brc!=kIOReturnSuccess) return brc;
- } else {
-  if (fNoCDelegated) {
-   SWEET_LOG_ERROR("SWEET DISP BCM: group=mm-vcd phase=bind detail=vcd-not-exclusive mm1-vcd=%u mm0-vcd=%u; refusing fallback\n",
-       fNoCInfo[SweetBCMMM1].vcd,fNoCInfo[SweetBCMMM0].vcd);
-   return kIOReturnUnsupported;
-  }
-  fDispBCMActive=false;
-  fDispBCMPlan={};
+ if (!mmVcdExclusive) {
+  SWEET_LOG_ERROR("SWEET DISP BCM: group=mm-vcd phase=bind detail=vcd-not-exclusive mm1-vcd=%u mm0-vcd=%u; refusing fallback\n",
+      fNoCInfo[SweetBCMMM1].vcd,fNoCInfo[SweetBCMMM0].vcd);
+  return kIOReturnUnsupported;
  }
+ if (!fDispBCM.bound() && !fDispBCM.init(&fNoCInfo[SweetBCMMM1],&fNoCInfo[SweetBCMMM0]))
+  return kIOReturnUnsupported;
+ IOReturn brc=fDispBCM.plan(slot,proposal.port,release,&fDispBCMPlan);
+ if (brc!=kIOReturnSuccess) return brc;
  unsigned check=0;
  if (!fNoCInfo[0].scale(target.registerPeak,4,1,&check) || !noCPlan(target)) return kIOReturnBadArgument;
  if (!fNoCClaimed) {
@@ -721,7 +606,7 @@ IOReturn SweetMDSS::beginBandwidth(unsigned slot,const SweetDisplayBandwidth &pr
  if (!release) { lease={}; lease.vote=proposal; lease.status.token=++fNoCNextToken; }
  lease.status.state=release ? SweetNoCReleasing : SweetNoCPending;
  lease.status.acknowledged=0; lease.status.registerAcknowledged=false; lease.status.uncertain=false;
- if (fDispBCMActive) fDispBCM.logPlan(lease.status.token,fDispBCMPlan);
+ fDispBCM.logPlan(lease.status.token,fDispBCMPlan);
  fNoCPhase=NAppsRaise; fNoCDeadline=scanout_now()+1500000000ULL;
  fNoCEvidence={}; fNoCEvidence.requestAt=fNoCDeadline-1500000000ULL;
  fNoCTimer->setTimeoutUS(1); return kIOReturnSuccess;
@@ -761,7 +646,7 @@ IOReturn SweetMDSS::noCQueueGroup(void)
   if (chosen<0 && idle && idle!=~0u && irq!=~0u && !(irq&(1u<<t)) && (!enabled || (fNoCSlotsOwned&(1u<<t)))) chosen=(int)t;
  }
  if (chosen<0) return kIOReturnBusy;
- const bool migratedGroup=fDispBCMActive && fNoCOrder[fNoCCursor]==SweetBCMMM1;
+ const bool migratedGroup=fNoCOrder[fNoCCursor]==SweetBCMMM1;
  if (migratedGroup) {
   if (fDispBCMPlan.count!=IOQcomDispBCM::kMembers || fNoCCursor+IOQcomDispBCM::kMembers>fNoCCount ||
       fNoCOrder[fNoCCursor+1]!=SweetBCMMM0) return kIOReturnIOError;
@@ -770,7 +655,7 @@ IOReturn SweetMDSS::noCQueueGroup(void)
   fNoCGroup=1;
   unsigned vcd=fNoCInfo[fNoCOrder[fNoCCursor]].vcd;
   while (fNoCCursor+fNoCGroup<fNoCCount &&
-         !(fDispBCMActive && fNoCOrder[fNoCCursor+fNoCGroup]==SweetBCMMM1) &&
+         fNoCOrder[fNoCCursor+fNoCGroup]!=SweetBCMMM1 &&
          fNoCInfo[fNoCOrder[fNoCCursor+fNoCGroup]].vcd==vcd) ++fNoCGroup;
  }
  if (fNoCGroup>fNoCNCPT) return kIOReturnNoResources; /* Never split a VCD commit. */
@@ -951,19 +836,9 @@ void SweetMDSS::advanceNoC(void)
  SweetRPMhExecutor::Ports noCPorts={this,noCPortRead,noCPortWrite};
  if (!fNoCExecuting && !fNoCOp && !fNoCWriteIssued) {
   /* Drain the previous GIC EOI before reusing its slot/generation. */
-  if (fNoCDelegated) {
-   IOReturn arc=sweet_disp_rsc_door_admit_trigger(fRscClockBinding,fNoCClockToken);
-   if (arc==kIOReturnNotReady) { fNoCTimer->setTimeoutUS(100); return; }
-   if (arc!=kIOReturnSuccess) { finishNoC(arc,true,"irq-admit"); return; }
-  } else {
-   vm_offset_t gic=fMaps[11]->getVirtualAddress();
-   if ((dp_rd(gic,0)&(1u<<31)) || (dp_rd(gic,0x314)&2u)) { fNoCTimer->setTimeoutUS(100); return; }
-   if (dp_rd(gic,0x214)&2u) {
-    if (dp_rd(fNoCTCSBase,NIRQStatus)&dp_rd(fNoCTCSBase,NIRQEnable)) { finishNoC(kIOReturnBusy,true); return; }
-    dp_wr(gic,0x294,2);
-    if (dp_rd(gic,0x214)&2u) { fNoCTimer->setTimeoutUS(100); return; }
-   }
-  }
+  IOReturn arc=sweet_disp_rsc_door_admit_trigger(fRscClockBinding,fNoCClockToken);
+  if (arc==kIOReturnNotReady) { fNoCTimer->setTimeoutUS(100); return; }
+  if (arc!=kIOReturnSuccess) { finishNoC(arc,true,"irq-admit"); return; }
   __atomic_store_n(&fNoCIRQPosted,0u,__ATOMIC_RELEASE);
  }
  while (fNoCOp<fNoCOps) {
@@ -1026,22 +901,15 @@ void SweetMDSS::advanceNoC(void)
   }
   fNoCIRQObserved=false; fNoCExecuting=true;
   fNoCOp=fNoCOps=0;
-  if (fNoCDelegated) {
-   IOReturn trc=sweet_disp_rsc_door_arm_trigger(fRscClockBinding,fNoCClockToken,base,NAMC|NTrigger);
-   if (trc!=kIOReturnSuccess) { finishNoC(trc,true,"arm-trigger"); return; }
-  } else {
-   __atomic_store_n(&fNoCIRQArmed,1u,__ATOMIC_RELEASE);
-   dp_wr(fNoCTCSBase,base+NControl,dp_rd(fNoCTCSBase,base+NControl)|NAMC|NTrigger);
-   /* Level IRQ latched during trigger must survive until GIC unmask. */
-   dp_wr(fMaps[11]->getVirtualAddress(),0x114,2);
-  }
+  IOReturn trc=sweet_disp_rsc_door_arm_trigger(fRscClockBinding,fNoCClockToken,base,NAMC|NTrigger);
+  if (trc!=kIOReturnSuccess) { finishNoC(trc,true,"arm-trigger"); return; }
   fNoCEvidence.triggerAt=scanout_now(); /* MMIO write returned, not an ACK. */
   captureNoCRegisters(fNoCEvidence.trigger);
   waitNoCCompletion(); return;
  }
  if (fNoCOps) {
   fNoCSlotsOwned|=bit;
-  if (fDispBCMActive && fNoCOrder[fNoCCursor]==SweetBCMMM1) {
+  if (fNoCOrder[fNoCCursor]==SweetBCMMM1) {
    fDispBCM.commitGroup(status.token,fDispBCMPlan);
    status.acknowledged|=(1u<<SweetBCMMM1)|(1u<<SweetBCMMM0);
   } else {
@@ -1082,17 +950,12 @@ void SweetMDSS::advanceNoC(void)
  observeLineageValue("noc-completion-idle",base+NStatus,1,idle,~0u,false);
  if (!fNoCExecutorReported) {
   fNoCExecutorReported=true;
-  if (fNoCDelegated) {
-   SWEET_LOG_INFO("SWEET MDSS NOC: active-exec=delegated tcs=%u commands=%u open=%u owner=IOQcomRSCChannel irq=161 epoch=%u channel-irqs=%u channel-stores=%u\n",
-       fNoCTCS,fNoCGroup,unacknowledged,fNoCDelegatedEpoch,
-       sweet_disp_rsc_door_irqs(),sweet_disp_rsc_door_stores());
-  } else {
-   SWEET_LOG_INFO("SWEET MDSS NOC: active-exec=module tcs=%u commands=%u open=%u owner=SweetMDSS irq=161\n",
-       fNoCTCS,fNoCGroup,unacknowledged);
-  }
+  SWEET_LOG_INFO("SWEET MDSS NOC: active-exec=delegated tcs=%u commands=%u open=%u owner=IOQcomRSCChannel irq=161 epoch=%u channel-irqs=%u channel-stores=%u\n",
+      fNoCTCS,fNoCGroup,unacknowledged,fNoCDelegatedEpoch,
+      sweet_disp_rsc_door_irqs(),sweet_disp_rsc_door_stores());
  }
- SWEET_LOG_INFO("SWEET MDSS NOC IRQ: fresh ACTIVE completion tcs=%u commands=%u entries=%u; cleanup pending\n",
-     fNoCTCS,fNoCGroup,__atomic_load_n(&fNoCIRQEntries,__ATOMIC_ACQUIRE));
+ SWEET_LOG_INFO("SWEET MDSS NOC IRQ: fresh ACTIVE completion tcs=%u commands=%u entries=0; cleanup pending\n",
+     fNoCTCS,fNoCGroup);
  /* Lineage ACTIVE completion preserves control (AMC + trigger). The next
   * reuse clears trigger, clears AMC, then sets AMC and triggers again. */
  if (!SweetDispRscExecutor::stageCleanup(mdssNoCLayout,base,fNoCOperations,&fNoCOps,
@@ -1107,7 +970,7 @@ void SweetMDSS::finishNoC(IOReturn result,bool uncertain,const char *reason)
  quietNoCIRQ();
  NoCLease &lease=fNoCLeases[fNoCSlot];
  lease.status.result=result; lease.status.uncertain=uncertain;
- if (fDispBCMActive) fDispBCM.retireSlot(fNoCSlot,lease.vote.port,fNoCReleasing,result);
+ if (fDispBCM.bound()) fDispBCM.retireSlot(fNoCSlot,lease.vote.port,fNoCReleasing,result);
  if (result==kIOReturnSuccess) {
   lease.active=!fNoCReleasing;
   lease.status.state=fNoCReleasing ? SweetNoCReleased : SweetNoCHeld;
@@ -1136,7 +999,6 @@ void SweetMDSS::stopNoC(void)
  fNoCInstalled=false;
  if (noCBusy()) finishNoC(kIOReturnAborted,fNoCTouched);
  fDispBCM.reset();
- fDispBCMActive=false;
  if (fNoCTimer) fNoCTimer->cancelTimeout();
  /* No implicit CN0/BCM withdrawal or clock/domain collapse during teardown. */
 }

@@ -1,15 +1,12 @@
-/* C6-11 / C6-13: single-owner observation and executor handoff door published
- * by the display IOQcomRSCChannel instance (display DRV0,
+/* C6-11 / C6-13 / C9-04: single-owner observation and executor handoff door
+ * published by the display IOQcomRSCChannel instance (display DRV0,
  * 0x0af20000/0x0af21c00/0x0af30000, INTID 161).
  *
- * In C6-11 read-only mode (executor=false), only observeWithLease is published
- * and SweetMDSS remains sole writer and INTID 161 owner.
- *
- * In C6-13 delegated executor mode (executor=true), the display
- * IOQcomRSCChannel instance becomes the sole physical writer of display
+ * The display IOQcomRSCChannel instance is the sole physical writer of display
  * DRV/TCS/wrapper and the sole INTID 161 owner with a monotonic ownership
- * epoch. Every display RSC register read/write and line admission requires a
- * live IOQcomClockProvider display RSC access-clock lease (bindingID + token >
+ * epoch (C9-04 retired SweetMDSS's legacy non-delegated RSC/GIC path). Every
+ * display RSC register read/write and line admission requires a live
+ * IOQcomClockProvider display RSC access-clock lease (bindingID + token >
  * 0x10000) validated directly by the channel (zero reverse wait on SweetMDSS).
  */
 #ifndef SWEET_DISP_RSC_DOOR_H
@@ -95,12 +92,6 @@ bool sweet_disp_rsc_door_install(void *target, bool (*callback)(void *),
 uint32_t sweet_disp_rsc_door_stores(void);
 uint32_t sweet_disp_rsc_door_irqs(void);
 uint32_t sweet_disp_rsc_door_epoch(void);
-
-/* Legacy non-delegated INTID 161 claim (used by SweetMDSS only when
- * sweet,display-noc-delegated is absent). Shares the single-owner
- * INTID 161 router slot so both sides can never claim INTID 161 together. */
-bool sweet_disp_rsc_irq_claim_legacy(void *context, bool (*handler)(void *));
-void sweet_disp_rsc_irq_release_legacy(void *context);
 
 /* Platform INTID 161 claim symbol called by osfmk/arm64/sleh.c. */
 extern "C" bool sweet_mdss_noc_irq(unsigned int intid);

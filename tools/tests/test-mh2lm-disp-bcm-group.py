@@ -231,14 +231,14 @@ int main() {
 
    /* Single-ledger verification: IOQcomDispBCM owns MM1+MM0 exclusively;
     * SweetMDSS legacy fNoCApplied/fNoCOwned NEVER touched for MM1/MM0, while MC0/SH0/ACV stay in compat layer! */
-   assert(h.m->fDispBCMActive && h.m->fDispBCM.bound() && h.m->fDispBCM.owned());
+   assert(h.m->fDispBCM.bound() && h.m->fDispBCM.owned());
    assert(h.m->fDispBCM.vcd() == 4u && h.m->fDispBCM.applied(0) != 0u && h.m->fDispBCM.applied(1) != 0u);
    assert(h.m->fNoCApplied[SweetBCMMM1] == 0u && h.m->fNoCApplied[SweetBCMMM0] == 0u);
    assert((h.m->fNoCOwned & ((1u << SweetBCMMM1) | (1u << SweetBCMMM0))) == 0u);
    assert((h.m->fNoCOwned & ((1u << SweetBCMSH0) | (1u << SweetBCMMC0) | (1u << SweetBCMACV))) ==
           ((1u << SweetBCMSH0) | (1u << SweetBCMMC0) | (1u << SweetBCMACV)));
    /* Display channel executed ALL display RSC writes & INTID 161 completions; apps CN0 independent. */
-   assert(h.m->fNoCIRQEntries == 0u && disp->channelStores() > 0u && sweet_disp_rsc_door_irqs() >= 4u);
+   assert(disp->channelStores() > 0u && sweet_disp_rsc_door_irqs() >= 4u);
    assert(apps->channelStores() > 0u && hasMsg("SWEET RPMH BCM: name=CN0 owner=bcm-cn0"));
 
    /* Verify exact MMIO write order on display TCS for [MM1 (0x50088, no commit), MM0 (0x50084, commit)] */
@@ -344,7 +344,7 @@ int main() {
    h.begin();
    for (unsigned j = 0; j < 2000 && h.m->fScanoutState != SweetScanoutFailed; ++j) h.step();
    assert(h.m->fScanoutState == SweetScanoutFailed);
-   assert(!h.m->fDispBCM.bound() && !h.m->fDispBCMActive);
+   assert(!h.m->fDispBCM.bound());
    assert(hasMsg("SWEET DISP BCM: group=mm-vcd phase=bind detail=vcd-not-exclusive"));
    assert(countDispRscWrites() == 0u && disp->channelStores() == 0u);
   }

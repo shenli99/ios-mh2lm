@@ -59,9 +59,10 @@ for sym in (
     'sweet_disp_rsc_door_admit_trigger(',
     'sweet_disp_rsc_door_arm_trigger(',
     'sweet_disp_rsc_door_quiet_line(',
-    'sweet_disp_rsc_irq_claim_legacy(',
 ):
     assert sym in mdss_noc_raw, f'missing {sym} in SweetMDSSNoC.inc'
+assert 'sweet_disp_rsc_irq_claim_legacy' not in mdss_noc_raw
+assert 'sweet_disp_rsc_irq_claim_legacy' not in disp_door_cpp_raw
 for sym in (
     'SWEET DISP DOOR: phase=publish result=0 owner=%s intid=%u mode=executor epoch=%u stores=%u irqs=%u',
     'sweet_disp_rsc_door_epoch(',
@@ -185,14 +186,14 @@ patched_prelude = c605_ns['prelude'].replace(
 assert 'virtual IOMemoryMap*mapDeviceMemoryWithIndex' in patched_prelude
 
 # Inject optional delegation flags into Harness() right before make(n) and displayMake(d, r)
-# and use real SM8150 display BCM VCDs (CN0=5, MM1=4, MM0=4, SH0=1, MC0=0, ACV=11).
+# and disable display-noc.py's fallback fixture door so real IOQcomRSCChannel is exercised.
 patched_helpers = c605_ns['helpers'].replace(
-    'const unsigned widths[]={4,32,32,16,4,0},vcds[]={0,2,1,2,0,11};',
-    'const unsigned widths[]={4,32,32,16,4,0},vcds[]={5,4,4,1,0,11};',
+    'static bool gDisableFixtureDispDoor=false',
+    'static bool gDisableFixtureDispDoor=true',
 ).replace(
     'n=nub();r=make(n);d=displayNub();m=displayMake(d,r);',
     'n=nub();if(gDelegateRpmh){uint32_t _one=1;OSData*_dd=OSData::withBytes(&_one,4);n->setProperty("sweet,rpmh-executor-delegated",_dd);_dd->release();}'
-    'r=make(n);d=displayNub();if(gDelegateMdss){uint32_t _one=1;OSData*_md=OSData::withBytes(&_one,4);d->setProperty("sweet,display-noc-delegated",_md);_md->release();}'
+    'r=make(n);d=displayNub();if(!gDelegateMdss){if(d->properties.count("sweet,display-noc-delegated")){d->properties["sweet,display-noc-delegated"]->release();d->properties.erase("sweet,display-noc-delegated");}}'
     'm=displayMake(d,r);',
 )
 assert 'gDelegateMdss' in patched_helpers and 'gDelegateRpmh' in patched_helpers
@@ -327,7 +328,6 @@ struct DelegateScope {
  ~DelegateScope() { gDelegateMdss = oldM; gDelegateRpmh = oldR; }
 };
 
-static bool dummyLegacyIrq(void *) { return true; }
 static uint32_t gFakeSource = 0;
 static uint32_t fakeDispSource(void *) { return gFakeSource; }
 
@@ -426,9 +426,7 @@ int main() {
    assert(c2->channelStores() == 0u && hasMsg("detail=disp-door-taken"));
    c2->release(); n2->release();
 
-   /* Legacy INTID 161 claim refused while channel owns INTID 161 */
-   int dummyCtx = 0;
-   assert(!sweet_disp_rsc_irq_claim_legacy(&dummyCtx, dummyLegacyIrq));
+   /* C9-04: legacy INTID 161 claim removed; channel is the sole owner */
 
    /* Stop withdraws door cleanly; late INTID 161 ignored; restart bumps epoch to 2 */
    c1->stop(n1);
@@ -472,10 +470,7 @@ int main() {
    seedDispRscRegs();
 
    /* SweetMDSS must NOT map display RSC/TCS/wrapper or claim INTID 161! */
-   assert(h.m->fNoCDelegated);
    assert(h.m->fMaps[13] == nullptr && h.m->fMaps[14] == nullptr && h.m->fMaps[15] == nullptr);
-   assert(h.m->fNoCRSC == 0 && h.m->fNoCTCSBase == 0 && h.m->fNoCWrapper == 0);
-   assert(!h.m->fNoCIRQClaimed && h.m->fNoCIRQEntries == 0u);
    assert(disp->fLoop != nullptr && disp->fLoop != h.m->fLoop);
    assert(disp->channelReads() == 0u && disp->channelStores() == 0u);
 
@@ -507,7 +502,6 @@ int main() {
 
    /* Ownership & counters verification */
    assert(h.m->fNoCInstalled && h.m->fNoCDelegatedEpoch == expectedEpoch);
-   assert(h.m->fNoCIRQEntries == 0u);          /* SweetMDSS NEVER took INTID 161 */
    assert(h.m->fMaps[13] == nullptr && h.m->fMaps[14] == nullptr && h.m->fMaps[15] == nullptr);
    assert(disp->channelStores() > 0u);         /* Display channel performed ALL RSC/TCS/wrapper stores */
    assert(sweet_disp_rsc_door_stores() == disp->channelStores());

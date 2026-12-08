@@ -26,7 +26,7 @@ static void nocFixtures(){
  arcFixtures();resourceMode=2;clockMode=1;fakeTicks=1000000;
  regs[LOC+4]=1024;regs[DB+40]=5|(256<<16);regs[DB+44]=416|(6<<16);regs[DB+48]=0x100;
  const char*names[]={"CN0","MM1","MM0","SH0","MC0","ACV"};
- const unsigned widths[]={4,32,32,16,4,0},vcds[]={0,2,1,2,0,11};
+ const unsigned widths[]={4,32,32,16,4,0},vcds[]={5,4,4,1,0,11};
  for(unsigned r=0;r<6;++r){
   uint32_t key=0;for(unsigned k=0;names[r][k];++k)key|=uint32_t(uint8_t(names[r][k]))<<(8*k);
   uintptr_t e=DB+400+24*r;regs[e]=key;regs[e+4]=0;regs[e+16]=0x50000+4*r;regs[e+20]=8|((8*r)<<16);
@@ -47,10 +47,64 @@ static void nocFixtures(){
  regs[DT]=0x01;regs[DT+4]=0x80;
 }
 static void clocks(SweetMDSS*m){for(unsigned n=0;n<32&&m->clockBusy();++n){fakeTicks+=100000;SweetMDSS::clockTimerAction(m,m->fClockTimer);}assert(!m->clockBusy());}
+static bool gDisableFixtureDispDoor=false, gFixtureDispDoorOwned=false, gFixtureDispIrqArmed=false;
+static void *gFixtureDispClient=nullptr;
+static bool (*gFixtureDispCallback)(void *)=nullptr;
+static uint32_t gFixtureDispStores=0, gFixtureDispIrqs=0;
+static SweetDispRscDoor gFixtureDispDoor={};
+static uintptr_t fixDispBase(uint32_t w){return w==kSweetDispRscWindowDrv?DR:(w==kSweetDispRscWindowTCS?DT:DW);}
+static IOReturn fixDispObserve(void*,uint32_t b,uint64_t t,SweetDispRscObservation*o){
+ if(o){o->bindingID=b;o->leaseToken=t;o->owner="fixture";o->detail="ok";o->drvId=0;o->intid=161;o->major=1;o->tcsCount=4;o->ncpt=16;}
+ return kIOReturnSuccess;
+}
+static IOReturn fixDispRead(void*,uint32_t,uint64_t,uint32_t w,uint32_t off,uint32_t*out){
+ if(!out)return kIOReturnBadArgument;
+ *out=SweetMDSS::dp_rd(fixDispBase(w),off);return kIOReturnSuccess;
+}
+static IOReturn fixDispWrite(void*,uint32_t,uint64_t,uint32_t w,uint32_t off,uint32_t val){
+ SweetMDSS::dp_wr(fixDispBase(w),off,val);++gFixtureDispStores;return kIOReturnSuccess;
+}
+static IOReturn fixDispPrepareLine(void*,uint32_t,uint64_t){return kIOReturnSuccess;}
+static IOReturn fixDispAdmitTrigger(void*,uint32_t,uint64_t){return kIOReturnSuccess;}
+static IOReturn fixDispArmTrigger(void*,uint32_t,uint64_t,uint32_t sb,uint32_t cv){
+ gFixtureDispIrqArmed=true;
+ SweetMDSS::dp_wr(DT,sb+0x14,SweetMDSS::dp_rd(DT,sb+0x14)|cv);
+ regs[0x17a00114]|=2u;++gFixtureDispStores;return kIOReturnSuccess;
+}
+static void fixDispQuietLine(void*){gFixtureDispIrqArmed=false;regs[0x17a00114]&=~2u;}
+static bool fixDispIrq(void*){
+ regs[0x17a00114]&=~2u;++gFixtureDispIrqs;
+ if(gFixtureDispIrqArmed){gFixtureDispIrqArmed=false;if(gFixtureDispCallback)return gFixtureDispCallback(gFixtureDispClient);}
+ return true;
+}
+static bool fixDispInstall(void*,void*t,bool(*cb)(void*)){gFixtureDispClient=t;gFixtureDispCallback=cb;return true;}
+static uint32_t fixDispStores(void*){return gFixtureDispStores;}
+static uint32_t fixDispIrqs(void*){return gFixtureDispIrqs;}
+static void ensureFixtureDispDoor(){
+ if(gDisableFixtureDispDoor||sweet_disp_rsc_door())return;
+ gFixtureDispIrqArmed=false;gFixtureDispClient=nullptr;gFixtureDispCallback=nullptr;
+ gFixtureDispStores=0;gFixtureDispIrqs=0;
+ gFixtureDispDoor={};
+ gFixtureDispDoor.name="IOQcomRSCChannel";gFixtureDispDoor.context=&gFixtureDispDoor;
+ gFixtureDispDoor.executor=true;
+ gFixtureDispDoor.observeWithLease=fixDispObserve;gFixtureDispDoor.writes=fixDispStores;
+ gFixtureDispDoor.readReg=fixDispRead;gFixtureDispDoor.writeReg=fixDispWrite;
+ gFixtureDispDoor.prepareLine=fixDispPrepareLine;gFixtureDispDoor.admitTrigger=fixDispAdmitTrigger;
+ gFixtureDispDoor.armTrigger=fixDispArmTrigger;gFixtureDispDoor.quietLine=fixDispQuietLine;
+ gFixtureDispDoor.irq=fixDispIrq;gFixtureDispDoor.install=fixDispInstall;gFixtureDispDoor.irqs=fixDispIrqs;
+ assert(sweet_disp_rsc_door_publish(&gFixtureDispDoor));
+ gFixtureDispDoorOwned=true;
+}
+static void dropFixtureDispDoor(){
+ if(gFixtureDispDoorOwned){sweet_disp_rsc_door_withdraw(&gFixtureDispDoor);gFixtureDispDoorOwned=false;}
+ gFixtureDispClient=nullptr;gFixtureDispCallback=nullptr;gFixtureDispIrqArmed=false;
+}
 static IOService*displayNub(){auto*n=nub(false);uint32_t one=1;n->properties["sweet,display-noc-abi"]=OSData::withBytes(&one,4);
+ n->properties["sweet,display-noc-delegated"]=OSData::withBytes(&one,4);
  n->properties["sweet,display-noc-irq-abi"]=OSData::withBytes(&one,4);uint32_t intid=161;
  n->properties["sweet,display-noc-intid"]=OSData::withBytes(&intid,4);return n;}
 static SweetMDSS*displayMake(IOService*n,SweetRPMh*r){
+ ensureFixtureDispDoor();
  auto*m=new SweetMDSS();assert(m->start(n));clocks(m);assert(m->fNoCEnabled&&!writes());
  for(auto op:trace)assert(!(op.addr>=DR&&op.addr<DW+0x4000)); // maps/boot lease never read RSC
  SweetRPMhClient::matched(m->fRPMhClient,nullptr,r,nullptr);pump();assert(m->fRPMh==r&&m->fRPMhConsumer);
@@ -82,7 +136,7 @@ static uint64_t retain(SweetMDSS*m){auto v=demand();uint64_t token=0;assert(m->r
 static SweetNoCStatus nstatus(SweetMDSS*m,uint64_t token){SweetNoCStatus s{};auto before=trace.size();assert(m->bandwidthStatus(token,&s)==0&&trace.size()==before);return s;}
 static void cleanup(SweetMDSS*m,IOService*d,SweetRPMh*r,IOService*n){
  m->stop(d);auto before=trace.size();SweetMDSS::noCTimerAction(m,m->fNoCTimer);assert(trace.size()==before);
- m->release();queued.clear();dropNub(d);destroy(r,n);dropNub(n);
+ m->release();queued.clear();dropNub(d);destroy(r,n);dropNub(n);dropFixtureDispDoor();
  assert(!live&&!liveMaps&&!rawBlocks&&subscriptions.empty());rpmhOwner=mdssClockWriter=mdssNoCWriter=0;
 }
 // Decode only emitted command writes, independently of the owner's final ledger.

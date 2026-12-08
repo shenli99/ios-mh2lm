@@ -488,10 +488,9 @@ class SweetMDSS : public SweetDisplayBackend {
  uint32_t fNoCApplied[SweetDisplayBCMCount];
  unsigned fNoCOrder[5];
  SweetRPMhWord fNoCOperations[SweetDispRscExecutor::kCapacity];
- /* C6-14: single-ledger voter client for indivisible [MM1, MM0] VCD group. */
+ /* C6-14 / C9-04: sole single-ledger voter client for indivisible [MM1, MM0] VCD group. */
  IOQcomDispBCM fDispBCM;
  SweetDispBCMPlan fDispBCMPlan;
- bool fDispBCMActive;
  /* Evidence only: never consumed by admission, completion or cleanup. */
  struct NoCRegisterSample {
   bool valid; uint64_t at;
@@ -509,15 +508,14 @@ class SweetMDSS : public SweetDisplayBackend {
   NoCRegisterSample trigger, timeout;
   NoCCommandEvidence commands[5];
  } fNoCEvidence;
- vm_offset_t fNoCRSC, fNoCTCSBase, fNoCWrapper;
  unsigned fNoCNCPT;
  IOInterruptEventSource *fNoCIRQEvent;
- bool fNoCIRQEventAdded, fNoCIRQClaimed, fNoCIRQTouched, fNoCIRQConfigured, fNoCIRQObserved;
- unsigned fNoCIRQOnline, fNoCIRQArmed, fNoCIRQPosted, fNoCIRQEntries, fNoCSlotsOwned;
- uint64_t fNoCIRQDeadline, fNoCRSCDeadline, fNoCRSCRetryAt;
+ bool fNoCIRQEventAdded, fNoCIRQObserved;
+ unsigned fNoCIRQPosted, fNoCSlotsOwned;
+ uint64_t fNoCRSCDeadline, fNoCRSCRetryAt;
  unsigned fNoCRSCStage, fNoCRSCInitCursor;
  bool fNoCRSCInitialized, fNoCTCSOwned, fNoCRSCWriteIssued, fNoCDispRscObserved, fNoCExecutorReported;
- bool fNoCDelegated, fNoCInstalled, fNoCDoorFault, fNoCDelegateWarned;
+ bool fNoCInstalled, fNoCDoorFault, fNoCDelegateWarned;
  uint32_t fNoCDelegatedEpoch;
  bool setupNoCIRQ(IOService *);
  IOReturn prepareNoCIRQ(void);
@@ -526,7 +524,6 @@ class SweetMDSS : public SweetDisplayBackend {
  void waitNoCCompletion(void);
  static void noCIRQAction(OSObject *,IOInterruptEventSource *,int);
  static bool noCCompletionThunk(void *);
- static bool noCLegacyIRQThunk(void *);
  IOReturn installNoCDelegated(void);
  uint32_t noCRd(uint32_t,uint32_t);
  bool noCWr(uint32_t,uint32_t,uint32_t);
@@ -657,7 +654,6 @@ public:
  bool start(IOService *) APPLE_KEXT_OVERRIDE;
  bool willTerminate(IOService *,IOOptionBits) APPLE_KEXT_OVERRIDE;
  bool handleIRQ(void);
- bool handleNoCIRQ(void);
  IOReturn attachVsync(SweetVsyncChannel *) APPLE_KEXT_OVERRIDE;
  void detachVsync(SweetVsyncChannel *) APPLE_KEXT_OVERRIDE;
  void requestVsyncFallback(void) APPLE_KEXT_OVERRIDE;

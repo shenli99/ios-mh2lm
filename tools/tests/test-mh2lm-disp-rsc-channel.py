@@ -542,11 +542,12 @@ int main() {
    assert(sawHeld && h.m->fRscClockBinding==2u && h.m->fNoCClockToken==65538ULL);
    assert(disp->channelReads()==0u && disp->channelStores()==0u);
 
-   /* Complete full natural takeover: display RSC observe -> enter CLK -> TCS IRQ -> TCS_USE_OK -> NOC ACK -> ScanoutActive! */
-   h.finish();
-   assert(h.m->fScanoutState==SweetScanoutActive && sourceWritten());
-
-   /* Display channel observed exactly 9 words with 0 stores, strictly after Held and before enter CLK. */
+   /* C9-04: legacy non-delegated SweetMDSS RSC write path is retired.
+    * Read-only display channel still observes 9 words / 0 stores via
+    * sweet_disp_rsc_door_observe() once the RSC lease is Held, while SweetMDSS
+    * refuses execution with detail=channel-read-only (zero fallback, 0 stores). */
+   SweetDispRscObservation obs{};
+   assert(sweet_disp_rsc_door_observe(h.m->fRscClockBinding, h.m->fNoCClockToken, &obs) == kIOReturnSuccess);
    assert(disp->channelReads()==9u && disp->channelStores()==0u);
    assert(disp->fIdentity.valid && disp->fIdentity.major==2u && disp->fIdentity.tcsCount==4u && disp->fIdentity.ncpt==16u);
    assert(disp->fIdentity.wrapperOverride==0x120u);
@@ -554,22 +555,20 @@ int main() {
    assert(apps->channelDrvId()==2u && disp->channelDrvId()==0u);
    assert(apps->channelIntid()==37u && disp->channelIntid()==161u);
 
+   for (unsigned n=0; n<500 && h.m->fScanoutState!=SweetScanoutFailed; ++n) h.step();
+   assert(h.m->fScanoutState==SweetScanoutFailed && disp->channelStores()==0u);
+
    long idxAppsStart=msgIdx("SWEET RSC: phase=start result=0 ");
    long idxDispStart=msgIdx("SWEET DISP RSC: phase=start result=0 channel=display ");
    long idxRscAcquire=msgIdx("SWEET MDSS CLOCK: rsc-lease role=rsc-access op=acquire token=65538 ");
    long idxRscHeld=msgIdx("SWEET MDSS CLOCK: token=65538 state=2 mask=0x381");
    long idxDispId=msgIdx("SWEET DISP RSC: phase=identity channel=display drv=0 binding=2 token=65538 ");
    long idxDispObs=msgIdx("SWEET DISP RSC: phase=observe result=0 channel=display drv=0 irq=161 owner=SweetMDSS ");
-   long idxMdssObs=msgIdx("SWEET MDSS RSC: channel-observe result=0 owner=IOQcomRSCChannel drv=0 irq=161 binding=2 token=65538 ");
-   long idxEnterClk=msgIdx("SWEET MDSS RSC: enter CLK ");
-   long idxNoCIrq=msgIdx("SWEET MDSS NOC IRQ: fresh ACTIVE completion ");
-   long idxTcsOk=msgIdx("SWEET MDSS RSC: TCS_USE_OK returned;");
-   long idxNoCAck=msgIdx("SWEET MDSS NOC: token=1 state=2 ACK mask=0x3e;");
+   long idxReadOnlyRefuse=msgIdx("detail=channel-read-only stores-here=0 irq-handlers-here=0");
    assert(idxAppsStart>=0 && idxDispStart>=0);
    assert(idxRscAcquire>=0 && idxRscHeld>idxRscAcquire);
    assert(idxDispStart<idxRscHeld);
-   assert(idxRscHeld<idxDispId && idxDispId<idxDispObs && idxDispObs<idxMdssObs);
-   assert(idxMdssObs<idxEnterClk && idxEnterClk<idxNoCIrq && idxNoCIrq<idxTcsOk && idxTcsOk<idxNoCAck);
+   assert(idxRscHeld<idxDispId && idxDispId<idxDispObs && idxReadOnlyRefuse>idxDispObs);
 
    if (getenv("MH2LM_C611_DUMP")) {
     for (auto &line : messages) {

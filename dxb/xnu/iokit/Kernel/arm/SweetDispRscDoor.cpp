@@ -1,5 +1,5 @@
-/* C6-11 / C6-13: single-owner publication, lease-gated execution router, and
- * INTID 161 platform interrupt claim router for display RSC.
+/* C6-11 / C6-13 / C9-04: single-owner publication, lease-gated execution
+ * router, and INTID 161 platform interrupt claim router for display RSC.
  *
  * Both locks (door IOLock for thread-context operations and IRQ IOSimpleLock
  * for top-half INTID 161 dispatch) are allocated once on first use and never
@@ -60,36 +60,6 @@ const SweetDispRscDoor *
 sweet_disp_rsc_door(void)
 {
 	return __atomic_load_n(&dispRscDoorOwner,__ATOMIC_ACQUIRE);
-}
-
-bool
-sweet_disp_rsc_irq_claim_legacy(void *context, bool (*handler)(void *))
-{
-	if (!context || !handler) return false;
-	IOSimpleLock *ilock=disp_rsc_irq_lock();
-	if (!ilock) return false;
-	bool ok=false;
-	IOInterruptState saved=IOSimpleLockLockDisableInterrupt(ilock);
-	if (!dispRscIrqFn) {
-		dispRscIrqFn=handler;
-		dispRscIrqCtx=context;
-		ok=true;
-	}
-	IOSimpleLockUnlockEnableInterrupt(ilock,saved);
-	return ok;
-}
-
-void
-sweet_disp_rsc_irq_release_legacy(void *context)
-{
-	IOSimpleLock *ilock=__atomic_load_n(&dispRscIrqLock,__ATOMIC_ACQUIRE);
-	if (!ilock) return;
-	IOInterruptState saved=IOSimpleLockLockDisableInterrupt(ilock);
-	if (dispRscIrqCtx==context) {
-		dispRscIrqFn=NULL;
-		dispRscIrqCtx=NULL;
-	}
-	IOSimpleLockUnlockEnableInterrupt(ilock,saved);
 }
 
 bool

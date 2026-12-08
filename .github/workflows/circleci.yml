@@ -407,7 +407,6 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/SweetMDSSNoC.inc 'SweetDispRscExecutor::arm(noCPorts,mdssNoCLayout,NULL,NULL)'
             require_marker xnu/iokit/Kernel/arm/SweetMDSSNoC.inc 'SweetDispRscExecutor::verify(noCPorts,mdssNoCLayout,'
             require_marker xnu/iokit/Kernel/arm/SweetMDSSNoC.inc 'SweetDispRscExecutor::stageCleanup(mdssNoCLayout,base,fNoCOperations,&fNoCOps,'
-            require_marker xnu/iokit/Kernel/arm/SweetMDSSNoC.inc 'SWEET MDSS NOC: active-exec=module tcs=%u commands=%u open=%u owner=SweetMDSS irq=161'
             # C6-13: display RSC/TCS/wrapper and INTID 161 executor ownership handoff to display IOQcomRSCChannel.
             require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/SweetDispLine.cpp'
             require_marker xnu/iokit/Kernel/arm/SweetDispLine.h 'class SweetDispLine'
@@ -415,7 +414,10 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/SweetDispLine.cpp 'SweetDispLine::admit(vm_offset_t gic,'
             require_marker xnu/iokit/Kernel/arm/SweetDispRscDoor.cpp 'SWEET DISP DOOR: phase=publish result=0 owner=%s intid=%u mode=executor epoch=%u stores=%u irqs=%u'
             require_marker xnu/iokit/Kernel/arm/SweetDispRscDoor.cpp 'sweet_mdss_noc_irq(unsigned int intid)'
-            require_marker xnu/iokit/Kernel/arm/SweetDispRscDoor.cpp 'sweet_disp_rsc_irq_claim_legacy(void *context, bool (*handler)(void *))'
+            # C9-04: retired legacy direct display RSC/GIC path and [MM1, MM0] dual-ledger fallback removed.
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSNoC.inc 'SWEET MDSS NOC: sweet,display-noc-delegated=1 required; legacy display RSC path retired, no fallback'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSNoC.inc 'SWEET MDSS NOC IRQ: fresh ACTIVE completion tcs=%u commands=%u entries=0; cleanup pending'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSNoC.inc 'for (unsigned r=SweetBCMSH0;r<SweetDisplayBCMCount;++r)'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=executor result=0 channel=display drv=%u owner=%s intid=%u epoch=%u windows=%u ranges=%u stores=0 writes-at-start=0 workloop=own'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=line result=0 channel=display drv=%u intid=%u epoch=%u owner=channel; ACTIVE completion on own workloop, no status polling'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=install result=0 channel=display drv=%u epoch=%u detail=completion-client'
