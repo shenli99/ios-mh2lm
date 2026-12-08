@@ -46,7 +46,7 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
             rpmh_queue_selftest=False, rpmh_queue_cancel=False,
             rpmh_transaction_query=False, rpmh_command_group=False,
             rpmhcc=False, display_rsc_channel=False,
-            display_rsc_executor=False):
+            display_rsc_executor=False, qupv3_2=False):
     # C6-01 names the same physical page the display node already reaches. A page
     # described as 0x3000 in one node and 0x20000 in the other would make the two
     # descriptions of one block disagree, so the wider extent is requested too -
@@ -416,6 +416,33 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
                              # renamed it would be describing one clock twice.
                              ('sweet,rpmhcc-alias-name', 0, b'xo.lvl.ao\0')]
         arm.children.append(rpmhcc_node)
+    if qupv3_2 and not any(n.name == 'qupv3-2' for n in arm.children):
+        # Q2/Q3/G3: ADT-driven QUPv3_2 wrapper (0x00cc0000) with child generic
+        # GENI SE17 I2C controller (0x00c80000, 400 kHz, gpio55/56 func=1,
+        # HLOS GPII 1). Opt-in only so existing ADT hashes stay bit-exact.
+        qup2 = adt.Node()
+        qup2.props = [('name', 0, b'qupv3-2\0'),
+                      ('compatible', 0, b'qcom,qupv3-geni-se\0'),
+                      ('reg', 0, encode(((0x00cc0000, 0x6000),))),
+                      ('#address-cells', 0, struct.pack('<I', 2)),
+                      ('#size-cells', 0, struct.pack('<I', 2)),
+                      ('ranges', 0, b''),
+                      ('qcom,wrapper-id', 0, struct.pack('<I', 2)),
+                      ('sweet,qupv3-abi', 0, struct.pack('<I', 1))]
+        se17 = adt.Node()
+        se17.props = [('name', 0, b'se17-i2c\0'),
+                      ('compatible', 0, b'qcom,i2c-geni\0'),
+                      ('reg', 0, struct.pack('<QQ', 0x00c80000, 0x4000)),
+                      ('qcom,se-id', 0, struct.pack('<I', 0)),
+                      ('clock-frequency', 0, struct.pack('<I', 400000)),
+                      ('qcom,sda-gpio', 0, struct.pack('<I', 55)),
+                      ('qcom,scl-gpio', 0, struct.pack('<I', 56)),
+                      ('qcom,pin-func', 0, struct.pack('<I', 1)),
+                      ('qcom,gpii', 0, struct.pack('<I', 1)),
+                      ('qcom,dma-mode', 0, b'gpi\0'),
+                      ('sweet,geni-i2c-abi', 0, struct.pack('<I', 1))]
+        qup2.children.append(se17)
+        arm.children.append(qup2)
     return adt.serialize(root)
 
 
@@ -450,6 +477,7 @@ if __name__ == '__main__':
     parser.add_argument('--rpmh-command-group', action='store_true', help='C3-08: the display owner asks the command-group gate for its boundary once on this boot (sweet,rpmh-command-group=1); requires --rpmh-irq, writes no register and implies nothing else')
     parser.add_argument('--display-rsc-channel', action='store_true', help='C6-11: append the read-only display RSC channel (DRV0, NOC_WINDOWS, INTID 161 described-not-armed, zero MMIO before lease); requires --display-noc')
     parser.add_argument('--display-rsc-executor', action='store_true', help='C6-13: hand display RSC/TCS/wrapper & INTID 161 execution ownership to display-rsc-channel (4th GIC range, sweet,rsc-executor=1) and set sweet,display-noc-delegated=1 on mdss; requires --display-rsc-channel and --display-noc')
+    parser.add_argument('--qupv3-2', action='store_true', help='Q2/Q3: append /arm-io/qupv3-2 wrapper (0x00cc0000) and child se17-i2c (0x00c80000, 400 kHz, gpio55/56 func=1, GPII 1)')
     parser.add_argument('source', type=Path)
     parser.add_argument('destination', type=Path)
     args = parser.parse_args()
@@ -463,4 +491,4 @@ if __name__ == '__main__':
                       args.rpmh_queue_selftest, args.rpmh_queue_cancel,
                       args.rpmh_transaction_query, args.rpmh_command_group,
                       args.rpmhcc, args.display_rsc_channel,
-                      args.display_rsc_executor))
+                      args.display_rsc_executor, args.qupv3_2))

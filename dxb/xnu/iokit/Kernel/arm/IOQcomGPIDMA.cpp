@@ -145,6 +145,7 @@ IOQcomGPIDMA::init(OSDictionary *dictionary)
 	memset(&fEvBuf, 0, sizeof(fEvBuf));
 	memset(&fTxBuf, 0, sizeof(fTxBuf));
 	memset(&fRxBuf, 0, sizeof(fRxBuf));
+	memset(&fDataBuf, 0, sizeof(fDataBuf));
 	fCb = 0;
 	fCbToken = 0;
 	fSmr = 0;
@@ -381,7 +382,20 @@ IOQcomGPIDMA::sendChCmdLocked(uint32_t chid, uint32_t opcode, uint32_t expectedS
 IOReturn
 IOQcomGPIDMA::openSe17I2c(IOQcomGpiDmaOpenInfo *out)
 {
+	return openChannel(kIOQcomGpi2DefaultGpii, kIOQcomGpi2Se17Seid,
+	    kIOQcomGpi2ProtoI2c, out);
+}
+
+IOReturn
+IOQcomGPIDMA::openChannel(uint32_t gpii, uint32_t seId, uint32_t proto,
+    IOQcomGpiDmaOpenInfo *out)
+{
 	if (out) memset(out, 0, sizeof(*out));
+	if (!isHlosGpiiAllowed(gpii)) return kIOReturnNotPermitted;
+	if (gpii != kIOQcomGpi2DefaultGpii || seId != kIOQcomGpi2Se17Seid ||
+	    proto == 0u || proto > 15u) {
+		return kIOReturnUnsupported;
+	}
 	if (!fLock) return kIOReturnNotReady;
 
 	IOLockLock(fLock);
@@ -396,7 +410,7 @@ IOQcomGPIDMA::openSe17I2c(IOQcomGpiDmaOpenInfo *out)
 
 	IOQcomGpiDmaOpenInfo info;
 	memset(&info, 0, sizeof(info));
-	info.gpii = kIOQcomGpi2DefaultGpii;
+	info.gpii = gpii;
 
 	IOReturn rc = kIOReturnSuccess;
 	do {
@@ -427,6 +441,8 @@ IOQcomGPIDMA::openSe17I2c(IOQcomGpiDmaOpenInfo *out)
 		if (rc != kIOReturnSuccess) break;
 		rc = IOQcomSMMU::allocDmaBuffer((size_t)kIOQcomIommuPageSize, &fRxBuf);
 		if (rc != kIOReturnSuccess) break;
+		rc = IOQcomSMMU::allocDmaBuffer((size_t)kIOQcomIommuPageSize, &fDataBuf);
+		if (rc != kIOReturnSuccess) break;
 
 		uint32_t rw = kIOQcomIommuProtRead | kIOQcomIommuProtWrite;
 		rc = fSmmuCtrl->mapDmaBuffer(&fDomain, fCb, 0, kIOQcomGpi2EvRingIova, rw, &fEvBuf);
@@ -434,6 +450,8 @@ IOQcomGPIDMA::openSe17I2c(IOQcomGpiDmaOpenInfo *out)
 		rc = fSmmuCtrl->mapDmaBuffer(&fDomain, fCb, 0, kIOQcomGpi2TxRingIova, rw, &fTxBuf);
 		if (rc != kIOReturnSuccess) break;
 		rc = fSmmuCtrl->mapDmaBuffer(&fDomain, fCb, 0, kIOQcomGpi2RxRingIova, rw, &fRxBuf);
+		if (rc != kIOReturnSuccess) break;
+		rc = fSmmuCtrl->mapDmaBuffer(&fDomain, fCb, 0, kIOQcomGpi2DataIova, rw, &fDataBuf);
 		if (rc != kIOReturnSuccess) break;
 
 		IOQcomIommuContextRegs regs;
@@ -456,6 +474,7 @@ IOQcomGPIDMA::openSe17I2c(IOQcomGpiDmaOpenInfo *out)
 		/* 3) Initialize pure-SW G1 ring & FSM instances over the coherent DMA pages. */
 		rc = fEvRing.init((IOQcomGpiTre *)fEvBuf.va, fEvBuf.iova, kIOQcomGpi2EvRingElems);
 		if (rc != kIOReturnSuccess) break;
+		gpiFlushRange(fEvBuf.va, (size_t)(fEvRing.capacity() * kIOQcomGpiElemBytes));
 		rc = fTxRing.init((IOQcomGpiTre *)fTxBuf.va, fTxBuf.iova, kIOQcomGpi2TxRingElems);
 		if (rc != kIOReturnSuccess) break;
 		rc = fRxRing.init((IOQcomGpiTre *)fRxBuf.va, fRxBuf.iova, kIOQcomGpi2RxRingElems);
@@ -463,8 +482,10 @@ IOQcomGPIDMA::openSe17I2c(IOQcomGpiDmaOpenInfo *out)
 		fChFsm[0] = IOQcomGpiChannelFsm();
 		fChFsm[1] = IOQcomGpiChannelFsm();
 
-		/* 4) Map HLOS GPII 1 (0x00c24000, 16 KiB) now that clocks & SMMU are live. */
-		fGpiiBase = gpiMapMMIO(kIOQcomGpi2Gpii1Pa, kIOQcomGpi2GpiiSize);
+		/* 4) Map HLOS GPII window now that clocks & SMMU are live. */
+		vm_offset_t gpiiPa = (vm_offset_t)(kIOQcomGpi2TopPa + kIOQcomGpi2GpiiBaseOff +
+		    gpii * kIOQcomGpi2GpiiStride);
+		fGpiiBase = gpiMapMMIO(gpiiPa, kIOQcomGpi2GpiiSize);
 		if (!fGpiiBase) { rc = kIOReturnNoMemory; break; }
 
 		/* 5) Configure GPII 1 interrupts & clear stale state. */
@@ -506,7 +527,7 @@ IOQcomGPIDMA::openSe17I2c(IOQcomGpiDmaOpenInfo *out)
 			uint32_t pair = (ch == 0u) ? 1u : 0u;
 			uint32_t chOff = kIOQcomGpiOffCh0Cntxt + ch * kIOQcomGpiOffChStride;
 			uint32_t chCfg0 = (kIOQcomGpiElemBytes << 24) | (0u << 14) | (dir << 3) | 2u;
-			uint32_t scratch0 = (pair << 16) | (kIOQcomGpi2ProtoI2c << 4) | kIOQcomGpi2Se17Seid;
+			uint32_t scratch0 = (pair << 16) | ((proto & 0xfu) << 4) | (seId & 0xfu);
 
 			writeGpii(chOff + kIOQcomGpiOffCntxt0Cfg, chCfg0);
 			writeGpii(chOff + kIOQcomGpiOffCntxt1Len, chByteLen);
@@ -629,6 +650,7 @@ IOQcomGPIDMA::closeLocked(bool *clocksRestoredOut)
 			if (firstErr == kIOReturnSuccess && r != kIOReturnSuccess) firstErr = r;
 			fCbAlloc = false;
 		}
+		if (fDataBuf.mapped && fDomainInit) (void)fSmmuCtrl->unmapDmaBuffer(&fDomain, fCb, 0, &fDataBuf);
 		if (fRxBuf.mapped && fDomainInit) (void)fSmmuCtrl->unmapDmaBuffer(&fDomain, fCb, 0, &fRxBuf);
 		if (fTxBuf.mapped && fDomainInit) (void)fSmmuCtrl->unmapDmaBuffer(&fDomain, fCb, 0, &fTxBuf);
 		if (fEvBuf.mapped && fDomainInit) (void)fSmmuCtrl->unmapDmaBuffer(&fDomain, fCb, 0, &fEvBuf);
@@ -636,6 +658,7 @@ IOQcomGPIDMA::closeLocked(bool *clocksRestoredOut)
 		fSmmuCtrl = NULL;
 	}
 
+	IOQcomSMMU::freeDmaBuffer(&fDataBuf);
 	IOQcomSMMU::freeDmaBuffer(&fRxBuf);
 	IOQcomSMMU::freeDmaBuffer(&fTxBuf);
 	IOQcomSMMU::freeDmaBuffer(&fEvBuf);
@@ -671,6 +694,60 @@ IOQcomGPIDMA::closeSe17I2c(bool *clocksRestoredOut)
 	IOReturn rc = closeLocked(clocksRestoredOut);
 	IOLockUnlock(fLock);
 	return rc;
+}
+
+uint64_t
+IOQcomGPIDMA::dataBufferIova(void) const
+{
+	return (fOpened && fDataBuf.mapped) ? fDataBuf.iova : 0ULL;
+}
+
+IOReturn
+IOQcomGPIDMA::writeDataBuffer(const void *src, uint32_t len)
+{
+	if (!src || len == 0u || len > kIOQcomGpi2MaxDataBytes) return kIOReturnBadArgument;
+	if (!fLock) return kIOReturnNotReady;
+	IOLockLock(fLock);
+	if (!fOpened || !fDataBuf.va || !fDataBuf.mapped) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotReady;
+	}
+	memcpy(fDataBuf.va, src, (size_t)len);
+	gpiFlushRange(fDataBuf.va, (size_t)len);
+	IOLockUnlock(fLock);
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IOQcomGPIDMA::prepareRxDataBuffer(uint32_t len)
+{
+	if (len == 0u || len > kIOQcomGpi2MaxDataBytes) return kIOReturnBadArgument;
+	if (!fLock) return kIOReturnNotReady;
+	IOLockLock(fLock);
+	if (!fOpened || !fDataBuf.va || !fDataBuf.mapped) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotReady;
+	}
+	memset(fDataBuf.va, 0, (size_t)len);
+	gpiFlushRange(fDataBuf.va, (size_t)len);
+	IOLockUnlock(fLock);
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IOQcomGPIDMA::readDataBuffer(void *dst, uint32_t len)
+{
+	if (!dst || len == 0u || len > kIOQcomGpi2MaxDataBytes) return kIOReturnBadArgument;
+	if (!fLock) return kIOReturnNotReady;
+	IOLockLock(fLock);
+	if (!fOpened || !fDataBuf.va || !fDataBuf.mapped) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotReady;
+	}
+	gpiFlushRange(fDataBuf.va, (size_t)len);
+	memcpy(dst, fDataBuf.va, (size_t)len);
+	IOLockUnlock(fLock);
+	return kIOReturnSuccess;
 }
 
 IOReturn
@@ -737,10 +814,23 @@ IOQcomGPIDMA::pollEvent(IOQcomGpiDecodedEvent *out, uint32_t timeoutUs)
 			IOQcomGpiDecodedEvent dec;
 			uint32_t cnt = 0;
 			IOReturn crc = fEvRing.consumeUntil(hwRp, &dec, 1u, &cnt);
+			gpiFlushRange(fEvBuf.va, (size_t)evLen);
 			writeGpii(kIOQcomGpiOffEvDbBase, (uint32_t)fEvRing.doorbellIova());
 			uint32_t ieob = readGpii(kIOQcomGpiOffSrcIeobIrq);
 			if (ieob) writeGpii(kIOQcomGpiOffSrcIeobClr, ieob);
 			if (crc == kIOReturnSuccess && cnt > 0u && dec.valid) {
+				if (dec.type == kIOQcomGpiEvXferComplete && dec.chid < kIOQcomGpi2NumChannels) {
+					IOQcomGpiTreRing &ring = (dec.chid == 0u) ? fTxRing : fRxRing;
+					uint64_t rBase = ring.baseIova();
+					uint64_t rBytes = (uint64_t)ring.capacity() * kIOQcomGpiElemBytes;
+					if (dec.trePtr >= rBase && dec.trePtr < rBase + rBytes &&
+					    ((dec.trePtr - rBase) % kIOQcomGpiElemBytes) == 0ULL) {
+						/* Vendor gpi.c:1615-1621: trePtr is last processed TRE; RP = ptr + 1 slot. */
+						uint64_t nextIova = rBase +
+						    (((dec.trePtr - rBase) + kIOQcomGpiElemBytes) % rBytes);
+						(void)ring.advanceReadPointer(nextIova);
+					}
+				}
 				*out = dec;
 				IOLockUnlock(fLock);
 				return kIOReturnSuccess;
@@ -750,6 +840,49 @@ IOQcomGPIDMA::pollEvent(IOQcomGpiDecodedEvent *out, uint32_t timeoutUs)
 	}
 	IOLockUnlock(fLock);
 	return kIOReturnTimeout;
+}
+
+IOReturn
+IOQcomGPIDMA::resetChannels(void)
+{
+	if (!fLock) return kIOReturnNotReady;
+	IOLockLock(fLock);
+	if (!fOpened || !fGpiiBase || !fClocksHeld) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotReady;
+	}
+	IOReturn rc = kIOReturnSuccess;
+	for (int ch = (int)kIOQcomGpi2NumChannels - 1; ch >= 0; --ch) {
+		uint32_t u = (uint32_t)ch;
+		if (fChStarted[u]) {
+			IOReturn r = sendChCmdLocked(u, kIOQcomGpiHwOpStop,
+			    (uint32_t)kIOQcomGpiChStopped, true, NULL);
+			if (rc == kIOReturnSuccess && r != kIOReturnSuccess) rc = r;
+			(void)fChFsm[u].applyCommand(kIOQcomGpiCmdStop);
+			(void)fChFsm[u].completeStop();
+			fChStarted[u] = false;
+
+			r = sendChCmdLocked(u, kIOQcomGpiHwOpReset,
+			    (uint32_t)kIOQcomGpiChAllocated, true, NULL);
+			if (rc == kIOReturnSuccess && r != kIOReturnSuccess) rc = r;
+			(void)fChFsm[u].applyCommand(kIOQcomGpiCmdReset);
+		}
+	}
+	fTxRing.reset();
+	fRxRing.reset();
+	gpiFlushRange(fTxBuf.va, (size_t)(fTxRing.capacity() * kIOQcomGpiElemBytes));
+	gpiFlushRange(fRxBuf.va, (size_t)(fRxRing.capacity() * kIOQcomGpiElemBytes));
+	for (uint32_t ch = 0; ch < kIOQcomGpi2NumChannels; ++ch) {
+		IOReturn r = sendChCmdLocked(ch, kIOQcomGpiHwOpStart,
+		    (uint32_t)kIOQcomGpiChStarted, true, NULL);
+		if (rc == kIOReturnSuccess && r != kIOReturnSuccess) rc = r;
+		if (r == kIOReturnSuccess) {
+			fChStarted[ch] = true;
+			(void)fChFsm[ch].applyCommand(kIOQcomGpiCmdStart);
+		}
+	}
+	IOLockUnlock(fLock);
+	return rc;
 }
 
 IOReturn

@@ -62,6 +62,8 @@ enum : uint32_t {
 	kIOQcomGpi2EvRingIova     = 0x00100000u,
 	kIOQcomGpi2TxRingIova     = 0x00101000u,
 	kIOQcomGpi2RxRingIova     = 0x00102000u,
+	kIOQcomGpi2DataIova       = 0x00103000u,
+	kIOQcomGpi2MaxDataBytes   = 0x00001000u,
 
 	/* GPII-relative MMIO offsets (verbatim msm_gpi_mmio.h) */
 	kIOQcomGpiOffCh0Cntxt     = 0x0000u,
@@ -194,14 +196,22 @@ public:
 	static IOQcomGPIDMA *copyController(void);
 	static bool isHlosGpiiAllowed(uint32_t gpii);
 
-	/* Open/close SE17 I2C GPI DMA session on HLOS GPII 1 (clocks + SMMU + EV/CH0/CH1). */
+	/* Open/close GPI DMA session on HLOS GPII (clocks + SMMU + EV/CH0/CH1 + 4K data buf). */
+	IOReturn openChannel(uint32_t gpii, uint32_t seId, uint32_t proto, IOQcomGpiDmaOpenInfo *out = NULL);
 	IOReturn openSe17I2c(IOQcomGpiDmaOpenInfo *out = NULL);
 	IOReturn closeSe17I2c(bool *clocksRestoredOut = NULL);
 
-	/* Ring submission & polled event helpers (ready for G3/Q2/Q3 I2C transfers). */
+	/* Coherent 4K DMA data buffer helpers (mapped at kIOQcomGpi2DataIova). */
+	uint64_t dataBufferIova(void) const;
+	IOReturn writeDataBuffer(const void *src, uint32_t len);
+	IOReturn prepareRxDataBuffer(uint32_t len);
+	IOReturn readDataBuffer(void *dst, uint32_t len);
+
+	/* Ring submission, polled event (with TX/RX RP advance), and error reset helpers. */
 	IOReturn submitTxTres(const IOQcomGpiTre *tres, uint32_t count);
 	IOReturn submitRxTres(const IOQcomGpiTre *tres, uint32_t count);
 	IOReturn pollEvent(IOQcomGpiDecodedEvent *out, uint32_t timeoutUs);
+	IOReturn resetChannels(void);
 
 	/* Controlled G2 real-silicon verification (open -> verify states/faults -> clean close). */
 	IOReturn runG2LifecycleVerification(IOQcomGpiDmaG2Report *out = NULL);
@@ -220,6 +230,7 @@ private:
 	IOQcomSmmuDmaBuffer fEvBuf;
 	IOQcomSmmuDmaBuffer fTxBuf;
 	IOQcomSmmuDmaBuffer fRxBuf;
+	IOQcomSmmuDmaBuffer fDataBuf;
 	IOQcomGpiEventRing fEvRing;
 	IOQcomGpiTreRing   fTxRing;
 	IOQcomGpiTreRing   fRxRing;

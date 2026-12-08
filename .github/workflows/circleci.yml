@@ -536,6 +536,22 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomGPIDMA.cpp 'SWEET GPI: planID=G2 phase=close result=%d dealloc=%u clk-rest=%u gfsr=%#x writes=%u'
             require_marker xnu/bsd/dev/sweet_board.c 'if (sweet_gpi_dma_start() != 0)'
             require_marker xnu/bsd/dev/sweet_board.c '(void)sweet_gpi_verify_g2();'
+            # Q2+Q3+G3: ADT-driven IOQcomQUPv3 wrapper + IOQcomGeniSEDevice + generic IOQcomGeniI2C.
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomQUPv3.cpp'
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomGeniI2C.cpp'
+            require_marker xnu/iokit/KernelConfigTables.cpp "'IOClass'         = IOQcomQUPv3;"
+            require_marker xnu/iokit/KernelConfigTables.cpp "'IONameMatch'     = 'qcom,qupv3-geni-se';"
+            require_marker xnu/iokit/KernelConfigTables.cpp "'IOClass'         = IOQcomGeniI2C;"
+            require_marker xnu/iokit/KernelConfigTables.cpp "'IOProviderClass' = IOQcomGeniSEDevice;"
+            require_marker xnu/iokit/KernelConfigTables.cpp "'IONameMatch'     = 'qcom,i2c-geni';"
+            require_marker xnu/iokit/Kernel/arm/IOQcomQUPv3.h 'class IOQcomGeniSEDevice : public IOService'
+            require_marker xnu/iokit/Kernel/arm/IOQcomQUPv3.h 'class IOQcomQUPv3 : public IOService'
+            require_marker xnu/iokit/Kernel/arm/IOQcomQUPv3.cpp 'SWEET QUPV3: planID=Q2 phase=start result=0 wrap=%u base=%#llx children=%u reg-conn=%u parent=%s writes=0'
+            require_marker xnu/iokit/Kernel/arm/IOQcomGeniI2C.h 'class IOQcomGeniI2C : public IOService'
+            require_marker xnu/iokit/Kernel/arm/IOQcomGeniI2C.cpp 'SWEET GENI-I2C: planID=Q3 phase=start result=0 wrap=%u se=%u base=%#llx freq=%u sda=%u scl=%u fn=%u gpii=%u reg-conn=%u writes=0'
+            require_marker xnu/iokit/Kernel/arm/IOQcomGeniI2C.cpp 'SWEET GENI-I2C: planID=Q3G3 phase=probe result=%d addr=0x20 wrap=%#x proto=%u tx=%u rx=%u mode=%u'
+            require_marker xnu/iokit/Kernel/arm/IOQcomGPIDMA.h 'kIOQcomGpi2DataIova'
+            require_marker xnu/bsd/dev/sweet_touch_tcm.c '(void)sweet_geni_i2c_probe_s3618();'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=executor result=0 channel=display drv=%u owner=%s intid=%u epoch=%u windows=%u ranges=%u stores=0 writes-at-start=0 workloop=own'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=line result=0 channel=display drv=%u intid=%u epoch=%u owner=channel; ACTIVE completion on own workloop, no status polling'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=install result=0 channel=display drv=%u epoch=%u detail=completion-client'

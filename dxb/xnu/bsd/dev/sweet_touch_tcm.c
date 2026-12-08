@@ -41,6 +41,9 @@ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 /* Mach MIG declaration is not included by BSD's exported thread.h. */
 extern kern_return_t thread_terminate(thread_t);
 extern void sweet_hid_touch(int finger, int down, int x, int y);
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+extern int sweet_geni_i2c_probe_s3618(void);
+#endif
 void sweet_touch_init(void);
 
 #define TS_ADDR         0x20u
@@ -1556,6 +1559,16 @@ ts_thread(void *arg __unused, wait_result_t wr __unused)
 	ts_wait(200);
 	bb_recover();
 	ts_pins("after");
+
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	/* Q3/G3 non-invasive real-silicon verification: run hardware GPI DMA I2C
+	 * IDENTIFY against S3618 (0x20) at 400 kHz, then restore gpio55/56 and
+	 * release clocks/GPI so bit-bang tcm_start() runs identically below. */
+	(void)sweet_geni_i2c_probe_s3618();
+	bb_level(TS_PIN_I2C_A, false);
+	bb_level(TS_PIN_I2C_B, false);
+	bb_recover();
+#endif
 
 	int rc = -1;
 	for (unsigned attempt = 0; attempt < 2 && rc; ++attempt) {
