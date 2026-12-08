@@ -114,7 +114,7 @@ flowchart TD
 |---|---|---|---|
 | **S0** *(0207 已闭环)* | `apps_smmu (0x15000000)` 全表只读快照 | 0 写入扫描 `apps_smmu`：`ID0..ID2`、`sCR0`、`sGFSR`、全部 `SMR[n]`/`S2CR[n]`、`CBAR[k]`，并标注 MDSS/USB/UFS/`QUPv3_2` 映射态。 | **0207 实机闭环**：`94 SMR / 56 CB / sCR0=0x2b0406 (USFCFG=1)`，仅占 `CB0..CB3`/`SMR[0..5]`，**52 CB (`CB4..55`) 与 88 SMR 空闲**，`qup2-se`/`qup2-gpi` 均为 `none`，0 写入。 |
 | **S1** *(0210 已闭环)* | `IOQcomSMMU` 单写者框架与预留槽位保护 | 实现 `IOQcomSMMU` 服务与保留槽位表：启动时 0 写入扫描并永久锁定固件/MDSS 已占 SMR/CB，建立空闲 SMR/CB 分配器与掩码重叠拒绝、只读故障诊断并接入 `gIOPowerPlane`。 | **0210 实机闭环**：`L620` `smr=94 res-smr=6 free-smr=88 cb=56 res-cb=4 free-cb=52 scr0=0x2b0406 gfsr=0 reg-conn=1 parent=IOPMrootDomain writes=0`，`--c8-04` 审计 `rc=0`。 |
-| **S2** | ARMv8 4K Stage-1 页表引擎（`IOQcomIommuDomain`） | 实现 4K 粒度 ARMv8 Stage-1 页表构建（L1/L2/L3 分配、Normal/Device 内存属性、map/unmap、页表清理、TLBI + `dsb` 同步）及可选显式 Bypass/Identity 域。 | 宿主 ASan/UBSan 全覆盖页表边界、重叠映射拒绝、释放零泄漏；真机无硬件写副作用。 |
+| **S2** *(0211 已闭环)* | ARMv8 4K Stage-1 页表引擎（`IOQcomIommuDomain`） | 实现 4K 粒度 ARMv8 Stage-1 页表构建（39-bit L1/L2/L3、Device/Normal-NC/Normal-WB、map/unmap、OOM 原子回滚、空表回收与 CB 镜像）及显式 Bypass 域。 | **0211 闭环**：ASan/UBSan + 6/6 变异全杀，零泄漏，已编入 `0211` 真机内核（0 硬件写）。 |
 | **S3** | 首个受控客户端绑定与 Fault 隔离验证 | 在 `S0` 确认完全空闲的 CB/SMR 上执行受控上下文配置、回读校验与安全解绑（含 `sGFSR`/`CB_FSR` 故障监测），证明不干扰显示/UFS/USB 既有 DMA。 | 真机成功绑定/解绑空闲 CB，显示扫描与 UFS 读写零故障、零 `sGFSR`。 |
 | **S4** | 为 `QUPv3_2 / GPI DMA` 提供受控 SMMU 域 | 绑定 `QUPv3_2` 对应 Stream ID 到 `IOQcomSMMU` 域，导出 DMA 缓冲 IOVA 分配/映射/同步/回收接口，作为 **Track G (`G2`)** 的直接前置。 | `QUPv3_2` DMA 环形缓冲可通过 `IOQcomSMMU` 映射并被硬件正常访存，零 SMMU Fault。 |
 | **S5** | `gpu_smmu (0x02ca0000)` 与其他 DMA 主设备扩展 | 将同一 `IOQcomSMMU` 实例模型扩展至 `gpu_smmu`（服务 Adreno 640 / GMU 低 IOVA）并视需要逐步纳管 USB/UFS/MDSS。 | 多 SMMU 实例独立运行，按需扩展。 |
@@ -125,8 +125,8 @@ flowchart TD
 
 | 卡号 | 标题 | 核心目标与边界 | 验收标准 |
 |---|---|---|---|
-| **Q0** *(0207 时钟门控实证)* | `QUPv3_2 (0x00cc0000)` 与 `SE17 (0x00c80000)` 只读硬件勘测 | 0 写入核查 GCC `QUPv3_2` 时钟状态（`0x1e004`/`0x1e008`/`0x1e144`/`0x52014`）；`0207` 已实证时钟默认关闭并安全跳过；待 `Q1` 开钟后执行 **`Q0b`** 读出 `QUPV3_HW_VER`、`SE_GENI_FW_REVISION`、`SE_HW_PARAM_0/1` 与 `GENI_DMA_MODE_EN`。 | **`0207` 实证**：`s-ahb=0x80000002`、`s0=0x80004220`、`vote2=0`（安全跳过，0 写入无 SError）；`Q1` 后在 `Q0b` 补齐 `SE17` 硅片参数。 |
-| **Q1** | GCC `QUPv3_2` 时钟接入 `IOQcomGCC` | 按 `C2` 单写者规范将 `gcc_qupv3_wrap_2_m_ahb_clk`、`gcc_qupv3_wrap_2_s_ahb_clk` 及 `SE17` 对应 `gcc_qupv3_wrap2_s*` RCG/CBCR 纳入 `IOQcomGCC`（通过 `IOQcomClockProvider` 句柄控制开关与设频）。 | 宿主测试 + 真机通过公共时钟句柄受控启停/设频 `QUPv3_2` 时钟，零私有 GCC 直写。 |
+| **Q0** *(0207 + 0211 `Q0b` 已闭环)* | `QUPv3_2 (0x00cc0000)` 与 `SE17 (0x00c80000)` 只读硬件勘测 | `0207` 实证时钟门控；`0211` 经 `Q1` 开钟后只读实测 `wrap2` 与 `SE17` 硅片参数。 | **`0211` 实机闭环**：`wrap2 ver=0x10030000`、`SE17 fw=0x303`（I2C 固件 v0.3 已就绪）、`dma=0x1`、`hwp0=0x20102964`/`hwp1=0x20104900`（32-bit / 16-word FIFO）。 |
+| **Q1** *(0211 已闭环)* | GCC `QUPv3_2` 时钟接入（`IOQcomQupClock`） | 单写者接管 `0x0011e000` + `0x00152000`（`0x52014` `M_AHB`/`S_AHB(HW_CTL)`/`S0`），与 `IOQcomGCC` 严格互不重叠并挂入 `gIOPowerPlane`。 | **0211 实机闭环**：`L622` 0 写启动，`L664` `vote2=0x16` 解锁 `s0=0x4220`，`L667` 逆序干净归零 `vote2=0 restored=1 writes=6`。 |
 | **Q2** | `IOQcomQUPv3` + `IOQcomGeniSE` 总线核心框架 | 建立 Wrapper + SE 驱动框架：经 `IOQcomClockProvider` 申请时钟、经 `TLMMGPIOController` 切入 `gpio55`/`gpio56` SE17 I2C pinmux、配置 I2C 400 kHz 分频与打包参数、抽象统一传输后端接口（支持 FIFO / SE_DMA / GPI DMA）。 | 宿主全测状态机与错误路径；真机完成 `SE17` 资源绑定与 pinmux 切换验证。 |
 | **Q3** | `SE17` 硬件 I2C 传输实现（对接 `G3` GPI DMA 或 `SE_DMA`） | 依据 `Q0` 实测结果实现 `SE17` 硬件 I2C 读写（SM8150 `SE17` 预期直接对接 **Track G `IOQcomGPIDMA`**）；提供超时、NACK、总线恢复处理。 | 真机经 `SE17` 硬件引擎稳定完成 Synaptics TCM `IDENTIFY` 与连续读包，零丢包。 |
 | **Q4** | 触控切换 `IOQcomGeniSE(SE17)` 并下线 CPU bit-bang | `SweetTouchPanel` / `sweet_touch_tcm.c` 默认切至 `SE17` 硬件 I2C（初期可保留 boot-arg 回退开关用于 A/B 对比，稳态后清理），并结合 `L2-1` 在息屏时一并关闭 `SE17` 时钟与 GPI 通道。 | 真机多指滑动/息屏唤醒全绿，触摸 CPU 忙等彻底消除。 |
@@ -137,8 +137,8 @@ flowchart TD
 
 | 卡号 | 标题 | 核心目标与边界 | 验收标准 |
 |---|---|---|---|
-| **G0** *(0207 时钟门控实证)* | `QUPv3_2` GSI (`0x00c00000` / HLOS `GPII 1 0x00c24000`) 只读勘测 | 0 写入核查 `QUPv3_2` 时钟并跳过未上电 GPII 读（绝不碰安全域 GPII 0/2）；待 `Q1` 开钟后随 `Q0b` 读出 HLOS `GPII 1` 版本/通道/事件环与固件就绪标志。 | **`0207` 实证**：时钟未开时安全跳过 `GPII 1` 读，0 写入无 SError；`Q1` 后在 `G0b` 补齐 GSI 参数。 |
-| **G1** | GSI TRE / Event 环与协议状态机（纯软件宿主） | 实现标准 Qualcomm GPI DMA 编码器（`CONFIG0` / `GO` / `DMA` / `STOP` TRE）、事件环解析、通道状态机（Reset → Allocated → Started → Stopped → Error）与严格边界校验。 | 宿主 ASan/UBSan + 变异全杀，覆盖环回卷、满环拒绝、错误事件与取消。 |
+| **G0** *(0207 + 0211 `G0b` 已闭环)* | `QUPv3_2` GSI (`0x00c00000` / HLOS `GPII 1 0x00c24000`) 只读勘测 | `0207` 实证时钟门控；`0211` 经 `Q1` 开钟后只读实测 HLOS `GPII 1`（绝不碰安全域 GPII 0/2）。 | **`0211` 实机闭环**：`ch0=0 ch1=0 ev0=0 irq=0 msk=0x7f glob=0`，HLOS `GPII 1` 全空干净就绪、零 SError。 |
+| **G1** *(0211 已闭环)* | GSI TRE / Event 环与协议状态机（`IOQcomGpiRing`） | 实现标准 Qualcomm GPI DMA 编码器（DMA Buffer/Immediate/I2C Config0/I2C Go）、Event Ring 解码与 `STALE` 清洗、环回卷/满环哨兵与 6 态通道 FSM。 | **0211 闭环**：ASan/UBSan + 6/6 变异全杀，已编入 `0211` 真机内核（0 硬件写）。 |
 | **G2** | `IOQcomGPIDMA` 硬件通道引擎（依赖 `S4` + `Q1`） | 接入 `IOQcomSMMU (S4)` 申请一致 DMA/IOVA 环内存、注册 GSI GIC SPI 中断、实现单通道 `Allocate → Start → Doorbell → IRQ Completion → Stop → Reset`。 | 真机完成单通道初始化、安全停机与干净清理，零 SMMU Fault、零中断风暴。 |
 | **G3** | `IOQcomGPIDMA` 承载 `SE17` I2C 实机事务 | 与 `Q2`/`Q3` 联调，通过 GPI TX/RX 双通道向 `SE17` (`0x20`) 发起真实 I2C 读写事务。 | 真机稳定读出 Synaptics TCM `IDENTIFY` 与触摸报告，吞吐与延迟达标。 |
 | **G4** | GPI 通道异常恢复与息屏停泊 | 补齐传输超时 cancel/channel reset、息屏安全停通道退时钟与 `gIOPowerPlane` 接入。 | 故障注入可自愈；息屏期间 GSI 通道与 `QUPv3_2` 时钟完全静默。 |
@@ -159,7 +159,8 @@ flowchart TD
    - **`L2-2`（息屏后台空转止血）** + **`L2-3`（USB 息屏/未连接停泊）** + **`L2-4`（UFS H8 休眠）**。
 3. **第三期（打通 SMMU + QUPv3 + GPI DMA 硬件触控总线）**：
    - ~~**`S1`（`IOQcomSMMU` 单写者与 ABL 槽位保护）**~~ —— **已于 `0210` 实机闭环**；
-   - **`S2 → S3 → S4`**（`IOQcomIommuDomain` ARMv8 4K 页表 + 空闲 CB/SMR 实机绑定 + `QUPv3_2` 受控 IOVA 域）；
+   - ~~**`S2`（ARMv8 4K 页表）+ `G1`（GSI TRE/EV 环 FSM）+ `Q1`（`QUPv3_2` 时钟）+ `Q0b/G0b`（`SE17`/`GPII 1` 真机勘测）**~~ —— **已于 `0211` 实机闭环**；
+   - **`S3 + S4`**（`IOQcomSMMU` 真机编程空闲 `CB4`/`SMR[6..7]` 绑定 `QUPv3_2` `0x7a3`/`0x7b6` 与零 `sGFSR` 验证）；
    - **`Q1 → Q2`** + **`G1 → G2 → G3`** + **`Q3 → Q4`**（触控 `SE17` 彻底告别 CPU bit-bang，切入硬件 GPI DMA I2C，亮屏触摸与息屏关时钟双降功耗）。
 4. **第四期（冲刺第三层整机深度睡眠与 GPU SMMU）**：
    - 衔接 **`C8-03`（低功耗 TCS 编程）→ `C8-05`（PM prepare veto）→ `SweetCPU` `PSCI CPU_SUSPEND` → `C8-06`（真实深度睡眠周期观测）**；
