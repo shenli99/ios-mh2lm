@@ -115,8 +115,8 @@ flowchart TD
 | **S0** *(0207 已闭环)* | `apps_smmu (0x15000000)` 全表只读快照 | 0 写入扫描 `apps_smmu`：`ID0..ID2`、`sCR0`、`sGFSR`、全部 `SMR[n]`/`S2CR[n]`、`CBAR[k]`，并标注 MDSS/USB/UFS/`QUPv3_2` 映射态。 | **0207 实机闭环**：`94 SMR / 56 CB / sCR0=0x2b0406 (USFCFG=1)`，仅占 `CB0..CB3`/`SMR[0..5]`，**52 CB (`CB4..55`) 与 88 SMR 空闲**，`qup2-se`/`qup2-gpi` 均为 `none`，0 写入。 |
 | **S1** *(0210 已闭环)* | `IOQcomSMMU` 单写者框架与预留槽位保护 | 实现 `IOQcomSMMU` 服务与保留槽位表：启动时 0 写入扫描并永久锁定固件/MDSS 已占 SMR/CB，建立空闲 SMR/CB 分配器与掩码重叠拒绝、只读故障诊断并接入 `gIOPowerPlane`。 | **0210 实机闭环**：`L620` `smr=94 res-smr=6 free-smr=88 cb=56 res-cb=4 free-cb=52 scr0=0x2b0406 gfsr=0 reg-conn=1 parent=IOPMrootDomain writes=0`，`--c8-04` 审计 `rc=0`。 |
 | **S2** *(0211 已闭环)* | ARMv8 4K Stage-1 页表引擎（`IOQcomIommuDomain`） | 实现 4K 粒度 ARMv8 Stage-1 页表构建（39-bit L1/L2/L3、Device/Normal-NC/Normal-WB、map/unmap、OOM 原子回滚、空表回收与 CB 镜像）及显式 Bypass 域。 | **0211 闭环**：ASan/UBSan + 6/6 变异全杀，零泄漏，已编入 `0211` 真机内核（0 硬件写）。 |
-| **S3** | 首个受控客户端绑定与 Fault 隔离验证 | 在 `S0` 确认完全空闲的 CB/SMR 上执行受控上下文配置、回读校验与安全解绑（含 `sGFSR`/`CB_FSR` 故障监测），证明不干扰显示/UFS/USB 既有 DMA。 | 真机成功绑定/解绑空闲 CB，显示扫描与 UFS 读写零故障、零 `sGFSR`。 |
-| **S4** | 为 `QUPv3_2 / GPI DMA` 提供受控 SMMU 域 | 绑定 `QUPv3_2` 对应 Stream ID 到 `IOQcomSMMU` 域，导出 DMA 缓冲 IOVA 分配/映射/同步/回收接口，作为 **Track G (`G2`)** 的直接前置。 | `QUPv3_2` DMA 环形缓冲可通过 `IOQcomSMMU` 映射并被硬件正常访存，零 SMMU Fault。 |
+| **S3** *(0214 已闭环)* | 首个受控客户端绑定与 Fault 隔离验证 | 在 `S0` 确认完全空闲的 `CB4`/`SMR[6..7]` 上执行受控上下文配置（64 位 `TTBR0` + `FSR_FAULT 0xc00001fe` 掩码）、回读校验与安全解绑，证明不干扰显示/UFS/USB 既有 DMA。 | **0214 实机闭环**：`L670`/`L672` `cb=4 asid=5 ttbr0=0x50000c5a94000 sctlr=0xc00167 gfsr=0 abl-intact=1 verify-unbind result=0 writes=28`。 |
+| **S4** *(0214 已闭环)* | 为 `QUPv3_2 / GPI DMA` 提供受控 SMMU 域 | 绑定 `QUPv3_2` 对应 Stream ID（`0x07b6`/`0x07a3`）到 `IOQcomSMMU` 域，导出 DMA 缓冲 IOVA 分配/映射/同步/回收接口，作为 **Track G (`G2`)** 的直接前置。 | **0214 实机闭环**：`IOVA 0x100000..0x102fff` 承载 `G2` 真实 EV/TX/RX 环且零 SMMU Fault。 |
 | **S5** | `gpu_smmu (0x02ca0000)` 与其他 DMA 主设备扩展 | 将同一 `IOQcomSMMU` 实例模型扩展至 `gpu_smmu`（服务 Adreno 640 / GMU 低 IOVA）并视需要逐步纳管 USB/UFS/MDSS。 | 多 SMMU 实例独立运行，按需扩展。 |
 
 ---
@@ -139,7 +139,7 @@ flowchart TD
 |---|---|---|---|
 | **G0** *(0207 + 0211 `G0b` 已闭环)* | `QUPv3_2` GSI (`0x00c00000` / HLOS `GPII 1 0x00c24000`) 只读勘测 | `0207` 实证时钟门控；`0211` 经 `Q1` 开钟后只读实测 HLOS `GPII 1`（绝不碰安全域 GPII 0/2）。 | **`0211` 实机闭环**：`ch0=0 ch1=0 ev0=0 irq=0 msk=0x7f glob=0`，HLOS `GPII 1` 全空干净就绪、零 SError。 |
 | **G1** *(0211 已闭环)* | GSI TRE / Event 环与协议状态机（`IOQcomGpiRing`） | 实现标准 Qualcomm GPI DMA 编码器（DMA Buffer/Immediate/I2C Config0/I2C Go）、Event Ring 解码与 `STALE` 清洗、环回卷/满环哨兵与 6 态通道 FSM。 | **0211 闭环**：ASan/UBSan + 6/6 变异全杀，已编入 `0211` 真机内核（0 硬件写）。 |
-| **G2** | `IOQcomGPIDMA` 硬件通道引擎（依赖 `S4` + `Q1`） | 接入 `IOQcomSMMU (S4)` 申请一致 DMA/IOVA 环内存、注册 GSI GIC SPI 中断、实现单通道 `Allocate → Start → Doorbell → IRQ Completion → Stop → Reset`。 | 真机完成单通道初始化、安全停机与干净清理，零 SMMU Fault、零中断风暴。 |
+| **G2** *(0214 已闭环)* | `IOQcomGPIDMA` 硬件通道引擎（依赖 `S4` + `Q1`） | 独揽 HLOS `GPII 1 (0x00c24000)`、接入 `IOQcomQupClock` + `IOQcomSMMU (S4)` + `IOQcomGpiRing` + `gIOPowerPlane`，实现 EV0 + CH0/CH1 完整 `Allocate → Start → Stop → Reset → Dealloc`。 | **0214 实机闭环**：`L623` 0 写启动挂入 `IOPMrootDomain`；`L674` `open result=0 cb=4 smr=6 ev=1 ch0=2 ch1=2 err=0 glob=0 gfsr=0`；`L676` `close result=0 dealloc=1 clk-rest=1 gfsr=0 writes=74`。 |
 | **G3** | `IOQcomGPIDMA` 承载 `SE17` I2C 实机事务 | 与 `Q2`/`Q3` 联调，通过 GPI TX/RX 双通道向 `SE17` (`0x20`) 发起真实 I2C 读写事务。 | 真机稳定读出 Synaptics TCM `IDENTIFY` 与触摸报告，吞吐与延迟达标。 |
 | **G4** | GPI 通道异常恢复与息屏停泊 | 补齐传输超时 cancel/channel reset、息屏安全停通道退时钟与 `gIOPowerPlane` 接入。 | 故障注入可自愈；息屏期间 GSI 通道与 `QUPv3_2` 时钟完全静默。 |
 
@@ -160,8 +160,8 @@ flowchart TD
 3. **第三期（打通 SMMU + QUPv3 + GPI DMA 硬件触控总线）**：
    - ~~**`S1`（`IOQcomSMMU` 单写者与 ABL 槽位保护）**~~ —— **已于 `0210` 实机闭环**；
    - ~~**`S2`（ARMv8 4K 页表）+ `G1`（GSI TRE/EV 环 FSM）+ `Q1`（`QUPv3_2` 时钟）+ `Q0b/G0b`（`SE17`/`GPII 1` 真机勘测）**~~ —— **已于 `0211` 实机闭环**；
-   - **`S3 + S4`**（`IOQcomSMMU` 真机编程空闲 `CB4`/`SMR[6..7]` 绑定 `QUPv3_2` `0x7a3`/`0x7b6` 与零 `sGFSR` 验证）；
-   - **`Q1 → Q2`** + **`G1 → G2 → G3`** + **`Q3 → Q4`**（触控 `SE17` 彻底告别 CPU bit-bang，切入硬件 GPI DMA I2C，亮屏触摸与息屏关时钟双降功耗）。
+   - ~~**`S3 + S4`（`IOQcomSMMU` 真机编程空闲 `CB4`/`SMR[6..7]` 绑定 `QUPv3_2` `0x7a3`/`0x7b6`）+ `G2`（`IOQcomGPIDMA` HLOS `GPII 1` EV0 + CH0/CH1 硬件通道全生命周期）**~~ —— **已于 `0214` 实机闭环**；
+   - **`Q2 + Q3 + G3`**（`IOQcomGeniSE` 接管 `SE17 (0x00c80000)` 与 `gpio55`/`gpio56` I2C pinmux，经 `IOQcomGPIDMA` 完成真实硬件 I2C 读 Synaptics S3618 `0x20` `IDENTIFY`）→ **`Q4 + G4`**（触控默认切换硬件 GPI DMA I2C、下线 CPU bit-bang 忙等，息屏停通道退时钟）。
 4. **第四期（冲刺第三层整机深度睡眠与 GPU SMMU）**：
    - 衔接 **`C8-03`（低功耗 TCS 编程）→ `C8-05`（PM prepare veto）→ `SweetCPU` `PSCI CPU_SUSPEND` → `C8-06`（真实深度睡眠周期观测）**；
    - 按需推进 **`S5`（`gpu_smmu`）** 服务后续 Adreno 640 加速。
