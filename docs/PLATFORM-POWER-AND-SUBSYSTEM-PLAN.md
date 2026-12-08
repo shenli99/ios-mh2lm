@@ -89,7 +89,7 @@ flowchart TD
 
 | 卡号 | 标题 | 核心目标与边界 | 验收标准 |
 |---|---|---|---|
-| **L2-1** | 触控息屏真低功耗与 Power Plane | 在 `SweetTouchPanel::quiesce()`/`resume()` 上实证 Synaptics TCM 硬件休眠/下电（先核验 TCM `CMD_ENTER_DEEP_SLEEP` vs `gpio54`/`59`/`152` 断电重启恢复稳定性），并按 `C8-04` 模式将 `SweetTouchPanel` 接入 `gIOPowerPlane`。 | 息屏确认触控 IC 进入低功耗/下电态、零误报中断；连续 3 轮息屏→亮屏触控坐标与多指完全正常；L1-3 全链零回归。 |
+| **L2-1** *(0208 已闭环)* | 触控息屏真低功耗与 Power Plane | 在 `sweet_touch_tcm.c` `quiesce()`/`resume()` 实现 Synaptics S3618 硬件 Deep Sleep（`CMD_DISABLE_REPORT 0x06` + `CMD_ENTER_DEEP_SLEEP 0x2c` / `CMD_EXIT_DEEP_SLEEP 0x2d`，零 `gpio54`/`59`/`152` 硬切），并将 `SweetTouchPanel` 接入 `gIOPowerPlane`。 | **0208 实机闭环**：`L174` `reg-conn=1 parent=IOPMrootDomain`；连续 3/3 轮深睡→唤醒（`enters=1..3`, `exits=1..3`, `result=0`），息屏零误报中断，两轮亮屏触摸滑动全绿（`hits=33 empty=0 late=0`），L1-3（2/2 轮）与 `C8-04` 全链零回归。 |
 | **L2-2** | 息屏后台守护进程空转止血 | 定量统计真机息屏窗口内 `xpcproxy`/`fairplayd.H2`/`bluetoothd`/`SWEET AKS` 等异常崩溃重试频率与唤醒源，定位可安全抑制或修复的空转循环。 | 形成定量基线报告，并将可治理的无效高频拉起压至零或低频退避。 |
 | **L2-3** | USB DWC3 无连接/息屏停泊 | 为 `sweet_usb.c` 补齐无主机连接/息屏时的控制器/PHY 安全停泊与 `gIOPowerPlane` 接入；后续结合 `P3` 支持连接唤醒。 | 无连接息屏时 USB 控制器与 PHY 退出高功耗态；插拔 PC USB 与充电器正常恢复无反复弹窗。 |
 | **L2-4** | UFS 链路休眠（H8 / AH8） | 只读探测 SM8150 UFS 控制器当前 `AH8` / `PA_HIBERN8` 能力；若固件/PHY 就绪，启用空闲自动链路休眠并接入 `gIOPowerPlane`。 | 读写负载正常、空闲进入 H8 链路低功耗、零 I/O 超时或文件系统异常。 |
@@ -151,7 +151,8 @@ flowchart TD
 
 1. **第一期（立刻降低息屏功耗 + 摸清硬件底牌）**：
    - ~~**`P0`（PDC）+ `S0`（apps_smmu）+ `Q0/G0`（QUPv3_2 时钟门控）**~~ —— **已于 `0207` 实机闭环**；
-   - **`L2-1`（触控息屏真休眠/下电 + Power Plane，`0208` 下一张卡）** + **`L2-2`（息屏后台空转止血）**。
+   - ~~**`L2-1`（触控息屏真休眠 + `SweetTouchPanel` Power Plane）**~~ —— **已于 `0208` 实机闭环**；
+   - **`L2-2`（息屏后台空转止血）**（或顺势启动第二期 **`P1 → P2` `IOQcomPDC`**）。
 2. **第二期（打通唤醒中断与外围息屏）**：
    - **`P1 → P2 → P3`**（`IOQcomPDC` 单写者落地并接管 `SweetSpmiInterruptMux` pin 1 与唤醒 GPIO）；
    - **`L2-3`（USB 息屏/未连接停泊）** + **`L2-4`（UFS H8 休眠）**。
