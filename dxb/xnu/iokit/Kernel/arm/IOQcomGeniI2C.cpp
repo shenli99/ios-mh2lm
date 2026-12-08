@@ -708,6 +708,7 @@ IOQcomGeniI2C::probeS3618Touch(IOQcomGeniI2cProbeReport *out)
 	uint8_t hdr[4] = { 0, 0, 0, 0 };
 	uint8_t body[264];
 	memset(body, 0, sizeof(body));
+	const char *stage = "drain-hdr";
 
 	do {
 		/* 1) Drain any unsolicited power-on IDENTIFY report (0x10) so buffer is clean. */
@@ -716,16 +717,19 @@ IOQcomGeniI2C::probeS3618Touch(IOQcomGeniI2cProbeReport *out)
 		if (hdr[0] == 0xa5u && hdr[1] != 0x00u) {
 			uint32_t preLen = (uint32_t)i2cLe16(hdr + 2);
 			if (preLen > 0u && preLen <= 256u) {
+				stage = "drain-body";
 				rc = readBytes(0x20u, body, preLen + 7u, false);
 				if (rc != kIOReturnSuccess) break;
 			}
 		}
 
 		/* 2) Execute explicit TouchComm v1 CMD_IDENTIFY (0x02) Write + Read round-trip. */
+		stage = "write-id";
 		const uint8_t identifyCmd[3] = { 0x02u, 0x00u, 0x00u };
 		rc = writeBytes(0x20u, identifyCmd, 3u, false);
 		if (rc != kIOReturnSuccess) break;
 
+		stage = "poll-hdr";
 		uint32_t payloadLen = 0u;
 		bool gotHdr = false;
 		for (uint32_t tries = 0; tries < 15u; ++tries) {
@@ -752,13 +756,16 @@ IOQcomGeniI2C::probeS3618Touch(IOQcomGeniI2cProbeReport *out)
 		}
 
 		/* 3) Continued read: [0xa5, 0x03, payload[0..len-1], 0x5a, ...]. */
+		stage = "read-body";
 		memset(body, 0, sizeof(body));
 		rc = readBytes(0x20u, body, payloadLen + 7u, false);
 		if (rc != kIOReturnSuccess) break;
 		if (body[0] != 0xa5u || body[1] != 0x03u || body[payloadLen + 2u] != 0x5au) {
+			stage = "bad-body";
 			rc = kIOReturnIOError;
 			break;
 		}
+		stage = "ok";
 
 		const uint8_t *pl = body + 2;
 		rep.proto    = pl[0];
@@ -787,6 +794,11 @@ IOQcomGeniI2C::probeS3618Touch(IOQcomGeniI2cProbeReport *out)
 	IOReturn finalRc = (rc != kIOReturnSuccess) ? rc : closeRc;
 	if (finalRc == kIOReturnSuccess && !rep.passed) finalRc = kIOReturnIOError;
 
+	if (finalRc != kIOReturnSuccess) {
+		SWEET_LOG_WARN(
+		    "SWEET GENI-I2C: planID=Q3G3 phase=probe-diag stage=%s rc=%d close=%d hdr=%02x%02x%02x%02x body=%02x%02x\n",
+		    stage, rc, closeRc, hdr[0], hdr[1], hdr[2], hdr[3], body[0], body[1]);
+	}
 	SWEET_LOG_INFO(
 	    "SWEET GENI-I2C: planID=Q3G3 phase=probe result=%d addr=0x20 wrap=%#x proto=%u tx=%u rx=%u mode=%u part=\"%s\" build=%u maxw=%u clk=%u pin=%u\n",
 	    finalRc, rep.session.wrapVer, rep.proto, rep.txCount, rep.rxCount,

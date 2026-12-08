@@ -6887,7 +6887,8 @@ void
 pmap_sync_page_attributes_phys(
 	ppnum_t pp)
 {
-	flush_dcache((vm_offset_t) (pp << PAGE_SHIFT), PAGE_SIZE, TRUE);
+	/* Use 64-bit ptoa(pp): shifting 32-bit ppnum_t truncates PAs >= 4 GiB. */
+	flush_dcache(ptoa(pp), PAGE_SIZE, TRUE);
 }
 
 #if CONFIG_COREDUMP
