@@ -486,6 +486,17 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/SweetSpmiInterruptMux.cpp 'SWEET MUX: PDC delegated spi=%u pin=%u cfg=%#x enabled=%u owner=IOQcomPDC'
             require_marker xnu/bsd/dev/sweet_keys.c 'sweet_pdc_query_spi(KEYS_PMIC_INTID'
             require_marker xnu/bsd/dev/sweet_board.c 'if (sweet_pdc_start() != 0)'
+            # S1: IOQcomSMMU single-writer framework (apps_smmu 0x15000000, 0-write arrival snapshot, ABL slot protection, gIOPowerPlane).
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomSMMU.cpp'
+            require_marker xnu/iokit/KernelConfigTables.cpp "'IOClass'         = IOQcomSMMU;"
+            require_marker xnu/iokit/Kernel/arm/IOQcomSMMU.h 'class IOQcomSMMU : public IOService'
+            require_marker xnu/iokit/Kernel/arm/IOQcomSMMU.h 'int sweet_smmu_start(void);'
+            require_marker xnu/iokit/Kernel/arm/IOQcomSMMU.h 'int sweet_smmu_query_fault(uint32_t *scr0_out'
+            require_marker xnu/iokit/Kernel/arm/IOQcomSMMU.cpp 'SWEET SMMU: planID=S1 phase=start result=0 base=%#x smr=%u res-smr=%u free-smr=%u cb=%u res-cb=%u free-cb=%u scr0=%#x gfsr=%#x reg-conn=%u parent=%s writes=0'
+            require_marker xnu/iokit/Kernel/arm/IOQcomSMMU.cpp 'IOQcomSMMU::streamsOverlap(uint32_t idA, uint32_t maskA, uint32_t idB, uint32_t maskB)'
+            require_marker xnu/iokit/Kernel/arm/IOQcomSMMU.cpp 'IOQcomSMMU::allocateContextBank(const char *owner, uint32_t *cbOut, uint64_t *tokenOut)'
+            require_marker xnu/iokit/Kernel/arm/IOQcomSMMU.cpp 'IOQcomSMMU::allocateSmr(uint32_t sid, uint32_t mask, uint32_t cb, uint64_t cbToken,'
+            require_marker xnu/bsd/dev/sweet_board.c 'if (sweet_smmu_start() != 0)'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=executor result=0 channel=display drv=%u owner=%s intid=%u epoch=%u windows=%u ranges=%u stores=0 writes-at-start=0 workloop=own'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=line result=0 channel=display drv=%u intid=%u epoch=%u owner=channel; ACTIVE completion on own workloop, no status polling'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=install result=0 channel=display drv=%u epoch=%u detail=completion-client'

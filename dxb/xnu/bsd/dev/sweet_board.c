@@ -15,6 +15,7 @@ extern void sweet_usb_probe(void);
 extern void sweet_sample_start(void);
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 extern int sweet_pdc_start(void);
+extern int sweet_smmu_start(void);
 extern void sweet_display_probe_init(void);
 extern void sweet_platform_probe_run(void);
 extern int sweet_adc5_init(void);
@@ -46,6 +47,10 @@ sweet_board_init(void)
 	/* Publish IOQcomPDC single-writer before SPMI mux claims its wake pin. */
 	if (sweet_pdc_start() != 0) {
 		SWEET_LOG_ERROR("SWEET BOARD: IOQcomPDC unavailable; continuing independent devices\n");
+	}
+	/* Publish IOQcomSMMU single-writer (0-write arrival snapshot & ABL slot protection). */
+	if (sweet_smmu_start() != 0) {
+		SWEET_LOG_ERROR("SWEET BOARD: IOQcomSMMU unavailable; continuing independent devices\n");
 	}
 	/* Publish the late nub and synchronously match its mux IOService.
 	 * Consumers own only their routes; sweetkeys=0 does not suppress it. */
