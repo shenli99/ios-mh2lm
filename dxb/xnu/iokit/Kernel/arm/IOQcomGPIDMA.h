@@ -145,6 +145,7 @@ struct IOQcomGpiDmaOpenInfo {
 	uint32_t gpii;
 	uint32_t cb;
 	uint32_t smr;
+	uint32_t smrSe;
 	uint32_t evState;
 	uint32_t ch0State;
 	uint32_t ch1State;
@@ -239,6 +240,8 @@ private:
 	uint64_t           fCbToken;
 	uint32_t           fSmr;
 	uint64_t           fSmrToken;
+	uint32_t           fSmrSe;
+	uint64_t           fSmrSeToken;
 	uint32_t           fWriteCount;
 	uint32_t           fPmAttachState;
 	uint32_t           fPmCurrentState;
@@ -255,6 +258,8 @@ private:
 	bool               fCbProg;
 	bool               fSmrAlloc;
 	bool               fSmrProg;
+	bool               fSmrSeAlloc;
+	bool               fSmrSeProg;
 	bool               fIrqConfigured;
 	bool               fEvAlloc;
 	bool               fChAlloc[kIOQcomGpi2NumChannels];

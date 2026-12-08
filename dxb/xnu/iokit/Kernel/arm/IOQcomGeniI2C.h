@@ -86,6 +86,7 @@ struct IOQcomGeniI2cSessionInfo {
 	uint32_t gpii;
 	uint32_t smmuCb;
 	uint32_t smmuSmr;
+	uint32_t smmuSmrSe;
 	bool     opened;
 };
 

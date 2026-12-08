@@ -485,6 +485,8 @@ struct SimHw {
     // SMMU
     uint32_t smmuCbAlloc = 0;
     uint32_t smmuSmrAlloc = 0;
+    bool     smmuSidGpiBound = false;
+    bool     smmuSidSeBound = false;
     uint32_t smmuGfsr = 0;
     uint32_t smmuCbFsr = 0;
     std::map<uint64_t, void *> iovaToVa;
@@ -521,7 +523,8 @@ struct SimHw {
 
     void reset() {
         clkRefCount = 0; vote2 = 0;
-        smmuCbAlloc = 0; smmuSmrAlloc = 0; smmuGfsr = 0; smmuCbFsr = 0;
+        smmuCbAlloc = 0; smmuSmrAlloc = 0; smmuSidGpiBound = false; smmuSidSeBound = false;
+        smmuGfsr = 0; smmuCbFsr = 0;
         iovaToVa.clear();
         pins.clear();
         failTlmmAcquire = false;
@@ -667,11 +670,18 @@ IOReturn IOQcomSMMU::releaseContextBank(uint32_t, uint64_t) {
 }
 IOReturn IOQcomSMMU::programContextBank(uint32_t, uint64_t, const IOQcomIommuContextRegs &) { return kIOReturnSuccess; }
 IOReturn IOQcomSMMU::unprogramContextBank(uint32_t, uint64_t) { return kIOReturnSuccess; }
-IOReturn IOQcomSMMU::allocateSmr(uint32_t, uint32_t, uint32_t, uint64_t, const char *, uint32_t *smr, uint64_t *tok) {
-    gHw.smmuSmrAlloc++; *smr = 6; *tok = 0x2006; return kIOReturnSuccess;
+IOReturn IOQcomSMMU::allocateSmr(uint32_t sid, uint32_t, uint32_t, uint64_t, const char *, uint32_t *smr, uint64_t *tok) {
+    gHw.smmuSmrAlloc++;
+    if (sid == kIOQcomSmmuSidQup2Gpi) { *smr = 6; *tok = 0x2006; gHw.smmuSidGpiBound = true; }
+    else if (sid == kIOQcomSmmuSidQup2Se) { *smr = 7; *tok = 0x2007; gHw.smmuSidSeBound = true; }
+    else { *smr = 8; *tok = 0x2008; }
+    return kIOReturnSuccess;
 }
-IOReturn IOQcomSMMU::releaseSmr(uint32_t, uint64_t) {
-    if (gHw.smmuSmrAlloc) gHw.smmuSmrAlloc--; return kIOReturnSuccess;
+IOReturn IOQcomSMMU::releaseSmr(uint32_t smr, uint64_t) {
+    if (gHw.smmuSmrAlloc) gHw.smmuSmrAlloc--;
+    if (smr == 6) gHw.smmuSidGpiBound = false;
+    if (smr == 7) gHw.smmuSidSeBound = false;
+    return kIOReturnSuccess;
 }
 IOReturn IOQcomSMMU::programSmr(uint32_t, uint64_t) { return kIOReturnSuccess; }
 IOReturn IOQcomSMMU::unprogramSmr(uint32_t, uint64_t) { return kIOReturnSuccess; }
@@ -766,8 +776,9 @@ static void pushQupNotif(uint8_t chid, uint32_t mStat) {
 }
 
 static void processTxDoorbell(uint32_t newWpLo) {
-    // Must have clocks held, GSI mode selected, and gpio55/56 in qup17 mux!
+    // Must have clocks held, BOTH SID 0x07b6 + 0x07a3 bound, GSI mode selected, and gpio55/56 in qup17 mux!
     assert(gHw.clkRefCount > 0);
+    assert(gHw.smmuSidGpiBound && gHw.smmuSidSeBound);
     assert((*(uint32_t *)(gHw.se17Regs + kIOQcomGeniDmaModeEnOff) & 1u) == 1u);
     assert((*(uint32_t *)(gHw.se17Regs + kIOQcomGeniGsiEventEnOff) & 0xfu) == 0xfu);
     assert(gHw.pins[55].cfg.func == 1u && gHw.pins[56].cfg.func == 1u);
@@ -882,6 +893,7 @@ vm_offset_t ml_io_map_unmappable(vm_offset_t pa, vm_size_t, unsigned int) {
 }
 void ml_io_unmap(vm_offset_t, vm_size_t) {}
 void flush_dcache(vm_offset_t, unsigned, int) {}
+void sweet_log_flush_now(void) {}
 }
 
 // Intercept GPII writes via wrapper macro inside IOQcomGPIDMA.cpp (see build step below)

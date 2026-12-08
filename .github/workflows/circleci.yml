@@ -554,6 +554,10 @@ jobs:
             require_marker xnu/bsd/dev/sweet_touch_tcm.c '(void)sweet_geni_i2c_probe_s3618();'
             # Fix 32-bit ppnum_t shift truncation on PAs >= 4 GiB under non-coherent ARM64 I/O.
             require_marker xnu/osfmk/arm/pmap/pmap.c 'flush_dcache(ptoa(pp), PAGE_SIZE, TRUE);'
+            # Bind both QUPv3_2 GPI (0x07b6) and SE data-path (0x07a3) SIDs + UFS log flush breadcrumb.
+            require_marker xnu/iokit/Kernel/arm/IOQcomGPIDMA.cpp 'allocateSmr(kIOQcomSmmuSidQup2Se, 0u, fCb, fCbToken,'
+            require_marker xnu/bsd/dev/sweet_ufs.c 'sweet_log_flush_now(void)'
+            require_marker xnu/iokit/Kernel/arm/IOQcomGeniI2C.cpp 'SWEET GENI-I2C: planID=Q3G3 phase=open result=0 wrap=%#x se-proto=%u fifo-dis=%u cb=%u smr=%u,%u'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=executor result=0 channel=display drv=%u owner=%s intid=%u epoch=%u windows=%u ranges=%u stores=0 writes-at-start=0 workloop=own'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=line result=0 channel=display drv=%u intid=%u epoch=%u owner=channel; ACTIVE completion on own workloop, no status polling'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=install result=0 channel=display drv=%u epoch=%u detail=completion-client'

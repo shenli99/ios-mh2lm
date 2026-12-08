@@ -150,6 +150,8 @@ IOQcomGPIDMA::init(OSDictionary *dictionary)
 	fCbToken = 0;
 	fSmr = 0;
 	fSmrToken = 0;
+	fSmrSe = 0;
+	fSmrSeToken = 0;
 	fWriteCount = 0;
 	fPmAttachState = kIOQcomGpiDmaPmDetached;
 	fPmCurrentState = (uint32_t)kIOQcomGpiDmaPowerStateOn;
@@ -166,6 +168,8 @@ IOQcomGPIDMA::init(OSDictionary *dictionary)
 	fCbProg = false;
 	fSmrAlloc = false;
 	fSmrProg = false;
+	fSmrSeAlloc = false;
+	fSmrSeProg = false;
 	fIrqConfigured = false;
 	fEvAlloc = false;
 	fChAlloc[0] = fChAlloc[1] = false;
@@ -471,6 +475,19 @@ IOQcomGPIDMA::openChannel(uint32_t gpii, uint32_t seId, uint32_t proto,
 		if (rc != kIOReturnSuccess) break;
 		fSmrProg = true;
 
+		/* Bind QUPv3_2 SE data-path SID (0x07a3) onto the same Stage-1 CB so
+		 * both gpi_dma2 ring accesses (0x07b6) and QUPv3_2 payload DMA (0x07a3)
+		 * translate cleanly without hitting apps_smmu USFCFG=1 Global Fault. */
+		rc = fSmmuCtrl->allocateSmr(kIOQcomSmmuSidQup2Se, 0u, fCb, fCbToken,
+		    "qup2-se", &fSmrSe, &fSmrSeToken);
+		if (rc != kIOReturnSuccess) break;
+		fSmrSeAlloc = true;
+		info.smrSe = fSmrSe;
+
+		rc = fSmmuCtrl->programSmr(fSmrSe, fSmrSeToken);
+		if (rc != kIOReturnSuccess) break;
+		fSmrSeProg = true;
+
 		/* 3) Initialize pure-SW G1 ring & FSM instances over the coherent DMA pages. */
 		rc = fEvRing.init((IOQcomGpiTre *)fEvBuf.va, fEvBuf.iova, kIOQcomGpi2EvRingElems);
 		if (rc != kIOReturnSuccess) break;
@@ -628,8 +645,18 @@ IOQcomGPIDMA::closeLocked(bool *clocksRestoredOut)
 		fGpiiBase = 0;
 	}
 
-	/* Unbind SMMU SMR -> CB -> unmap/free rings -> destroy page tables. */
+	/* Unbind SMMU SMRs (0x07a3 then 0x07b6) -> CB -> unmap/free rings -> destroy page tables. */
 	if (fSmmuCtrl) {
+		if (fSmrSeProg) {
+			IOReturn r = fSmmuCtrl->unprogramSmr(fSmrSe, fSmrSeToken);
+			if (firstErr == kIOReturnSuccess && r != kIOReturnSuccess) firstErr = r;
+			fSmrSeProg = false;
+		}
+		if (fSmrSeAlloc) {
+			IOReturn r = fSmmuCtrl->releaseSmr(fSmrSe, fSmrSeToken);
+			if (firstErr == kIOReturnSuccess && r != kIOReturnSuccess) firstErr = r;
+			fSmrSeAlloc = false;
+		}
 		if (fSmrProg) {
 			IOReturn r = fSmmuCtrl->unprogramSmr(fSmr, fSmrToken);
 			if (firstErr == kIOReturnSuccess && r != kIOReturnSuccess) firstErr = r;
@@ -666,7 +693,7 @@ IOQcomGPIDMA::closeLocked(bool *clocksRestoredOut)
 		fDomain.destroy();
 		fDomainInit = false;
 	}
-	fCb = 0; fCbToken = 0; fSmr = 0; fSmrToken = 0;
+	fCb = 0; fCbToken = 0; fSmr = 0; fSmrToken = 0; fSmrSe = 0; fSmrSeToken = 0;
 	fOpened = false;
 
 	/* Release QUPv3_2 clocks LAST (after all GPII MMIO is unmapped). */

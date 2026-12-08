@@ -746,6 +746,14 @@ sweet_log_position(void)
 	return os_atomic_load(&sweet_log_total, relaxed);
 }
 
+void sweet_log_flush_now(void);
+
+void
+sweet_log_flush_now(void)
+{
+	wakeup(&sweet_log_chan);
+}
+
 struct sweet_log_header {
 	char magic[8];
 	uint32_t version, size;

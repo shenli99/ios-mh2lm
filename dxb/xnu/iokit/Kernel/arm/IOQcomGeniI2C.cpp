@@ -19,6 +19,7 @@
 
 extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
 extern "C" void ml_io_unmap(vm_offset_t, vm_size_t);
+extern "C" void sweet_log_flush_now(void);
 
 enum : unsigned long {
 	kIOQcomGeniI2cPowerStateOff   = 0,
@@ -341,9 +342,10 @@ IOQcomGeniI2C::openSession(IOQcomGeniI2cSessionInfo *out)
 		IOQcomGpiDmaOpenInfo dmaInfo;
 		rc = fDma->openChannel(fGpii, fSeId, kIOQcomGpi2ProtoI2c, &dmaInfo);
 		if (rc != kIOReturnSuccess) break;
-		fDmaOpen     = true;
-		info.smmuCb  = dmaInfo.cb;
-		info.smmuSmr = dmaInfo.smr;
+		fDmaOpen       = true;
+		info.smmuCb    = dmaInfo.cb;
+		info.smmuSmr   = dmaInfo.smr;
+		info.smmuSmrSe = dmaInfo.smrSe;
 
 		fCfgSent     = false;
 		fSessionOpen = true;
@@ -704,6 +706,12 @@ IOQcomGeniI2C::probeS3618Touch(IOQcomGeniI2cProbeReport *out)
 		if (out) *out = rep;
 		return rc;
 	}
+	SWEET_LOG_INFO(
+	    "SWEET GENI-I2C: planID=Q3G3 phase=open result=0 wrap=%#x se-proto=%u fifo-dis=%u cb=%u smr=%u,%u\n",
+	    rep.session.wrapVer, rep.session.seProto, rep.session.fifoDisable,
+	    rep.session.smmuCb, rep.session.smmuSmr, rep.session.smmuSmrSe);
+	sweet_log_flush_now();
+	IOSleep(50);
 
 	uint8_t hdr[4] = { 0, 0, 0, 0 };
 	uint8_t body[264];
