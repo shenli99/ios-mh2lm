@@ -15,6 +15,7 @@ extern void sweet_usb_probe(void);
 extern void sweet_sample_start(void);
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 extern void sweet_display_probe_init(void);
+extern void sweet_platform_probe_run(void);
 extern int sweet_adc5_init(void);
 #endif
 #if defined(ARM64_BOARD_CONFIG_GUACAMOLE)
@@ -59,6 +60,7 @@ sweet_board_init(void)
 #endif
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 	sweet_display_probe_init();
+	sweet_platform_probe_run();
 #endif
 	SWEET_LOG_INFO("SWEET BOARD: device init dispatched; storage remains root-owned\n");
 	/* Live SPI inventory for the staged interrupt migration. */

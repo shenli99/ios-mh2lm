@@ -46,6 +46,7 @@ iokit/Kernel/arm/SweetDispPllDoor.cpp                              optional ioki
 iokit/Kernel/arm/SweetDispRcgDoor.cpp                              optional iokitcpp
 iokit/Kernel/arm/SweetDispDomainDoor.cpp                           optional iokitcpp
 iokit/Kernel/arm/SweetClockLeaseDoor.cpp                           optional iokitcpp
+iokit/Kernel/arm/SweetPlatformProbe.cpp                            optional iokitcpp
 iokit/Kernel/arm/IOQcomRPMhCC.cpp                                  optional iokitcpp
 iokit/Kernel/arm/IOQcomRPMhVRM.cpp                                 optional iokitcpp
 iokit/Kernel/arm/IOQcomRPMhARC.cpp                                 optional iokitcpp
