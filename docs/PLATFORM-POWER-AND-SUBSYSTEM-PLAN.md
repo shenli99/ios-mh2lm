@@ -113,7 +113,7 @@ flowchart TD
 | 卡号 | 标题 | 核心目标与边界 | 验收标准 |
 |---|---|---|---|
 | **S0** *(0207 已闭环)* | `apps_smmu (0x15000000)` 全表只读快照 | 0 写入扫描 `apps_smmu`：`ID0..ID2`、`sCR0`、`sGFSR`、全部 `SMR[n]`/`S2CR[n]`、`CBAR[k]`，并标注 MDSS/USB/UFS/`QUPv3_2` 映射态。 | **0207 实机闭环**：`94 SMR / 56 CB / sCR0=0x2b0406 (USFCFG=1)`，仅占 `CB0..CB3`/`SMR[0..5]`，**52 CB (`CB4..55`) 与 88 SMR 空闲**，`qup2-se`/`qup2-gpi` 均为 `none`，0 写入。 |
-| **S1** | `IOQcomSMMU` 单写者框架与预留槽位保护 | 实现 `IOQcomSMMU` 服务与保留槽位表：启动时锁保护所有固件/MDSS 已占 SMR/CB（禁止任何写或覆盖），建立空闲 SMR/CB 分配器、Fault 中断/状态诊断接口；本卡仅只读初始化与宿主测试。 | 宿主测试证明绝不碰保留 CB2/MDSS 槽位、重复认领同一 SID 拒绝、耗尽拒绝。 |
+| **S1** *(0210 已闭环)* | `IOQcomSMMU` 单写者框架与预留槽位保护 | 实现 `IOQcomSMMU` 服务与保留槽位表：启动时 0 写入扫描并永久锁定固件/MDSS 已占 SMR/CB，建立空闲 SMR/CB 分配器与掩码重叠拒绝、只读故障诊断并接入 `gIOPowerPlane`。 | **0210 实机闭环**：`L620` `smr=94 res-smr=6 free-smr=88 cb=56 res-cb=4 free-cb=52 scr0=0x2b0406 gfsr=0 reg-conn=1 parent=IOPMrootDomain writes=0`，`--c8-04` 审计 `rc=0`。 |
 | **S2** | ARMv8 4K Stage-1 页表引擎（`IOQcomIommuDomain`） | 实现 4K 粒度 ARMv8 Stage-1 页表构建（L1/L2/L3 分配、Normal/Device 内存属性、map/unmap、页表清理、TLBI + `dsb` 同步）及可选显式 Bypass/Identity 域。 | 宿主 ASan/UBSan 全覆盖页表边界、重叠映射拒绝、释放零泄漏；真机无硬件写副作用。 |
 | **S3** | 首个受控客户端绑定与 Fault 隔离验证 | 在 `S0` 确认完全空闲的 CB/SMR 上执行受控上下文配置、回读校验与安全解绑（含 `sGFSR`/`CB_FSR` 故障监测），证明不干扰显示/UFS/USB 既有 DMA。 | 真机成功绑定/解绑空闲 CB，显示扫描与 UFS 读写零故障、零 `sGFSR`。 |
 | **S4** | 为 `QUPv3_2 / GPI DMA` 提供受控 SMMU 域 | 绑定 `QUPv3_2` 对应 Stream ID 到 `IOQcomSMMU` 域，导出 DMA 缓冲 IOVA 分配/映射/同步/回收接口，作为 **Track G (`G2`)** 的直接前置。 | `QUPv3_2` DMA 环形缓冲可通过 `IOQcomSMMU` 映射并被硬件正常访存，零 SMMU Fault。 |
@@ -158,7 +158,8 @@ flowchart TD
    - **`P3`**（按需对接 `TLMMGPIOController` / USB3 LFPS 唤醒 GPIO）；
    - **`L2-2`（息屏后台空转止血）** + **`L2-3`（USB 息屏/未连接停泊）** + **`L2-4`（UFS H8 休眠）**。
 3. **第三期（打通 SMMU + QUPv3 + GPI DMA 硬件触控总线）**：
-   - **`S1 → S2 → S3 → S4`**（`IOQcomSMMU` 落地并为 `QUPv3_2` 分配受控 IOVA 域）；
+   - ~~**`S1`（`IOQcomSMMU` 单写者与 ABL 槽位保护）**~~ —— **已于 `0210` 实机闭环**；
+   - **`S2 → S3 → S4`**（`IOQcomIommuDomain` ARMv8 4K 页表 + 空闲 CB/SMR 实机绑定 + `QUPv3_2` 受控 IOVA 域）；
    - **`Q1 → Q2`** + **`G1 → G2 → G3`** + **`Q3 → Q4`**（触控 `SE17` 彻底告别 CPU bit-bang，切入硬件 GPI DMA I2C，亮屏触摸与息屏关时钟双降功耗）。
 4. **第四期（冲刺第三层整机深度睡眠与 GPU SMMU）**：
    - 衔接 **`C8-03`（低功耗 TCS 编程）→ `C8-05`（PM prepare veto）→ `SweetCPU` `PSCI CPU_SUSPEND` → `C8-06`（真实深度睡眠周期观测）**；
