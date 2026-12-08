@@ -307,6 +307,7 @@ IOQcomRPMhCC::resolveResources(void)
 	fAlias[1].held=false; fAlias[1].token=0;
 	fAlias[1].resolved=true;
 	fDesc=desc;
+	resetSleepState();
 	fResolved=true;
 	/* The declaration row: what was agreed, and explicitly not what was read.
 	 * offset=0 is CLK_RPMH_ARC_EN_OFFSET, the only field an ARC command
@@ -353,6 +354,7 @@ IOQcomRPMhCC::releaseResources(void)
 	fVoteClient=fVoteToken=fVoteGeneration=0;
 	fAppliedLevel=0;
 	fApplied=false;
+	resetSleepState();
 	OSSafeReleaseNULL(fCornerBridge);
 }
 
@@ -1049,6 +1051,171 @@ IOQcomRPMhCC::invalidateCache(unsigned *epoch)
 	IOReturn result=fBackend->invalidateClockCache("explicit",&now);
 	if (result!=kIOReturnSuccess) return result;
 	if (epoch) *epoch=now;
+	return kIOReturnSuccess;
+}
+
+/* C8-01: software-only SLEEP state-set demand ledger. Strictly decoupled from
+ * ACTIVE votes, transport cache invalidation, and hardware TCS writes. */
+void
+IOQcomRPMhCC::resetSleepState(void)
+{
+	memset(fSleepHolders,0,sizeof fSleepHolders);
+	fSleepDesiredLevel=0;
+	fSleepConfirmedValid=false;
+	fSleepConfirmedLevel=0;
+	fSleepDirty=false;
+	fSleepRevisions=0;
+}
+
+uint32_t
+IOQcomRPMhCC::sleepHolderCount(void) const
+{
+	uint32_t total=0;
+	for (unsigned i=0;i<kIOQcomRpmSleepSlots;i++)
+		if (fSleepHolders[i].active) total++;
+	return total;
+}
+
+int
+IOQcomRPMhCC::findSleepHolder(uint32_t localID,uint64_t token) const
+{
+	if (!token) return -1;
+	for (unsigned i=0;i<kIOQcomRpmSleepSlots;i++)
+		if (fSleepHolders[i].active&&fSleepHolders[i].localID==localID&&
+		    fSleepHolders[i].token==token)
+			return (int)i;
+	return -1;
+}
+
+void
+IOQcomRPMhCC::recomputeSleepAggregate(uint32_t offValue)
+{
+	uint32_t desired=offValue;
+	for (unsigned i=0;i<kIOQcomRpmSleepSlots;i++)
+		if (fSleepHolders[i].active&&fSleepHolders[i].level>desired)
+			desired=fSleepHolders[i].level;
+	fSleepDesiredLevel=desired;
+	fSleepDirty=fSleepConfirmedValid
+	    ? (fSleepDesiredLevel!=fSleepConfirmedLevel)
+	    : (fSleepDesiredLevel!=offValue);
+}
+
+void
+IOQcomRPMhCC::fillSleepState(int aliasIdx,uint64_t token,
+ IOQcomClockSleepState *out) const
+{
+	if (!out) return;
+	memset(out,0,sizeof *out);
+	if (aliasIdx<0||aliasIdx>=(int)kIOQcomRpmClockCount||!fAlias[aliasIdx].resolved)
+		return;
+	const IOQcomRpmAlias &alias=fAlias[aliasIdx];
+	const IOQcomRpmClock *vendor=alias.vendor;
+	out->controller=kIOQcomCCRPMh;
+	out->localID=alias.localID;
+	out->address=fDesc.address;
+	out->stateMask=vendor->states;
+	out->supported=(vendor->states&kIOQcomRpmStateSleep)!=0;
+	if (token) {
+		out->aliasHeld=findSleepHolder(alias.localID,token)>=0;
+	} else {
+		bool any=false;
+		for (unsigned i=0;i<kIOQcomRpmSleepSlots;i++)
+			if (fSleepHolders[i].active&&fSleepHolders[i].localID==alias.localID) {
+				any=true; break;
+			}
+		out->aliasHeld=any;
+	}
+	out->sleepHolders=sleepHolderCount();
+	out->desiredLevel=fSleepDesiredLevel;
+	out->confirmedValid=fSleepConfirmedValid;
+	out->confirmedLevel=fSleepConfirmedLevel;
+	out->dirty=fSleepDirty;
+	out->activeHolders=activeHolders();
+	out->activeLevel=fAppliedLevel;
+	out->activeApplied=fApplied;
+	out->activeToken=fVoteToken;
+	out->activeGeneration=fVoteGeneration;
+	out->revisions=fSleepRevisions;
+}
+
+IOReturn
+IOQcomRPMhCC::setSleepDemand(uint32_t localID,uint64_t token,bool demand,
+ IOQcomClockSleepState *state)
+{
+	if (state) memset(state,0,sizeof *state);
+	int index=aliasIndex(localID);
+	if (index<0||!fResolved) return kIOReturnNotFound;
+	const IOQcomRpmClock *vendor=fAlias[index].vendor;
+	char resource[kIOQcomLogBuf];
+	rpmResource(resource,sizeof resource,localID);
+	if (!(vendor->states&kIOQcomRpmStateSleep)) {
+		char statesBuf[32];
+		rpmStatesName(statesBuf,sizeof statesBuf,vendor->states);
+		fillSleepState(index,token,state);
+		SWEET_LOG_INFO("SWEET CLOCK: planID=C8 resource=%s clock=%s phase=sleep-set result=%d detail=sleep-unsupported states=%s dirty=%u; software-only, no TCS write\n",
+		 resource,vendor->name,kIOReturnUnsupported,statesBuf,fSleepDirty?1u:0u);
+		return kIOReturnUnsupported;
+	}
+	if (!token) {
+		fillSleepState(index,token,state);
+		return kIOReturnBadArgument;
+	}
+	int slot=findSleepHolder(localID,token);
+	if (demand) {
+		if (slot<0) {
+			unsigned freeSlot=kIOQcomRpmSleepSlots;
+			for (unsigned i=0;i<kIOQcomRpmSleepSlots;i++)
+				if (!fSleepHolders[i].active) { freeSlot=i; break; }
+			if (freeSlot>=kIOQcomRpmSleepSlots) {
+				fillSleepState(index,token,state);
+				return kIOReturnNoResources;
+			}
+			fSleepHolders[freeSlot].active=true;
+			fSleepHolders[freeSlot].localID=localID;
+			fSleepHolders[freeSlot].token=token;
+			fSleepHolders[freeSlot].level=vendor->onValue;
+			fSleepRevisions++;
+			recomputeSleepAggregate(vendor->offValue);
+		}
+		fillSleepState(index,token,state);
+		SWEET_LOG_INFO("SWEET CLOCK: planID=C8 resource=%s clock=%s phase=sleep-set result=0 action=demand handle=%llu holders=%u desired=%#x confirmed=%u/%#x dirty=%u active-holders=%u active-level=%#x rev=%u; software-only, no TCS write\n",
+		 resource,vendor->name,(unsigned long long)token,sleepHolderCount(),
+		 fSleepDesiredLevel,fSleepConfirmedValid?1u:0u,fSleepConfirmedLevel,
+		 fSleepDirty?1u:0u,activeHolders(),fAppliedLevel,fSleepRevisions);
+		return kIOReturnSuccess;
+	}
+	if (slot<0) {
+		fillSleepState(index,token,state);
+		SWEET_LOG_INFO("SWEET CLOCK: planID=C8 resource=%s clock=%s phase=sleep-set result=%d detail=no-sleep-demand handle=%llu dirty=%u; software-only, no TCS write\n",
+		 resource,vendor->name,kIOReturnNotPermitted,(unsigned long long)token,
+		 fSleepDirty?1u:0u);
+		return kIOReturnNotPermitted;
+	}
+	fSleepHolders[slot].active=false;
+	fSleepHolders[slot].localID=0;
+	fSleepHolders[slot].token=0;
+	fSleepHolders[slot].level=0;
+	fSleepRevisions++;
+	recomputeSleepAggregate(vendor->offValue);
+	fillSleepState(index,token,state);
+	SWEET_LOG_INFO("SWEET CLOCK: planID=C8 resource=%s clock=%s phase=sleep-set result=0 action=withdraw handle=%llu holders=%u desired=%#x confirmed=%u/%#x dirty=%u active-holders=%u active-level=%#x rev=%u; software-only, no TCS write\n",
+	 resource,vendor->name,(unsigned long long)token,sleepHolderCount(),
+	 fSleepDesiredLevel,fSleepConfirmedValid?1u:0u,fSleepConfirmedLevel,
+	 fSleepDirty?1u:0u,activeHolders(),fAppliedLevel,fSleepRevisions);
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IOQcomRPMhCC::copySleepState(uint32_t localID,uint64_t token,
+ IOQcomClockSleepState *state)
+{
+	if (!state) return kIOReturnBadArgument;
+	int index=aliasIndex(localID);
+	if (index<0||!fResolved) {
+		memset(state,0,sizeof *state);
+		return kIOReturnNotFound;
+	}
+	fillSleepState(index,token,state);
 	return kIOReturnSuccess;
 }
 

@@ -172,10 +172,9 @@ code = re.sub(r'//[^\n]*', '', code)
 assert '19200000' not in code and '19200000ULL' in rpmhcc_header
 assert code.count('kIOQcomRpmXoHz') == 2	# one table entry per vendor name, nothing re-derives it
 assert rpmhcc_header.count('kIOQcomRpmClockCount=2') == 1
-# Nine of these are the controller's own surface; the tenth is C4-06's
-# invalidation, which is overridden for the same reason the rest are - this
-# backend has something specific to do and the base class's answer is not it.
-assert rpmhcc_header.count('APPLE_KEXT_OVERRIDE') == 10
+# Ten of these are C4-01..C4-06; the eleventh and twelfth are C8-01's
+# software-only setSleepDemand() and copySleepState().
+assert rpmhcc_header.count('APPLE_KEXT_OVERRIDE') == 12
 assert 'bool pinned;' in rpmhcc_header
 assert raw.count('#if defined(ARM64_BOARD_CONFIG_MH2LM)') == 1
 assert raw.count('#endif /* ARM64_BOARD_CONFIG_MH2LM */') == 1

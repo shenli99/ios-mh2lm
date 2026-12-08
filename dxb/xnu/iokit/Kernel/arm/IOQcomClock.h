@@ -420,6 +420,30 @@ class IOQcomClockProvider;
 /* A controller owns its own identity, resource table and capabilities. The
  * provider stores the registration (identity + lifetime) only and never maps,
  * reads or validates controller windows; that stays with each CC backend. */
+/* C8-01: software-only SLEEP state-set demand snapshot for one RPMh resource.
+ * Expresses desired vs hardware-confirmed SLEEP state independently of ACTIVE.
+ * Never writes a TCS, never triggers an ACTIVE doorbell, and never claims a
+ * SLEEP vote has been flushed to hardware or executed by low-power firmware. */
+struct IOQcomClockSleepState {
+	uint32_t controller;
+	uint32_t localID;
+	uint32_t address;
+	uint32_t stateMask;
+	bool supported;
+	bool aliasHeld;
+	uint32_t sleepHolders;
+	uint32_t desiredLevel;
+	bool confirmedValid;
+	uint32_t confirmedLevel;
+	bool dirty;
+	uint32_t activeHolders;
+	uint32_t activeLevel;
+	bool activeApplied;
+	uint64_t activeToken;
+	uint64_t activeGeneration;
+	uint32_t revisions;
+};
+
 class IOQcomClockController : public IOService {
  OSDeclareAbstractStructors(IOQcomClockController);
 public:
@@ -444,6 +468,12 @@ public:
   * retired. Controllers without such a cache refuse. `epoch` reports the era
   * now in force so the caller can name which one the next request belongs to. */
  virtual IOReturn invalidateCache(unsigned *epoch);
+ /* C8-01: software-only SLEEP demand state-set management. Default refuses
+  * with Unsupported so non-RPMh controllers never accept SLEEP votes. */
+ virtual IOReturn setSleepDemand(uint32_t localID,uint64_t token,bool demand,
+  IOQcomClockSleepState *state);
+ virtual IOReturn copySleepState(uint32_t localID,uint64_t token,
+  IOQcomClockSleepState *state);
  virtual uint64_t registerWrites(void) const { return 0; }
  /* Optional human-readable name for a local ID. The diagnostics use it so a
   * device log identifies a resource without a second name table; false means
@@ -508,6 +538,10 @@ public:
   * consumer already legitimately holds, so it cannot be used against a
   * controller this consumer never bound. */
  IOReturn invalidateCache(unsigned *epoch);
+ /* C8-01: set/withdraw or query this handle's software SLEEP demand.
+  * Software-only: zero hardware writes, zero ACTIVE triggers, zero sleep entry. */
+ IOReturn setSleepDemand(bool demand,IOQcomClockSleepState *state=NULL);
+ IOReturn copySleepState(IOQcomClockSleepState *state);
 };
 
 /* C5-01: a reference a power layer can hold to one published domain. It is
@@ -712,6 +746,9 @@ class IOQcomClockProvider : public IOService {
 	 uint32_t excludeLocalID, uint32_t excludeRateToken);
 	unsigned diagnoseRateScaleUp(IOService *consumer, uint64_t *totalStores);
 	unsigned diagnoseRateScaleDown(IOService *consumer, uint64_t *totalStores);
+	/* C8-01: software-only SLEEP state-set diagnostic over RPMhCC (zero TCS writes,
+	 * zero ACTIVE triggers, zero low-power entry). */
+	void diagnoseSleepDemand(IOService *consumer);
 	/* C6-04: consumer clock-group handle binding and provider-issued lease
 	 * ledger exposed through SweetClockLeaseDoor. fLock protects the tables;
 	 * retained IOQcomClockHandle pointers are always released outside fLock. */

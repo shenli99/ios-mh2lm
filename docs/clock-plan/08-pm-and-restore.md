@@ -1,6 +1,6 @@
 # C8：状态集、PM 连接与局部恢复
 
-[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：未开始。
+[返回总计划](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)。各卡默认遵守[总计划 3.5 共享约束](../CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md#35-所有卡共享的默认约束)，卡内只写特有边界。状态：**`C8-07`（MDSS Core GDSC 硬件 POR 观测与冷重建）已于 `0202` 实机闭环**；**`C8-01`（软件 SLEEP 需求状态集模型）已实现并本地全检通过（待 `0204` 真机验收）**；`C8-02` / `C8-04` 顺次推进，`C8-03`/`05`/`06`/`08`/`09` 保持前置门控。
 
 ## 阶段目标与退出条件
 
