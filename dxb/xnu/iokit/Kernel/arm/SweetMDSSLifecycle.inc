@@ -530,10 +530,16 @@ void SweetMDSS::advanceLifecycle(void)
   SWEET_LOG_INFO("SWEET MDSS CORE: quiescent-park op=unpark-complete config-token=%llu rsc-token=%llu direct-writes=0 owner-writes=%llu\n",
       (unsigned long long)fManagedConfigBandwidth,(unsigned long long)fNoCClockToken,
       (unsigned long long)dq.ownerWrites);
-  if (!scanoutConfiguration(false) || !managedRetainedResources() || !linkDormantConfiguration()) {
+  /* Transition into SweetPanelSupplyActivate before post-restore scanoutConfiguration()
+   * so lifecycleLinkAccessible() authorizes the read-only MDP/SMMU domain check now that
+   * core clocks, CN0 (300 MB/s), and SweetMDSS-RSC are fully restored. */
+  fLifecycle.phase=SweetPanelSupplyActivate;
+  bool okScan=scanoutConfiguration(false),okRes=managedRetainedResources(),okLink=linkDormantConfiguration();
+  if (!okScan || !okRes || !okLink) {
+   SWEET_LOG_ERROR("SWEET MDSS CORE: quiescent-park op=unpark-verify scanout=%u retained=%u link=%u\n",
+       okScan?1u:0u,okRes?1u:0u,okLink?1u:0u);
    finishLifecycle(kIOReturnNotReady,"core unpark post-restore verification failed");return;
   }
-  fLifecycle.phase=SweetPanelSupplyActivate;
   if (!prepareDisplayClients(true)) {
    finishLifecycle(kIOReturnNotReady,"DSI prepare suspended resource admission");return;
   }
@@ -883,7 +889,7 @@ bool SweetMDSS::lifecycleResourceStepAllowed(void)
  * link transaction. The wrapper masks PHY reset propagation into that domain. */
 bool SweetMDSS::lifecycleLinkAccessible(void) const
 {
- return fLifecycleLinkCycle && !fLifecycle.uncertain &&
+ return fLifecycleLinkCycle && !fLifecycle.uncertain && !fCoreQuiescentParked &&
      fLinkPhase!=LinkFault && fLinkPhase!=LinkStopped && fHostPhase!=HostFault && fHostPhase!=HostStopped &&
      (fLifecycle.phase==SweetPanelLinkPowerDown || fLifecycle.phase==SweetPanelLinkRebuild ||
       (fLifecycleSupplyCycle && (fLifecycle.phase==SweetPanelSupplyPark || fLifecycle.phase==SweetPanelSupplyRestore || fLifecycle.phase==SweetPanelSupplyActivate)) ||

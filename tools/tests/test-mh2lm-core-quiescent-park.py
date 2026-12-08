@@ -378,6 +378,12 @@ int main(){
     assert(!h.m->fLifecycle.coreQuiescentParked && h.m->fLifecycle.configHeld && h.m->fLifecycle.configToken == h.m->fManagedConfigBandwidth && h.m->fLifecycle.configToken != 0ULL);
 
     /* Verify exact post-restore invariants & bit-for-bit ledger parity! */
+    /* Before transitioning out of SweetPanelCoreUnpark, scanoutInspectAction stays closed;
+     * once in SweetPanelSupplyActivate, lifecycleLinkAccessible() & scanoutInspectAction succeed! */
+    assert(!h.m->lifecycleLinkAccessible());
+    h.m->fLifecycle.phase = SweetPanelSupplyActivate;
+    assert(h.m->lifecycleLinkAccessible());
+    assert(SweetMDSS::scanoutInspectAction(h.m, &snap, nullptr, nullptr, nullptr) == kIOReturnSuccess);
     assert(h.m->managedRetainedResources());
     assert(h.m->linkDormantConfiguration());
     /* With core clocks & CN0 restored but link still dormant, public retainLocalClocks() MUST stay refused! */
