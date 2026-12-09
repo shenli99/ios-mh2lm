@@ -79,8 +79,10 @@ prelude = r'''
 using IOReturn=uint32_t;using UInt32=uint32_t;using SInt32=int32_t;
 using task_t=uintptr_t;using mach_port_t=uint32_t;using mach_vm_address_t=uint64_t;
 using io_user_reference_t=uint64_t;using OSAsyncReference64=uint64_t[8];
+using AbsoluteTime=uint64_t;
 constexpr IOReturn kIOReturnSuccess=0,kIOReturnBadArgument=0xe00002c2,kIOReturnOffline=0xe00002d7,
- kIOReturnTimeout=0xe00002d6,kIOReturnIOError=0xe00002e9,kIOReturnUnsupported=0xe00002c7,kIOReturnNoMemory=0xe00002bd,kIOReturnNotReady=0xe00002d8,kIOReturnBusy=0xe00002d5;
+ kIOReturnTimeout=0xe00002d6,kIOReturnIOError=0xe00002e9,kIOReturnUnsupported=0xe00002c7,kIOReturnNoMemory=0xe00002bd,kIOReturnNotReady=0xe00002d8,kIOReturnBusy=0xe00002d5,kIOReturnAborted=0xe00002eb;
+constexpr uint32_t kMillisecondScale=1000000u,THREAD_ABORTSAFE=2u,THREAD_AWAKENED=0u;
 constexpr uint32_t kIOUCVariableStructureSize=0xffffffffU,MACH_PORT_NULL=0;
 constexpr unsigned kIOExternalMethodScalarInputCountMax=16,kIOExternalMethodScalarOutputCountMax=16;
 constexpr unsigned kIOUserNotifyOptionCanDrop=1;
@@ -135,6 +137,8 @@ struct IOCommandGate : Event {
  using Action=IOReturn(*)(OSObject*,void*,void*,void*,void*);
  static IOCommandGate*commandGate(OSObject*o){auto*p=new IOCommandGate;p->owner=o;return p;}
  IOReturn runAction(Action a,void*x=nullptr){std::lock_guard<std::recursive_mutex> l(loop->gate);return a(owner,x,nullptr,nullptr,nullptr);}
+ IOReturn commandSleep(void*,AbsoluteTime,UInt32){return THREAD_AWAKENED;}
+ void commandWakeup(void*,bool=false){}
 };
 struct IOTimerEventSource : Event {
  using Action=void(*)(OSObject*,IOTimerEventSource*);Action action;unsigned timeout=0;
@@ -204,6 +208,8 @@ struct SweetDisplayBackend : IOService {
  IOReturn beginScanout(SweetScanoutPool*,SweetVsyncChannel*){++beginCalls;return beginResult;}
  IOReturn scanoutStatus(SweetScanoutPool*,SweetScanoutStatus*v){*v={};v->state=handoffState;v->address=0x10000000;v->frame=frame;v->done=0x100;return 0;}
  void abandonScanout(SweetScanoutPool*){++abandons;handoffState=SweetScanoutFailed;}
+ IOReturn submitFlip(uint64_t,uint32_t,uint32_t,uint32_t,uint64_t*){return kIOReturnUnsupported;}
+ IOReturn queryFlipStatus(SweetFlipStatus*){return kIOReturnUnsupported;}
  IOReturn inspectScanout(SweetScanoutSnapshot*v){++inspectCalls;*v={};v->frame=frame;
   v->address=0x9d200000;v->size=v->out=0x9240438;v->stride=4320;
   v->format=0x237ff;v->unpack=0x03020001;v->op=0x80000000;
@@ -249,6 +255,7 @@ static bool PE_parse_boot_argn(const char*k,void*p,size_t){
 static uint64_t fakeTicks=0;
 static uint64_t mach_absolute_time(){if(fakeTicks)return fakeTicks;return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();}
 static void absolutetime_to_nanoseconds(uint64_t a,uint64_t*b){*b=a;}
+static void clock_interval_to_deadline(uint32_t i,uint32_t s,AbsoluteTime*d){*d=mach_absolute_time()+uint64_t(i)*s;}
 static SInt32 OSIncrementAtomic(volatile SInt32*p){return __atomic_add_fetch(p,1,__ATOMIC_RELAXED);}
 static void proc_selfname(char*p,size_t n){snprintf(p,n,"fixture");}
 static int sweet_display_brightness_ready(){return 0;}

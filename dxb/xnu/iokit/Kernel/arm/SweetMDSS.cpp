@@ -226,6 +226,19 @@ class SweetMDSS : public SweetDisplayBackend {
  uint32_t fScanoutTE, fScanoutAuto;
  SweetScanoutPool *fHardwarePool;
  SweetScanoutStatus fScanoutStatus;
+ /* D1 hardware A/B page-flip + PP0_TX_DONE completion state (all under fGate). */
+ bool fFlipEnabled, fFlipInFlight, fFlipLatched, fFlipFallback;
+ uint64_t fActiveScanoutPA, fFlipPendingPA, fFlipNextSeq, fFlipPendingSeq, fFlipCompletedSeq;
+ uint64_t fFlipSubmitFrame, fFlipLatchFrame, fFlipDeadlineNs;
+ uint64_t fFlipCount, fFlipPpDoneCount, fFlipTimeouts;
+ unsigned fPpDoneStormFrames;
+ uint64_t activeScanoutPhys(void) const {
+  return fActiveScanoutPA ? fActiveScanoutPA : (fHardwarePool ? fHardwarePool->physical(0) : 0ULL);
+ }
+ struct FlipSubmitReq { uint64_t physAddr; uint32_t stride, cropX, cropY; uint64_t seq; };
+ static IOReturn flipSubmitAction(OSObject *,void *,void *,void *,void *);
+ static IOReturn flipStatusAction(OSObject *,void *,void *,void *,void *);
+ void completeFlipLocked(const vm_offset_t top);
  static IOReturn scanoutBeginAction(OSObject *,void *,void *,void *,void *);
  static IOReturn scanoutStatusAction(OSObject *,void *,void *,void *,void *);
  static IOReturn scanoutAbandonAction(OSObject *,void *,void *,void *,void *);
@@ -668,6 +681,8 @@ public:
  IOReturn beginScanout(SweetScanoutPool *,SweetVsyncChannel *) APPLE_KEXT_OVERRIDE;
  IOReturn scanoutStatus(SweetScanoutPool *,SweetScanoutStatus *) APPLE_KEXT_OVERRIDE;
  void abandonScanout(SweetScanoutPool *) APPLE_KEXT_OVERRIDE;
+ IOReturn submitFlip(uint64_t,uint32_t,uint32_t,uint32_t,uint64_t *) APPLE_KEXT_OVERRIDE;
+ IOReturn queryFlipStatus(SweetFlipStatus *) APPLE_KEXT_OVERRIDE;
  IOReturn beginDSISequence(const uint8_t *,size_t,uint64_t *) APPLE_KEXT_OVERRIDE;
  IOReturn dsiSequenceStatus(uint64_t,SweetDSIStatus *) APPLE_KEXT_OVERRIDE;
  void cancelDSISequence(uint64_t) APPLE_KEXT_OVERRIDE;
@@ -718,6 +733,9 @@ SweetMDSS::start(IOService *provider)
  if (!setupDisplayResources(provider)) return false;
  int power=0; (void)PE_parse_boot_argn("sweetfbpower",&power,sizeof(power));
  fPanelPowerEnabled=power!=0;
+ int flip=1; (void)PE_parse_boot_argn("sweetfbflip",&flip,sizeof(flip));
+ fFlipEnabled=flip!=0;
+ setProperty("SweetDisplayFlipEnabled",fFlipEnabled);
  int dsi=0; (void)PE_parse_boot_argn("sweetdsi",&dsi,sizeof(dsi));
  fDsiEnabled=dsi==1;
  setProperty("SweetDSISequenceEnabled",fDsiEnabled);

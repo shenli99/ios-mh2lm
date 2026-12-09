@@ -148,6 +148,13 @@ public:
  SweetFBPerf fPerf;
  void reportPerf(uint64_t);
  bool fOwnScanoutPreflight, fOwnScanoutRequested, fOwnScanoutStarted, fOwnScanoutActive, fOwnScanoutFailed;
+ bool fFlipRequested, fFlipActive, fFlipInFlight;
+ uint32_t fFlipFrontIdx, fFlipPendingIdx;
+ uint64_t fFlipSubmittedSeq, fFlipCompletedSeq, fFlipCount, fFlipWaitWakes;
+ uint32_t fSwapLastSubmittedID, fSwapInFlightID, fSwapLastCompletedID;
+ void completeFlip(uint64_t flipSeq);
+ void resetFlipInFlight(void);
+ void flushPendingFrame(void);
  SweetDisplayBackend *fScanoutBackend;
  void scanoutStep(void);
  void shutdownScanout(void);
@@ -585,6 +592,8 @@ AppleCLCD::start(IOService *provider)
  }
  fOwnScanoutPreflight=ownScanout!=0;
  fOwnScanoutRequested=ownScanout==2;
+ int flip=1; (void)PE_parse_boot_argn("sweetfbflip",&flip,sizeof(flip));
+ fFlipRequested=fOwnScanoutRequested && flip!=0;
 #endif
  if (fHardwareVsyncRequested && (!fServiceMode || !fPanelPowerMode || mdssIRQ!=2)) {
   SWEET_LOG_ERROR("SWEET FB VSYNC: requires service1/power1/mdssirq2; refusing invalid configuration\n");
@@ -806,7 +815,11 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 			tracePeriodic = true;
 		}
 	}
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	bool flush = fb->fDirty && (fb->fFlipActive ? !fb->fFlipInFlight : (count % fb->fFlushTicks) == 0);
+#else
 	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
+#endif
 	uint8_t *rec = NULL;
 	if (flush) {
 		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
@@ -898,6 +911,9 @@ AppleCLCD::swap(const uint8_t *rec)
 #endif
 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
 	fDirty = true;
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	fSwapLastSubmittedID = get32(rec, 0x50);
+#endif
 	if (fTrace) {
 		SweetFBTraceSwap *t = &fTraceSwaps[fTraceSwapNext++ % SWEET_FB_TRACE_SLOTS];
 		bzero(t, sizeof(*t));
@@ -918,6 +934,11 @@ AppleCLCD::swap(const uint8_t *rec)
 	if ((++sweet_fb_swap_count % 1000) == 0) {
 		IOLog("SWEET FB: %llu swaps\n", sweet_fb_swap_count);
 	}
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	if (fServiceMode && fFlipActive && !fFlipInFlight && !fPowerOff) {
+		flushPendingFrame();
+	}
+#endif
 }
 
 /* Preserve metadata for the copy made into the boot scanout buffer. A later null-surface
@@ -1029,10 +1050,13 @@ AppleCLCD::present(const uint8_t *rec)
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
  /* Quiescing/submitted/faulted stage2 never continues writing the ABL path. */
  if (fOwnScanoutStarted && (!fOwnScanoutActive || fOwnScanoutFailed)) return;
- uintptr_t target=fOwnScanoutActive ? (uintptr_t)fScanoutPool->address(0)+48u*4608u+88u : fPixels;
+ bool useFlip=fOwnScanoutActive && fFlipActive && fScanoutPool && fScanoutBackend && !fFlipInFlight;
+ uint32_t targetIdx=useFlip ? (1u-fFlipFrontIdx) : fFlipFrontIdx;
+ uintptr_t target=fOwnScanoutActive ? (uintptr_t)fScanoutPool->address(targetIdx)+48u*4608u+88u : fPixels;
  uint32_t targetStride=fOwnScanoutActive ? 4608u : fRowBytes;
  uint64_t perfStart=fPerf.enabled ? sweet_fb_trace_now() : 0;
  uint64_t perfBytes=0;
+ bool drewPixels=false;
 #else
  uintptr_t target=fPixels;
  uint32_t targetStride=fRowBytes;
@@ -1131,6 +1155,7 @@ AppleCLCD::present(const uint8_t *rec)
 				    (size_t)w * 4);
 			}
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
+   drewPixels=true;
    if (fOwnScanoutActive) { __asm__ volatile("dsb oshst" ::: "memory"); }
    if (fPerf.enabled) {
     fPerf.copy.add(sweet_fb_trace_now()-copyStart,16666667ULL);
@@ -1142,6 +1167,20 @@ AppleCLCD::present(const uint8_t *rec)
 		s->release();
 	}
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
+ if (useFlip && drewPixels) {
+  uint64_t seq=0;
+  IOReturn rc=fScanoutBackend->submitFlip(fScanoutPool->physical(targetIdx),4608u,22u,48u,&seq);
+  if (rc==kIOReturnSuccess) {
+   fFlipInFlight=true;
+   fFlipPendingIdx=targetIdx;
+   fFlipSubmittedSeq=seq;
+   fSwapInFlightID=get32(rec,0x50);
+  } else if (rc==kIOReturnUnsupported || rc==kIOReturnAborted) {
+   fFlipActive=false;
+   setProperty("SweetScanoutFlipActive",false);
+   SWEET_LOG_WARN("SWEET FB FLIP: planID=D1 phase=fallback rc=%#x; reverting to single-buffer\n",(unsigned)rc);
+  }
+ }
  if (fPerf.enabled && perfBytes) {
   uint64_t ns=sweet_fb_trace_now();
   fPerf.present.add(ns-perfStart,33333333ULL);
@@ -1354,6 +1393,25 @@ IOMobileFramebufferUserClient::legacyMethod(uint32_t selector, IOExternalMethodA
 		}
 		break;
 	case kSweetFBSwapWait:
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+		if (fFB->fServiceMode && fFB->fFlipActive && fFB->fStateGate) {
+			uint32_t wantID = args->scalarInputCount >= 1 ? (uint32_t)args->scalarInput[0] : 0u;
+			if (wantID == 0u) wantID = fFB->fSwapLastSubmittedID;
+			if (wantID != 0u && fFB->fFlipInFlight &&
+			    (int32_t)(fFB->fSwapLastCompletedID - wantID) < 0) {
+				AbsoluteTime deadline;
+				clock_interval_to_deadline(50, kMillisecondScale, &deadline);
+				while (fFB->fFlipActive && !fFB->fServiceStopped && !fFB->fPowerOff &&
+				    fFB->fFlipInFlight &&
+				    (int32_t)(fFB->fSwapLastCompletedID - wantID) < 0) {
+					IOReturn wr = fFB->fStateGate->commandSleep(
+					    &fFB->fSwapLastCompletedID, deadline, THREAD_ABORTSAFE);
+					if (wr != THREAD_AWAKENED) break;
+				}
+			}
+		}
+#endif
+		break;
 	default:
 		break;
 	}

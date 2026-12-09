@@ -2,7 +2,7 @@
 
 在 LG G8X ThinQ（`mh2lm`，高通 SM8150 / 骁龙 855）上运行 iPhone X / D22AP 的 iOS 16.7.16 用户态。本项目继承 [ios-guacamole](https://github.com/wochgn/ios-guacamole) 与 [ios-sweet](https://github.com/dipa-studio/ios-sweet) 的 XNU 移植工作；它们的机型参数和启动命令不能直接用于 G8X。
 
-截至 **2026-12-08**，可进入桌面、打开应用、使用触摸和三键、调节亮度、实际充电，并已完成连续多轮**息屏显示核心真断电与冷上电重建**。最新实机闭环基线为 **`0203`（`full-source`，`mode7 / PV`，`ADT_DISPCC`）**：时钟与显示电源子系统 **`C0`–`C6` + `C9` + 第一层真实息屏（`L1-1`–`L1-4`，含 `C5-02`/`C5-03`/`C5-08`/`C8-07`/`C9-04`/`C9-05`）** 已全部实机收口，详见 [C9-05 交付边界](docs/clock-plan/C9-05-DELIVERY.md)。当前仍是 CPU 软件渲染。
+截至 **2026-12-09**，最新实机闭环基线为 **`0234`（`full-source`，`mode7 / PV`，`qupv3` ADT）**。**时钟/RPMh 总计划（`C0`–`C9`）**与**平台低功耗与核心子系统演进计划（Track L2 / P / S / Q / G + 第三层 `PSCI-2b`）**均已 **100% 实机完结**：全 8/8 核（含 `cpu 0`）真掉电 `C4 rail-pc (0x40000004)` 与簇级 `D1+C4 (0x41000014)` 配合常开 QTimer Frame 0 广播定时器已稳定跑通（真掉电占全空闲 96.0%），触控已全面切换 400 kHz 硬件 QUPv3/GPI DMA I²C + 深睡停泊，USB 支持完整热插拔重枚举与主动限流，UFS 已开 UFSHCI 3.0 硬件 Auto-Hibernate8，显示具备完整核心 GDSC 塌缩与冷重建能力。
 
 [English](README.md) · [当前状态](docs/STATUS.md) · [文档索引](docs/README.md) · [有效交接](NOTES.md) · [构建指南](docs/BUILD-GUIDE.md)
 
@@ -10,36 +10,34 @@
 
 | 模块 | 当前状态 |
 |---|---|
-| 启动、CPU、存储 | LG ABL → Mu-Silicium UEFI → UniXNU / DarwinBoot → 16 KiB 页 XNU；8核、3 GiB 配置窗口，UFS 上的 HFS+ 根卷 |
-| 用户态 | iPhone X iOS 16.7.16（20H392）的 launchd、backboardd、SpringBoard、锁屏、桌面及系统应用；根卷包含移植所需配置调整 |
-| 显示 | 1125×2436 用户态画布，裁剪到 1080×2340 面板；`SweetMDSS` 持有自有 A 扫描缓冲并重建 `VIG0→LM0→PP0→INTF1` 管线（含核心 GDSC 断电后的 `DISP_INTF_SEL` 硬件 POR 恢复与 Display RSC v2 初始化重跑）；硬件 RD_PTR 约 60 Hz，CPU 仍约 30 Hz 原地拷贝 |
-| 面板、背光与息屏断电 | R66456（`PV`）面板、完整 ON/OFF 表、SDR 色彩、HS 亮度恢复及**第一层真实息屏断电（`0198`–`0203`）**：息屏依次下电面板/DSI PHY、归零 `CN0` 与 `[MM1,MM0]`/`MC0`/`SH0`/`ACV`、关断全部 10/10 显示时钟 branch、`MDP`/`AHB` RCG 切回 XO、停转 `disp_cc_pll1` 入 STANDBY（`C5-08`）、真塌缩 `MDSS Core GDSC (0x3000)` 至 `PWR_ON=0`（`C5-03`）并降档显示 ARC；亮屏严格逆序升 ARC → 真冷上电（`C5-02`）→ 恢复核心时钟并完成硬件 POR 冷重建（`C8-07`） |
-| 时钟与 RPMh | 单写者 `IOQcomClockProvider`、`IOQcomGCC`（C2）、`IOQcomDispCC`（C5/C6）、`IOQcomRPMhCC`（C4）、双独立 `IOQcomRSCChannel` 执行器（apps `DRV2`/`INTID 37` + display `DRV0`/`INTID 161`）、`IOQcomRPMhVRM`（`ldoc3`）、`IOQcomRPMhARC`（`cx`/`mx`/`mmcx`）、`IOQcomRPMhBCM`（`CN0`）与 `IOQcomDispBCM`（`[MM1,MM0]`）；已退役的旧直写 display RSC 与 `[MM1,MM0]` 兼容路径已于 `C9-04` 彻底清除（`SweetMDSSCore`/`Clock`/`NoC` 代码直写全清零） |
-| 输入、USB | Synaptics TouchComm 触摸、三键、DWC3 CDC-ACM 日志已用 IRQ；触摸总线仍为 GPIO 模拟 I²C，USB 仍为板级 gadget |
-| 电池 | `runtime3` 已完成 CC→CV→硬件截止并充满；`0196` 修复 PC 500 mA USB 瞬态 AICL/UV 反复弹窗振荡；0169 温度路由挂接已验，自然温度 IRQ 与冷插座 C-to-C PD 角色排查待继续 |
-| 日志、关机 | USB 实时日志、UFS 持久日志环，PSCI 关机/重启；整机深睡尚未完成 |
+| 启动、CPU 与 PSCI 功耗管理 | LG ABL → Mu-Silicium UEFI → UniXNU / DarwinBoot → 16 KiB 页 XNU（8 核、3 GiB 窗口）。完整 **`PSCI-2b`**：全 8/8 核（含 `cpu 0`）真掉电 `C4 rail-pc (0x40000004)` 与簇级 `D1+C4 (0x41000014)` + 暖启动 GICv3/定时器恢复 + 常开 MMIO QTimer Frame 0（`0x17c21000` / GIC SPI 8 INTID 40）广播唤醒（真掉电占全部空闲 96.0%，息屏窗口墙钟 C4 占比 81.5%） |
+| 用户态 | iPhone X iOS 16.7.16（20H392）：`launchd`、`backboardd`、`SpringBoard`、锁屏/桌面及系统应用，运行于 UFS 可写 HFS+ 根卷（`userdata`） |
+| 显示与面板电源 | R66456（`PV`）1080×2340 OLED 面板（1125×2436 硬件裁剪）；`SweetMDSS` 持有自有扫描池并完成 `VIG0→LM0→PP0→INTF1` 冷重建 + 第一层真实息屏（`MDSS Core GDSC 0x3000` 塌缩 `PWR_ON=0`、`disp_cc_pll1` STANDBY、显示 ARC 降档、`C8-05/06` Apps RSC SLEEP/WAKE TCS）。**当前活跃轨道（`D1–D4`）**：A/B 真硬件翻页 + `PP0_TX_DONE` + 60 Hz → 零拷贝直扫 `IOSurface` → 按帧 Kickoff |
+| 时钟、RPMh、PDC、SMMU、RTC | 单写者 `IOQcomClockProvider`/`GCC`/`DispCC`/`RPMhCC`、双 `IOQcomRSCChannel` 执行器、VRM/ARC/BCM；**`IOQcomPDC`**（126 脚表 + 72-GPIO/USB3 LFPS 唤醒，SPMI/TLMM/DWC3 三方闭环）；多实例 **`IOQcomSMMU`**（`apps-smmu 0x15000000` 4K Stage-1 + 时钟门控安全 `gpu-smmu 0x02ca0000`）；标准硬件 **`IOQcomRTC`**（PM8150） |
+| 触控、QUPv3 与 GPI DMA | 三层 ADT 标准 `IOService` 触控栈（`IOQcomQUPv3 → IOQcomGeniI2C → SweetSynapticsTCM`），400 kHz 硬件 GPI DMA（`IOQcomGPIDMA`，双 SID `0x07b6`/`0x07a3`），彻底下线 CPU bit-bang，息屏自动深睡并停泊 GPII/SMMU/时钟；三键经 `SweetSpmiInterruptMux` 中断驱动 |
+| USB、UFS 与电池 | **`IOQcomDWC3`** 双 PHY `SUSPHY` 自动休眠、VBUS↔QSCRATCH 热拔插同步、完整热插拔重枚举（`DEPCMD_ENDTRANSFER` + PHY 守卫）与枚举电流联动；**`IOQcomUFSHCI`** UFSHCI 3.0 硬件 Auto-Hibernate8（`AHIT=150 ms`）；PM8150B SMB5 充电（`runtime3` + 主动 100/500 mA USB51 限流 + 壁充自动释放 `HW_AUTO` 快充 + IRQ 风暴合并） |
+| 日志与关机 | USB CDC-ACM 实时日志、UFS 持久日志环、早期 `fbcon` 差异滚屏、PSCI 关机/重启 |
 
-硬件扫描 60 Hz 不代表 UI 达到 60 fps；首次启动像素、console/panic 及受保护的继承时钟（`GCC_DISP_*`、UFS/USB 时钟、共享 `ldoc3`/`ldoa5`、`disp_cc_pll0`）仍依赖 ABL。整机休眠尚未完成：`SweetCPU` 尚未实现 PSCI `CPU_SUSPEND`，旧外设驱动（`sweet_usb`、`sweet_ufs` 等）尚未接入 IOKit Power Plane suspend，息屏期部分缺硬件用户态守护进程仍在循环拉起。详见 [C9-05 交付边界](docs/clock-plan/C9-05-DELIVERY.md)。
+## 后续工作与边界
 
-GPU、Wi-Fi、蓝牙、蜂窝、音频、相机等尚无本项目已验收驱动。Setup、激活和安全策略仍是移植环境配置，不能视为完整可用的手机系统；AppleKeyStore/AMFI 等兼容实现不提供原机的数据保护能力。已知问题统一记录在 [BUGS](docs/BUGS.md)。
+- **当前活跃路线 — 显示性能与亮屏功耗升级（`D1–D4`）**（详见 [显示重构计划](docs/FRAMEBUFFER-PANEL-PLAN.md)）：
+  - **D1（`0235`）**：A/B 双缓冲硬件翻页 + `PP0_TX_DONE` 完成中断 + 解除 30 Hz 限频至原生 60 Hz + 真实 `SwapWait`；
+  - **D2**：`IOSurface` 零拷贝直扫（L2 直扫 + L3 拷贝回退）；
+  - **D3**：Command-Mode 按帧 Kickoff（关闭 `autorefresh`，静止画面 0 DRAM/DSI 扫描流量）；
+  - **D4**：收口默认开关、清理旧路径与 Panic 画面刷新适配。
+- **尚未覆盖**：GPU（Adreno 640 / GMU）渲染、Wi-Fi、蓝牙、蜂窝、音频、相机等驱动尚未实现。Setup/激活和安全策略仍是移植环境配置，AppleKeyStore/AMFI 等兼容存根不提供原机数据保护。已知问题见 [BUGS](docs/BUGS.md)。
 
 ## 构建与测试
 
-内核使用 **CircleCI**，配置为 [circleci.yml](.github/workflows/circleci.yml)，目标 `machine_config=MH2LM` / `kernel_config=DEVELOPMENT`。用户 push 并下载 kernel/buildtree；agent 核对补丁源码、标记与 SHA 后使用 `tools/mk-mh2lm-event-matrix.sh` 打包 ABI608 测试镜像并回读。具体命令见 [构建指南](docs/BUILD-GUIDE.md)。
+内核在 **CircleCI** 构建（[circleci.yml](.github/workflows/circleci.yml)，`machine_config=MH2LM` / `kernel_config=DEVELOPMENT`）。本地包含 ARM64 Mach-O 交叉编译、`tools/tests/` 下 ASan/UBSan 与变异测试套件及 `require_marker` 门禁。所有实机测试仅使用 `fastboot boot`（禁止 `fastboot flash`）。详见 [构建指南](docs/BUILD-GUIDE.md)。
 
-boot image 的 kernel 段承载 BootShim + Mu FD + LG DTB，32 MiB FAT16 ramdisk 承载 XNU、ADT 与菜单。当前不是 guacamole 的裸机 shim 路线，也不是早期 FV 内512 KiB载荷路线。ADT 的 iPhone X `/product` 属性仍是用户态图形资源的必要输入；Apple 设备树不入 git。
-
-测试使用用户执行的 `fastboot boot`；已有 UFS/HFS+ 根卷无需随每版内核重建。历史 persist4 与最新 a39 临时镜像分开记录，不能由测试通过推断已经持久刷入。分区写入、sudo、push 和设备操作分工见构建指南。
-
-## 路线与资料
-
-当前正在推进 **`C8` 休眠底座**（`C8-01` 软件 SLEEP 需求 → `C8-02` WAKE 需求 → `C8-04` IOKit Power Plane 接入），随后转入**第二层息屏降功耗**（USB/UFS/触控外设 suspend 与后台空转进程止血）及 **CPU idle / PSCI `CPU_SUSPEND`**；显示后续方向为 F5 surface 直扫等。
+## 目录结构
 
 | 路径 | 用途 |
 |---|---|
 | `dxb/xnu/`、[XNU说明](xnu/README.md) | `full-source` 分支完整 XNU 内核源码（MH2LM 驱动位于 `iokit/Kernel/arm/` 与 `bsd/dev/`） |
-| `tools/` | 产物核对、ADT、镜像打包、日志及本地 ASan/UBSan 验证套件 |
-| `docs/`、`docs/clock-plan/`、`NOTES.md` | 计划、时钟交付清单（`C9-05`）、版本证据与有效交接 |
-| `shim/`、[GUACAMOLE](GUACAMOLE.md) | 继承的启动实现和一加硬件参考，不是当前 MH2LM 操作入口 |
+| `tools/`、`tools/tests/` | ADT 生成、产物核对、镜像打包、日志解码及本地 ASan/UBSan + 变异验证套件 |
+| `docs/`、`docs/clock-plan/`、`NOTES.md` | 活跃与归档计划文档、`STATUS.md` 与交接记录 |
+| `shim/`、[GUACAMOLE](GUACAMOLE.md) | 继承的启动与一加硬件参考，非当前 MH2LM 操作入口 |
 
 设备 dump、备份、序列号、Apple 固件/根卷及生成的 kernel/buildtree 不入 git。本仓库不分发 iOS。感谢 Apple 开源项目、BearSSL、blacktop/darwin-xnu-build、UniXNU、Mu-Silicium、ios-guacamole、ios-sweet 及 LG/Qualcomm 开源硬件参考。

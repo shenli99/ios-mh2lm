@@ -440,7 +440,7 @@ void SweetMDSS::restoreLifecycleStream(void)
   /* Recommit the lifetime-pinned owned source, then flush before kickoff.
    * Command-mode autorefresh is the kickoff: Lineage does not CTL_START it. */
   dp_wr(dp_sspp,8,0x00300016u);dp_wr(dp_sspp,0x24,4608);
-  dp_wr(dp_sspp,0x14,(uint32_t)fHardwarePool->physical(0));
+  dp_wr(dp_sspp,0x14,(uint32_t)activeScanoutPhys());
   dp_wr(dp_intf1,0x288,fLifecycleTE); /* encoder enable before KMS commit */
   dp_wr(dp_ctl,0x18,1u);
   uint32_t frameCount=fLifecycleAuto&0xffffu;

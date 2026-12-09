@@ -1,35 +1,32 @@
 # MH2LM 文档入口
 
-更新：2026-11-21。目标设备是LG G8X（mh2lm／SM8150）；sweet和guacamole是继承来源，不能直接套用其机型参数或刷写命令。
+更新：2026-12-09。目标设备是 LG G8X（`mh2lm` / SM8150）；`sweet` 与 `guacamole` 仅为继承来源，不能直接套用其机型参数或刷写命令。
 
-| 要查什么 | 入口 |
-|---|---|
-| 现在做到哪里、下一步是什么 | [当前状态](STATUS.md) → [有效交接](../NOTES.md) |
-| a39镜像、日志和实机结论 | [0121a39验收记录](PANEL-D1-0121A39.md) |
-| 构建、产物核对、打包和取日志 | [BUILD-GUIDE](BUILD-GUIDE.md) |
-| 当前驱动职责与依赖 | [驱动架构](CURRENT-DRIVER-ARCHITECTURE.md) |
-| SM8150 时钟、CC、RPMh／RSC 分阶段实施 | [时钟总计划](CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md) → [阶段0：基线与安全样本](clock-plan/00-baseline.md) |
-| 四大目标和执行顺序 | [IRQ／显示／日志／电源路线](IRQ-FRAMEBUFFER-PLAN.md) |
-| TLMM 已实现能力、常用缺口与源码待修项 | [TLMM能力清单](TLMM-CAPABILITIES-AND-GAPS.md) |
-| GPIO 中断当前批次 | [分批计划](GPIO-IRQ-IMPLEMENTATION-PLAN.md) → [第6批 stray 合同与验证](GPIO-IRQ-STAGE6-STRAY-CONTRACT.md) |
-| 触摸终止后的首次显示降级 | [b32合同、本地证据与交付](DISPLAY-TOUCH-FAILURE-FALLBACK.md) |
-| 显示F0–F7阶段 | [显示重构计划](FRAMEBUFFER-PANEL-PLAN.md) |
-| 完整面板驱动PD0–PD5 | [独立初始化计划](PANEL-FULL-DRIVER-PLAN.md) |
-| C08六项状态、DSI／MDP引用 | [外层引用与范围](PANEL-LINEAGE-DISPLAY-CLIENT-CLOCKS.md) |
-| 与固定Lineage版本的差异 | [全流程审计矩阵](PANEL-LINEAGE-FULL-FLOW-AUDIT.md) |
-| 已知问题 | [BUGS](BUGS.md) |
-| 电池已验收能力和剩余覆盖 | [电池实现计划](BATTERY-IMPLEMENTATION-PLAN.md) → [runtime3充电](BATTERY-BASIC-CHARGE.md) |
+## 核心入口与计划状态总览
 
-## 按模块阅读
+| 文档 | 状态 | 说明 |
+|---|---|---|
+| [当前状态](STATUS.md) · [有效交接](../NOTES.md) | **活跃（最新 `0234`）** | 当前实机闭环基线、最新真环证据与待办 |
+| [显示重构与零拷贝计划](FRAMEBUFFER-PANEL-PLAN.md) | **活跃（正在推进 `D1–D4`）** | `F0–F3`/`PD0–PD5` 已完结；当前活跃推进 **D1（A/B 硬件翻页/60 Hz/`PP0_TX_DONE`/`SwapWait`）→ D2（零拷贝直扫）→ D3（按帧 Kickoff）→ D4（收口）** |
+| [平台低功耗与核心子系统计划](PLATFORM-POWER-AND-SUBSYSTEM-PLAN.md) | **✅ 已完结（`0234` 100% 闭环）** | Track L2（触控/电池/USB/UFS）、Track P（`IOQcomPDC`）、Track S（`IOQcomSMMU` 含 `gpu-smmu`）、Track Q（`QUPv3`/`GeniI2C`/`SweetSynapticsTCM`）、Track G（`IOQcomGPIDMA`）与 Layer-3 `PSCI-0/1/1b/2a/2b` 全部实机闭环 |
+| [时钟与 RPMh 总计划](CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md) · [C9-05 交付](clock-plan/C9-05-DELIVERY.md) | **✅ 已完结（`0203` 闭环）** | `C0`–`C6`/`C8`/`C9` 与第一层真实息屏（MDSS Core GDSC 真塌缩/冷重建）全部实机收口 |
+| [GPIO IRQ 分批计划](GPIO-IRQ-IMPLEMENTATION-PLAN.md) | **✅ 已完结（归档）** | `TLMMGPIOController` 汇总中断与 `AGPIO` 延迟绑定均已实机闭环 |
+| [电池实现计划](BATTERY-IMPLEMENTATION-PLAN.md) · [runtime3 充电](BATTERY-BASIC-CHARGE.md) | **✅ 主体已完结（`0227` 闭环）** | `runtime3` 充电、主动 100/500 mA USB51 ICL 限流、壁充自动 `HW_AUTO` 快充与 IRQ 风暴合并均已实机闭环 |
+| [完整面板驱动 PD0–PD5](PANEL-FULL-DRIVER-PLAN.md) | **✅ 主体已完结（归档）** | `mode7` 管线重建、供电/DSI/PHY/PLL 生命周期与核心断电冷恢复均已实机闭环；原计划剩余零拷贝/翻页/Kickoff 已并入 `FRAMEBUFFER-PANEL-PLAN.md` 的 `D1–D4` |
+| [IRQ / 显示 / 日志 / 电源早期总路线](IRQ-FRAMEBUFFER-PLAN.md) | **📦 历史归档** | 早期四大目标总览，已被上述各专项完结报告与活跃 `D1–D4` 计划替代 |
+| [构建指南](BUILD-GUIDE.md) | **活跃** | CircleCI 构建、产物核对、ABI608 打包、`fastboot boot` 与日志提取 |
+| [驱动架构](CURRENT-DRIVER-ARCHITECTURE.md) · [TLMM 清单](TLMM-CAPABILITIES-AND-GAPS.md) | **参考** | 驱动职责、硬件寄存器与接口边界 |
+| [已知问题](BUGS.md) | **活跃** | 尚存问题与边界跟踪 |
 
-- 显示：从[全流程审计](PANEL-LINEAGE-FULL-FLOW-AUDIT.md)进入资源、host、PHY、管线、面板表及完成契约。各 `PANEL-D1-0121A*.md` 是该版交付／实机记录，不代表最新版。
-- 输入／IRQ：[按键](KEY-IRQ-HARDWARE-BASELINE.md)、[触摸](TOUCH-IRQ-HARDWARE-BASELINE.md)、[USB](USB-IRQ-HARDWARE-BASELINE.md)、[共享mux](MUX-IOSERVICE.md)与[consumer](MUX-CONSUMERS.md)。历史测试矩阵按各页日期解释。
-- 电源：[RPMh完成IRQ](PANEL-RPMH-COMPLETION-IRQ.md)、[SPMI事务](SPMI-TRANSACTIONS.md)、[基础充电](BATTERY-BASIC-CHARGE.md)。显示RPMh不穿透电池SPMI白名单。
-- 构建：[ABI608](BOOTARGS-ABI-0121A14.md)解释loader布局；[构建指南](BUILD-GUIDE.md)提供当前命令；[XNU说明](../xnu/README.md)说明补丁和产物。
+## 按模块查阅（含历史验收证据）
 
-## 如何维护
+- **显示与面板**：活跃项见 [FRAMEBUFFER-PANEL-PLAN.md](FRAMEBUFFER-PANEL-PLAN.md)（`D1–D4`）；历史 Lineage 对照见 [全流程审计](PANEL-LINEAGE-FULL-FLOW-AUDIT.md)；各 `PANEL-D1-0121A*.md` 为历史阶段实机审计归档。
+- **平台总线与功耗**：[平台演进计划（已完结）](PLATFORM-POWER-AND-SUBSYSTEM-PLAN.md)、[时钟总计划（已完结）](CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md)、[RPMh 完成 IRQ](PANEL-RPMH-COMPLETION-IRQ.md)、[SPMI 事务](SPMI-TRANSACTIONS.md)。
+- **输入 / IRQ**：[按键](KEY-IRQ-HARDWARE-BASELINE.md)、[触摸](TOUCH-IRQ-HARDWARE-BASELINE.md)、[USB](USB-IRQ-HARDWARE-BASELINE.md)、[共享 Mux](MUX-IOSERVICE.md) 与 [Consumer](MUX-CONSUMERS.md)。
+- **构建与补丁**：[ABI608](BOOTARGS-ABI-0121A14.md)、[构建指南](BUILD-GUIDE.md)、[XNU 说明](../xnu/README.md)。
 
-1. 新进度先更新[STATUS](STATUS.md)与NOTES有效交接，记录实现／交付／实机证据各自的提交和路径。
-2. 计划中的完成状态随验收更新；不以增加“当前进展”段落代替修正过期的正文。
-3. 原始失败、旧版本边界与参考来源保留为历史，不将旧失败改写成成功，也不因普通唤醒通过关闭未验证项目。
-4. 新增入口同步本索引；移动章节时保留旧锚点或迁移链接。设备dump、序列号、内核／固件／Apple产物与原始日志不入git。
+## 维护约定
+
+1. 每次实机闭环优先更新 [STATUS.md](STATUS.md) 与对应计划状态，记录提交 SHA、内核/镜像/日志哈希。
+2. 已完结或被替代的计划在索引与页首明确标明 `已完结` 或 `历史归档`，避免误导后续推进。
+3. 设备 dump、序列号、内核/固件/Apple 产物与原始日志不入 git。

@@ -75,6 +75,12 @@ enum SweetVsyncState { SweetVsyncWaiting, SweetVsyncFrame, SweetVsyncOff, SweetV
 struct SweetVsyncSample {
  uint64_t sequence, frame, ticks;
  unsigned state;
+ uint64_t flipSeq, flipAddress;
+ bool flipEvent;
+};
+struct SweetFlipStatus {
+ uint64_t submittedSeq, completedSeq, activeAddress, ppDoneCount, flipCount, timeouts;
+ bool enabled, inFlight, latched, fallback;
 };
 /* A retained, single-consumer mailbox. Provider only queues a software IES;
  * it never acquires the consumer workloop gate or calls consumer code.
@@ -85,7 +91,8 @@ class SweetVsyncChannel : public OSObject {
  IOSimpleLock *fLock;
  IOInterruptEventSource *fEvent;
  SweetVsyncSample fSample;
- void publish(uint64_t frame,uint64_t ticks,unsigned state);
+ void publish(uint64_t frame,uint64_t ticks,unsigned state,
+     uint64_t flipSeq=0,uint64_t flipAddress=0,bool flipEvent=false);
 public:
  static SweetVsyncChannel *withEvent(IOInterruptEventSource *);
  bool copySample(SweetVsyncSample *);
@@ -114,6 +121,10 @@ public:
  virtual IOReturn beginScanout(SweetScanoutPool *,SweetVsyncChannel *) { return kIOReturnUnsupported; }
  virtual IOReturn scanoutStatus(SweetScanoutPool *,SweetScanoutStatus *) { return kIOReturnUnsupported; }
  virtual void abandonScanout(SweetScanoutPool *) {}
+ /* D1 hardware page-flip: submit new SSPP SRC0_ADDR + VIG0 CTL_FLUSH under provider
+  * gate; completion arrives via PP0_TX_DONE IRQ (bit 8) through SweetVsyncChannel. */
+ virtual IOReturn submitFlip(uint64_t,uint32_t,uint32_t,uint32_t,uint64_t *) { return kIOReturnUnsupported; }
+ virtual IOReturn queryFlipStatus(SweetFlipStatus *) { return kIOReturnUnsupported; }
  /* Asynchronous LP write sequence, LG 7-byte records. Copies the entire
   * immutable request before returning; token/status are provider-owned.
   * Internal kernel clients only: profile authorization belongs to the panel

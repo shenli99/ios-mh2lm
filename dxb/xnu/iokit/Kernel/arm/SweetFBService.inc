@@ -261,6 +261,7 @@ AppleCLCD::requestPanelPower(bool off)
  if (changed && !off && fOwnScanoutPreflight) fScanoutAuditResume=true;
  if (changed && fPerf.enabled) fPerf.lastPresentNS=0; /* OFF may suppress every vsync callback. */
  fPowerOff=off; /* stop presenting before sending 28; keep latest pending swap */
+ if (off) resetFlipInFlight();
  if (fHardwareVsyncRequested) {
   fHardwareVsyncActive=false;
   setProperty("SweetFramebufferHardwareVsync",false);
@@ -404,6 +405,7 @@ void AppleCLCD::servicePanelLifecycle(void)
  if (fPanelLifecyclePipeline) fPanelPipelineGeneration=v.pipelineGeneration;
  OSSafeReleaseNULL(fPanelLifecycleBackend);fPanelLifecycleToken=0;
  fPowerOff=fPanelLifecycleDisplayOff;fDirty=true;
+ if (fPowerOff) resetFlipInFlight();
  setProperty("SweetPanelPowerLastResult",(unsigned long long)(uint32_t)kIOReturnSuccess,32);
  if (fPanelLifecycleDisplayOff) {
   (void)sweet_rsc_enter_display_sleep();

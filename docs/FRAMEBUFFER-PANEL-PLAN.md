@@ -1,8 +1,19 @@
 # MH2LM 显示/面板驱动重构计划（大目标二）
 
-更新：2026-11-15。最新实机基线为 **0121a39 / 0229，mode7 / PV**，首次接管、两轮普通OFF/ON及C08第3、4项外层DSI/MDP引用已验收；每轮至少一个完整60秒IRQ窗口、dropped0。见[统一状态](STATUS.md)、[a39证据](PANEL-D1-0121A39.md)及[C08六项清单](PANEL-LINEAGE-DISPLAY-CLIENT-CLOCKS.md)。
+> **2026-12-09 状态更新（基于 `0234` 实机基线）**：原计划中 `F0`–`F3`、`PD0`–`PD5` 主体（`mode7` 管线冷重建、`MDSS Core GDSC` 真塌缩/冷恢复、`IOQcomDispCC`/`IOQcomRSCChannel`/`IOQcomSMMU` 等底座）均已 100% 实机闭环。现聚焦剩余最高价值项，收口为 **4 张递进卡片（`D1–D4`）**：
+>
+> | 卡片 | 对应原计划 | 目标 | 状态 |
+> |---|---|---|---|
+> | **D1** | **F4 完整收口** | `PP0_TX_DONE`（bit 8）真完成中断 + `SweetMDSS::submitFlip` + A/B 双缓冲硬件翻页 + 解除 30 Hz 限频至原生 **60 Hz** + 真实 `SwapWait`（`sweetfbflip=0/1`） | **实施中（`0235`）** |
+> | **D2** | **F5 零拷贝直扫** | `SweetSurface` 为 `backboardd` `1125×2436 BGRA bpr=4608` 分配 32-bit 连续可缓存内存；按 `seed` 做 `CleanPoC` 后直交 `VIG0` 扫描（L2 零拷贝 + L3 拷贝回退） | 待推进 |
+> | **D3** | **F6 按帧 Kickoff** | 关闭 `INTF1 autorefresh (0x2b4=0)`，仅在有新帧时发 `CTL_START` 单帧推进 R66456 GRAM，静止画面 0 DRAM/DSI 扫描流量（超时自动回退 `autorefresh`） | 待推进 |
+> | **D4** | **F7 收口与清理** | 移除 `sweetfb_hz=30` 遗留限频、适配 Panic/Console 在直扫/Kickoff 下的可见刷新、清理过时 ABL 回退 | 待推进 |
+>
+> **明确暂不实施（低性价比 / 归档）**：内核多图层硬件合成（实测 CA 始终单全屏 `layer 0`）、无 ABL 冷启首帧（醒屏冷重建已独立）、动态色域管理 D09、强行迁移 MDSS `CB2` 至 Stage-1（当前直通零开销，仅作未来 32-bit 连续内存吃紧时的后备）。
 
-**下一步C08第5项多使用者汇总后的物理资源转换，再结合第6项处理命令/扫描协调；共享core/SMMU/RSC/QoS状态丢失后重建单列PD4，随后PD1/PD5 → F5 → F7。** 当前无待下载的新版本，不为文档更新重编或重测a39。BUG-006/008/009保留，BUG-007暂缓。
+---
+
+*(以下保留原 2026-11-15 规划正文与历史验收记录：)*
 
 | 范围 | 当前完成程度与剩余工作 |
 |---|---|

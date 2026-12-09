@@ -69,7 +69,7 @@ AppleCLCD::auditScanout(void)
  if (v.cb2Observed)
   SWEET_LOG_INFO("SWEET FB SCANOUT: cb2 cbar=%#x cba2r=%#x sctlr=%#x ttbcr=%#x ttbr=%08x:%08x mair=%08x:%08x fsr=%#x far=%08x:%08x\n",
       v.cbar,v.cba2r,v.sctlr,v.ttbcr,v.ttbrHi,v.ttbrLo,v.mairHi,v.mairLo,v.cbFault,v.farHi,v.farLo);
- bool layoutOK=v.address==(fOwnScanoutActive ? fScanoutPool->physical(0) : fPhys) &&
+ bool layoutOK=v.address==(fOwnScanoutActive ? fScanoutPool->physical(fFlipFrontIdx) : fPhys) &&
      v.stride==(fOwnScanoutActive ? 4608u : fRowBytes) && v.xy==(fOwnScanoutActive ? 0x00300016u : 0u) &&
      v.size==0x09240438u && v.out==0x09240438u && !v.outXY && v.format==0x237ffu &&
      v.unpack==0x03020001u && v.op==0x80000000u && !v.secure;
@@ -125,15 +125,73 @@ AppleCLCD::scanoutStep(void)
  }
  if (v.state==SweetScanoutActive && !fOwnScanoutActive) {
   fOwnScanoutActive=true; fDirty=true;
+  fFlipFrontIdx=0; fFlipInFlight=false;
   setProperty("SweetScanoutActive",true);
   setProperty("SweetScanoutAddress",(unsigned long long)v.address,64);
   SWEET_LOG_INFO("SWEET FB HANDOFF: active A=%#llx frame=%llu fresh-pp-done=%#x; CPU copies now target owned A; 30Hz/in-place, no flip fence\n",
       v.address,v.frame,v.done);
+  if (fFlipRequested) {
+   SweetFlipStatus fs={};
+   if (fScanoutBackend->queryFlipStatus(&fs)==kIOReturnSuccess && fs.enabled && !fs.fallback) {
+    fFlipActive=true;
+    setProperty("SweetScanoutFlipActive",true);
+    setProperty("SweetScanoutFlipMode","ab-double-buffer");
+    SWEET_LOG_INFO("SWEET FB FLIP: planID=D1 phase=enable mode=ab-double-buffer hz=60 A=%#llx B=%#llx pp-done-irq=1 swapwait=1\n",
+        fScanoutPool->physical(0),fScanoutPool->physical(1));
+   }
+  }
+ }
+}
+void
+AppleCLCD::completeFlip(uint64_t flipSeq)
+{
+ if (flipSeq<=fFlipCompletedSeq) return;
+ fFlipCompletedSeq=flipSeq;
+ if (fFlipInFlight && fFlipCompletedSeq>=fFlipSubmittedSeq) {
+  fFlipInFlight=false;
+  fFlipFrontIdx=fFlipPendingIdx;
+  fSwapLastCompletedID=fSwapInFlightID;
+  ++fFlipCount;
+  if (fStateGate) {
+   ++fFlipWaitWakes;
+   fStateGate->commandWakeup(&fSwapLastCompletedID,false);
+  }
+ }
+}
+void
+AppleCLCD::flushPendingFrame(void)
+{
+ if (!fFlipActive || fFlipInFlight || fPowerOff || fServiceStopped || !fDirty) return;
+ uint8_t *rec=(uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
+ if (!rec) return;
+ memcpy(rec,fPending,SWEET_FB_SWAP_REC_SIZE);
+ if (fPerf.enabled) {
+  uint64_t ns=sweet_fb_trace_now();
+  if (fPerf.firstPendingNS) fPerf.pending.add(ns-fPerf.firstPendingNS,16666667ULL);
+  if (fPerf.latestPendingNS) fPerf.latest.add(ns-fPerf.latestPendingNS,16666667ULL);
+  fPerf.firstPendingNS=fPerf.latestPendingNS=0;
+ }
+ fDirty=false;
+ present(rec);
+ IOFreeData(rec,SWEET_FB_SWAP_REC_SIZE);
+}
+void
+AppleCLCD::resetFlipInFlight(void)
+{
+ if (fFlipInFlight) {
+  fFlipInFlight=false;
+  if (fStateGate) {
+   ++fFlipWaitWakes;
+   fStateGate->commandWakeup(&fSwapLastCompletedID,false);
+  }
  }
 }
 void
 AppleCLCD::shutdownScanout(void)
 {
+ fFlipActive=false;
+ resetFlipInFlight();
+ setProperty("SweetScanoutFlipActive",false);
  if (fScanoutBackend) fScanoutBackend->abandonScanout(fScanoutPool);
  OSSafeReleaseNULL(fScanoutBackend);
  fOwnScanoutActive=false;

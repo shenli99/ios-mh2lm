@@ -99,7 +99,7 @@ SweetMDSS::scanoutConfiguration(bool inherited)
  fScanoutStatus.fsr=v.cbFault; /* raw bit10 is retained, never silently cleared */
  if (inherited) return v.address==0x9d200000u && v.stride==4320u && !v.xy && !v.flush;
  if (!fHardwarePool || !fScanoutTouched || !fScanoutStatus.hardwareReachable) return false;
- observeLineageValue("scanout-source",0x14,(uint32_t)fHardwarePool->physical(0),v.address,~0u,false);
+ observeLineageValue("scanout-source",0x14,(uint32_t)activeScanoutPhys(),v.address,~0u,false);
  observeLineageValue("scanout-stride",0x24,4608,v.stride,~0u,false);
  observeLineageValue("scanout-crop",8,0x00300016u,v.xy,~0u,false);
  return true; /* SMMU/layout and real frame completion remain checked. */
@@ -287,6 +287,7 @@ SweetMDSS::scanoutTimerAction(OSObject *owner,IOTimerEventSource *sender)
  s->fScanoutStatus.frame=s->fFrameCount;
  if (!s->fScanoutStatus.flush && s->fScanoutStatus.done && s->fFrameCount>s->fScanoutSubmitFrame) {
   s->fScanoutState=SweetScanoutActive;
+  s->fActiveScanoutPA=s->fHardwarePool->physical(0);
   s->setProperty("SweetScanoutHandoffState",(unsigned long long)s->fScanoutState,32);
   SWEET_LOG_INFO("SWEET MDSS SCANOUT: transfer observed A=%#llx frame=%llu flush=%#x fresh-pp-done=%#x raw-fsr=%#x; requested source, echo diagnostic; lifetime pin remains\n",
       s->fScanoutStatus.address,s->fFrameCount,s->fScanoutStatus.flush,s->fScanoutStatus.done,s->fScanoutStatus.fsr);
@@ -337,5 +338,75 @@ SweetMDSS::scanoutAbandonAction(OSObject *owner,void *arg0,void *,void *,void *)
  if (s->fLifecycleEnabled && arg0 && (arg0==s->fLifecyclePool || arg0==s->fHardwarePool))
   s->finishLifecycle(kIOReturnAborted,"scanout consumer detached");
  if (arg0 && arg0==s->fHardwarePool) s->cancelScanout("consumer detached");
+ return kIOReturnSuccess;
+}
+
+IOReturn
+SweetMDSS::submitFlip(uint64_t physAddr,uint32_t stride,uint32_t cropX,uint32_t cropY,uint64_t *seqOut)
+{
+ if (!fGate) return kIOReturnNotReady;
+ FlipSubmitReq req={physAddr,stride,cropX,cropY,0ULL};
+ IOReturn rc=fGate->runAction(flipSubmitAction,&req);
+ if (rc==kIOReturnSuccess && seqOut) *seqOut=req.seq;
+ return rc;
+}
+
+IOReturn
+SweetMDSS::flipSubmitAction(OSObject *owner,void *arg0,void *,void *,void *)
+{
+ SweetMDSS *s=(SweetMDSS *)owner;
+ FlipSubmitReq *r=(FlipSubmitReq *)arg0;
+ if (!r) return kIOReturnBadArgument;
+ if (!s->fFlipEnabled) return kIOReturnUnsupported;
+ if (s->fFlipFallback) return kIOReturnAborted;
+ if (!s->fAccepting || s->isInactive() || !s->fIrqDisplayOn || s->fPanelState!=PanelOn ||
+     s->fScanoutState!=SweetScanoutActive || !s->fHardwarePool || !s->fScanoutTouched ||
+     !s->dp_clocks_on() || (s->fLifecycleEnabled && s->lifecycleBusy()))
+  return kIOReturnNotReady;
+ unsigned irq=__atomic_load_n(&s->fIrqState,__ATOMIC_ACQUIRE);
+ if (irq!=IrqArmed && irq!=IrqPending) return kIOReturnNotReady;
+ if (s->fFlipInFlight) return kIOReturnBusy;
+ if (!r->physAddr || (r->physAddr&4095u) || r->physAddr>=0x100000000ULL ||
+     (r->physAddr<0x9e400000ULL && 0x9d200000ULL<r->physAddr+11225088ULL) ||
+     r->stride!=4608u || r->cropX!=22u || r->cropY!=48u)
+  return kIOReturnBadArgument;
+ /* Program VIG0 shadow source address and flush VIG0 (bit 0); hardware latches
+  * on the next TE edge (CTL_FLUSH clears), then PP0_TX_DONE confirms transfer. */
+ dp_wr(s->dp_sspp,0x14,(uint32_t)r->physAddr);
+ dp_wr(s->dp_ctl,0x18,1u);
+ s->fFlipInFlight=true;
+ s->fFlipLatched=false;
+ s->fFlipPendingPA=r->physAddr;
+ s->fFlipPendingSeq=++s->fFlipNextSeq;
+ s->fFlipSubmitFrame=s->fFrameCount;
+ s->fFlipLatchFrame=0;
+ s->fFlipDeadlineNs=scanout_now()+100000000ULL;
+ r->seq=s->fFlipPendingSeq;
+ return kIOReturnSuccess;
+}
+
+IOReturn
+SweetMDSS::queryFlipStatus(SweetFlipStatus *out)
+{
+ if (!out) return kIOReturnBadArgument;
+ bzero(out,sizeof(*out));
+ return fGate ? fGate->runAction(flipStatusAction,out) : kIOReturnNotReady;
+}
+
+IOReturn
+SweetMDSS::flipStatusAction(OSObject *owner,void *arg0,void *,void *,void *)
+{
+ SweetMDSS *s=(SweetMDSS *)owner;
+ SweetFlipStatus *v=(SweetFlipStatus *)arg0;
+ v->submittedSeq=s->fFlipNextSeq;
+ v->completedSeq=s->fFlipCompletedSeq;
+ v->activeAddress=s->activeScanoutPhys();
+ v->ppDoneCount=s->fFlipPpDoneCount;
+ v->flipCount=s->fFlipCount;
+ v->timeouts=s->fFlipTimeouts;
+ v->enabled=s->fFlipEnabled;
+ v->inFlight=s->fFlipInFlight;
+ v->latched=s->fFlipLatched;
+ v->fallback=s->fFlipFallback;
  return kIOReturnSuccess;
 }

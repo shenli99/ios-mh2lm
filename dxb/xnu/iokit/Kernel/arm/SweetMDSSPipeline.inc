@@ -91,7 +91,7 @@ IOReturn SweetMDSS::advancePipeline(void)
  for (unsigned n=0;n<3;++n) {
   dp_wr(p,0x100+n*0x10,0);dp_wr(p,0x104+n*0x10,0);dp_wr(p,0x108+n*0x10,size);
  }
- dp_wr(p,0x14,(uint32_t)fHardwarePool->physical(0));
+ dp_wr(p,0x14,(uint32_t)activeScanoutPhys());
  dp_wr(p,0x18,0);dp_wr(p,0x1c,0);dp_wr(p,0x20,0);
  /* One base layer, no split mixer, alpha blend, dim layers or DSC. */
  dp_wr(lm,4,size);dp_wr(lm,0,0);
@@ -113,7 +113,7 @@ IOReturn SweetMDSS::advancePipeline(void)
  fPipelineConfigured=true;++fPipelineGeneration;
  fLifecycle.pipelineGeneration=fPipelineGeneration;
  setProperty("SweetDisplayPipelineGeneration",(unsigned long long)fPipelineGeneration,64);
- SWEET_LOG_INFO("SWEET MDSS PIPELINE: configured generation=%llu source=%#llx 1080x2340 stride=4608 crop=22,48; fresh frame still required\n",fPipelineGeneration,fHardwarePool->physical(0));
+ SWEET_LOG_INFO("SWEET MDSS PIPELINE: configured generation=%llu source=%#llx 1080x2340 stride=4608 crop=22,48; fresh frame still required\n",fPipelineGeneration,activeScanoutPhys());
  return kIOReturnSuccess;
 }
 

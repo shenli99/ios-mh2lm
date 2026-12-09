@@ -2,7 +2,7 @@
 
 Apple iOS 16.7.16 userland on the **LG G8X ThinQ** (`mh2lm`, Qualcomm SM8150 / Snapdragon 855), using an XNU-8796 kernel and the iPhone X / D22AP identity. This port builds on [ios-guacamole](https://github.com/wochgn/ios-guacamole) and [ios-sweet](https://github.com/dipa-studio/ios-sweet); their board parameters and boot commands are not MH2LM instructions.
 
-As of **2026-12-08**, the phone reaches SpringBoard, opens apps, accepts touch and hardware keys, controls brightness, charges the battery, and completes full **display-core power-down & cold rebuild** across consecutive screen-off/wake cycles. The latest hardware-verified baseline is **`0203` (`full-source`, `mode7 / PV`, `ADT_DISPCC`)**, closing the clock & display power-management milestones **`C0`–`C6` + `C9` + Layer-1 real screen-off (`L1-1`–`L1-4`, including `C5-02`/`C5-03`/`C5-08`/`C8-07`/`C9-04`/`C9-05`)**. See the [C9-05 delivery boundary](docs/clock-plan/C9-05-DELIVERY.md).
+As of **2026-12-09**, the latest hardware-verified baseline is **`0234` (`full-source`, `mode7 / PV`, `qupv3` ADT)**. The entire **Clock/RPMh plan (`C0`–`C9`)** and the **Platform Power & Core Subsystems plan (Track L2 / P / S / Q / G + Layer-3 `PSCI-2b`)** are **100% real-silicon closed**: all 8/8 Kryo 485 cores (including `cpu 0`) enter true `C4 rail-pc` (`0x40000004`) and cluster `D1+C4` (`0x41000014`) power-collapse with always-on QTimer Frame 0 broadcast wakeup (`96.0%` of idle time in C4), touch runs over 400 kHz hardware QUPv3/GPI DMA I²C with deep-sleep parking, USB supports full hot-replug & 100/500 mA/wall-charger ICL, UFS runs UFSHCI 3.0 Auto-Hibernate8, and display performs full MDSS Core GDSC collapse & cold rebuild.
 
 [中文说明](README.zh-CN.md) · [Current status](docs/STATUS.md) · [Documentation](docs/README.md) · [Active handoff](NOTES.md) · [Build guide](docs/BUILD-GUIDE.md)
 
@@ -10,38 +10,34 @@ As of **2026-12-08**, the phone reaches SpringBoard, opens apps, accepts touch a
 
 | Area | Current state |
 |---|---|
-| Boot, CPU, storage | LG ABL → Mu-Silicium UEFI → UniXNU / DarwinBoot → XNU; 16 KiB pages, 8 cores, 3 GiB configured memory window, UFS and a writable HFS+ root in `userdata` |
-| Userland | iPhone X iOS 16.7.16 (20H392): launchd, backboardd, SpringBoard, lock/home screens and stock apps; root configuration includes port-specific adjustments |
-| Display | 1125×2436 canvas cropped to the 1080×2340 panel; `SweetMDSS` owns scanout buffer A and rebuilds the `VIG0→LM0→PP0→INTF1` pipeline (including cold hardware POR restore of `DISP_INTF_SEL` and Display RSC v2 init after core GDSC power loss). Hardware RD_PTR runs at ~60 Hz; CPU copying remains ~30 Hz |
-| Panel, backlight & screen-off PM | R66456 (`PV`) panel, full ON/OFF tables, SDR colour, HS brightness, and Layer-1 real screen-off power-down (`0198`–`0203`): screen-off shuts down panel/DSI PHY, zeros `CN0` & `[MM1,MM0]`/`MC0`/`SH0`/`ACV`, gates all 10/10 DISPCC branches, parks `MDP`/`AHB` RCGs on XO, stops `disp_cc_pll1` into STANDBY (`C5-08`), collapses `MDSS Core GDSC (0x3000)` to `PWR_ON=0` (`C5-03`), and lowers display ARC off Turbo; wake reverses ARC → cold powers on `MDSS Core GDSC` (`C5-02`) → restores clocks & pipeline (`C8-07`) across consecutive cycles |
-| Clocks & RPMh | Single-writer `IOQcomClockProvider`, `IOQcomGCC` (C2), `IOQcomDispCC` (C5/C6), `IOQcomRPMhCC` (C4), dual independent `IOQcomRSCChannel` executors (apps `DRV2`/`INTID 37` + display `DRV0`/`INTID 161`), `IOQcomRPMhVRM` (`ldoc3`), `IOQcomRPMhARC` (`cx`/`mx`/`mmcx`), `IOQcomRPMhBCM` (`CN0`), and `IOQcomDispBCM` (`[MM1,MM0]`); retired legacy direct display RSC & `[MM1,MM0]` paths removed (`C9-04`, zero direct writes in `SweetMDSSCore`/`Clock`/`NoC`) |
-| Input and USB | IRQ-driven Synaptics TouchComm touch, three hardware keys and DWC3 CDC-ACM logging. Touch still uses GPIO bit-bang I²C; USB is a board-specific gadget |
-| Battery | `runtime3` completed CC→CV→hardware termination to 100%; `0196` resolved 500 mA USB transient AICL/UV oscillation (`SB_USB` low-3-bit guard). The 0169 temperature route attaches cleanly; natural temperature IRQ and cold C-to-C PD role check remain open |
-| Logs and shutdown | USB live console, persistent UFS log ring, PSCI shutdown/restart |
+| Boot, CPU & PSCI PM | LG ABL → Mu-Silicium UEFI → UniXNU / DarwinBoot → XNU (16 KiB pages, 8 cores, 3 GiB window). Full **`PSCI-2b`** idle PM: 8/8 cores (`cpu 0..7`) enter true `C4 rail-pc (0x40000004)` & Cluster `D1+C4 (0x41000014)` power-collapse with warm-boot GICv3/timer resume + always-on MMIO QTimer Frame 0 (`0x17c21000`, GIC SPI 8 / INTID 40) broadcast wakeup (`96.0%` idle time in C4; `81.5%` wall-clock C4 during display sleep) |
+| Userland | iPhone X iOS 16.7.16 (20H392): `launchd`, `backboardd`, `SpringBoard`, lock/home screens, and stock apps on writable UFS/HFS+ root (`userdata`) |
+| Display & Panel PM | R66456 (`PV`) 1080×2340 OLED panel (1125×2436 canvas cropped in hardware); `SweetMDSS` owns scanout pool and full `VIG0→LM0→PP0→INTF1` cold rebuild + Layer-1 real screen-off (`MDSS Core GDSC 0x3000` collapse `PWR_ON=0`, `disp_cc_pll1` STANDBY, display ARC lower, `C8-05/06` Apps RSC SLEEP/WAKE TCS). **Next active track (`D1–D4`)**: hardware A/B page-flip + `PP0_TX_DONE` + 60 Hz → zero-copy `IOSurface` direct scanout → per-frame command-mode kickoff |
+| Clocks, RPMh, PDC, SMMU | Single-writer `IOQcomClockProvider`, `IOQcomGCC`, `IOQcomDispCC`, `IOQcomRPMhCC`, dual `IOQcomRSCChannel` executors (`DRV2`/`INTID 37` + `DRV0`/`INTID 161`), VRM/ARC/BCM; **`IOQcomPDC`** (126-pin table + 72-GPIO/USB3 LFPS wakeup claims for SPMI/TLMM/DWC3); multi-instance **`IOQcomSMMU`** (`apps-smmu 0x15000000` 4K Stage-1 + clock-gate-safe `gpu-smmu 0x02ca0000`); standard **`IOQcomRTC`** (PM8150 hardware RTC) |
+| Touch, QUPv3 & GPI DMA | Three-layer ADT `IOService` stack (`IOQcomQUPv3 → IOQcomGeniI2C → SweetSynapticsTCM`) over 400 kHz hardware GPI DMA (`IOQcomGPIDMA`, dual SID `0x07b6`/`0x07a3`), zero CPU bit-bang, Synaptics deep-sleep + GPI/SMMU/clock parking on screen-off, hardware keys via `SweetSpmiInterruptMux` |
+| USB, UFS & Battery | **`IOQcomDWC3`** with dual-PHY `SUSPHY` auto-suspend, VBUS↔QSCRATCH sync, full hot-replug re-enumeration (`DEPCMD_ENDTRANSFER` + PHY guard), and USB enumeration current reporting; **`IOQcomUFSHCI`** UFSHCI 3.0 hardware Auto-Hibernate8 (`AHIT=150 ms`); PM8150B SMB5 charging (`runtime3` + active 100/500 mA USB51 ICL + automatic wall-charger `HW_AUTO` fast charge + IRQ coalescing) |
+| Logs & shutdown | USB CDC-ACM live console, persistent UFS log ring, differential scrolling early `fbcon`, PSCI shutdown/restart |
 
 ## Remaining work
 
-Rendering is still on the CPU (a 60 Hz hardware scan does not establish a 60 fps UI), and initial boot pixels/console plus protected inherited clocks (`GCC_DISP_*`, UFS/USB clocks, shared `ldoc3`/`ldoa5`, `disp_cc_pll0`) still rely on ABL. Whole-device suspend is not yet implemented: `SweetCPU` does not yet support PSCI `CPU_SUSPEND`, legacy peripheral drivers (`sweet_usb`, `sweet_ufs`, etc.) do not yet participate in IOKit Power Plane suspend, and several missing-hardware iOS daemons continue to respawn while the screen is off. See [C9-05 delivery](docs/clock-plan/C9-05-DELIVERY.md) and the [display plan](docs/FRAMEBUFFER-PANEL-PLAN.md).
-
-There are no validated GPU, Wi-Fi, Bluetooth, cellular, audio or camera drivers in this port. Setup/activation and security policies use bring-up configuration; permissive AMFI and compatibility stubs such as AppleKeyStore do not provide the original device's data protection. This is an experimental port with incomplete phone functionality. Known issues are tracked in [BUGS](docs/BUGS.md).
+- **Active roadmap — Display Performance & Power (`D1–D4`)** (see [Display Plan](docs/FRAMEBUFFER-PANEL-PLAN.md)):
+  - **D1 (`0235`)**: Hardware A/B double-buffer page-flip + `PP0_TX_DONE` IRQ completion + lift 30 Hz throttle to native 60 Hz + real `SwapWait`.
+  - **D2**: Zero-copy direct `IOSurface` scanout (`L2` direct scanout + `L3` fallback).
+  - **D3**: Per-frame command-mode kickoff (disable `INTF1 autorefresh`, 0 static DRAM/DSI traffic).
+  - **D4**: Cleanup, default switches, and panic-screen kickoff/buffer adaptation.
+- **Not yet implemented**: GPU (Adreno 640 / GMU) rendering, Wi-Fi, Bluetooth, cellular, audio, and camera drivers. Setup/activation and security policies use bring-up configuration; permissive AMFI and AppleKeyStore stubs do not provide stock iOS data protection. Known issues are tracked in [BUGS](docs/BUGS.md).
 
 ## Build and test
 
-The active kernel CI is **CircleCI**, configured in [.github/workflows/circleci.yml](.github/workflows/circleci.yml), with `machine_config=MH2LM` and `kernel_config=DEVELOPMENT`. The user pushes and downloads the kernel/buildtree artifacts; the agent verifies patched sources, markers and hashes, packages ABI608 images, and reads them back. Follow the [build guide](docs/BUILD-GUIDE.md) for exact commands and responsibilities.
+Kernel builds run on **CircleCI** ([circleci.yml](.github/workflows/circleci.yml), `machine_config=MH2LM`, `kernel_config=DEVELOPMENT`). Local validation includes ARM64 Mach-O cross-compile, ASan/UBSan + mutation test suites under `tools/tests/`, and `require_marker` checks. All hardware testing uses `fastboot boot` (never `fastboot flash`). See the [build guide](docs/BUILD-GUIDE.md).
 
-The Android boot image contains BootShim + Mu FD + LG DTB in its kernel segment, and XNU/ADT/menu files in a 32 MiB FAT16 ramdisk. MH2LM uses this UEFI path. The inherited guacamole bare-metal shim and the early 512 KiB FV payload are historical references. The iPhone X `/product` ADT properties remain required for userland artwork; Apple device trees are local inputs, not repository assets.
-
-Temporary tests use `fastboot boot` against the existing UFS/HFS+ root. The historical persist4 image and the latest a39 test image are separate artifacts; test acceptance does not imply installation into `boot_a`/`boot_b`. Partition writes and persistent boot changes follow the explicit procedure in the build guide.
-
-## Roadmap and repository
-
-Next: **`C8` suspend foundation** (`C8-01` software SLEEP demand → `C8-02` WAKE demand → `C8-04` IOKit Power Plane integration), followed by **Layer-2 screen-off power reduction** (peripheral suspend for USB/UFS/touch and stopping background daemon respawn storms) and **CPU idle / PSCI `CPU_SUSPEND`**. Further display work includes F5 direct scanout and optional remaining peripheral migrations.
+## Repository layout
 
 | Path | Purpose |
 |---|---|
 | `dxb/xnu/`, [XNU notes](xnu/README.md) | Full XNU kernel source on `full-source` (MH2LM drivers under `iokit/Kernel/arm/` and `bsd/dev/`) |
-| `tools/` | ADT generation, artifact/image checks, logging and local ASan/UBSan test suites |
-| `docs/`, `docs/clock-plan/`, `NOTES.md` | Plans, clock-system delivery (`C9-05`), version evidence and active handoff |
-| `shim/`, [GUACAMOLE.md](GUACAMOLE.md) | Inherited implementation and OnePlus hardware reference |
+| `tools/`, `tools/tests/` | ADT generation, artifact/image checks, log decoder, and ASan/UBSan + mutation suites |
+| `docs/`, `docs/clock-plan/`, `NOTES.md` | Active & archived engineering plans, `STATUS.md`, and handoff records |
+| `shim/`, [GUACAMOLE.md](GUACAMOLE.md) | Inherited boot/hardware reference (not active MH2LM instructions) |
 
-Device dumps, backups, serial numbers, Apple firmware/root images and generated kernels/buildtrees are excluded from git. iOS itself is not distributed here. Thanks to Apple's open-source projects, BearSSL, blacktop/darwin-xnu-build, UniXNU, Mu-Silicium, ios-guacamole, ios-sweet, and LG/Qualcomm's published hardware sources.
+Device dumps, backups, serial numbers, Apple firmware/root images, and generated kernels/buildtrees are excluded from git. iOS itself is not distributed here. Thanks to Apple's open-source projects, BearSSL, blacktop/darwin-xnu-build, UniXNU, Mu-Silicium, ios-guacamole, ios-sweet, and LG/Qualcomm's published hardware sources.

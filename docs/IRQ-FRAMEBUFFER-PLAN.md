@@ -1,5 +1,7 @@
 # MH2LM IRQ、Framebuffer、日志与电源管理路线图
 
+> **📦 状态：历史归档（2026-12-09）** — 本早期四大目标总览已全部由专项计划接棒并完成：IRQ / 日志 / 时钟 / 电源 / 平台子系统见已完结的 [时钟总计划](CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md) 与 [平台低功耗与核心子系统演进计划](PLATFORM-POWER-AND-SUBSYSTEM-PLAN.md)（`0234` 100% 闭环）；显示剩余高价值项（`D1–D4`：硬件翻页 / 零拷贝 / 按帧 Kickoff / 收口）见活跃计划 [FRAMEBUFFER-PANEL-PLAN.md](FRAMEBUFFER-PANEL-PLAN.md)。以下保留历史记录。
+
 更新：2026-11-15。最新实机基线为 **0121a39 / 0229，mode7 / PV**，首次接管、两轮普通OFF/ON及C08第3、4项外层DSI/MDP引用已验收；每轮至少一个完整60秒IRQ窗口、dropped0。见[统一状态](STATUS.md)、[a39证据](PANEL-D1-0121A39.md)及[C08六项清单](PANEL-LINEAGE-DISPLAY-CLIENT-CLOCKS.md)。
 
 **下一步C08第5项多使用者汇总后的物理资源转换，再结合第6项处理命令/扫描协调；共享core/SMMU/RSC/QoS状态丢失后重建单列PD4，随后PD1/PD5 → F5 → F7。** 当前无待下载的新版本，不为文档更新重编或重测a39。BUG-006/008/009保留，BUG-007暂缓。

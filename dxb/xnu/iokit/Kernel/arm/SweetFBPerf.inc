@@ -14,6 +14,12 @@ AppleCLCD::reportPerf(uint64_t now)
   SWEET_LOG_INFO("SWEET FB PERF: %s n=%llu total-us=%llu p50-upper-us=%llu p99-upper-us=%llu max-us=%llu over-budget=%llu\n",
       names[i],t.count,t.totalNS/1000ULL,t.percentile(50),t.percentile(99),t.maxNS/1000ULL,t.overBudget);
  }
+ if (fFlipRequested && fScanoutBackend) {
+  SweetFlipStatus fs={};
+  (void)fScanoutBackend->queryFlipStatus(&fs);
+  SWEET_LOG_INFO("SWEET FB FLIP: planID=D1 phase=stats active=%u front=%u flips=%llu pp-done=%llu timeouts=%llu swap-done=%u wait-wakes=%llu\n",
+      fFlipActive ? 1u : 0u,fFlipFrontIdx,fFlipCount,fs.ppDoneCount,fs.timeouts,fSwapLastCompletedID,fFlipWaitWakes);
+ }
  fPerf.copy={}; fPerf.present={}; fPerf.query={}; fPerf.pending={}; fPerf.latest={}; fPerf.interval={};
  fPerf.swaps=fPerf.coalesced=fPerf.bytes=fPerf.presents=0;
  fPerf.nextReportNS=now+15000000000ULL;

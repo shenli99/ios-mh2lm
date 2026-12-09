@@ -69,6 +69,14 @@ AppleCLCD::hardwareVsyncFired(OSObject *owner,IOInterruptEventSource *,int)
   else if (!fb->fPowerOff) fb->fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
   return;
  }
+ if (sample.flipSeq>fb->fFlipCompletedSeq) {
+  fb->completeFlip(sample.flipSeq);
+  if (sample.flipEvent && sample.frame<=fb->fHardwareSeenFrame) {
+   fb->flushPendingFrame();
+   return;
+  }
+ }
+ if (sample.flipEvent && sample.frame<=fb->fHardwareSeenFrame) return;
  if (fb->fPowerOff || fb->fVsyncFallback || !sample.ticks || sample.frame<=fb->fHardwareSeenFrame) return;
  uint64_t advance=fb->fHardwareSeenFrame ? sample.frame-fb->fHardwareSeenFrame : 1;
  fb->fHardwareSeenFrame=sample.frame;

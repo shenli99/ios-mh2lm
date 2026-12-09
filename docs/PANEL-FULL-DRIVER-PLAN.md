@@ -1,5 +1,7 @@
 # 完整面板驱动子计划：从 ABL 交接到 XNU 独立初始化
 
+> **✅ 状态：主体已完结并归档（2026-12-09）** — `PD0`–`PD5` 核心能力（`mode7` 管线冷重建、供电/DSI/PHY/PLL 生命周期、`MDSS Core GDSC` 真塌缩与醒屏独立冷恢复）已全部实机闭环。原计划剩余高价值项（A/B 硬件翻页、零拷贝直扫、按帧 Kickoff 与收口）已整理至 [FRAMEBUFFER-PANEL-PLAN.md](FRAMEBUFFER-PANEL-PLAN.md) 的 **`D1–D4`** 活跃卡片；低性价比项（无 ABL 冷启首帧、动态色域 D09）已归档不实施。以下保留历史记录。
+
 更新：2026-11-15。最新实机基线为 **0121a39 / 0229，mode7 / PV**，首次接管、两轮普通OFF/ON及C08第3、4项外层DSI/MDP引用已验收；每轮至少一个完整60秒IRQ窗口、dropped0。见[统一状态](STATUS.md)、[a39证据](PANEL-D1-0121A39.md)及[C08六项清单](PANEL-LINEAGE-DISPLAY-CLIENT-CLOCKS.md)。
 
 **下一步C08第5项多使用者汇总后的物理资源转换，再结合第6项处理命令/扫描协调；共享core/SMMU/RSC/QoS状态丢失后重建单列PD4，随后PD1/PD5 → F5 → F7。** 当前无待下载的新版本，不为文档更新重编或重测a39。BUG-006/008/009保留，BUG-007暂缓。

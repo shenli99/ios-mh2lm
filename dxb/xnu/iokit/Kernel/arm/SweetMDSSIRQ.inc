@@ -18,11 +18,13 @@ SweetVsyncChannel::withEvent(IOInterruptEventSource *event)
  return self;
 }
 void
-SweetVsyncChannel::publish(uint64_t frame,uint64_t ticks,unsigned state)
+SweetVsyncChannel::publish(uint64_t frame,uint64_t ticks,unsigned state,
+    uint64_t flipSeq,uint64_t flipAddress,bool flipEvent)
 {
  IOInterruptState saved=IOSimpleLockLockDisableInterrupt(fLock);
  if (fEvent) {
   ++fSample.sequence; fSample.frame=frame; fSample.ticks=ticks; fSample.state=state;
+  fSample.flipSeq=flipSeq; fSample.flipAddress=flipAddress; fSample.flipEvent=flipEvent;
   fEvent->interruptOccurred(NULL,NULL,0); /* queue only; no consumer gate */
  }
  IOSimpleLockUnlockEnableInterrupt(fLock,saved);
@@ -71,6 +73,7 @@ mdss_irq_lock(void)
 }
 #define MDSS_IRQ_BIT (1u<<19)
 #define MDSS_RDPTR_BIT (1u<<2)
+#define MDSS_PP0_DONE_BIT (1u<<8)
 static uint64_t
 mdss_irq_ns(uint64_t ticks)
 {
@@ -202,7 +205,18 @@ void
 SweetMDSS::publishVsync(unsigned state)
 {
  if (fVsyncChannel) fVsyncChannel->publish(fFrameCount,state==SweetVsyncFrame ?
-     fFrameTicks : 0,state);
+     fFrameTicks : 0,state,fFlipCompletedSeq,activeScanoutPhys(),false);
+}
+void
+SweetMDSS::completeFlipLocked(const vm_offset_t top)
+{
+ dp_wr(top,0x1010,dp_rd(top,0x1010)&~MDSS_PP0_DONE_BIT);
+ dp_wr(top,0x1018,MDSS_PP0_DONE_BIT);
+ fFlipInFlight=false; fFlipLatched=false;
+ fActiveScanoutPA=fFlipPendingPA;
+ fScanoutStatus.address=fActiveScanoutPA;
+ fFlipCompletedSeq=fFlipPendingSeq;
+ ++fFlipCount;
 }
 void
 SweetMDSS::pauseIRQ(void)
@@ -218,10 +232,16 @@ SweetMDSS::pauseIRQ(void)
  if (state!=IrqFailed && state!=IrqStopped) __atomic_store_n(&fIrqState,IrqIdle,__ATOMIC_RELEASE);
  if (fGicTouched) dp_wr(fMaps[11]->getVirtualAddress(),0x18c,MDSS_IRQ_BIT);
  if (fSourceOwned && (fCorePhase==CoreIdle || coreReady()) && dp_clocks_on()) {
+  const vm_offset_t top=fMaps[9]->getVirtualAddress();
   const vm_offset_t tear=fMaps[10]->getVirtualAddress();
+  if (dp_rd(top,0x1010)&MDSS_PP0_DONE_BIT) {
+   dp_wr(top,0x1010,dp_rd(top,0x1010)&~MDSS_PP0_DONE_BIT);
+   dp_wr(top,0x1018,MDSS_PP0_DONE_BIT);
+  }
   dp_wr(tear,0,dp_rd(tear,0)&~MDSS_RDPTR_BIT);
   dp_wr(tear,8,MDSS_RDPTR_BIT);
  }
+ fFlipInFlight=false; fFlipLatched=false;
  if (fIrqPhase==2 && fIrqTimer) fIrqTimer->cancelTimeout();
  if (fWindowFrames) reportIRQ(true);
  if (fIrqPhase==2 && fIrqMode>=2) {
@@ -283,26 +303,65 @@ SweetMDSS::irqAction(OSObject *owner,IOInterruptEventSource *,int)
  if (!self->dp_clocks_on()) { self->failIRQ("IRQ clocks unavailable"); return; }
  const vm_offset_t top=self->fMaps[9]->getVirtualAddress(),tear=self->fMaps[10]->getVirtualAddress();
  uint32_t sources=dp_rd(top,0x10),status=dp_rd(tear,4),enabled=dp_rd(tear,0);
- if ((sources&~1u) || !(status&MDSS_RDPTR_BIT) || enabled!=MDSS_RDPTR_BIT ||
-     dp_rd(top,0x1010) || dp_rd(top,0x1008) || dp_rd(top,0x101c) || dp_rd(tear,0x100) ||
+ uint32_t mdpEn=dp_rd(top,0x1010),mdpSt=dp_rd(top,0x1014);
+ bool rdptrFired=(status&MDSS_RDPTR_BIT)!=0;
+ bool ppDoneFired=((mdpEn&MDSS_PP0_DONE_BIT)!=0) && ((mdpSt&MDSS_PP0_DONE_BIT)!=0);
+ if ((sources&~1u) || enabled!=MDSS_RDPTR_BIT || (mdpEn&~MDSS_PP0_DONE_BIT) ||
+     (!rdptrFired && !ppDoneFired) ||
+     dp_rd(top,0x1008) || dp_rd(top,0x101c) || dp_rd(tear,0x100) ||
      dp_rd(self->dp_intf1,0x1c0) || dp_rd(self->dp_intf2,0x1c0)) {
   self->failIRQ("unexpected/empty enabled source"); return;
  }
- /* No status-still-set fault test: a fresh frame may arrive after this W1C. */
- dp_wr(tear,8,MDSS_RDPTR_BIT);
- uint64_t ticks=__atomic_load_n(&self->fIrqTicks,__ATOMIC_ACQUIRE),ns=mdss_irq_ns(ticks);
- if (ns-self->fStormStartNs>=1000000000ULL) { self->fStormStartNs=ns; self->fStormFrames=0; }
- if (++self->fStormFrames>200) { self->failIRQ("RD_PTR storm >200/s"); return; }
- if (self->fLastTopNs) {
-  uint64_t us=(ns-self->fLastTopNs)/1000ULL;
-  if (self->fIntervalCount<4096) self->fIntervals[self->fIntervalCount++]=(uint32_t)(us>0xffffffffULL ? 0xffffffffu : us);
-  else ++self->fIntervalDropped;
+ bool flipCompleted=false;
+ if (ppDoneFired) {
+  ++self->fFlipPpDoneCount;
+  if (++self->fPpDoneStormFrames>200) {
+   dp_wr(top,0x1010,0u); dp_wr(top,0x1018,MDSS_PP0_DONE_BIT);
+   self->fFlipInFlight=false; self->fFlipLatched=false; self->fFlipFallback=true;
+   SWEET_LOG_ERROR("SWEET MDSS FLIP: planID=D1 phase=storm pp-done >200/s; fallback to single-buffer\n");
+  } else if (self->fFlipInFlight && self->fFlipLatched && !(dp_rd(self->dp_ctl,0x18)&1u)) {
+   self->completeFlipLocked(top);
+   flipCompleted=true;
+  } else {
+   dp_wr(top,0x1010,mdpEn&~MDSS_PP0_DONE_BIT);
+   dp_wr(top,0x1018,MDSS_PP0_DONE_BIT);
+  }
  }
- self->fLastTopNs=ns; self->fLastFrameNs=ns; self->fFrameTicks=ticks;
- ++self->fFrameCount; ++self->fEpochFrames; ++self->fWindowFrames;
+ if (rdptrFired) {
+  /* No status-still-set fault test: a fresh frame may arrive after this W1C. */
+  dp_wr(tear,8,MDSS_RDPTR_BIT);
+  uint64_t ticks=__atomic_load_n(&self->fIrqTicks,__ATOMIC_ACQUIRE),ns=mdss_irq_ns(ticks);
+  if (ns-self->fStormStartNs>=1000000000ULL) {
+   self->fStormStartNs=ns; self->fStormFrames=0; self->fPpDoneStormFrames=0;
+  }
+  if (++self->fStormFrames>200) { self->failIRQ("RD_PTR storm >200/s"); return; }
+  if (self->fLastTopNs) {
+   uint64_t us=(ns-self->fLastTopNs)/1000ULL;
+   if (self->fIntervalCount<4096) self->fIntervals[self->fIntervalCount++]=(uint32_t)(us>0xffffffffULL ? 0xffffffffu : us);
+   else ++self->fIntervalDropped;
+  }
+  self->fLastTopNs=ns; self->fLastFrameNs=ns; self->fFrameTicks=ticks;
+  ++self->fFrameCount; ++self->fEpochFrames; ++self->fWindowFrames;
+  /* D1: detect CTL_FLUSH VIG0 latch on TE edge, then arm one-shot PP0_TX_DONE IRQ. */
+  if (self->fFlipInFlight && !self->fFlipLatched) {
+   if (!(dp_rd(self->dp_ctl,0x18)&1u)) {
+    self->fFlipLatched=true; self->fFlipLatchFrame=self->fFrameCount;
+    dp_wr(top,0x1018,MDSS_PP0_DONE_BIT);
+    dp_wr(top,0x1010,MDSS_PP0_DONE_BIT);
+   }
+  } else if (self->fFlipInFlight && self->fFlipLatched &&
+      self->fFrameCount>self->fFlipLatchFrame && (dp_rd(top,0x1014)&MDSS_PP0_DONE_BIT)) {
+   ++self->fFlipPpDoneCount;
+   self->completeFlipLocked(top);
+   flipCompleted=true;
+  }
+ }
  __atomic_store_n(&self->fIrqState,IrqArmed,__ATOMIC_RELEASE);
  dp_wr(self->fMaps[11]->getVirtualAddress(),0x10c,MDSS_IRQ_BIT);
- self->publishVsync(SweetVsyncFrame);
+ if (rdptrFired) self->publishVsync(SweetVsyncFrame);
+ else if (flipCompleted && self->fVsyncChannel)
+  self->fVsyncChannel->publish(self->fFrameCount,self->fFrameTicks,SweetVsyncFrame,
+      self->fFlipCompletedSeq,self->activeScanoutPhys(),true);
 }
 /* In-place heapsort: bounded O(n log n), no extra allocation or libc ABI. */
 static void
@@ -367,6 +426,16 @@ SweetMDSS::irqTimerAction(OSObject *owner,IOTimerEventSource *sender)
  if (!self->fIrqDisplayOn || self->fIrqMode!=2 ||
      __atomic_load_n(&self->fIrqState,__ATOMIC_ACQUIRE)==IrqIdle) return;
  uint64_t now=mdss_irq_ns(mach_absolute_time());
+ if (self->fFlipInFlight && now>=self->fFlipDeadlineNs) {
+  const vm_offset_t top=self->fMaps[9]->getVirtualAddress();
+  uint32_t flush=dp_rd(self->dp_ctl,0x18), done=dp_rd(top,0x1014)&MDSS_PP0_DONE_BIT;
+  dp_wr(top,0x1010,dp_rd(top,0x1010)&~MDSS_PP0_DONE_BIT);
+  dp_wr(top,0x1018,MDSS_PP0_DONE_BIT);
+  self->fFlipInFlight=false; self->fFlipLatched=false;
+  self->fFlipFallback=true; ++self->fFlipTimeouts;
+  SWEET_LOG_ERROR("SWEET MDSS FLIP: planID=D1 phase=timeout seq=%llu pa=%#llx flush=%#x done=%#x; fallback to single-buffer\n",
+      self->fFlipPendingSeq,self->fFlipPendingPA,flush,done);
+ }
  if (now-self->fLastFrameNs>250000000ULL) { self->failIRQ("RD_PTR watchdog >250ms"); return; }
  if (now-self->fWindowStartNs>=60000000000ULL) self->reportIRQ(false);
  sender->setTimeoutMS(100);
