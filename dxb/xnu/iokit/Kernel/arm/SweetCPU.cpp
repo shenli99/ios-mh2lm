@@ -58,6 +58,10 @@ struct SweetPsciCpuStats {
 	uint64_t ok;
 	uint64_t errs;
 	uint64_t resTicks;
+	uint64_t d1Entries;
+	uint64_t d1Ok;
+	uint64_t d1Errs;
+	uint64_t d1ResTicks;
 } __attribute__((aligned(64)));
 
 static SweetPsciCpuStats gPsciCpuStats[MAX_CPUS];
@@ -66,6 +70,11 @@ static uint32_t gPsciIdleFallback;
 static uint32_t gPsciIdleMode;
 static uint32_t gPsciIdleState;
 static int32_t  gPsciLastErr;
+static uint32_t gPsciIdleCount;
+static uint32_t gPsciTargetCpus;
+static uint32_t gPsciD1Active;
+static uint32_t gPsciD1Fallback;
+static int32_t  gPsciD1LastErr;
 static thread_call_t gPsciStatsCall15;
 static thread_call_t gPsciStatsCall60;
 
@@ -90,9 +99,19 @@ sweet_cpu_psci_idle(void)
 		__builtin_arm_wfi();
 		return;
 	}
-	uint32_t state = __atomic_load_n(&gPsciIdleState, __ATOMIC_RELAXED);
+	uint32_t baseState = __atomic_load_n(&gPsciIdleState, __ATOMIC_RELAXED);
 	/* Hard safety fence: never enter StateType=1 power-down reset without warm-boot resume. */
-	if (state == 0u || (state & kPsciPowerStateResetBit) != 0u) {
+	if (baseState == 0u || (baseState & kPsciPowerStateResetBit) != 0u) {
+		__builtin_arm_wfi();
+		return;
+	}
+	uint32_t nowIdle = __atomic_add_fetch(&gPsciIdleCount, 1u, __ATOMIC_ACQ_REL);
+	uint32_t target = __atomic_load_n(&gPsciTargetCpus, __ATOMIC_RELAXED);
+	bool tryD1 = (__atomic_load_n(&gPsciD1Active, __ATOMIC_ACQUIRE) != 0u &&
+	    target != 0u && nowIdle >= target);
+	uint32_t state = tryD1 ? kPsciStateD1Retention : baseState;
+	if ((state & kPsciPowerStateResetBit) != 0u) {
+		__atomic_sub_fetch(&gPsciIdleCount, 1u, __ATOMIC_RELEASE);
 		__builtin_arm_wfi();
 		return;
 	}
@@ -100,13 +119,34 @@ sweet_cpu_psci_idle(void)
 	uint64_t t0 = __builtin_arm_rsr64("CNTVCT_EL0");
 	int32_t rc = sweet_psci_call(kPsciCpuSuspend64, state, 0ULL, 0ULL);
 	uint64_t t1 = __builtin_arm_rsr64("CNTVCT_EL0");
+
+	/* Two-tier fail-safe: if D1 cluster retention fails, latch D1 off and fall back to C1. */
+	if (tryD1 && rc != 0) {
+		if (cpu < MAX_CPUS) {
+			__atomic_add_fetch(&gPsciCpuStats[cpu].d1Entries, 1ULL, __ATOMIC_RELAXED);
+			__atomic_add_fetch(&gPsciCpuStats[cpu].d1Errs, 1ULL, __ATOMIC_RELAXED);
+		}
+		__atomic_store_n(&gPsciD1LastErr, rc, __ATOMIC_RELAXED);
+		__atomic_store_n(&gPsciD1Fallback, 1u, __ATOMIC_RELEASE);
+		__atomic_store_n(&gPsciD1Active, 0u, __ATOMIC_RELEASE);
+		tryD1 = false;
+		t0 = __builtin_arm_rsr64("CNTVCT_EL0");
+		rc = sweet_psci_call(kPsciCpuSuspend64, baseState, 0ULL, 0ULL);
+		t1 = __builtin_arm_rsr64("CNTVCT_EL0");
+	}
+	__atomic_sub_fetch(&gPsciIdleCount, 1u, __ATOMIC_RELEASE);
+
 	if (cpu < MAX_CPUS) {
 		SweetPsciCpuStats &st = gPsciCpuStats[cpu];
 		__atomic_add_fetch(&st.entries, 1ULL, __ATOMIC_RELAXED);
 		if (rc == 0) {
+			uint64_t dt = (t1 >= t0) ? (t1 - t0) : 0ULL;
 			__atomic_add_fetch(&st.ok, 1ULL, __ATOMIC_RELAXED);
-			if (t1 >= t0) {
-				__atomic_add_fetch(&st.resTicks, t1 - t0, __ATOMIC_RELAXED);
+			__atomic_add_fetch(&st.resTicks, dt, __ATOMIC_RELAXED);
+			if (tryD1) {
+				__atomic_add_fetch(&st.d1Entries, 1ULL, __ATOMIC_RELAXED);
+				__atomic_add_fetch(&st.d1Ok, 1ULL, __ATOMIC_RELAXED);
+				__atomic_add_fetch(&st.d1ResTicks, dt, __ATOMIC_RELAXED);
 			}
 			return;
 		}
@@ -114,7 +154,7 @@ sweet_cpu_psci_idle(void)
 	} else if (rc == 0) {
 		return;
 	}
-	/* Fail-safe latch: first non-zero PSCI error immediately disables PSCI idle globally. */
+	/* Fail-safe latch: first non-zero C1 PSCI error immediately disables PSCI idle globally. */
 	__atomic_store_n(&gPsciLastErr, rc, __ATOMIC_RELAXED);
 	__atomic_store_n(&gPsciIdleFallback, 1u, __ATOMIC_RELEASE);
 	__atomic_store_n(&gPsciIdleActive, 0u, __ATOMIC_RELEASE);
@@ -131,21 +171,29 @@ sweet_cpu_psci_log_stats(const char *reason)
 		ncpus = MAX_CPUS;
 	}
 	uint64_t entries = 0ULL, ok = 0ULL, errs = 0ULL, ticks = 0ULL;
+	uint64_t d1Entries = 0ULL, d1Ok = 0ULL, d1Errs = 0ULL, d1Ticks = 0ULL;
 	uint32_t usedCpus = 0u;
 	for (uint32_t i = 0u; i < ncpus; i++) {
 		uint64_t e = __atomic_load_n(&gPsciCpuStats[i].entries, __ATOMIC_RELAXED);
-		entries += e;
-		ok      += __atomic_load_n(&gPsciCpuStats[i].ok, __ATOMIC_RELAXED);
-		errs    += __atomic_load_n(&gPsciCpuStats[i].errs, __ATOMIC_RELAXED);
-		ticks   += __atomic_load_n(&gPsciCpuStats[i].resTicks, __ATOMIC_RELAXED);
+		entries   += e;
+		ok        += __atomic_load_n(&gPsciCpuStats[i].ok, __ATOMIC_RELAXED);
+		errs      += __atomic_load_n(&gPsciCpuStats[i].errs, __ATOMIC_RELAXED);
+		ticks     += __atomic_load_n(&gPsciCpuStats[i].resTicks, __ATOMIC_RELAXED);
+		d1Entries += __atomic_load_n(&gPsciCpuStats[i].d1Entries, __ATOMIC_RELAXED);
+		d1Ok      += __atomic_load_n(&gPsciCpuStats[i].d1Ok, __ATOMIC_RELAXED);
+		d1Errs    += __atomic_load_n(&gPsciCpuStats[i].d1Errs, __ATOMIC_RELAXED);
+		d1Ticks   += __atomic_load_n(&gPsciCpuStats[i].d1ResTicks, __ATOMIC_RELAXED);
 		if (e > 0ULL) {
 			usedCpus++;
 		}
 	}
 	uint64_t freq = __builtin_arm_rsr64("CNTFRQ_EL0");
-	uint64_t resMs = (freq >= 1000ULL) ? (ticks / (freq / 1000ULL)) : 0ULL;
+	uint64_t ticksPerMs = (freq >= 1000ULL) ? (freq / 1000ULL) : 0ULL;
+	uint64_t resMs = ticksPerMs ? (ticks / ticksPerMs) : 0ULL;
+	uint64_t d1Ms = ticksPerMs ? (d1Ticks / ticksPerMs) : 0ULL;
+	const char *why = reason ? reason : "periodic";
 	IOLog("SWEET CPU PSCI: planID=PSCI-1 phase=stats reason=%s mode=%u state=%#x active=%u fallback=%u entries=%llu ok=%llu err=%llu last-rc=%d res-ms=%llu cpus=%u/%u\n",
-	    reason ? reason : "periodic",
+	    why,
 	    __atomic_load_n(&gPsciIdleMode, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gPsciIdleState, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gPsciIdleActive, __ATOMIC_ACQUIRE),
@@ -154,6 +202,15 @@ sweet_cpu_psci_log_stats(const char *reason)
 	    (unsigned long long)errs,
 	    __atomic_load_n(&gPsciLastErr, __ATOMIC_RELAXED),
 	    (unsigned long long)resMs, usedCpus, ncpus);
+	IOLog("SWEET CPU PSCI: planID=PSCI-1b phase=cluster reason=%s d1-active=%u d1-fb=%u d1-entries=%llu d1-ok=%llu d1-err=%llu d1-rc=%d d1-ms=%llu target=%u\n",
+	    why,
+	    __atomic_load_n(&gPsciD1Active, __ATOMIC_ACQUIRE),
+	    __atomic_load_n(&gPsciD1Fallback, __ATOMIC_ACQUIRE),
+	    (unsigned long long)d1Entries, (unsigned long long)d1Ok,
+	    (unsigned long long)d1Errs,
+	    __atomic_load_n(&gPsciD1LastErr, __ATOMIC_RELAXED),
+	    (unsigned long long)d1Ms,
+	    __atomic_load_n(&gPsciTargetCpus, __ATOMIC_RELAXED));
 }
 
 static void
@@ -163,7 +220,7 @@ sweet_psci_stats_callback(thread_call_param_t p0, thread_call_param_t p1 __unuse
 }
 
 /* PSCI-0: strictly read-only SMCCC PSCI capability discovery (0 state transitions),
- * followed by PSCI-1 retention-only CPU_SUSPEND idle activation. */
+ * followed by PSCI-1/PSCI-1b retention-only CPU_SUSPEND idle activation. */
 static void
 sweet_psci_probe_capabilities(void)
 {
@@ -196,14 +253,21 @@ sweet_psci_probe_capabilities(void)
 	    (uint32_t)sysSuspFeat, (uint32_t)cpuOffFeat,
 	    (uint32_t)statResFeat, (uint32_t)statCntFeat);
 
-	uint32_t reqMode = 1u;
+	const ml_topology_info_t *topology = ml_get_topology_info();
+	uint32_t ncpus = (topology && topology->num_cpus > 0u && topology->num_cpus <= MAX_CPUS)
+	    ? topology->num_cpus : MAX_CPUS;
+	uint32_t reqMode = 2u;
 	(void)PE_parse_boot_argn("sweetpsciidle", &reqMode, sizeof(reqMode));
 	uint32_t state = (major >= 1u && suspFeat >= 0 && extFmt == 1u)
 	    ? sweet_psci_retention_state_for_mode(reqMode)
 	    : 0u;
 	__atomic_store_n(&gPsciIdleMode, reqMode, __ATOMIC_RELAXED);
-	__atomic_store_n(&gPsciIdleState, state, __ATOMIC_RELAXED);
+	__atomic_store_n(&gPsciTargetCpus, ncpus, __ATOMIC_RELAXED);
 	if (state != 0u && (state & kPsciPowerStateResetBit) == 0u) {
+		__atomic_store_n(&gPsciIdleState, kPsciStateC1Retention, __ATOMIC_RELAXED);
+		if (reqMode == 2u) {
+			__atomic_store_n(&gPsciD1Active, 1u, __ATOMIC_RELEASE);
+		}
 		__atomic_store_n(&gPsciIdleActive, 1u, __ATOMIC_RELEASE);
 		IOLog("SWEET CPU PSCI: planID=PSCI-1 phase=enable mode=%u state=%#x active=1\n",
 		    reqMode, state);
@@ -224,6 +288,7 @@ sweet_psci_probe_capabilities(void)
 			thread_call_enter_delayed(gPsciStatsCall60, dl60);
 		}
 	} else {
+		__atomic_store_n(&gPsciIdleState, 0u, __ATOMIC_RELAXED);
 		IOLog("SWEET CPU PSCI: planID=PSCI-1 phase=enable mode=%u state=%#x active=0\n",
 		    reqMode, state);
 	}

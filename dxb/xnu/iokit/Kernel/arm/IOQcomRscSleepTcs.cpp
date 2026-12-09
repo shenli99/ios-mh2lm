@@ -18,6 +18,84 @@ constexpr uint64_t kAppsDbLocatorPa   = 0x0c3f000cULL;
 constexpr uint64_t kAppsDbLocatorLen  = 8ULL;
 constexpr uint32_t kAppsDbMagic       = 0x0c0330dbu;
 constexpr uint32_t kAppsDbHeaderBytes = 144u;
+constexpr uint64_t kRpmStatsBasePa    = 0x0c300000ULL;
+constexpr uint64_t kRpmStatsOffPa     = 0x0c3f0004ULL;
+constexpr uint32_t kRpmStatsMaxOff    = 0x100000u - 96u;
+constexpr uint64_t kApssProfilePa     = 0x0b221200ULL;
+constexpr uint64_t kApssProfileLen    = 0x60ULL;
+
+static uint32_t gCachedXoAddr;
+static bool     gSleepTcsArmed;
+static uint32_t gSleepCycles;
+static uint32_t gWakeCycles;
+
+extern "C" void sweet_cpu_psci_log_stats(const char *reason);
+
+static bool
+readPhysWordsRo(uint64_t pa, uint32_t wordCount, uint32_t *outWords)
+{
+	if (!outWords || wordCount == 0u) {
+		return false;
+	}
+	IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
+	    pa, (uint64_t)wordCount * sizeof(uint32_t), kIODirectionIn);
+	if (!desc) {
+		return false;
+	}
+	IOMemoryMap *map = desc->map(kIOMapInhibitCache);
+	if (!map) {
+		desc->release();
+		return false;
+	}
+	const volatile uint32_t *src =
+	    (const volatile uint32_t *)map->getVirtualAddress();
+	for (uint32_t i = 0u; i < wordCount; i++) {
+		outWords[i] = src[i];
+	}
+#if defined(__aarch64__)
+	__asm__ volatile("dmb oshld" ::: "memory");
+#endif
+	map->release();
+	desc->release();
+	return true;
+}
+
+static void
+logRpmAndApssStats(const char *phase)
+{
+	uint32_t offWord = 0u;
+	uint32_t rpmWords[IOQcomRscSleepTcs::kRpmStatWords] = {};
+	IOQcomRpmStatRecord recs[IOQcomRscSleepTcs::kRpmStatRecords] = {};
+	bool rpmOk = false;
+	if (readPhysWordsRo(kRpmStatsOffPa, 1u, &offWord) &&
+	    (offWord & 3u) == 0u && offWord <= kRpmStatsMaxOff &&
+	    readPhysWordsRo(kRpmStatsBasePa + offWord,
+	        IOQcomRscSleepTcs::kRpmStatWords, rpmWords)) {
+		rpmOk = IOQcomRscSleepTcs::decodeRpmStats(
+		    rpmWords, IOQcomRscSleepTcs::kRpmStatWords,
+		    recs, IOQcomRscSleepTcs::kRpmStatRecords);
+	}
+	uint32_t apssWords[IOQcomRscSleepTcs::kApssProfWords] = {};
+	IOQcomApssProfileStats apss = {};
+	bool apssOk = readPhysWordsRo(kApssProfilePa,
+	    IOQcomRscSleepTcs::kApssProfWords, apssWords) &&
+	    IOQcomRscSleepTcs::decodeApssProfile(
+	        apssWords, IOQcomRscSleepTcs::kApssProfWords, &apss);
+
+	if (rpmOk) {
+		SWEET_LOG_INFO("SWEET RPM STATS: planID=C8-06 phase=%s off=%#x r0=%s:%u/%llums r1=%s:%u/%llums r2=%s:%u/%llums apss-ok=%u apss-v=%u,%u\n",
+		    phase ? phase : "obs", offWord,
+		    recs[0].name, recs[0].count, (unsigned long long)recs[0].accumMs,
+		    recs[1].name, recs[1].count, (unsigned long long)recs[1].accumMs,
+		    recs[2].name, recs[2].count, (unsigned long long)recs[2].accumMs,
+		    apssOk ? 1u : 0u,
+		    apss.pdEndValid ? 1u : 0u, apss.puStartValid ? 1u : 0u);
+	} else {
+		SWEET_LOG_INFO("SWEET RPM STATS: planID=C8-06 phase=%s rpm-ok=0 off=%#x apss-ok=%u apss-v=%u,%u\n",
+		    phase ? phase : "obs", offWord, apssOk ? 1u : 0u,
+		    apss.pdEndValid ? 1u : 0u, apss.puStartValid ? 1u : 0u);
+	}
+}
 
 struct DbReaderCtx {
 	const volatile uint32_t *base;
@@ -350,6 +428,58 @@ IOQcomRscSleepTcs::programSleepWake(const SweetAppsDoor *door,
 	return kIOReturnSuccess;
 }
 
+bool
+IOQcomRscSleepTcs::decodeRpmStats(const uint32_t *words, uint32_t wordCount,
+    IOQcomRpmStatRecord *recordsOut, uint32_t maxRecords)
+{
+	if (!words || !recordsOut || maxRecords < kRpmStatRecords ||
+	    wordCount < kRpmStatWords) {
+		return false;
+	}
+	for (uint32_t i = 0u; i < kRpmStatRecords; i++) {
+		const uint32_t *w = words + i * 8u;
+		IOQcomRpmStatRecord &r = recordsOut[i];
+		memset(&r, 0, sizeof(r));
+		uint32_t tag = w[0];
+		for (uint32_t b = 0u; b < 4u; b++) {
+			uint8_t c = (uint8_t)((tag >> (b * 8u)) & 0xffu);
+			r.name[b] = (c >= 0x20u && c <= 0x7eu) ? (char)c : '?';
+		}
+		r.name[4] = '\0';
+		/* Trim trailing spaces for compact logs. */
+		for (int b = 3; b >= 0 && r.name[b] == ' '; b--) {
+			r.name[b] = '\0';
+		}
+		if (r.name[0] == '\0') {
+			r.name[0] = '-';
+			r.name[1] = '\0';
+		}
+		r.count       = w[1];
+		r.lastEntered = ((uint64_t)w[3] << 32) | (uint64_t)w[2];
+		r.lastExited  = ((uint64_t)w[5] << 32) | (uint64_t)w[4];
+		r.accumTicks  = ((uint64_t)w[7] << 32) | (uint64_t)w[6];
+		r.accumMs     = r.accumTicks / (uint64_t)kArchTimerKhz;
+	}
+	return true;
+}
+
+bool
+IOQcomRscSleepTcs::decodeApssProfile(const uint32_t *words, uint32_t wordCount,
+    IOQcomApssProfileStats *out)
+{
+	if (!words || !out || wordCount < kApssProfWords) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	/* Unit stride = 0x14 bytes (5 u32 words): unit 2 = POWER_DOWN_END (+0x28 = w[10]),
+	 * unit 3 = POWER_UP_START (+0x3c = w[15]). */
+	out->pdEndValid   = (words[10] & 1u) != 0u;
+	out->pdEndTicks   = ((uint64_t)words[12] << 32) | (uint64_t)words[11];
+	out->puStartValid = (words[15] & 1u) != 0u;
+	out->puStartTicks = ((uint64_t)words[17] << 32) | (uint64_t)words[16];
+	return true;
+}
+
 extern "C" int
 sweet_rsc_invalidate_sleep_wake(void)
 {
@@ -357,6 +487,73 @@ sweet_rsc_invalidate_sleep_wake(void)
 	uint32_t writes = 0u;
 	IOReturn kr = IOQcomRscSleepTcs::invalidateAll(door, &writes);
 	return kr == kIOReturnSuccess ? 0 : -1;
+}
+
+extern "C" int
+sweet_rsc_enter_display_sleep(void)
+{
+	uint32_t enable = 1u;
+	(void)PE_parse_boot_argn("sweetrsctcs", &enable, sizeof(enable));
+	if (enable == 0u) {
+		return 0;
+	}
+	if (gSleepTcsArmed) {
+		return 0;
+	}
+	const SweetAppsDoor *door = sweet_apps_door();
+	if (!door) {
+		return -1;
+	}
+	if (gCachedXoAddr == 0u) {
+		uint32_t levels = 0u;
+		if (!lookupXoLvlAddress(&gCachedXoAddr, &levels)) {
+			return -1;
+		}
+	}
+	const IOQcomRscTcsCmd sleepCmd = { gCachedXoAddr, 0x0u, false };
+	const IOQcomRscTcsCmd wakeCmd  = { gCachedXoAddr, 0x3u, false };
+	IOQcomRscSleepTcsStatus st = {};
+	IOReturn kr = IOQcomRscSleepTcs::programSleepWake(
+	    door, &sleepCmd, 1u, &wakeCmd, 1u, &st);
+	if (kr != kIOReturnSuccess) {
+		SWEET_LOG_WARN("SWEET RSC SLEEP TCS: planID=C8-05 phase=arm-sleep result=%d addr=%#x\n",
+		    kr, gCachedXoAddr);
+		return -1;
+	}
+	gSleepTcsArmed = true;
+	gSleepCycles++;
+	SWEET_LOG_INFO("SWEET RSC SLEEP TCS: planID=C8-05 phase=arm-sleep result=0 cycle=%u s-slot=%u w-slot=%u addr=%#x s-en=%#x w-en=%#x writes=%u\n",
+	    gSleepCycles, st.sleepSlot, st.wakeSlot, gCachedXoAddr,
+	    st.sleepEnable, st.wakeEnable, st.writes);
+	logRpmAndApssStats("sleep");
+	sweet_cpu_psci_log_stats("display-sleep");
+	return 0;
+}
+
+extern "C" int
+sweet_rsc_exit_display_sleep(void)
+{
+	if (!gSleepTcsArmed) {
+		return 0;
+	}
+	const SweetAppsDoor *door = sweet_apps_door();
+	uint32_t writes = 0u;
+	IOReturn kr = IOQcomRscSleepTcs::invalidateAll(door, &writes);
+	uint32_t sEn = 0u, wEn = 0u;
+	if (door && door->read) {
+		sEn = door->read(door->context,
+		    IOQcomRscSleepTcs::kSleepSlotFirst * IOQcomRscSleepTcs::kTcsStride + IOQcomRscSleepTcs::kCmdEnable);
+		wEn = door->read(door->context,
+		    IOQcomRscSleepTcs::kWakeSlotFirst * IOQcomRscSleepTcs::kTcsStride + IOQcomRscSleepTcs::kCmdEnable);
+	}
+	bool cleanOk = (kr == kIOReturnSuccess && sEn == 0u && wEn == 0u);
+	gSleepTcsArmed = false;
+	gWakeCycles++;
+	SWEET_LOG_INFO("SWEET RSC SLEEP TCS: planID=C8-06 phase=disarm-wake result=%d cycle=%u clean=%u s-en=%#x w-en=%#x writes=%u\n",
+	    kr, gWakeCycles, cleanOk ? 1u : 0u, sEn, wEn, writes);
+	logRpmAndApssStats("wake");
+	sweet_cpu_psci_log_stats("display-wake");
+	return cleanOk ? 0 : -1;
 }
 
 extern "C" int
@@ -378,6 +575,7 @@ sweet_rsc_verify_c8_03b(void)
 		SWEET_LOG_WARN("SWEET RSC SLEEP TCS: planID=C8-03b phase=skip reason=xo-lookup-failed writes=0\n");
 		return -1;
 	}
+	gCachedXoAddr = xoAddr;
 	const IOQcomRscTcsCmd sleepCmd = { xoAddr, 0x0u, false };
 	const IOQcomRscTcsCmd wakeCmd  = { xoAddr, 0x3u, false };
 	IOQcomRscSleepTcsStatus st = {};
@@ -403,6 +601,7 @@ sweet_rsc_verify_c8_03b(void)
 	bool cleanOk = (ckr == kIOReturnSuccess && sEnAfter == 0u && wEnAfter == 0u);
 	SWEET_LOG_INFO("SWEET RSC SLEEP TCS: planID=C8-03b phase=cleanup result=%d clean=%u s-en=%#x w-en=%#x total-writes=%u\n",
 	    ckr, cleanOk ? 1u : 0u, sEnAfter, wEnAfter, st.writes + cleanWrites);
+	logRpmAndApssStats("boot");
 	return cleanOk ? 0 : -1;
 }
 
@@ -416,6 +615,18 @@ sweet_rsc_verify_c8_03b(void)
 
 extern "C" int
 sweet_rsc_invalidate_sleep_wake(void)
+{
+	return 0;
+}
+
+extern "C" int
+sweet_rsc_enter_display_sleep(void)
+{
+	return 0;
+}
+
+extern "C" int
+sweet_rsc_exit_display_sleep(void)
 {
 	return 0;
 }

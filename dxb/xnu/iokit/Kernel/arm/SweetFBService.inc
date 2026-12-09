@@ -1,6 +1,11 @@
 /* F1b: shared legacy handlers, standard dispatch validation and one state gate.
  * No new register writes, wait protocol, frame lifetime, or panel power policy. */
 
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+extern "C" int sweet_rsc_enter_display_sleep(void);
+extern "C" int sweet_rsc_exit_display_sleep(void);
+#endif
+
 bool
 AppleCLCD::setupServiceState(void)
 {
@@ -308,6 +313,9 @@ IOReturn AppleCLCD::requestCoordinatedPower(bool off)
   SWEET_LOG_INFO("SWEET FB PANEL: coordinated off=%u is the current state\n",off ? 1u : 0u);
   return kIOReturnSuccess;
  }
+ if (!off) {
+  (void)sweet_rsc_exit_display_sleep();
+ }
  SweetDisplayBackend *b=fDisplayClient->copyBackend();
  IOReturn rc=kIOReturnNotReady;uint64_t token=0;
  uint32_t need=(1u<<(off ? SweetPanelDisplayOff : SweetPanelDisplayOn)) |
@@ -397,6 +405,11 @@ void AppleCLCD::servicePanelLifecycle(void)
  OSSafeReleaseNULL(fPanelLifecycleBackend);fPanelLifecycleToken=0;
  fPowerOff=fPanelLifecycleDisplayOff;fDirty=true;
  setProperty("SweetPanelPowerLastResult",(unsigned long long)(uint32_t)kIOReturnSuccess,32);
+ if (fPanelLifecycleDisplayOff) {
+  (void)sweet_rsc_enter_display_sleep();
+ } else {
+  (void)sweet_rsc_exit_display_sleep();
+ }
  if (fPanelLifecycleDesiredOff!=fPanelLifecycleDisplayOff) {
   (void)requestCoordinatedPower(fPanelLifecycleDesiredOff);return;
  }

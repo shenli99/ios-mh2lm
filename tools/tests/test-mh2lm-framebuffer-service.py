@@ -252,7 +252,7 @@ static void absolutetime_to_nanoseconds(uint64_t a,uint64_t*b){*b=a;}
 static SInt32 OSIncrementAtomic(volatile SInt32*p){return __atomic_add_fetch(p,1,__ATOMIC_RELAXED);}
 static void proc_selfname(char*p,size_t n){snprintf(p,n,"fixture");}
 static int sweet_display_brightness_ready(){return 0;}
-extern "C" {int sweet_console_muted=0;}
+extern "C" {int sweet_console_muted=0; int sweet_rsc_enter_display_sleep(void){return 0;} int sweet_rsc_exit_display_sleep(void){return 0;}}
 static void quiet(const char*,...){}
 #define IOLog quiet
 #define SWEET_LOG_INFO quiet

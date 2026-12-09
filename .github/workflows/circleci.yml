@@ -620,6 +620,13 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/SweetCPU.cpp 'SWEET CPU PSCI: planID=PSCI-1 phase=enable mode=%u state=%#x active=1'
             require_marker xnu/iokit/Kernel/arm/SweetCPU.cpp 'SWEET CPU PSCI: planID=PSCI-1 phase=stats reason=%s mode=%u state=%#x active=%u fallback=%u entries=%llu ok=%llu err=%llu last-rc=%d res-ms=%llu cpus=%u/%u'
             require_marker xnu/osfmk/arm64/cpu.c 'sweet_cpu_psci_idle();'
+            # 0225: PSCI-1b 8-core coordinated L3 D1 retention + C8-05/C8-06 screen-off SLEEP/WAKE TCS arm/cleanup & RPM/APSS stats.
+            require_marker xnu/iokit/Kernel/arm/SweetCPU.cpp 'SWEET CPU PSCI: planID=PSCI-1b phase=cluster reason=%s d1-active=%u d1-fb=%u d1-entries=%llu d1-ok=%llu d1-err=%llu d1-rc=%d d1-ms=%llu target=%u'
+            require_marker xnu/iokit/Kernel/arm/IOQcomRscSleepTcs.cpp 'SWEET RSC SLEEP TCS: planID=C8-05 phase=arm-sleep result=0 cycle=%u s-slot=%u w-slot=%u addr=%#x s-en=%#x w-en=%#x writes=%u'
+            require_marker xnu/iokit/Kernel/arm/IOQcomRscSleepTcs.cpp 'SWEET RSC SLEEP TCS: planID=C8-06 phase=disarm-wake result=%d cycle=%u clean=%u s-en=%#x w-en=%#x writes=%u'
+            require_marker xnu/iokit/Kernel/arm/IOQcomRscSleepTcs.cpp 'SWEET RPM STATS: planID=C8-06 phase=%s off=%#x r0=%s:%u/%llums r1=%s:%u/%llums r2=%s:%u/%llums apss-ok=%u apss-v=%u,%u'
+            require_marker xnu/iokit/Kernel/arm/SweetFBService.inc 'sweet_rsc_enter_display_sleep()'
+            require_marker xnu/iokit/Kernel/arm/SweetFBService.inc 'sweet_rsc_exit_display_sleep()'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=executor result=0 channel=display drv=%u owner=%s intid=%u epoch=%u windows=%u ranges=%u stores=0 writes-at-start=0 workloop=own'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=line result=0 channel=display drv=%u intid=%u epoch=%u owner=channel; ACTIVE completion on own workloop, no status polling'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=install result=0 channel=display drv=%u epoch=%u detail=completion-client'

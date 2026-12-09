@@ -39,6 +39,22 @@ struct IOQcomRscSleepTcsStatus {
 	uint32_t writes;
 };
 
+struct IOQcomRpmStatRecord {
+	char name[5];
+	uint32_t count;
+	uint64_t lastEntered;
+	uint64_t lastExited;
+	uint64_t accumTicks;
+	uint64_t accumMs;
+};
+
+struct IOQcomApssProfileStats {
+	bool pdEndValid;
+	bool puStartValid;
+	uint64_t pdEndTicks;
+	uint64_t puStartTicks;
+};
+
 class IOQcomRscSleepTcs {
 public:
 	enum : uint32_t {
@@ -64,6 +80,10 @@ public:
 		kMaxTcsCount    = 18u,
 		kMinNcpt        = 3u,
 		kMaxNcpt        = 16u,
+		kRpmStatRecords = 3u,
+		kRpmStatWords   = 24u, /* 3 records * 8 uint32 words */
+		kApssProfWords  = 24u, /* 0x60 bytes */
+		kArchTimerKhz   = 19200u,
 	};
 
 	static IOReturn validateDoor(const SweetAppsDoor *door,
@@ -77,6 +97,10 @@ public:
 	    const IOQcomRscTcsCmd *sleepCmds, uint32_t sleepCount,
 	    const IOQcomRscTcsCmd *wakeCmds, uint32_t wakeCount,
 	    IOQcomRscSleepTcsStatus *statusOut = NULL);
+	static bool decodeRpmStats(const uint32_t *words, uint32_t wordCount,
+	    IOQcomRpmStatRecord *recordsOut, uint32_t maxRecords);
+	static bool decodeApssProfile(const uint32_t *words, uint32_t wordCount,
+	    IOQcomApssProfileStats *out);
 };
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */
@@ -87,6 +111,8 @@ extern "C" {
 
 int sweet_rsc_verify_c8_03b(void);
 int sweet_rsc_invalidate_sleep_wake(void);
+int sweet_rsc_enter_display_sleep(void);
+int sweet_rsc_exit_display_sleep(void);
 
 #ifdef __cplusplus
 }

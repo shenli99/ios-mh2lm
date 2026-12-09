@@ -34,8 +34,15 @@ assert 'kPsciPowerStateResetBit' in cpu_cpp
 assert 'sweetpsciidle' in cpu_cpp
 assert 'planID=PSCI-1 phase=enable' in cpu_cpp
 assert 'planID=PSCI-1 phase=stats' in cpu_cpp
+assert 'planID=PSCI-1b phase=cluster' in cpu_cpp
 assert 'planID=C8-03b phase=program' in tcs_cpp
 assert 'planID=C8-03b phase=cleanup' in tcs_cpp
+assert 'planID=C8-05 phase=arm-sleep' in tcs_cpp
+assert 'planID=C8-06 phase=disarm-wake' in tcs_cpp
+assert 'SWEET RPM STATS: planID=C8-06' in tcs_cpp
+fb_inc = (tree / 'iokit/Kernel/arm/SweetFBService.inc').read_text()
+assert 'sweet_rsc_enter_display_sleep()' in fb_inc
+assert 'sweet_rsc_exit_display_sleep()' in fb_inc
 
 
 def extract_fn(src: str, anchor: str) -> str:
@@ -46,7 +53,7 @@ def extract_fn(src: str, anchor: str) -> str:
     # Include preceding return type lines if needed
     prev_nl = src.rfind('\n', 0, max(0, start - 1))
     prev_line = src[prev_nl + 1:start].strip()
-    if prev_line in ('IOReturn', 'static bool', 'static uint32_t', 'extern "C" void'):
+    if prev_line in ('IOReturn', 'bool', 'static bool', 'static uint32_t', 'extern "C" void'):
         start = prev_nl + 1
     brace = src.index('{', idx)
     depth = 0
@@ -68,6 +75,8 @@ tcs_fns = '\n\n'.join([
     extract_fn(tcs_cpp, 'IOQcomRscSleepTcs::invalidateAll('),
     extract_fn(tcs_cpp, 'IOQcomRscSleepTcs::programSlot('),
     extract_fn(tcs_cpp, 'IOQcomRscSleepTcs::programSleepWake('),
+    extract_fn(tcs_cpp, 'bool\nIOQcomRscSleepTcs::decodeRpmStats('),
+    extract_fn(tcs_cpp, 'bool\nIOQcomRscSleepTcs::decodeApssProfile('),
 ])
 
 psci_fns = '\n\n'.join([
@@ -124,6 +133,22 @@ struct IOQcomRscSleepTcsStatus {
     uint32_t writes;
 };
 
+struct IOQcomRpmStatRecord {
+    char name[5];
+    uint32_t count;
+    uint64_t lastEntered;
+    uint64_t lastExited;
+    uint64_t accumTicks;
+    uint64_t accumMs;
+};
+
+struct IOQcomApssProfileStats {
+    bool pdEndValid;
+    bool puStartValid;
+    uint64_t pdEndTicks;
+    uint64_t puStartTicks;
+};
+
 class IOQcomRscSleepTcs {
 public:
     enum : uint32_t {
@@ -149,6 +174,10 @@ public:
         kMaxTcsCount    = 18u,
         kMinNcpt        = 3u,
         kMaxNcpt        = 16u,
+        kRpmStatRecords = 3u,
+        kRpmStatWords   = 24u,
+        kApssProfWords  = 24u,
+        kArchTimerKhz   = 19200u,
     };
 
     static IOReturn validateDoor(const SweetAppsDoor *door, uint32_t *tcsCountOut, uint32_t *ncptOut);
@@ -159,9 +188,13 @@ public:
         const IOQcomRscTcsCmd *sleepCmds, uint32_t sleepCount,
         const IOQcomRscTcsCmd *wakeCmds, uint32_t wakeCount,
         IOQcomRscSleepTcsStatus *statusOut = nullptr);
+    static bool decodeRpmStats(const uint32_t *words, uint32_t wordCount,
+        IOQcomRpmStatRecord *recordsOut, uint32_t maxRecords);
+    static bool decodeApssProfile(const uint32_t *words, uint32_t wordCount,
+        IOQcomApssProfileStats *out);
 };
 
-/* PSCI-1 host stubs */
+/* PSCI-1/1b host stubs */
 constexpr uint64_t kPsciCpuSuspend64       = 0xC4000001ULL;
 constexpr uint32_t kPsciStateC1Retention   = 0x00000001u;
 constexpr uint32_t kPsciStateD1Retention   = 0x01000011u;
@@ -172,6 +205,10 @@ struct SweetPsciCpuStats {
     uint64_t ok;
     uint64_t errs;
     uint64_t resTicks;
+    uint64_t d1Entries;
+    uint64_t d1Ok;
+    uint64_t d1Errs;
+    uint64_t d1ResTicks;
 } __attribute__((aligned(64)));
 
 static SweetPsciCpuStats gPsciCpuStats[MAX_CPUS];
@@ -180,10 +217,16 @@ static uint32_t gPsciIdleFallback;
 static uint32_t gPsciIdleMode;
 static uint32_t gPsciIdleState;
 static int32_t  gPsciLastErr;
+static uint32_t gPsciIdleCount;
+static uint32_t gPsciTargetCpus;
+static uint32_t gPsciD1Active;
+static uint32_t gPsciD1Fallback;
+static int32_t  gPsciD1LastErr;
 
 static int gMockCpu = 0;
 static uint64_t gMockCntvct = 100000ULL;
 static int32_t gMockPsciRc = 0;
+static int32_t gMockD1Rc = 0;
 static uint64_t gMockSmcCalls = 0;
 static uint64_t gMockWfiCalls = 0;
 static uint64_t gMockLastFid = 0;
@@ -196,6 +239,7 @@ static int32_t sweet_psci_call(uint64_t fid, uint64_t a1, uint64_t, uint64_t) {
     gMockSmcCalls++;
     gMockLastFid = fid;
     gMockLastState = a1;
+    if (a1 == kPsciStateD1Retention) return gMockD1Rc;
     return gMockPsciRc;
 }
 
@@ -257,9 +301,15 @@ static void resetPsciMocks() {
     gPsciIdleMode = 0;
     gPsciIdleState = 0;
     gPsciLastErr = 0;
+    gPsciIdleCount = 0;
+    gPsciTargetCpus = 8;
+    gPsciD1Active = 0;
+    gPsciD1Fallback = 0;
+    gPsciD1LastErr = 0;
     gMockCpu = 0;
     gMockCntvct = 100000ULL;
     gMockPsciRc = 0;
+    gMockD1Rc = 0;
     gMockSmcCalls = 0;
     gMockWfiCalls = 0;
     gMockLastFid = 0;
@@ -400,7 +450,96 @@ int main() {
         assert(n2 > 0 && n2 <= 254);
     }
 
-    std::printf("PASS: T1..T8 (C8-03b RSC SLEEP/WAKE TCS + PSCI-1 retention idle)\n");
+    // T9: PSCI-1b 8-core coordinated L3 cluster D1 retention (0x01000011).
+    {
+        resetPsciMocks();
+        gPsciIdleActive = 1u;
+        gPsciIdleState = kPsciStateC1Retention;
+        gPsciD1Active = 1u;
+        gPsciTargetCpus = 8u;
+        gPsciIdleCount = 6u; // 7th idle core -> stays C1
+        gMockCpu = 6;
+        sweet_cpu_psci_idle();
+        assert(gMockLastState == kPsciStateC1Retention);
+        assert(gPsciCpuStats[6].ok == 1ULL && gPsciCpuStats[6].d1Ok == 0ULL);
+        assert(gPsciIdleCount == 6u);
+
+        gPsciIdleCount = 7u; // 8th (last) active core -> promotes to D1 (0x01000011)
+        gMockCpu = 7;
+        sweet_cpu_psci_idle();
+        assert(gMockLastState == kPsciStateD1Retention);
+        assert(gPsciCpuStats[7].ok == 1ULL && gPsciCpuStats[7].d1Ok == 1ULL && gPsciCpuStats[7].d1Entries == 1ULL);
+        assert(gPsciCpuStats[7].d1ResTicks == 19200ULL);
+        assert(gPsciIdleCount == 7u);
+    }
+
+    // T10: PSCI-1b two-tier fail-safe: D1 failure latches D1 off and immediately falls back to C1 (not WFI).
+    {
+        resetPsciMocks();
+        gPsciIdleActive = 1u;
+        gPsciIdleState = kPsciStateC1Retention;
+        gPsciD1Active = 1u;
+        gPsciTargetCpus = 8u;
+        gPsciIdleCount = 7u;
+        gMockCpu = 4;
+        gMockD1Rc = -2; // TZ rejects D1
+        gMockPsciRc = 0; // C1 still succeeds
+        sweet_cpu_psci_idle();
+        assert(gMockSmcCalls == 2ULL && gMockWfiCalls == 0ULL);
+        assert(gMockLastState == kPsciStateC1Retention);
+        assert(gPsciD1Fallback == 1u && gPsciD1Active == 0u && gPsciD1LastErr == -2);
+        assert(gPsciIdleActive == 1u && gPsciIdleFallback == 0u);
+        assert(gPsciCpuStats[4].ok == 1ULL && gPsciCpuStats[4].d1Errs == 1ULL && gPsciCpuStats[4].d1Ok == 0ULL);
+        assert(gPsciIdleCount == 7u);
+        // Next last-core entry goes straight to C1 (1 SMC call).
+        sweet_cpu_psci_idle();
+        assert(gMockSmcCalls == 3ULL && gMockLastState == kPsciStateC1Retention);
+    }
+
+    // T11: C8-06 SM8150 rpm-stats (3 records) & rpmh-master-stats APSS profile decode.
+    {
+        uint32_t rpmWords[IOQcomRscSleepTcs::kRpmStatWords] = {};
+        // Record 0: "aosd", count=4, accum=19200000 ticks (1000 ms)
+        rpmWords[0] = (uint32_t)'a' | ((uint32_t)'o' << 8) | ((uint32_t)'s' << 16) | ((uint32_t)'d' << 24);
+        rpmWords[1] = 4u;
+        rpmWords[6] = 19200000u;
+        // Record 1: "cxsd", count=12, accum=38400000 ticks (2000 ms)
+        rpmWords[8] = (uint32_t)'c' | ((uint32_t)'x' << 8) | ((uint32_t)'s' << 16) | ((uint32_t)'d' << 24);
+        rpmWords[9] = 12u;
+        rpmWords[14] = 38400000u;
+        // Record 2: non-printable bytes -> sanitized to "????"
+        rpmWords[16] = 0x00010203u;
+        rpmWords[17] = 0u;
+        IOQcomRpmStatRecord recs[3] = {};
+        assert(IOQcomRscSleepTcs::decodeRpmStats(rpmWords, 24u, recs, 3u));
+        assert(std::strcmp(recs[0].name, "aosd") == 0 && recs[0].count == 4u && recs[0].accumMs == 1000ULL);
+        assert(std::strcmp(recs[1].name, "cxsd") == 0 && recs[1].count == 12u && recs[1].accumMs == 2000ULL);
+        assert(std::strcmp(recs[2].name, "????") == 0 && recs[2].count == 0u);
+
+        uint32_t apssWords[IOQcomRscSleepTcs::kApssProfWords] = {};
+        apssWords[10] = 1u; apssWords[11] = 0x11112222u; apssWords[12] = 0x3u;
+        apssWords[15] = 1u; apssWords[16] = 0x33334444u; apssWords[17] = 0x4u;
+        IOQcomApssProfileStats apss = {};
+        assert(IOQcomRscSleepTcs::decodeApssProfile(apssWords, 24u, &apss));
+        assert(apss.pdEndValid && apss.puStartValid);
+        assert(apss.pdEndTicks == 0x311112222ULL && apss.puStartTicks == 0x433334444ULL);
+    }
+
+    // T12: <= 254 B console row budget on worst-case 0225 rows.
+    {
+        char buf[512];
+        int n3 = std::snprintf(buf, sizeof(buf),
+            "SWEET CPU PSCI: planID=PSCI-1b phase=cluster reason=display-wake d1-active=1 d1-fb=0 d1-entries=999999999 d1-ok=999999999 d1-err=0 d1-rc=0 d1-ms=999999999 target=8");
+        int n4 = std::snprintf(buf, sizeof(buf),
+            "[INFO] SWEET RSC SLEEP TCS: planID=C8-05 phase=arm-sleep result=0 cycle=99 s-slot=2 w-slot=5 addr=0x30090 s-en=0x1 w-en=0x1 writes=24");
+        int n5 = std::snprintf(buf, sizeof(buf),
+            "[INFO] SWEET RPM STATS: planID=C8-06 phase=wake off=0xf000 r0=aosd:9999/999999ms r1=cxsd:9999/999999ms r2=ddr:9999/999999ms apss-ok=1 apss-v=1,1");
+        assert(n3 > 0 && n3 <= 254);
+        assert(n4 > 0 && n4 <= 254);
+        assert(n5 > 0 && n5 <= 254);
+    }
+
+    std::printf("PASS: T1..T12 (C8-03b/C8-05/C8-06 RSC SLEEP/WAKE TCS + RPM stats + PSCI-1/1b retention idle)\n");
     return 0;
 }
 '''
@@ -445,13 +584,20 @@ mutations = [
      psci_fns),
     ('M4_drop_reset_bit_fence',
      tcs_fns,
-     psci_fns.replace('(state & kPsciPowerStateResetBit) != 0u', 'false')),
+     psci_fns.replace('(baseState & kPsciPowerStateResetBit) != 0u', 'false')
+             .replace('(state & kPsciPowerStateResetBit) != 0u', 'false')),
     ('M5_drop_failsafe_latch',
      tcs_fns,
      psci_fns.replace('__atomic_store_n(&gPsciIdleActive, 0u, __ATOMIC_RELEASE);', '(void)rc;')),
     ('M6_accept_mode3',
      tcs_fns,
      psci_fns.replace('default:\n\t\treturn 0u;', 'case 3u: return 0x3u;\n\tdefault:\n\t\treturn 0u;')),
+    ('M7_skip_d1_c1_fallback',
+     tcs_fns,
+     psci_fns.replace('rc = sweet_psci_call(kPsciCpuSuspend64, baseState, 0ULL, 0ULL);', '(void)baseState;')),
+    ('M8_corrupt_apss_valid_bit',
+     tcs_fns.replace('out->pdEndValid   = (words[10] & 1u) != 0u;', 'out->pdEndValid   = (words[0] & 1u) != 0u;'),
+     psci_fns),
 ]
 
 for name, mtcs, mpsci in mutations:
