@@ -169,6 +169,7 @@ flowchart TD
    - ~~**`Q5`（三层 ADT 驱动的 `SweetSynapticsTCM` 标准 `IOService` 触控栈，零裸写 MMIO / 零硬编码引脚地址）**~~ —— **已于 `0220` 实机闭环**。
 4. **第四期（冲刺第三层整机深度睡眠、充电/USB 完整化与 GPU SMMU）**：
    - ~~**`C8-03a`（Apps RSC DRV2/TCS 0 写只读勘测：8 槽 `0..7` 全空闲）+ `PSCI-0`（PSCI 1.1 `CPU_SUSPEND ext=1 osi=1` 只读发现）**~~ —— **已于 `0223` 实机闭环**；
-   - 衔接 **`C8-03b`（经 `SweetAppsDoor` 编程 SLEEP `2..4`/WAKE `5..7` TCS）+ `PSCI-1`（`SweetCPU` `PSCI_CPU_SUSPEND` Retention 休眠）→ `PSCI-2`/`C8-05`/`C8-06`（核心掉电/整机深度睡眠观测）**；
+   - ~~**`C8-03b`（经 `SweetAppsDoor` 编程 SLEEP `2..4`/WAKE `5..7` TCS）+ `PSCI-1`（`SweetCPU` 8/8 核真实 `PSCI_CPU_SUSPEND(0x1)` Retention 空闲休眠：53,083/53,083 次 0 错误、279.4 核·秒驻留）**~~ —— **已于 `0224` 实机闭环**；
+   - 衔接 **`PSCI-1b`（8 核协同 L3 Cluster D1 Retention `0x01000011`）+ `C8-05`/`C8-06`（息屏真装载 SLEEP/WAKE TCS + 亮屏回收 + 整机深度睡眠观测）→ `PSCI-2`（核心 `C4 rail-pc` 掉电与热复位恢复）**；
    - 专题完善 **电池主动充电限流控制（参考 LineageOS `set_sdp_current` 在 PC SDP 口写 `USBIN_ICL_OPTIONS`/`CMD_ICL_OVERRIDE` 500 mA 消除 `usbin-uv` 硬件源头抖动）+ USB 枚举电流回报与拔线深度掉电**；
    - 按需推进 **`S5`（`gpu_smmu`）** 服务后续 Adreno 640 加速。
