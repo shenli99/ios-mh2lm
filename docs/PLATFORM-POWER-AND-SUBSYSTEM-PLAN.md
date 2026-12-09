@@ -129,7 +129,7 @@ flowchart TD
 | **Q1** *(0211 已闭环)* | GCC `QUPv3_2` 时钟接入（`IOQcomQupClock`） | 单写者接管 `0x0011e000` + `0x00152000`（`0x52014` `M_AHB`/`S_AHB(HW_CTL)`/`S0`），与 `IOQcomGCC` 严格互不重叠并挂入 `gIOPowerPlane`。 | **0211 实机闭环**：`L622` 0 写启动，`L664` `vote2=0x16` 解锁 `s0=0x4220`，`L667` 逆序干净归零 `vote2=0 restored=1 writes=6`。 |
 | **Q2** *(0217 已闭环)* | `IOQcomQUPv3` Wrapper + `IOQcomGeniSEDevice` 通用 SE 子节点框架 | 采用 ADT 驱动的 Wrapper + 通用协议驱动架构：`--qupv3-2` 在 `/arm-io/qupv3-2` 下挂 `se17-i2c` 子节点，`IOQcomQUPv3` 0 写启动挂入 `gIOPowerPlane`、发布 `IOQcomGeniSEDevice` 子 nub、委托 `IOQcomQupClock` 并提供 `selectGsiMode()`。 | **0217 实机闭环**：`L135` `wrap=2 base=0xcc0000 children=1 reg-conn=1 parent=IOPowerConnection writes=0`；`ADT_DISPCC` 逐字节不变。 |
 | **Q3** *(0217 已闭环)* | 通用 `IOQcomGeniI2C` 硬件 I2C 协议驱动（对接 `G3` GPI DMA） | 零 SE17 硬编码，全参数来自 `IOQcomGeniSEDevice`；通过 `TLMMGPIOController` `AGPIO` 保存/切换/恢复 `gpio55`/`gpio56`（`func=1`），经 `IOQcomGPIDMA` 发起 400 kHz I2C `Config0 + Go + DMA Buffer` 读写事务并含错误恢复。 | **0217 实机闭环**：`L139` 0 写启动；`L2318` `open result=0 wrap=0x10030000 se-proto=3 fifo-dis=1 cb=4 smr=6,7`；`L2325` `probe result=0 addr=0x20 proto=1 tx=1 rx=4 mode=1 part="s3618-14.0.1" build=3106505 maxw=1024 clk=1 pin=1`。 |
-| **Q4** | 触控切换 `IOQcomGeniSE(SE17)` 并下线 CPU bit-bang | `SweetTouchPanel` / `sweet_touch_tcm.c` 默认切至 `SE17` 硬件 I2C（初期可保留 boot-arg 回退开关用于 A/B 对比，稳态后清理），并结合 `L2-1` 在息屏时一并关闭 `SE17` 时钟与 GPI 通道。 | 真机多指滑动/息屏唤醒全绿，触摸 CPU 忙等彻底消除。 |
+| **Q4** *(0218 已闭环)* | 触控切换 `IOQcomGeniI2C(SE17)` 并下线 CPU bit-bang | `sweet_touch_tcm.c` 默认切至 400 kHz 硬件 `IOQcomGeniI2C` + `IOQcomGPIDMA`（保留 `sweettouchi2c=0` A/B 开关），并结合 `L2-1` 在息屏时自动 `park` 关通道、解绑 SMMU 并归零 `QUPv3_2` 时钟。 | **0218 实机闭环**：`L2310` `mode=geni-gpi-dma freq=400000 result=0`，3/3 轮息屏/亮屏 `park`/`unpark`（`clk=1 pin=1`）+ `hits=627 empty=0 late=0`，`--c8-04` 审计 `rc=0`。 |
 
 ---
 
@@ -141,7 +141,7 @@ flowchart TD
 | **G1** *(0211 已闭环)* | GSI TRE / Event 环与协议状态机（`IOQcomGpiRing`） | 实现标准 Qualcomm GPI DMA 编码器（DMA Buffer/Immediate/I2C Config0/I2C Go）、Event Ring 解码与 `STALE` 清洗、环回卷/满环哨兵与 6 态通道 FSM。 | **0211 闭环**：ASan/UBSan + 6/6 变异全杀，已编入 `0211` 真机内核（0 硬件写）。 |
 | **G2** *(0214 已闭环)* | `IOQcomGPIDMA` 硬件通道引擎（依赖 `S4` + `Q1`） | 独揽 HLOS `GPII 1 (0x00c24000)`、接入 `IOQcomQupClock` + `IOQcomSMMU (S4)` + `IOQcomGpiRing` + `gIOPowerPlane`，实现 EV0 + CH0/CH1 完整 `Allocate → Start → Stop → Reset → Dealloc`。 | **0214 实机闭环**：`L623` 0 写启动挂入 `IOPMrootDomain`；`L674` `open result=0 cb=4 smr=6 ev=1 ch0=2 ch1=2 err=0 glob=0 gfsr=0`；`L676` `close result=0 dealloc=1 clk-rest=1 gfsr=0 writes=74`。 |
 | **G3** *(0217 已闭环)* | `IOQcomGPIDMA` 双 SID（`0x07b6`/`0x07a3`）承载 `SE17` I2C 实机事务 | 同步绑定 `gpi_dma2` 环 SID `0x07b6` 与 `qupv3_2` 载荷 SID `0x07a3` 到 `CB4`（`SMR[6..7]`），通过 GPI TX/RX 双通道向 `SE17` (`0x20`) 发起真实 400 kHz I2C 读写事务。 | **0217 实机闭环**：`L2325` 一次读通 Synaptics S3618 `part="s3618-14.0.1" build=3106505 maxw=1024`，零 SMMU/GPI Fault，`clk=1 pin=1` 干净回收。 |
-| **G4** | GPI 通道异常恢复与息屏停泊 | 补齐传输超时 cancel/channel reset、息屏安全停通道退时钟与 `gIOPowerPlane` 接入。 | 故障注入可自愈；息屏期间 GSI 通道与 `QUPv3_2` 时钟完全静默。 |
+| **G4** *(0218 已闭环)* | GPI 通道锁步异常恢复与息屏停泊 | 对照 `gpi_terminate_all()` 实现 `STOP(0,1) → RESET(0,1) + CH_CNTXT 重编程 + 残留 EV 排空 → START(0,1)`、`pollEvent()` 分段等待、以及息屏安全停通道退时钟。 | **0218 实机闭环**：ASan/UBSan 故障注入 + 6/6 变异全杀；真机 3/3 轮息屏期间 `GPII 1`、`SMMU CB4/SMR[6..7]` 与 `QUPv3_2` 时钟完全静默。 |
 
 ---
 
@@ -162,7 +162,7 @@ flowchart TD
    - ~~**`S2`（ARMv8 4K 页表）+ `G1`（GSI TRE/EV 环 FSM）+ `Q1`（`QUPv3_2` 时钟）+ `Q0b/G0b`（`SE17`/`GPII 1` 真机勘测）**~~ —— **已于 `0211` 实机闭环**；
    - ~~**`S3 + S4`（`IOQcomSMMU` 真机编程空闲 `CB4`/`SMR[6..7]` 绑定 `QUPv3_2` `0x7a3`/`0x7b6`）+ `G2`（`IOQcomGPIDMA` HLOS `GPII 1` EV0 + CH0/CH1 硬件通道全生命周期）**~~ —— **已于 `0214` 实机闭环**；
    - ~~**`Q2 + Q3 + G3`（ADT 驱动 `IOQcomQUPv3` + 通用 `IOQcomGeniI2C` + `IOQcomGPIDMA` 双 SID `0x07b6`/`0x07a3` 实机 400 kHz 硬件 GPI DMA I2C 读通 Synaptics S3618 `0x20` `IDENTIFY`）**~~ —— **已于 `0217` 实机闭环**；
-   - **`Q4 + G4`**（`sweet_touch_tcm.c` 默认切换 `IOQcomGeniI2C` 硬件 GPI DMA I2C、淘汰 CPU bit-bang 忙等，保留 boot-arg A/B 开关，并结合 `L2-1` 在息屏时一并关闭 `GPII 1` 通道与 `QUPv3_2` 时钟）。
+   - ~~**`Q4 + G4`（`sweet_touch_tcm.c` 默认切换 400 kHz `IOQcomGeniI2C` 硬件 GPI DMA I2C、锁步通道恢复 + 息屏自动停 `GPII 1`/解绑 SMMU/退 `QUPv3_2` 时钟）**~~ —— **已于 `0218` 实机闭环（Track Q + Track G 全部收口）**。
 4. **第四期（冲刺第三层整机深度睡眠与 GPU SMMU）**：
    - 衔接 **`C8-03`（低功耗 TCS 编程）→ `C8-05`（PM prepare veto）→ `SweetCPU` `PSCI CPU_SUSPEND` → `C8-06`（真实深度睡眠周期观测）**；
    - 按需推进 **`S5`（`gpu_smmu`）** 服务后续 Adreno 640 加速。
