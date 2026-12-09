@@ -6,8 +6,8 @@
 
 | 文档 | 状态 | 说明 |
 |---|---|---|
-| [当前状态](STATUS.md) · [有效交接](../NOTES.md) | **活跃（最新 `0234`）** | 当前实机闭环基线、最新真环证据与待办 |
-| [显示重构与零拷贝计划](FRAMEBUFFER-PANEL-PLAN.md) | **活跃（正在推进 `D1–D4`）** | `F0–F3`/`PD0–PD5` 已完结；当前活跃推进 **D1（A/B 硬件翻页/60 Hz/`PP0_TX_DONE`/`SwapWait`）→ D2（零拷贝直扫）→ D3（按帧 Kickoff）→ D4（收口）** |
+| [当前状态](STATUS.md) · [有效交接](../NOTES.md) | **活跃（最新 `0238`）** | 当前实机闭环基线（`D1–D4` 全完结 + `4.75 GiB` RAM 验证）、最新真环证据与待办 |
+| [显示重构与零拷贝计划](FRAMEBUFFER-PANEL-PLAN.md) | **✅ 已完结（`0238` 100% 闭环）** | `F0–F3`/`PD0–PD5` 及 **D1（A/B 硬件翻页/60 Hz/`PP0_TX_DONE`）→ D2/D2b（100% 零拷贝直扫）→ D3（按帧 Kickoff）→ D4（Panic 恢复与收口）** 全部实机完结 |
 | [平台低功耗与核心子系统计划](PLATFORM-POWER-AND-SUBSYSTEM-PLAN.md) | **✅ 已完结（`0234` 100% 闭环）** | Track L2（触控/电池/USB/UFS）、Track P（`IOQcomPDC`）、Track S（`IOQcomSMMU` 含 `gpu-smmu`）、Track Q（`QUPv3`/`GeniI2C`/`SweetSynapticsTCM`）、Track G（`IOQcomGPIDMA`）与 Layer-3 `PSCI-0/1/1b/2a/2b` 全部实机闭环 |
 | [时钟与 RPMh 总计划](CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md) · [C9-05 交付](clock-plan/C9-05-DELIVERY.md) | **✅ 已完结（`0203` 闭环）** | `C0`–`C6`/`C8`/`C9` 与第一层真实息屏（MDSS Core GDSC 真塌缩/冷重建）全部实机收口 |
 | [GPIO IRQ 分批计划](GPIO-IRQ-IMPLEMENTATION-PLAN.md) | **✅ 已完结（归档）** | `TLMMGPIOController` 汇总中断与 `AGPIO` 延迟绑定均已实机闭环 |
