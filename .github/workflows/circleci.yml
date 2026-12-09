@@ -652,6 +652,12 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/SweetTouchPanel.cpp 'IOService::serviceMatching("TLMMGPIOController")'
             require_marker xnu/iokit/Kernel/arm/SweetTouchPanel.cpp 'deferring ATTENTION pad gpio%u claim and registerService (no GIC steal)'
             require_marker xnu/iokit/Kernel/arm/IOQcomDWC3.cpp 'fUsbCurrentState == (uint32_t)kIOQcomDwc3UsbCurrentUnconfigured ||'
+            # 0230: SM8150 DWC3 hot-replug recovery (DEPCMD_ENDTRANSFER + XferRscIdx + EP0 reset/disconnect recovery + DALEPENA teardown).
+            require_marker xnu/bsd/dev/sweet_usb.c '#define DEPCMD_ENDTRANSFER      8'
+            require_marker xnu/bsd/dev/sweet_usb.c 'cmd |= DEPCMD_HIPRI_FORCERM;'
+            require_marker xnu/bsd/dev/sweet_usb.c 'ud_end_transfer(unsigned ep, bool force)'
+            require_marker xnu/bsd/dev/sweet_usb.c 'ud_stop_data_eps(void)'
+            require_marker xnu/bsd/dev/sweet_usb.c 'ud_ep0_reset_to_setup(const char *reason)'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=executor result=0 channel=display drv=%u owner=%s intid=%u epoch=%u windows=%u ranges=%u stores=0 writes-at-start=0 workloop=own'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=line result=0 channel=display drv=%u intid=%u epoch=%u owner=channel; ACTIVE completion on own workloop, no status polling'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=install result=0 channel=display drv=%u epoch=%u detail=completion-client'

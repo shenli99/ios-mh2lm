@@ -296,8 +296,13 @@ sweet_usb_probe(void)
 #define DEPCMD_SETTRANSFRESOURCE 2
 #define DEPCMD_SETSTALL         4
 #define DEPCMD_STARTTRANSFER    6
+#define DEPCMD_ENDTRANSFER      8
 #define DEPCMD_DEPSTARTCFG      9
+#define DEPCMD_CMDIOC           (1u << 8)
 #define DEPCMD_CMDACT           (1u << 10)
+#define DEPCMD_HIPRI_FORCERM    (1u << 11)
+#define DEPCMD_PARAM_SHIFT      16
+#define DEPCMD_GET_RSC_IDX(v)   (((v) >> 16) & 0x7fu)
 
 #define TRB_HWO         (1u << 0)
 #define TRB_LST         (1u << 1)
@@ -336,6 +341,7 @@ sweet_usb_probe(void)
 #define EP_RX           2               /* 0x01 bulk OUT */
 #define EP_TX           3               /* 0x81 bulk IN */
 #define EP_INT          5               /* 0x82 interrupt IN */
+#define UD_MAX_EPS      8u
 
 /* sm8150-usb.dtsi: dwc3@a600000 GIC_SPI 133 -> architectural INTID 165. */
 #define UD_IRQ_INTID    165u
@@ -363,9 +369,26 @@ static struct {
 	bool        configured;
 	bool        dtr;            /* the host opened the port */
 	bool        tx_busy;
+	bool        ep_active[UD_MAX_EPS];
+	uint8_t     ep_rsc[UD_MAX_EPS];
 	uint64_t    log_pos;        /* committed console position */
 	uint64_t    log_pos_next;   /* position once the IN transfer completes */
 } ud;
+static volatile uint32_t ud_tx_lock;
+
+static inline void
+ud_tx_lock_acquire(void)
+{
+	while (__atomic_exchange_n(&ud_tx_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+		delay(1);
+	}
+}
+
+static inline void
+ud_tx_lock_release(void)
+{
+	__atomic_store_n(&ud_tx_lock, 0u, __ATOMIC_RELEASE);
+}
 static inline uint32_t dwc_rd(uint32_t off);
 
 /* 0: inactive, 1: armed, 2: worker pending, 3: failed,
@@ -643,6 +666,16 @@ ud_epcmd(unsigned ep, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2)
 				SWEET_LOG_WARN("SWEET USB: ep%u cmd 0x%x status %u\n", ep, cmd & 0xf, status);
 				return -1;
 			}
+			if (ep < UD_MAX_EPS) {
+				uint32_t op = cmd & 0xfu;
+				if (op == DEPCMD_STARTTRANSFER) {
+					ud.ep_rsc[ep] = (uint8_t)DEPCMD_GET_RSC_IDX(v);
+					ud.ep_active[ep] = true;
+				} else if (op == DEPCMD_ENDTRANSFER) {
+					ud.ep_active[ep] = false;
+					ud.ep_rsc[ep] = 0u;
+				}
+			}
 			return 0;
 		}
 		delay(1);
@@ -691,6 +724,73 @@ ud_stall(void)
 {
 	ud_epcmd(0, DEPCMD_SETSTALL, 0, 0, 0);
 	ud_start_setup();
+}
+
+/*
+ * Terminate an in-flight DWC3 transfer on physical endpoint ep (SM8150
+ * dwc3_stop_active_transfer / dwc3_ep0_end_control_data). DWC_usb31 (0x33313130)
+ * requires CMDIOC + a 100 us interconnect settle delay after ENDTRANSFER.
+ */
+static void
+ud_end_transfer(unsigned ep, bool force)
+{
+	if (ep >= UD_MAX_EPS || !ud.ep_active[ep]) {
+		return;
+	}
+	/* EP0 OUT (ep==0) may carry resource index 0; all other EPs require non-zero. */
+	if (ep != 0u && ud.ep_rsc[ep] == 0u) {
+		ud.ep_active[ep] = false;
+		return;
+	}
+	uint32_t cmd = DEPCMD_ENDTRANSFER | DEPCMD_CMDIOC |
+	    ((uint32_t)ud.ep_rsc[ep] << DEPCMD_PARAM_SHIFT);
+	if (force) {
+		cmd |= DEPCMD_HIPRI_FORCERM;
+	}
+	(void)ud_epcmd(ep, cmd, 0, 0, 0);
+	ud.ep_active[ep] = false;
+	ud.ep_rsc[ep] = 0u;
+	delay(100);
+}
+
+static void
+ud_stop_data_eps(void)
+{
+	static const unsigned data_eps[3] = { EP_RX, EP_TX, EP_INT };
+	ud_tx_lock_acquire();
+	for (unsigned i = 0; i < 3; i++) {
+		ud_end_transfer(data_eps[i], true);
+	}
+	dwc_wr(DALEPENA, dwc_rd(DALEPENA) & 0x3u);
+	ud.tx_busy = false;
+	ud_tx_lock_release();
+}
+
+/*
+ * SNPS Databook §8.1.2 / SM8150 dwc3_gadget_reset_interrupt:
+ * Ensure EP0 returns to SETUP phase on bus reset or disconnect. If EP0 is
+ * already armed in EP0_SETUP with an active SETUP TRB, do NOT re-issue
+ * STARTTRANSFER (avoids status 1 No Resource and DMA overwrite). If EP0/EP1
+ * was interrupted in DATA/STATUS phase, ENDTRANSFER the active control EP and
+ * issue SETSTALL + STARTTRANSFER(SETUP) so subsequent host retries succeed.
+ */
+static void
+ud_ep0_reset_to_setup(const char *reason)
+{
+	if (ud.state != EP0_SETUP) {
+		unsigned prev_state = (unsigned)ud.state;
+		unsigned active_ep = (ud.state == EP0_DATA)
+		    ? (ud.data_in ? 1u : 0u)
+		    : (ud.data_in ? 0u : 1u);
+		SWEET_LOG_INFO("SWEET USB: ep0 %s recovery state=%u data-in=%u ep0-act=%u ep1-act=%u\n",
+		    reason, prev_state, ud.data_in ? 1u : 0u,
+		    ud.ep_active[0] ? 1u : 0u, ud.ep_active[1] ? 1u : 0u);
+		ud_end_transfer(active_ep, false);
+		ud_end_transfer(active_ep ^ 1u, false);
+		ud_stall();
+	} else if (!ud.ep_active[0]) {
+		ud_start_setup();
+	}
 }
 
 /*
@@ -780,7 +880,7 @@ ud_configure(void)
 		return;
 	}
 	dwc_wr(DALEPENA, dwc_rd(DALEPENA) | (1u << EP_RX) | (1u << EP_TX) | (1u << EP_INT));
-	ud.configured = true;
+	__atomic_store_n(&ud.configured, true, __ATOMIC_RELEASE);
 	ud_rx_arm();
 	ud_notify_serial_state();
 	SWEET_LOG_INFO("SWEET USB: ACM endpoints configured\n");
@@ -847,7 +947,8 @@ ud_setup(void)
 		if (value == 1) {
 			ud_configure();
 		} else if (value == 0) {
-			ud.configured = false;
+			__atomic_store_n(&ud.configured, false, __ATOMIC_RELEASE);
+			ud_stop_data_eps();
 		}
 		sweet_usb_log_notify();
 		SWEET_LOG_INFO("SWEET USB: configured (%u)\n", value);
@@ -900,9 +1001,8 @@ ud_vbus_session(int present)
 		next = hs | UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL;
 	} else {
 		next = (hs | SW_SESSVLD_SEL) & ~UTMI_OTG_VBUS_VALID;
-		ud.configured = false;
+		__atomic_store_n(&ud.configured, false, __ATOMIC_RELEASE);
 		ud.dtr = false;
-		ud.tx_busy = false;
 	}
 	if (next != hs) {
 		*(volatile uint32_t *)(ud.qs + QSCRATCH_HS_PHY_CTRL) = next;
@@ -936,7 +1036,7 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
 			break;
 		}
 		__atomic_store_n(&ud_log_pending, 0u, __ATOMIC_RELEASE);
-		if (ud.configured && !ud.tx_busy) {
+		if (__atomic_load_n(&ud.configured, __ATOMIC_ACQUIRE) && !ud.tx_busy) {
 			uint64_t next = ud.log_pos;
 			uint32_t n = sweet_log_copy(&next, (char *)(ud.dma + UD_TX), UD_TX_MAX);
 			if (n > 1 && (n % UD_BULK_MPS) == 0) {
@@ -945,20 +1045,24 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
 				n = sweet_log_copy(&next, (char *)(ud.dma + UD_TX), n - 1);
 			}
 			if (n) {
-				ud.log_pos_next = next;
-				ud.tx_busy = true;
-				ud.posted += n;
-				ud.tx_submitted++;
-				if (ud.tx_submitted <= 3) {
-					SWEET_LOG_DEBUG("SWEET USB: console TX submit %u bytes\n", n);
-				}
-				if (ud_start_trb(EP_TX, UD_TRB_TX, UD_TX, n,
-				    TRBCTL_NORMAL) != 0) {
-					ud.tx_busy = false;
-					if (++ud.tx_errors <= 3) {
-						SWEET_LOG_WARN("SWEET USB: console TX submit failed\n");
+				ud_tx_lock_acquire();
+				if (__atomic_load_n(&ud.configured, __ATOMIC_ACQUIRE) && !ud.tx_busy) {
+					ud.log_pos_next = next;
+					ud.tx_busy = true;
+					ud.posted += n;
+					ud.tx_submitted++;
+					if (ud.tx_submitted <= 3) {
+						SWEET_LOG_DEBUG("SWEET USB: console TX submit %u bytes\n", n);
+					}
+					if (ud_start_trb(EP_TX, UD_TRB_TX, UD_TX, n,
+					    TRBCTL_NORMAL) != 0) {
+						ud.tx_busy = false;
+						if (++ud.tx_errors <= 3) {
+							SWEET_LOG_WARN("SWEET USB: console TX submit failed\n");
+						}
 					}
 				}
+				ud_tx_lock_release();
 			}
 		}
 		(void)assert_wait(&ud_log_chan, THREAD_UNINT);
@@ -980,10 +1084,11 @@ ud_event(uint32_t ev)
 	if (ev & 1) {                   /* device event */
 		uint32_t type = (ev >> 8) & 0xf;
 		if (type == 1) {        /* USB reset */
-			dwc_wr(DCFG, dwc_rd(DCFG) & ~(0x7fu << 3));
-			ud.configured = false;
+			__atomic_store_n(&ud.configured, false, __ATOMIC_RELEASE);
 			ud.dtr = false;
-			ud.tx_busy = false;
+			ud_stop_data_eps();
+			ud_ep0_reset_to_setup("reset");
+			dwc_wr(DCFG, dwc_rd(DCFG) & ~(0x7fu << 3));
 			sweet_usb_log_notify();
 			SWEET_LOG_INFO("SWEET USB: bus reset\n");
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
@@ -991,7 +1096,6 @@ ud_event(uint32_t ev)
 			sweet_dwc3_notify_link(1u, rst_dsts);
 			sweet_dwc3_notify_config(0, 100u, rst_dsts);
 #endif
-			ud_start_setup();
 		} else if (type == 2) { /* connect done */
 			uint32_t dsts = dwc_rd(DSTS);
 			uint32_t speed = dsts & 7;
@@ -1006,9 +1110,10 @@ ud_event(uint32_t ev)
 			sweet_dwc3_notify_config(0, (speed == 4u) ? 150u : 100u, dsts);
 #endif
 		} else if (type == 0) { /* disconnect */
-			ud.configured = false;
+			__atomic_store_n(&ud.configured, false, __ATOMIC_RELEASE);
 			ud.dtr = false;
-			ud.tx_busy = false;
+			ud_stop_data_eps();
+			ud_ep0_reset_to_setup("disconnect");
 			SWEET_LOG_INFO("SWEET USB: disconnect\n");
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 			sweet_dwc3_notify_link(0u, dwc_rd(DSTS));
@@ -1030,16 +1135,26 @@ ud_event(uint32_t ev)
 	unsigned type = (ev >> 6) & 0xf;
 	unsigned status = (ev >> 12) & 0xf;
 
-	if (ep == EP_RX && type == 1) {         /* host -> phone bulk data: dropped */
-		ud_rx_arm();
-		return;
-	}
 	if (ep == EP_TX && type == 1) {         /* a console chunk has been read */
+		ud_tx_lock_acquire();
+		ud.ep_active[EP_TX] = false;
+		ud.ep_rsc[EP_TX] = 0u;
 		ud.log_pos = ud.log_pos_next;
 		ud.tx_busy = false;
+		ud_tx_lock_release();
 		sweet_usb_log_notify();
 		if (++ud.tx_completed <= 3) {
 			SWEET_LOG_DEBUG("SWEET USB: console TX complete %u\n", ud.tx_completed);
+		}
+		return;
+	}
+	if (type == 1 && ep < UD_MAX_EPS) {
+		ud.ep_active[ep] = false;
+		ud.ep_rsc[ep] = 0u;
+	}
+	if (ep == EP_RX && type == 1) {         /* host -> phone bulk data: dropped */
+		if (__atomic_load_n(&ud.configured, __ATOMIC_ACQUIRE)) {
+			ud_rx_arm();
 		}
 		return;
 	}
@@ -1071,6 +1186,14 @@ ud_event(uint32_t ev)
 			break;
 		}
 		return;
+	}
+	if (type == 3 && status == 1 && ud.state == EP0_DATA) {
+		unsigned expect_ep = ud.data_in ? 1u : 0u;
+		if (ep != expect_ep) {
+			ud_end_transfer(expect_ep, false);
+			ud_stall();
+			return;
+		}
 	}
 	if (type == 3 && status == 2) { /* XferNotReady, control status phase */
 		if (ud.state == EP0_WAIT_STATUS2 || ud.state == EP0_WAIT_STATUS3) {
