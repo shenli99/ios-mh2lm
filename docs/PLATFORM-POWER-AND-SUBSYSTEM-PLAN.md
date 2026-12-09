@@ -91,8 +91,8 @@ flowchart TD
 |---|---|---|---|
 | **L2-1** *(0208 已闭环)* | 触控息屏真低功耗与 Power Plane | 在 `sweet_touch_tcm.c` `quiesce()`/`resume()` 实现 Synaptics S3618 硬件 Deep Sleep（`CMD_DISABLE_REPORT 0x06` + `CMD_ENTER_DEEP_SLEEP 0x2c` / `CMD_EXIT_DEEP_SLEEP 0x2d`，零 `gpio54`/`59`/`152` 硬切），并将 `SweetTouchPanel` 接入 `gIOPowerPlane`。 | **0208 实机闭环**：`L174` `reg-conn=1 parent=IOPMrootDomain`；连续 3/3 轮深睡→唤醒（`enters=1..3`, `exits=1..3`, `result=0`），息屏零误报中断，两轮亮屏触摸滑动全绿（`hits=33 empty=0 late=0`），L1-3（2/2 轮）与 `C8-04` 全链零回归。 |
 | **L2-2** | 息屏后台守护进程空转止血 | 定量统计真机息屏窗口内 `xpcproxy`/`fairplayd.H2`/`bluetoothd`/`SWEET AKS` 等异常崩溃重试频率与唤醒源，定位可安全抑制或修复的空转循环。 | 形成定量基线报告，并将可治理的无效高频拉起压至零或低频退避。 |
-| **L2-3** *(`L2-3a` 0221 已闭环)* | USB DWC3 标准 `IOService` 与无连接/息屏停泊 | `L2-3a`（0221 已闭环）：`IOQcomDWC3` 匹配 `/arm-io/usb-dwc3`（时钟门控 0 写快照、`gIOPowerPlane`、与 `sweet_usb.c` 协同）；`L2-3b`（下一步）：补齐无主机连接/息屏时的控制器/PHY 安全停泊与唤醒恢复。 | **`L2-3a` 0221 实机闭环**：`L132` `base=0xa600000 gdsc=0xf8222000 clk-on=1 id=0x33313130 gctl=0x102001 dsts=0xd33e8c hs=0x10000000 reg-conn=1 parent=IOPMrootDomain writes=0`，`L2397` `phase=gadget running=1 dsts=0x820001`。 |
-| **L2-4** *(`L2-4a` 0221 已闭环)* | UFS 轻量 `IOService` 壳与链路休眠（AH8 / H8） | `L2-4a`（0221 已闭环）：`IOQcomUFSHCI` 匹配 `/arm-io/ufshci`，严格 0 写采集 UFSHCI 能力与 `AHIT` 到达态并接入 `gIOPowerPlane`；`L2-4b`（下一步）：利用实机确认的 UFSHCI 3.0 `CAP.AH8=1` 启用 `AHIT` 硬件自动空闲链路休眠。 | **`L2-4a` 0221 实机闭环**：`L134` `base=0x1d84000 ver=0x300 cap=0x1587031f ah8=1 a64=1 slots=32/8 ahit=0 hce=0x1 hcs=0x10f dp=1 ucrdy=1 upmcrs=1 reg-conn=1 writes=0`，`ufsroot0` 零扰动。 |
+| **L2-3** *(0221 `L2-3a` + 0222 `L2-3b` 已闭环)* | USB DWC3 标准 `IOService` 与硬件 PHY 自动休眠 | `L2-3a`（0221）：`IOQcomDWC3` 匹配 `/arm-io/usb-dwc3`（时钟门控 0 写快照、`gIOPowerPlane`）；`L2-3b`（0222）：`DEVTEN=0x57` 跟踪 `disconnect`/`suspend`/`resume`，开启 `GUSB2PHYCFG.SUSPHY (bit 6)` + `GUSB3PIPECTL.SUSPHY (bit 17)`（支持 `sweetusbpm=0`）。 | **0222 实机闭环**：`L2569` `u2=0x102500->0x102540 u3=0xb081402->0xb0a1402 writes=2`；`L2571..L12545` 5 轮 `suspend ↔ active`（`susp=5 wake=4 susphy=1`）与热插拔全绿。 |
+| **L2-4** *(0221 `L2-4a` + 0222 `L2-4b` 已闭环)* | UFS 轻量 `IOService` 壳与 UFSHCI 3.0 硬件 AH8 休眠 | `L2-4a`（0221）：`IOQcomUFSHCI` 0 写探测实证 `ver=0x300 CAP.AH8=1`；`L2-4b`（0222）：单寄存器写 `AHIT (0x18)` 开启 `150 ms` 硬件 Auto-Hibernate8（支持 `sweetufsah8=0` 与超时自动清零回退）。 | **0222 实机闭环**：`L692` `phase=ah8-enable result=0 ms=150 ahit=0->0xc96 ver=0x300 writes=1`，3.7 MB 连续落盘与 3 轮息屏/亮屏零超时/零 I/O 错误。 |
 
 ---
 
@@ -158,7 +158,8 @@ flowchart TD
    - ~~**`P1 + P2 + P4`（`IOQcomPDC` 单写者 + `gIOPowerPlane` + 接管 `SweetSpmiInterruptMux` & `sweet_keys`）**~~ —— **已于 `0209` 实机闭环**；
    - **`P3`**（按需对接 `TLMMGPIOController` / USB3 LFPS 唤醒 GPIO）；
    - ~~**`L2-3a`（`IOQcomDWC3` 标准 `IOService`）+ `L2-4a`（`IOQcomUFSHCI` 0 写控制器壳与 `AH8=1` 实机实证）+ 平台控制器标准 ADT 化与零延迟触控**~~ —— **已于 `0221` 实机闭环**；
-   - **`L2-3b`（USB 无连接/息屏停泊）+ `L2-4b`（UFSHCI 3.0 `AHIT` 硬件 Auto-Hibernate8 空闲链路休眠）+ `SweetSynapticsTCM` `waitForMatchingService` 零轮询依赖** + **`L2-2`（息屏后台空转止血）**。
+   - ~~**`L2-3b`（USB DWC3 双 PHY `SUSPHY` 自动休眠与挂起/断开跟踪）+ `L2-4b`（UFSHCI 3.0 `AHIT=150 ms` 硬件 Auto-Hibernate8）+ `SweetSynapticsTCM` `waitForMatchingService` 零轮询依赖**~~ —— **已于 `0222` 实机闭环**；
+   - **`L2-2`（息屏后台空转与 `battery-usbin-uv` 高频刷新/崩溃守护进程止血）**。
 3. **第三期（打通 SMMU + QUPv3 + GPI DMA 硬件触控总线）**：
    - ~~**`S1`（`IOQcomSMMU` 单写者与 ABL 槽位保护）**~~ —— **已于 `0210` 实机闭环**；
    - ~~**`S2`（ARMv8 4K 页表）+ `G1`（GSI TRE/EV 环 FSM）+ `Q1`（`QUPv3_2` 时钟）+ `Q0b/G0b`（`SE17`/`GPII 1` 真机勘测）**~~ —— **已于 `0211` 实机闭环**；
