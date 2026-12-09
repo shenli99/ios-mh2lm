@@ -130,6 +130,7 @@ flowchart TD
 | **Q2** *(0217 已闭环)* | `IOQcomQUPv3` Wrapper + `IOQcomGeniSEDevice` 通用 SE 子节点框架 | 采用 ADT 驱动的 Wrapper + 通用协议驱动架构：`--qupv3-2` 在 `/arm-io/qupv3-2` 下挂 `se17-i2c` 子节点，`IOQcomQUPv3` 0 写启动挂入 `gIOPowerPlane`、发布 `IOQcomGeniSEDevice` 子 nub、委托 `IOQcomQupClock` 并提供 `selectGsiMode()`。 | **0217 实机闭环**：`L135` `wrap=2 base=0xcc0000 children=1 reg-conn=1 parent=IOPowerConnection writes=0`；`ADT_DISPCC` 逐字节不变。 |
 | **Q3** *(0217 已闭环)* | 通用 `IOQcomGeniI2C` 硬件 I2C 协议驱动（对接 `G3` GPI DMA） | 零 SE17 硬编码，全参数来自 `IOQcomGeniSEDevice`；通过 `TLMMGPIOController` `AGPIO` 保存/切换/恢复 `gpio55`/`gpio56`（`func=1`），经 `IOQcomGPIDMA` 发起 400 kHz I2C `Config0 + Go + DMA Buffer` 读写事务并含错误恢复。 | **0217 实机闭环**：`L139` 0 写启动；`L2318` `open result=0 wrap=0x10030000 se-proto=3 fifo-dis=1 cb=4 smr=6,7`；`L2325` `probe result=0 addr=0x20 proto=1 tx=1 rx=4 mode=1 part="s3618-14.0.1" build=3106505 maxw=1024 clk=1 pin=1`。 |
 | **Q4** *(0218 已闭环)* | 触控切换 `IOQcomGeniI2C(SE17)` 并下线 CPU bit-bang | `sweet_touch_tcm.c` 默认切至 400 kHz 硬件 `IOQcomGeniI2C` + `IOQcomGPIDMA`（保留 `sweettouchi2c=0` A/B 开关），并结合 `L2-1` 在息屏时自动 `park` 关通道、解绑 SMMU 并归零 `QUPv3_2` 时钟。 | **0218 实机闭环**：`L2310` `mode=geni-gpi-dma freq=400000 result=0`，3/3 轮息屏/亮屏 `park`/`unpark`（`clk=1 pin=1`）+ `hits=627 empty=0 late=0`，`--c8-04` 审计 `rc=0`。 |
+| **Q5** *(0220 已闭环)* | ADT 驱动标准触控 `IOService`（零裸写 MMIO） | `IOQcomGeniI2C` 发布 `IOQcomGeniI2CDevice` 子 nub；新增纯 C++ `SweetSynapticsTCM` 匹配 `syna,tcm-i2c`，零 `ml_io_map`/零裸 TLMM/零裸 GICD/零 bit-bang/零硬编码引脚地址，经 `AGPIO` 与 `SweetTouchPanel` 协同。 | **0220 实机闭环**：`L135/L237/L247` 三层 ADT 0 写匹配，`L651` 旧 C 线程退让，`L2090` `phase=ready irq-via=panel-agpio`，2/2 轮 `L2-1`+`Q4G4`+`L1-3` 息屏/亮屏与 `hits=397 empty=0 late=0` 全绿。 |
 
 ---
 
@@ -163,6 +164,7 @@ flowchart TD
    - ~~**`S3 + S4`（`IOQcomSMMU` 真机编程空闲 `CB4`/`SMR[6..7]` 绑定 `QUPv3_2` `0x7a3`/`0x7b6`）+ `G2`（`IOQcomGPIDMA` HLOS `GPII 1` EV0 + CH0/CH1 硬件通道全生命周期）**~~ —— **已于 `0214` 实机闭环**；
    - ~~**`Q2 + Q3 + G3`（ADT 驱动 `IOQcomQUPv3` + 通用 `IOQcomGeniI2C` + `IOQcomGPIDMA` 双 SID `0x07b6`/`0x07a3` 实机 400 kHz 硬件 GPI DMA I2C 读通 Synaptics S3618 `0x20` `IDENTIFY`）**~~ —— **已于 `0217` 实机闭环**；
    - ~~**`Q4 + G4`（`sweet_touch_tcm.c` 默认切换 400 kHz `IOQcomGeniI2C` 硬件 GPI DMA I2C、锁步通道恢复 + 息屏自动停 `GPII 1`/解绑 SMMU/退 `QUPv3_2` 时钟）**~~ —— **已于 `0218` 实机闭环（Track Q + Track G 全部收口）**。
+   - ~~**`Q5`（三层 ADT 驱动的 `SweetSynapticsTCM` 标准 `IOService` 触控栈，零裸写 MMIO / 零硬编码引脚地址）**~~ —— **已于 `0220` 实机闭环**。
 4. **第四期（冲刺第三层整机深度睡眠与 GPU SMMU）**：
    - 衔接 **`C8-03`（低功耗 TCS 编程）→ `C8-05`（PM prepare veto）→ `SweetCPU` `PSCI CPU_SUSPEND` → `C8-06`（真实深度睡眠周期观测）**；
    - 按需推进 **`S5`（`gpu_smmu`）** 服务后续 Adreno 640 加速。
