@@ -89,7 +89,7 @@ constexpr IOReturn kIOReturnSuccess = 0, kIOReturnBadArgument = 0xe00002c2,
 #define SWEET_LOG_WARN(...) do { ++warnLogs; } while (0)
 #define SWEET_LOG_ERROR(...) do { ++errLogs; } while (0)
 
-static unsigned warnLogs = 0, errLogs = 0;
+static unsigned warnLogs = 0, errLogs = 0, gMdssPanicDisplayOn = 1;
 static uint64_t gNowNs = 1000000000ULL;
 static uint64_t mach_absolute_time() { return gNowNs; }
 static uint64_t mdss_irq_ns(uint64_t t) { return t; }

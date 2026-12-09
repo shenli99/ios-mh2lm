@@ -721,6 +721,11 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/SweetMDSSIRQ.inc 'SWEET MDSS KICK: planID=D3 phase=fallback reason=timeout seq=%llu flush=%#x start=%#x done=%#x; restored autorefresh'
             require_marker xnu/iokit/Kernel/arm/SweetMDSSScanout.inc 'dp_wr(s->dp_ctl,0x1c,1u);'
             require_marker xnu/iokit/Kernel/arm/SweetFBPerf.inc 'SWEET FB KICK: planID=D3 phase=stats active=%u enabled=%u kicks=%llu fallbacks=%llu'
+            # 0238: D4 panic-screen display restore (ABL 0x9d200000 + stride=4320 + autorefresh=0x80000001 when screen ON) + 60 Hz default retirement.
+            require_marker xnu/osfmk/console/serial_console.c 'void (*sweet_mdss_panic_hook)(void);'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSS.cpp 'sweet_mdss_panic_restore_display(void)'
+            require_marker xnu/iokit/Kernel/arm/SweetMDSSScanout.inc 'SWEET MDSS PANIC: planID=D4 phase=armed abl=0x9d200000 stride=4320 restore-auto=1'
+            require_marker xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'uint32_t hz = fFlipRequested ? 60 : 10;'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=executor result=0 channel=display drv=%u owner=%s intid=%u epoch=%u windows=%u ranges=%u stores=0 writes-at-start=0 workloop=own'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=line result=0 channel=display drv=%u intid=%u epoch=%u owner=channel; ACTIVE completion on own workloop, no status polling'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=install result=0 channel=display drv=%u epoch=%u detail=completion-client'

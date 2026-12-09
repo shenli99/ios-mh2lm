@@ -2,7 +2,7 @@
 
 在 LG G8X ThinQ（`mh2lm`，高通 SM8150 / 骁龙 855）上运行 iPhone X / D22AP 的 iOS 16.7.16 用户态。本项目继承 [ios-guacamole](https://github.com/wochgn/ios-guacamole) 与 [ios-sweet](https://github.com/dipa-studio/ios-sweet) 的 XNU 移植工作；它们的机型参数和启动命令不能直接用于 G8X。
 
-截至 **2026-12-09**，最新实机闭环基线为 **`0235`（`full-source`，`mode7 / PV`，`qupv3` ADT，D1 60 Hz 硬件 A/B 双缓冲翻页）**。**时钟/RPMh 总计划（`C0`–`C9`）**与**平台低功耗与核心子系统演进计划（Track L2 / P / S / Q / G + 第三层 `PSCI-2b`）**均已 **100% 实机完结**：全 8/8 核（含 `cpu 0`）真掉电 `C4 rail-pc (0x40000004)` 与簇级 `D1+C4 (0x41000014)` 配合常开 QTimer Frame 0 广播定时器已稳定跑通（真掉电占全空闲 96.0%），触控已全面切换 400 kHz 硬件 QUPv3/GPI DMA I²C + 深睡停泊，USB 支持完整热插拔重枚举与主动限流，UFS 已开 UFSHCI 3.0 硬件 Auto-Hibernate8，显示具备完整核心 GDSC 塌缩与冷重建以及原生 60 Hz A/B 硬件翻页（`PP0_TX_DONE` 完成中断、`coalesced=0`、`pending-first=8 us`）。
+截至 **2026-12-09**，最新实机闭环基线为 **`0237`（`full-source`，`mode7 / PV`，`qupv3` ADT，100% 零拷贝直扫 `IOSurface` + 按帧 `CTL_START` Kickoff）**。**时钟/RPMh 总计划（`C0`–`C9`）**、**平台低功耗与核心子系统演进计划（Track L2 / P / S / Q / G + 第三层 `PSCI-2b`）**以及显示性能路线的 **`D1–D3`** 均已 **100% 实机闭环**：全 8/8 核（含 `cpu 0`）真掉电 `C4 rail-pc (0x40000004)` 与簇级 `D1+C4 (0x41000014)` 配合常开 QTimer Frame 0 广播定时器稳定运行，触控已全面切换 400 kHz 硬件 QUPv3/GPI DMA I²C + 深睡停泊，USB 支持完整热插拔重枚举与主动限流，UFS 已开 UFSHCI 3.0 硬件 Auto-Hibernate8，显示具备完整核心 GDSC 塌缩冷重建、60 Hz 硬件翻页（`PP0_TX_DONE`）、**100% 零拷贝直扫**（`0 B` 拷贝、`512 us` `CleanPoC`）与 **按帧 Kickoff**（`autorefresh=0`，静止零 DRAM/DSI 扫描流量）。
 
 [English](README.md) · [当前状态](docs/STATUS.md) · [文档索引](docs/README.md) · [有效交接](NOTES.md) · [构建指南](docs/BUILD-GUIDE.md)
 
@@ -22,9 +22,9 @@
 
 - **当前活跃路线 — 显示性能与亮屏功耗升级（`D1–D4`）**（详见 [显示重构计划](docs/FRAMEBUFFER-PANEL-PLAN.md)）：
   - **D1（`0235`，已实机闭环）**：A/B 双缓冲硬件翻页 + `PP0_TX_DONE` 完成中断 + 原生 60 Hz + 真实 `SwapWait`（`1,295/1,295` 翻页、`coalesced=0`、`pending-first=8 us`、3/3 L1-3 含 Buffer B 冷唤醒）；
-  - **D2 / D2b（`0236` 已验证 / `0237` 双槽预留）**：`IOSurface` 零拷贝直扫（实机 519 帧/15 s ≈35 fps、`485 us` `CleanPoC`、L1-3 冷唤醒直指 `0xfdeb8000`；`0237` 早启动预留 2 块 `<4 GiB` 连续槽位实现 100% 零拷贝）；
-  - **D3（`0237`，实施中）**：Command-Mode 按帧 Kickoff（关闭 `INTF1 autorefresh`，仅新帧 `CTL_START`，静止画面 0 DRAM/DSI 扫描流量，超时自动回退 `autorefresh`）；
-  - **D4**：收口默认开关、清理旧路径与 Panic 画面刷新适配。
+  - **D2 / D2b（`0236`/`0237`，已实机闭环）**：早启动双槽 `<4 GiB` 连续池 + `IOSurface` 零拷贝直扫（`953/953` = `100%` 零拷贝、`0 B` CPU 拷贝、`512 us` `CleanPoC`、L1-3 冷唤醒直指 `id=2/3`）；
+  - **D3（`0237`，已实机闭环）**：Command-Mode 按帧 Kickoff（关闭 `INTF1 autorefresh`，`951/951` `CTL_START`、`fallbacks=0`、静止 2 分钟+ 零 DRAM/DSI 扫描流量且 `59.95 Hz` RD_PTR 稳定、L1-3 唤醒自动重入）；
+  - **D4（`0238`，实施中）**：无锁 Panic 屏幕恢复钩子（亮屏 panic 自动切回 ABL `0x9d200000` + `autorefresh=0x80000001`，息屏 GDSC 掉电时零 MMIO 写）+ 默认 60 Hz 清理。
 - **尚未覆盖**：GPU（Adreno 640 / GMU）渲染、Wi-Fi、蓝牙、蜂窝、音频、相机等驱动尚未实现。Setup/激活和安全策略仍是移植环境配置，AppleKeyStore/AMFI 等兼容存根不提供原机数据保护。已知问题见 [BUGS](docs/BUGS.md)。
 
 ## 构建与测试

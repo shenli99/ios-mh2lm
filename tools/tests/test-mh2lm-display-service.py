@@ -672,6 +672,7 @@ extern "C" void sweet_touch_irq_action(void*,void*,void*,int) {}
 extern "C" void sweet_touch_irq_own_line(void) {}
 extern "C" void sweet_touch_irq_delegate_line(unsigned) {}
 extern "C" void sweet_touch_irq_release_line(void) {}
+extern "C" void (*sweet_mdss_panic_hook)(void) = nullptr;
 #endif
 '''
 pool_fixture = r'''

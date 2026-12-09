@@ -255,6 +255,7 @@ SweetMDSS::pauseIRQ(void)
   dp_wr(tear,8,MDSS_RDPTR_BIT);
  }
  fFlipInFlight=false; fFlipLatched=false; fKickoffActive=false;
+ __atomic_store_n(&gMdssPanicDisplayOn,0u,__ATOMIC_RELEASE);
  if (fIrqPhase==2 && fIrqTimer) fIrqTimer->cancelTimeout();
  if (fWindowFrames) reportIRQ(true);
  if (fIrqPhase==2 && fIrqMode>=2) {
@@ -294,6 +295,7 @@ SweetMDSS::armIRQ(void)
  dp_wr(tear,0,MDSS_RDPTR_BIT);
  if (dp_rd(tear,0)!=MDSS_RDPTR_BIT) { failIRQ("RD_PTR enable readback"); return false; }
  __atomic_store_n(&fIrqState,IrqArmed,__ATOMIC_RELEASE);
+ __atomic_store_n(&gMdssPanicDisplayOn,1u,__ATOMIC_RELEASE);
  dp_wr(fMaps[11]->getVirtualAddress(),0x10c,MDSS_IRQ_BIT);
  if (!waitIRQ()) { failIRQ("GIC rearm RWP"); return false; }
  setProperty("SweetDisplayInterruptEnabled",true);

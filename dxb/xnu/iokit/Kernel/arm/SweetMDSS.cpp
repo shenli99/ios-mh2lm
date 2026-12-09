@@ -7,6 +7,26 @@
  */
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 #include "SweetDisplayBackend.h"
+extern "C" void (*sweet_mdss_panic_hook)(void);
+static vm_offset_t gMdssPanicSspp, gMdssPanicCtl, gMdssPanicIntf1;
+static unsigned gMdssPanicDisplayOn;
+static void
+sweet_mdss_panic_restore_display(void)
+{
+ if (!__atomic_load_n(&gMdssPanicDisplayOn,__ATOMIC_ACQUIRE)) return;
+ vm_offset_t sspp=__atomic_load_n(&gMdssPanicSspp,__ATOMIC_ACQUIRE);
+ vm_offset_t ctl=__atomic_load_n(&gMdssPanicCtl,__ATOMIC_ACQUIRE);
+ vm_offset_t intf=__atomic_load_n(&gMdssPanicIntf1,__ATOMIC_ACQUIRE);
+ if (!sspp || !ctl || !intf) return;
+ *(volatile uint32_t *)(sspp+0x08)=0u;
+ *(volatile uint32_t *)(sspp+0x24)=4320u;
+ *(volatile uint32_t *)(sspp+0x14)=0x9d200000u;
+ *(volatile uint32_t *)(ctl+0x18)=1u;
+ *(volatile uint32_t *)(intf+0x2b4)=0x80000001u;
+#if defined(__aarch64__)
+ __asm__ volatile("dsb sy" ::: "memory");
+#endif
+}
 #include "SweetScanoutPool.h"
 #include "SweetRPMh.h"
 #include "SweetPanelPins.h"
@@ -748,6 +768,10 @@ SweetMDSS::start(IOService *provider)
  /* Continuous splash is already on. No reset/init sequence is replayed. */
  fPanelState=PanelOn;
  publishPanelState();
+ __atomic_store_n(&gMdssPanicSspp,dp_sspp,__ATOMIC_RELEASE);
+ __atomic_store_n(&gMdssPanicCtl,dp_ctl,__ATOMIC_RELEASE);
+ __atomic_store_n(&gMdssPanicIntf1,dp_intf1,__ATOMIC_RELEASE);
+ __atomic_store_n(&gMdssPanicDisplayOn,1u,__ATOMIC_RELEASE);
  int probe=1; (void)PE_parse_boot_argn("sweetdispprobe",&probe,sizeof(probe));
  if (probe) fProbe->setTimeoutMS(30000);
  setProperty("SweetDisplayBackendVersion",1ULL,32);
@@ -1279,6 +1303,8 @@ SweetMDSS::willTerminate(IOService *provider,IOOptionBits options)
 void
 SweetMDSS::stop(IOService *provider)
 {
+ __atomic_store_n(&sweet_mdss_panic_hook,(void (*)(void))NULL,__ATOMIC_RELEASE);
+ __atomic_store_n(&gMdssPanicDisplayOn,0u,__ATOMIC_RELEASE);
  if (fGateAdded) (void)fGate->runAction(stopAction);
  stopNoCIRQ();
  closeDisplayResources();

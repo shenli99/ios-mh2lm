@@ -663,7 +663,11 @@ AppleCLCD::start(IOService *provider)
 		return false;
 	}
 	fVsyncAdded=true;
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	uint32_t hz = fFlipRequested ? 60 : 10;
+#else
 	uint32_t hz = 10;
+#endif
 	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
 	int preserveOff = 0;

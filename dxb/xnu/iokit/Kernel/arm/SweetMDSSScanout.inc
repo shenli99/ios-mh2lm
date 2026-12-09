@@ -288,9 +288,11 @@ SweetMDSS::scanoutTimerAction(OSObject *owner,IOTimerEventSource *sender)
  if (!s->fScanoutStatus.flush && s->fScanoutStatus.done && s->fFrameCount>s->fScanoutSubmitFrame) {
   s->fScanoutState=SweetScanoutActive;
   s->fActiveScanoutPA=s->fHardwarePool->physical(0);
+  __atomic_store_n(&sweet_mdss_panic_hook,&sweet_mdss_panic_restore_display,__ATOMIC_RELEASE);
   s->setProperty("SweetScanoutHandoffState",(unsigned long long)s->fScanoutState,32);
   SWEET_LOG_INFO("SWEET MDSS SCANOUT: transfer observed A=%#llx frame=%llu flush=%#x fresh-pp-done=%#x raw-fsr=%#x; requested source, echo diagnostic; lifetime pin remains\n",
       s->fScanoutStatus.address,s->fFrameCount,s->fScanoutStatus.flush,s->fScanoutStatus.done,s->fScanoutStatus.fsr);
+  SWEET_LOG_INFO("SWEET MDSS PANIC: planID=D4 phase=armed abl=0x9d200000 stride=4320 restore-auto=1\n");
   return;
  }
  sender->setTimeoutMS(1);

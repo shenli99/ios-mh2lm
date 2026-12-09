@@ -274,6 +274,13 @@ extern void sweet_log_append(const char *c, int size);  /* bsd/dev/sweet_ufs.c *
  * the GUI. A panic draws again.
  */
 int sweet_console_muted;
+/*
+ * D4: Optional lock-free display restore hook registered by SweetMDSS once
+ * scanout leaves the ABL buffer / disables autorefresh. Invoked at most once
+ * on panic so kernel panic text drawn to 0x9d200000 is visible on screen.
+ */
+void (*sweet_mdss_panic_hook)(void);
+static int sweet_panic_display_restored;
 #endif
 
 static inline void
@@ -283,7 +290,12 @@ _cnputs(char *c, int size, bool poll)
 
 #if defined(ARM64_BOARD_CONFIG_SWEET)
 	sweet_log_append(c, size);
-	if (sweet_console_muted && !panic_active()) {
+	if (panic_active()) {
+		void (*hook)(void) = __atomic_load_n(&sweet_mdss_panic_hook, __ATOMIC_ACQUIRE);
+		if (hook != NULL && __atomic_exchange_n(&sweet_panic_display_restored, 1, __ATOMIC_ACQ_REL) == 0) {
+			hook();
+		}
+	} else if (sweet_console_muted) {
 		return;
 	}
 #endif
