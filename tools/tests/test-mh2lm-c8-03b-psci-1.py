@@ -83,6 +83,7 @@ tcs_fns = '\n\n'.join([
 
 psci_fns = '\n\n'.join([
     extract_fn(cpu_cpp, 'sweet_psci_retention_state_for_mode('),
+    extract_fn(cpu_cpp, 'sweet_psci_c4_eligible('),
     extract_fn(cpu_cpp, 'sweet_cpu_psci_idle(void)\n{'),
 ])
 
@@ -196,11 +197,19 @@ public:
         IOQcomApssProfileStats *out);
 };
 
-/* PSCI-1/1b host stubs */
+/* PSCI-1/1b/2a host stubs */
 constexpr uint64_t kPsciCpuSuspend64       = 0xC4000001ULL;
 constexpr uint32_t kPsciStateC1Retention   = 0x00000001u;
 constexpr uint32_t kPsciStateD1Retention   = 0x01000011u;
+constexpr uint32_t kPsciStateC4RailPc      = 0x40000004u;
 constexpr uint32_t kPsciPowerStateResetBit = 1u << 30;
+typedef int boolean_t;
+#ifndef FALSE
+#define FALSE 0
+#endif
+#ifndef DSB_SY
+#define DSB_SY 15
+#endif
 
 struct SweetPsciCpuStats {
     uint64_t entries;
@@ -212,6 +221,14 @@ struct SweetPsciCpuStats {
     uint64_t d1Denied;
     uint64_t d1Errs;
     uint64_t d1ResTicks;
+    uint64_t c4Entries;
+    uint64_t c4WarmResumes;
+    uint64_t c4EarlyReturns;
+    uint64_t c4Denied;
+    uint64_t c4Errs;
+    uint64_t c4ResTicks;
+    uint64_t c4EnterTicks;
+    uint32_t c4InFlight;
 } __attribute__((aligned(64)));
 
 constexpr int32_t kPsciRetDenied = -3;
@@ -227,6 +244,11 @@ static uint32_t gPsciTargetCpus;
 static uint32_t gPsciD1Active;
 static uint32_t gPsciD1Fallback;
 static int32_t  gPsciD1LastErr;
+static uint32_t gPsciC4Active;
+static uint32_t gPsciC4Fallback;
+static uint32_t gPsciC4Mask;
+static int32_t  gPsciC4LastErr;
+static uint64_t gPsciC4EntryPa;
 
 static int gMockCpu = 0;
 static uint64_t gMockCntvct = 100000ULL;
@@ -238,8 +260,10 @@ static uint64_t gMockLastFid = 0;
 static uint64_t gMockLastState = 0;
 
 static int cpu_number(void) { return gMockCpu; }
+static boolean_t sweet_cpu_c4_timer_clear(void) { return FALSE; }
 static uint64_t mock_rsr64(const char *) { gMockCntvct += 19200ULL; return gMockCntvct; }
 static void mock_wfi(void) { gMockWfiCalls++; }
+static void mock_dsb(int) {}
 static int32_t sweet_psci_call(uint64_t fid, uint64_t a1, uint64_t, uint64_t) {
     gMockSmcCalls++;
     gMockLastFid = fid;
@@ -250,6 +274,7 @@ static int32_t sweet_psci_call(uint64_t fid, uint64_t a1, uint64_t, uint64_t) {
 
 #define __builtin_arm_rsr64(x) mock_rsr64(x)
 #define __builtin_arm_wfi() mock_wfi()
+#define __builtin_arm_dsb(x) mock_dsb(x)
 '''
 
 HARNESS_MAIN = r'''

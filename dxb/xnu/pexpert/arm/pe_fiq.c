@@ -26,6 +26,9 @@ static vm_offset_t gicd_base;
 static vm_offset_t gicd_size;
 static vm_offset_t gicr_base;
 static vm_offset_t gicr_size;
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+static vm_offset_t gicr_pe_bases[SWEET_SMP_MAX_CPUS];
+#endif
 
 static uint32_t
 _gic_read32(vm_offset_t addr)
@@ -178,6 +181,12 @@ pe_init_fiq()
 
 	// Find the redistributor for this processor
 	vm_offset_t gicr_pe_base = find_gicr_pe_base();
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	unsigned int gicr_cpu = (unsigned int)ml_get_cpu_number_local();
+	if (gicr_cpu < SWEET_SMP_MAX_CPUS) {
+		gicr_pe_bases[gicr_cpu] = gicr_pe_base;
+	}
+#endif
 
 	// Mark this PE to be awake
 	uint32_t gicr_waker = gicr_read32(GICR_WAKER);
@@ -255,9 +264,78 @@ pe_init_fiq()
 	__builtin_arm_isb(ISB_SY);
 #endif /* SWEET */
 }
+
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+/*
+ * PSCI-2a warm-boot resume path: restore only this PE's GICv3 redistributor
+ * wake state, SGI/PPI enables, and ICC_* CPU interface registers. Never touch
+ * global GICD_CTLR or perform mappings/allocations during per-CPU idle exit.
+ */
+void
+pe_reinit_fiq_warm(void)
+{
+	if (!gicr_base) {
+		return;
+	}
+
+	vm_offset_t gicr_pe_base = 0;
+	unsigned int gicr_cpu = (unsigned int)ml_get_cpu_number_local();
+	if (gicr_cpu < SWEET_SMP_MAX_CPUS) {
+		gicr_pe_base = gicr_pe_bases[gicr_cpu];
+	}
+	if (!gicr_pe_base) {
+		gicr_pe_base = find_gicr_pe_base();
+		if (gicr_cpu < SWEET_SMP_MAX_CPUS) {
+			gicr_pe_bases[gicr_cpu] = gicr_pe_base;
+		}
+	}
+
+	uint32_t gicr_waker = gicr_read32(GICR_WAKER);
+	if (gicr_waker & (GICR_WAKER_PROCESSORSLEEP | GICR_WAKER_CHILDRENASLEEP)) {
+		gicr_waker &= ~GICR_WAKER_PROCESSORSLEEP;
+		gicr_write32(GICR_WAKER, gicr_waker);
+
+		uint64_t gicr_wake_deadline;
+		nanoseconds_to_deadline(os_atomic_load(&gicr_wake_timeout_ns, relaxed), &gicr_wake_deadline);
+		while (gicr_read32(GICR_WAKER) & GICR_WAKER_CHILDRENASLEEP) {
+			if (gicr_wake_timeout_ns > 0 && mach_absolute_time() > gicr_wake_deadline) {
+				panic("%s: core %u timed out waiting for redistributor to wake up",
+				    __func__, ml_get_cpu_number_local());
+			}
+		}
+	}
+
+	gicr_write32(GICR_IGROUPR0, 0xFFFFFFFF);
+	for (unsigned int i = 0; i < 32; i += 4) {
+		gicr_write32(GICR_IPRIORITYR0 + i, 0xA0A0A0A0);
+	}
+	gicr_write32(GICR_ISENABLER0, (1U << sweet_vtimer_intid) | (1U << SWEET_IPI_SGI));
+
+	uint64_t icc_sre = __builtin_arm_rsr64("ICC_SRE_EL1");
+	icc_sre |= ICC_SRE_SRE;
+	__builtin_arm_wsr64("ICC_SRE_EL1", icc_sre);
+	__builtin_arm_isb(ISB_SY);
+
+	__builtin_arm_wsr64("ICC_BPR1_EL1", 0);
+	__builtin_arm_wsr64("ICC_PMR_EL1", 0xFF);
+
+	uint64_t icc_ctlr = __builtin_arm_rsr64("ICC_CTLR_EL1");
+	icc_ctlr &= ~ICC_CTLR_EOIMODE;
+	__builtin_arm_wsr64("ICC_CTLR_EL1", icc_ctlr);
+
+	__builtin_arm_wsr64("ICC_IGRPEN1_EL1", 1);
+	__builtin_arm_isb(ISB_SY);
+}
+#endif /* ARM64_BOARD_CONFIG_MH2LM */
 #else
 void
 pe_init_fiq()
 {
 }
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+void
+pe_reinit_fiq_warm(void)
+{
+}
+#endif
 #endif

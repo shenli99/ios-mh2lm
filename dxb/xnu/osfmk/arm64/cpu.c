@@ -101,7 +101,9 @@ extern void __attribute__((noreturn)) arm64_prepare_for_sleep(boolean_t deep_sle
 extern void __attribute__((noreturn)) arm64_prepare_for_sleep(boolean_t deep_sleep);
 #endif
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
+#include <kern/timer_call.h>
 extern void sweet_cpu_psci_idle(void);
+boolean_t sweet_cpu_c4_timer_clear(void);
 #endif
 
 extern void arm64_force_wfi_clock_gate(void);
@@ -969,6 +971,31 @@ cpu_start(int cpu)
 }
 
 
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+/*
+ * PSCI-2a admission helper: C4 rail-pc (0x40000004) powers down the per-core
+ * architected virtual timer, so only non-boot CPUs with zero pending local
+ * timer deadlines (rtclock_timer, idle_timer, running_timers) may enter C4.
+ */
+boolean_t
+sweet_cpu_c4_timer_clear(void)
+{
+	cpu_data_t *cdp = getCpuDatap();
+	if (cdp == NULL || cdp == &BootCpuData) {
+		return FALSE;
+	}
+	if (cdp->rtclock_timer.deadline != EndOfAllTime ||
+	    cdp->idle_timer_deadline != 0x0ULL) {
+		return FALSE;
+	}
+	processor_t proc = PERCPU_GET_RELATIVE(processor, cpu_data, cdp);
+	if (running_timers_deadline(proc) != EndOfAllTime) {
+		return FALSE;
+	}
+	return TRUE;
+}
+#endif /* ARM64_BOARD_CONFIG_MH2LM */
+
 #if defined(SWEET)
 /* Bring-up observer: the self-SGI clears SIGPdisabled after IRQs unmask. */
 boolean_t sweet_cpu_signal_is_enabled(unsigned int cpu);
@@ -1262,6 +1289,11 @@ cpu_machine_idle_init(boolean_t from_boot)
 #endif
 	cpu_data_ptr->cpu_reset_handler = resume_idle_cpu_paddr;
 	clean_dcache((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t), FALSE);
+#if defined(SWEET)
+	/* Warm-reset vector loads cpu_reset_handler with MMU/caches off: push to PoC. */
+	CleanPoC_DcacheRegion_Force((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t));
+	__builtin_arm_dsb(DSB_SY);
+#endif
 }
 
 _Atomic uint32_t cpu_idle_count = 0;

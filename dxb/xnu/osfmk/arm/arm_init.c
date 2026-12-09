@@ -74,6 +74,9 @@
 #include <sys/kdebug.h>
 
 #include <pexpert/pexpert.h>
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+extern void sweet_cpu_psci_resume_from_reset(void);
+#endif
 
 #include <console/serial_protos.h>
 
@@ -836,6 +839,12 @@ arm_init_idle_cpu(
 	if (cpu_data_ptr->cpu_user_debug != NULL) {
 		arm_debug_set(NULL);
 	}
+
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	pe_reinit_fiq_warm();
+	ClearIdlePop(FALSE);
+	sweet_cpu_psci_resume_from_reset();
+#endif
 
 	fiq_context_init(FALSE);
 
