@@ -462,6 +462,72 @@ static int panelBackendClose(uint64_t session)
 }
 uint64_t SweetTouchPanel::nowNS(void)
 { uint64_t n=0; absolutetime_to_nanoseconds(mach_absolute_time(),&n); return n; }
+bool SweetTouchPanel::attachTlmmIrq(void)
+{
+ TLMMGPIOController *pinController = TLMMGPIOController::getController();
+ if (!pinController) return false;
+ AGPIO *pin = pinController->acquirePin(SWEET_TOUCH_IRQ_PIN, "sweet-touch-attention");
+ if (!pin) return false;
+ if (pin->setInterrupt(TLMM_IRQ_LEVEL_LOW, sweet_touch_tlmm_irq, this) != kIOReturnSuccess) {
+  pin->put();
+  return false;
+ }
+ fIRQPin = pin;
+ __atomic_store_n(&fIRQViaTLMM, true, __ATOMIC_RELEASE);
+ fIRQRegistered = true;
+ /* The summary SPI belongs to the pin controller; this facade owns the pad. */
+ sweet_touch_irq_delegate_line(1);
+ SWEET_LOG_INFO("SWEET TOUCH PANEL: ATTENTION pad gpio%u claimed through its AGPIO handle and delegated to the TLMM summary line; no GIC source on the nub\n",SWEET_TOUCH_IRQ_PIN);
+ return true;
+}
+
+void SweetTouchPanel::installIrqHooks(void)
+{
+ if (!fIRQRegistered) return;
+ /* Function pointers are stable after installation. Detach gates the binding
+  * and drains readers instead of racing the worker with pointer removal. */
+ __atomic_store_n(&ts_irq_mask_fn,sweet_touch_panel_mask,__ATOMIC_RELEASE);
+ __atomic_store_n(&ts_irq_unmask_fn,sweet_touch_panel_unmask,__ATOMIC_RELEASE);
+ if (__atomic_load_n(&fIRQViaTLMM, __ATOMIC_ACQUIRE)) {
+  __atomic_store_n(&ts_irq_ack_fn,sweet_touch_panel_ack,__ATOMIC_RELEASE);
+  __atomic_store_n(&ts_irq_prepare_fn,sweet_touch_panel_prepare,__ATOMIC_RELEASE);
+  __atomic_store_n(&ts_irq_probe_pending_fn,sweet_touch_panel_probe_pending,__ATOMIC_RELEASE);
+  __atomic_store_n(&ts_irq_cfg_fn,sweet_touch_panel_configuration,__ATOMIC_RELEASE);
+ }
+}
+
+void SweetTouchPanel::finishRegistration(void)
+{
+ bool expected = false;
+ if (!__atomic_compare_exchange_n(&fServiceRegistered, &expected, true,
+     false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+  return;
+ }
+ installIrqHooks();
+ SWEET_LOG_INFO("SWEET TOUCH PANEL: native binding mode=%u; sole legacy worker retained, no automatic pause/resume\n",fMode);
+ registerService();
+}
+
+bool SweetTouchPanel::tlmmMatched(void *target, void *, IOService *, IONotifier *)
+{
+ SweetTouchPanel *self = (SweetTouchPanel *)target;
+ if (!self || __atomic_load_n(&self->fTlmmStopping, __ATOMIC_ACQUIRE) || self->isInactive()) {
+  return true;
+ }
+ if (!TLMMGPIOController::getController()) return true;
+ bool expected = false;
+ if (!__atomic_compare_exchange_n(&self->fTlmmCompleted, &expected, true,
+     false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+  return true;
+ }
+ if (!self->attachTlmmIrq()) {
+  SWEET_LOG_WARN("SWEET TOUCH PANEL: deferred TLMM gpio%u claim failed; publishing without GIC steal\n",
+      SWEET_TOUCH_IRQ_PIN);
+ }
+ self->finishRegistration();
+ return true;
+}
+
 bool SweetTouchPanel::start(IOService *p)
 {
  int mode=0;(void)PE_parse_boot_argn("sweettouchpanel",&mode,sizeof(mode));
@@ -479,31 +545,48 @@ bool SweetTouchPanel::start(IOService *p)
  fGateAdded=true;
  if (fLoop->addEventSource(fTimer)!=kIOReturnSuccess) return false;
  fTimerAdded=true;fAccepting=true;
+ if (!sweet_touch_hook_bind(this)) return false;
+
+ setProperty("SweetTouchPanelABI",1ULL,32);
+ setProperty("SweetTouchPanelWritesEnabled",sweetTouchPanelNative(mode));
+ (void)attachPowerPlane(p);
 
  /*
-  * The ADT node carries <INTID TYPE FLAGS> plus interrupt-parent; the provider
-  * (its IOPlatformDevice nub) owns the resolved source. Registering here makes
-  * the controller dispatch this driver instead of the old sleh predicate, and
-  * the hooks below route enable/mask back through IOService::*Interrupt.
+  * INTID 240 is the TLMM summary line, not a dedicated touch line. In mode 3
+  * the pin controller owns INTID 240 and this facade requests gpio122 through
+  * AGPIO. If TLMMGPIOController has not matched yet (IOKit boot-order race),
+  * defer both the pad claim and registerService() to a standard IOKit matching
+  * notification instead of falling back and stealing INTID 240 on the nub.
   */
+ if (fMode==3) {
+  if (TLMMGPIOController::getController()!=NULL) {
+   if (attachTlmmIrq()) {
+    finishRegistration();
+    return true;
+   }
+  } else {
+   OSDictionary *matching = IOService::serviceMatching("TLMMGPIOController");
+   if (matching) {
+    fTlmmNotifier = IOService::addMatchingNotification(
+        gIOFirstMatchNotification, matching, tlmmMatched, this);
+    matching->release();
+   }
+   if (fTlmmNotifier) {
+    if (!__atomic_load_n(&fServiceRegistered, __ATOMIC_ACQUIRE)) {
+     SWEET_LOG_INFO("SWEET TOUCH PANEL: TLMMGPIOController not ready yet; deferring ATTENTION pad gpio%u claim and registerService (no GIC steal)\n",
+         SWEET_TOUCH_IRQ_PIN);
+    }
+    return true;
+   }
+   SWEET_LOG_WARN("SWEET TOUCH PANEL: failed to watch TLMMGPIOController; falling back to ADT nub\n");
+  }
+ }
+
  /*
-  * INTID 240 is the TLMM summary line, not a dedicated touch line. When the
-  * pin controller owns it, the pad interrupt is requested here and no GIC
-  * source is registered on this nub: one owner per line, per-pad status.
-  * Without sweetgpioirq=1 the request is unsupported and the proven nub path
-  * below stays in charge.
+  * Legacy / non-delegated nub path: the ADT node carries <INTID TYPE FLAGS>
+  * plus interrupt-parent; the provider owns the resolved source.
   */
- TLMMGPIOController *pinController = TLMMGPIOController::getController();
- if (fMode==3 && pinController &&
-     (fIRQPin=pinController->acquirePin(SWEET_TOUCH_IRQ_PIN,
-      "sweet-touch-attention"))!=NULL &&
-     fIRQPin->setInterrupt(TLMM_IRQ_LEVEL_LOW, sweet_touch_tlmm_irq,
-      this)==kIOReturnSuccess) {
-  fIRQViaTLMM=true;fIRQRegistered=true;
-  /* The summary SPI belongs to the pin controller; this facade owns the pad. */
-  sweet_touch_irq_delegate_line(1);
-  SWEET_LOG_INFO("SWEET TOUCH PANEL: ATTENTION pad gpio%u claimed through its AGPIO handle and delegated to the TLMM summary line; no GIC source on the nub\n",SWEET_TOUCH_IRQ_PIN);
- } else if (p->propertyExists("IOInterruptSpecifiers")) {
+ if (p->propertyExists("IOInterruptSpecifiers")) {
   if (p->registerInterrupt(0, NULL, (IOInterruptAction)sweet_touch_irq_action, NULL)==kIOReturnSuccess) {
    fIRQProvider=p;fIRQRegistered=true;
    /* INTID 240 is this nub's own source: the worker keeps its distributor
@@ -516,28 +599,8 @@ bool SweetTouchPanel::start(IOService *p)
  } else {
   SWEET_LOG_ERROR("SWEET TOUCH PANEL: ADT node has no interrupt specifier; touch IRQ unavailable\n");
  }
- /* A pad handle that did not end up owning the interrupt must go back: the
-  * nub path above and the pad path are exclusive, never both. */
- if (!fIRQViaTLMM && fIRQPin) { fIRQPin->put(); fIRQPin=NULL; }
- if (!sweet_touch_hook_bind(this)) return false;
- if (fIRQRegistered) {
-  /* Function pointers are stable after installation. Detach gates the binding
-   * and drains readers instead of racing the worker with pointer removal. */
-  __atomic_store_n(&ts_irq_mask_fn,sweet_touch_panel_mask,__ATOMIC_RELEASE);
-  __atomic_store_n(&ts_irq_unmask_fn,sweet_touch_panel_unmask,__ATOMIC_RELEASE);
-  if (fIRQViaTLMM) {
-   __atomic_store_n(&ts_irq_ack_fn,sweet_touch_panel_ack,__ATOMIC_RELEASE);
-   __atomic_store_n(&ts_irq_prepare_fn,sweet_touch_panel_prepare,__ATOMIC_RELEASE);
-   __atomic_store_n(&ts_irq_probe_pending_fn,sweet_touch_panel_probe_pending,__ATOMIC_RELEASE);
-   __atomic_store_n(&ts_irq_cfg_fn,sweet_touch_panel_configuration,__ATOMIC_RELEASE);
-  }
- }
-
- setProperty("SweetTouchPanelABI",1ULL,32);
- setProperty("SweetTouchPanelWritesEnabled",sweetTouchPanelNative(mode));
- (void)attachPowerPlane(p);
- SWEET_LOG_INFO("SWEET TOUCH PANEL: native binding mode=%u; sole legacy worker retained, no automatic pause/resume\n",fMode);
- registerService();return true;
+ finishRegistration();
+ return true;
 }
 void SweetTouchPanel::refresh(void)
 {
@@ -864,9 +927,11 @@ IOReturn SweetTouchPanel::powerStateDidChangeTo(IOPMPowerFlags, unsigned long, I
 }
 
 bool SweetTouchPanel::willTerminate(IOService *p,IOOptionBits o)
-{ detachPowerPlane(); shutdown(); return IOService::willTerminate(p,o); }
+{ __atomic_store_n(&fTlmmStopping,true,__ATOMIC_RELEASE); detachPowerPlane(); shutdown(); return IOService::willTerminate(p,o); }
 void SweetTouchPanel::stop(IOService *p)
 {
+ __atomic_store_n(&fTlmmStopping,true,__ATOMIC_RELEASE);
+ if (fTlmmNotifier) { fTlmmNotifier->remove(); fTlmmNotifier=NULL; }
  detachPowerPlane();
  shutdown();
  sweet_touch_hook_detach(this);
@@ -881,13 +946,15 @@ void SweetTouchPanel::stop(IOService *p)
    (void)fIRQProvider->disableInterrupt(0);
    (void)fIRQProvider->unregisterInterrupt(0);
   }
-  fIRQRegistered=false;fIRQProvider=NULL;fIRQViaTLMM=false;
+  fIRQRegistered=false;fIRQProvider=NULL;__atomic_store_n(&fIRQViaTLMM,false,__ATOMIC_RELEASE);
  }
  if (fClient) SWEET_LOG_WARN("SWEET TOUCH PANEL: consumer still attached at stop; worker cancellation retained\n");
  IOService::stop(p);
 }
 void SweetTouchPanel::free(void)
 {
+ __atomic_store_n(&fTlmmStopping,true,__ATOMIC_RELEASE);
+ if (fTlmmNotifier) { fTlmmNotifier->remove(); fTlmmNotifier=NULL; }
  detachPowerPlane();
  if (fPmLock) { IOLockFree(fPmLock); fPmLock=NULL; }
  shutdown();
@@ -903,7 +970,7 @@ void SweetTouchPanel::free(void)
    (void)fIRQProvider->disableInterrupt(0);
    (void)fIRQProvider->unregisterInterrupt(0);
   }
-  fIRQRegistered=false;fIRQProvider=NULL;fIRQViaTLMM=false;
+  fIRQRegistered=false;fIRQProvider=NULL;__atomic_store_n(&fIRQViaTLMM,false,__ATOMIC_RELEASE);
  }
  if (fGateAdded) { fLoop->removeEventSource(fGate);fGateAdded=false; }
  OSSafeReleaseNULL(fTimer);OSSafeReleaseNULL(fGate);OSSafeReleaseNULL(fLoop);

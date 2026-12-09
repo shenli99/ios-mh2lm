@@ -558,21 +558,29 @@ IOQcomDWC3::recordLinkEvent(uint32_t linkState, uint32_t dsts)
 		fSuspendEnters++;
 		stateName = "suspended";
 		needAutoSuspend = !fPhyAutoSuspend;
-		fUsbCurrentState = (uint32_t)kIOQcomDwc3UsbCurrentSuspended;
-		fUsbMaxMa = 100u;
-		curState = fUsbCurrentState;
-		curMa = fUsbMaxMa;
-		notifyCurrent = true;
-	} else if (linkState == kIOQcomDwc3LinkActive) {
-		if (prev == kIOQcomDwc3LinkSuspended) {
-			fSuspendExits++;
-			fUsbCurrentState = fUsbConfigured
-			    ? (uint32_t)kIOQcomDwc3UsbCurrentConfigured
-			    : (uint32_t)kIOQcomDwc3UsbCurrentUnconfigured;
-			fUsbMaxMa = fUsbConfigured ? fUsbConfiguredMa : fUsbUnconfMa;
+		/* Only enter USB SUSPENDED (100 mA) from an active USB host session
+		 * (UNCONFIGURED or CONFIGURED). Spurious suspend events on VBUS rise
+		 * for a wall charger (when state is NONE) must stay NONE. */
+		if (fUsbCurrentState == (uint32_t)kIOQcomDwc3UsbCurrentUnconfigured ||
+		    fUsbCurrentState == (uint32_t)kIOQcomDwc3UsbCurrentConfigured) {
+			fUsbCurrentState = (uint32_t)kIOQcomDwc3UsbCurrentSuspended;
+			fUsbMaxMa = 100u;
 			curState = fUsbCurrentState;
 			curMa = fUsbMaxMa;
 			notifyCurrent = true;
+		}
+	} else if (linkState == kIOQcomDwc3LinkActive) {
+		if (prev == kIOQcomDwc3LinkSuspended) {
+			fSuspendExits++;
+			if (fUsbCurrentState == (uint32_t)kIOQcomDwc3UsbCurrentSuspended) {
+				fUsbCurrentState = fUsbConfigured
+				    ? (uint32_t)kIOQcomDwc3UsbCurrentConfigured
+				    : (uint32_t)kIOQcomDwc3UsbCurrentUnconfigured;
+				fUsbMaxMa = fUsbConfigured ? fUsbConfiguredMa : fUsbUnconfMa;
+				curState = fUsbCurrentState;
+				curMa = fUsbMaxMa;
+				notifyCurrent = true;
+			}
 		}
 		stateName = "active";
 	}

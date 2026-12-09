@@ -75,6 +75,8 @@ class SweetTouchPanel : public IOService {
  /* INTID 240 is the TLMM summary line. When the controller owns it the
   * interrupt is requested per pad and no GIC source touches this nub. */
  bool fIRQViaTLMM;
+ IONotifier *fTlmmNotifier;
+ bool fTlmmCompleted, fTlmmStopping, fServiceRegistered;
  unsigned fMode;
  uint64_t fSession, fClient, fNextClient, fDeadline;
  SweetTouchPanelStatus fStatus;
@@ -88,7 +90,11 @@ class SweetTouchPanel : public IOService {
  enum Operation { OpAttach, OpDetach, OpQuery, OpQuiesce, OpResume, OpStop, OpInfo, OpCancel, OpFailed };
  static IOReturn action(OSObject *,void *,void *,void *,void *);
  static void timerAction(OSObject *,IOTimerEventSource *);
+ static bool tlmmMatched(void *,void *,IOService *,IONotifier *);
  static uint64_t nowNS(void);
+ bool attachTlmmIrq(void);
+ void installIrqHooks(void);
+ void finishRegistration(void);
  void refresh(void);
  void shutdown(void);
  bool attachPowerPlane(IOService *);
@@ -119,7 +125,7 @@ public:
  bool irqConfigureInput(void);
  bool irqLevel(void) const;
  bool irqStatusPending(void) const;
- bool irqViaTlmm(void) const { return fIRQViaTLMM && fIRQPin != NULL; }
+ bool irqViaTlmm(void) const { return __atomic_load_n(&fIRQViaTLMM, __ATOMIC_ACQUIRE) && fIRQPin != NULL; }
  static bool bindNativeBackend(const SweetTouchBackendOps *ops, void *ctx);
  static void unbindNativeBackend(void *ctx);
  static bool panelIrqViaTlmm(void);

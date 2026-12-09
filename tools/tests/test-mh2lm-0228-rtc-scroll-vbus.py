@@ -576,13 +576,25 @@ int main() {
         assert(gVbusHookCalls.size() == 2 && gVbusHookCalls.back() == 1);
         assert(dwc->copySnapshot(&snap) == kIOReturnSuccess && snap.vbusPresent);
 
+        /* T11: Spurious DWC3 suspend on VBUS rise (wall charger, state=NONE)
+         * must NOT enter USB SUSPENDED (100 mA), and subsequent active stays NONE. */
+        size_t evBefore = events.size();
+        sweet_dwc3_notify_link(2u, 0xe1fb1u); /* spurious suspend from NONE */
+        assert(events.size() == evBefore);
+        assert(dwc->copySnapshot(&snap) == kIOReturnSuccess);
+        assert(snap.usbCurrentState == kIOQcomDwc3UsbCurrentNone && snap.usbMaxMa == 0u);
+        sweet_dwc3_notify_link(1u, 0x20000u); /* active without host enum */
+        assert(events.size() == evBefore);
+        assert(dwc->copySnapshot(&snap) == kIOReturnSuccess);
+        assert(snap.usbCurrentState == kIOQcomDwc3UsbCurrentNone && snap.usbMaxMa == 0u);
+
         sweet_dwc3_set_current_sink(nullptr, nullptr);
         sweet_dwc3_set_vbus_hook(nullptr);
         dwc->stop(&prov);
         dwc->release();
     }
 
-    printf("PASS: 0228 IOQcomRTC + scrolling fbcon + VBUS/QSCRATCH hot-plug T1..T10 (%zu log rows <= 254B)\n", gLogs.size());
+    printf("PASS: 0228/0229 IOQcomRTC + scrolling fbcon + VBUS/QSCRATCH hot-plug T1..T11 (%zu log rows <= 254B)\n", gLogs.size());
     return 0;
 }
 '''
@@ -671,6 +683,9 @@ MUTATIONS = [
     ('M8_vbus_skip_hook', 'dwc3',
      'if (hook) hook(present ? 1 : 0);',
      '(void)hook;'),
+    ('M9_suspend_from_none_allowed', 'dwc3',
+     'if (fUsbCurrentState == (uint32_t)kIOQcomDwc3UsbCurrentUnconfigured ||\n\t\t    fUsbCurrentState == (uint32_t)kIOQcomDwc3UsbCurrentConfigured) {',
+     'if (true) {'),
 ]
 
 killed = 0

@@ -676,8 +676,8 @@ MUTATIONS = [
      'if (++c.failures >= SCB_ICL_MAX_FAILURES) {\n\t\t\tc.failed = true;\n\t\t\tc.lastError = SWEET_SPMI_VERIFY;',
      'if (false && ++c.failures >= SCB_ICL_MAX_FAILURES) {\n\t\t\tc.failed = true;\n\t\t\tc.lastError = SWEET_SPMI_VERIFY;'),
     ('M8_suspend_drops_configured', 'dwc3',
-     'fUsbCurrentState = (uint32_t)kIOQcomDwc3UsbCurrentSuspended;\n\t\tfUsbMaxMa = 100u;',
-     'fUsbConfigured = false; fUsbCurrentState = (uint32_t)kIOQcomDwc3UsbCurrentSuspended;\n\t\tfUsbMaxMa = 100u;'),
+     'fUsbCurrentState = (uint32_t)kIOQcomDwc3UsbCurrentSuspended;\n\t\t\tfUsbMaxMa = 100u;',
+     'fUsbConfigured = false; fUsbCurrentState = (uint32_t)kIOQcomDwc3UsbCurrentSuspended;\n\t\t\tfUsbMaxMa = 100u;'),
 ]
 
 killed = 0

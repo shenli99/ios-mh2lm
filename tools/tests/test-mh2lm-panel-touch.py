@@ -240,6 +240,55 @@ int main(){
   assert(!live&&!liveMaps&&!rawBlocks&&subscriptions.empty());tlmmIrqOK=0;
  }
 
+ // 0228/0229 boot-order race: mode 3 starts BEFORE TLMMGPIOController matches.
+ // Must NEVER steal shared TLMM summary SPI INTID 240 on the ADT nub, and must
+ // defer gpio122 AGPIO claim + registerService() to gIOFirstMatchNotification.
+ {
+  fixtures();touchPanelMode=3;tlmmAbsent=true;tlmmIrqOK=0;tlmmIrqPin=-1;
+  tlmmIrqMasks=tlmmIrqResumes=tlmmIrqFree=0;IOService::interruptRegistrations=0;
+  auto*rn=nub();auto*rs=make(rn);
+  assert(IOService::interruptRegistrations==0);
+  assert(!rs->fServiceRegistered&&!rs->irqViaTlmm()&&!SweetTouchPanel::panelIrqViaTlmm());
+  assert(subscriptions.size()==1);
+  // TLMMGPIOController arrives asynchronously: gpio122 claimed, hooks installed,
+  // service registered, still zero GIC registration on the touch nub.
+  tlmmAbsent=false;tlmmIrqOK=1;emit(gIOFirstMatchNotification,nullptr);
+  assert(IOService::interruptRegistrations==0);
+  assert(tlmmIrqPin==122&&tlmmIrqHandler!=nullptr);
+  assert(rs->fServiceRegistered&&rs->irqViaTlmm()&&SweetTouchPanel::panelIrqViaTlmm());
+  // Duplicate match notification is a no-op.
+  emit(gIOFirstMatchNotification,nullptr);
+  assert(tlmmIrqPin==122&&IOService::interruptRegistrations==0);
+  rs->irqMask();assert(tlmmIrqMasks==1);
+  rs->irqUnmask();assert(tlmmIrqResumes==1);
+  rs->stop(rn);assert(tlmmIrqFree==1&&tlmmIrqPin<0);
+  rs->release();dropNub(rn);queued.clear();
+  assert(!live&&!liveMaps&&!rawBlocks&&subscriptions.empty());
+  tlmmIrqOK=0;touchPanelMode=2;
+ }
+ // Stop before deferred TLMMGPIOController arrives: cleanly removes notifier,
+ // zero leaks and zero GIC steal.
+ {
+  fixtures();touchPanelMode=3;tlmmAbsent=true;tlmmIrqOK=0;tlmmIrqPin=-1;
+  IOService::interruptRegistrations=0;
+  auto*rn=nub();auto*rs=make(rn);
+  assert(!rs->fServiceRegistered&&subscriptions.size()==1&&IOService::interruptRegistrations==0);
+  rs->stop(rn);rs->release();dropNub(rn);queued.clear();
+  assert(!live&&!liveMaps&&!rawBlocks&&subscriptions.empty());
+  tlmmAbsent=false;touchPanelMode=2;
+ }
+ // Deferred TLMM arrival where pad IRQ is refused: still never steals INTID 240
+ // on the nub, and finishes registerService() so consumers are not wedged.
+ {
+  fixtures();touchPanelMode=3;tlmmAbsent=true;tlmmIrqOK=0;tlmmIrqPin=-1;
+  IOService::interruptRegistrations=0;
+  auto*rn=nub();auto*rs=make(rn);
+  tlmmAbsent=false;tlmmIrqOK=0;emit(gIOFirstMatchNotification,nullptr);
+  assert(IOService::interruptRegistrations==0&&!rs->irqViaTlmm()&&rs->fServiceRegistered);
+  rs->stop(rn);rs->release();dropNub(rn);queued.clear();
+  assert(!live&&!liveMaps&&!rawBlocks&&subscriptions.empty());
+  touchPanelMode=2;
+ }
  // Default service absent; metadata mode never changes worker or maps hardware.
  fixtures();assert(!sweet_touch_irq(122));assert(sweet_touch_irq(240));
  assert(tcFixtureIRQState()==2&&!(regs[TG+0x11c]&TB));
