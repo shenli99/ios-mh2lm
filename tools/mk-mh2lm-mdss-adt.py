@@ -474,6 +474,16 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
                               ('reg', 0, encode(((0x01d84000, 0x3000),))),
                               ('sweet,ufshci-abi', 0, struct.pack('<I', 1))]
             arm.children.append(ufs_node)
+        if not any(n.name == 'pm8150-rtc' for n in arm.children):
+            # RTC-1 (0228): Standard IOKit PM8150 SPMI RTC (USID 0, 0x6000,
+            # read-only per pm8150.dtsi qcom,qpnp-rtc-write = <0>).
+            rtc_node = adt.Node()
+            rtc_node.props = [('name', 0, b'pm8150-rtc\0'),
+                              ('compatible', 0, b'qcom,pm8150-rtc\0'),
+                              ('sweet,rtc-sid', 0, struct.pack('<I', 0)),
+                              ('sweet,rtc-base', 0, struct.pack('<I', 0x6000)),
+                              ('sweet,rtc-abi', 0, struct.pack('<I', 1))]
+            arm.children.append(rtc_node)
     if qupv3_2 and not any(n.name == 'qupv3-2' for n in arm.children):
         # Q2/Q3/G3: ADT-driven QUPv3_2 wrapper (0x00cc0000) with child generic
         # GENI SE17 I2C controller (0x00c80000, 400 kHz, gpio55/56 func=1,

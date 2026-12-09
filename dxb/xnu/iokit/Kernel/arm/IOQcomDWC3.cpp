@@ -41,6 +41,7 @@ static IOSimpleLock *gDwc3GlobalLock;
 static IOLock *gDwc3SinkLock;
 static sweet_dwc3_current_cb_t gDwc3CurrentCb;
 static void *gDwc3CurrentCtx;
+static sweet_dwc3_vbus_hook_t gDwc3VbusHook;
 static uint32_t gDwc3UsbState;
 static uint32_t gDwc3UsbMaxMa;
 static bool gDwc3UsbConfigured;
@@ -200,6 +201,7 @@ IOQcomDWC3::init(OSDictionary *dictionary)
 	fUsbMaxMa = 0u;
 	fUsbConfiguredMa = 500u;
 	fUsbUnconfMa = 100u;
+	fVbusPresent = true;
 	fPmAttachState = kIOQcomDwc3PmDetached;
 	fPmCurrentState = (uint32_t)kIOQcomDwc3PowerStateOn;
 	fPmOnCallbacks = 0u;
@@ -281,6 +283,7 @@ IOQcomDWC3::fillSnapshotLocked(IOQcomDwc3Snapshot *out)
 	out->usbConfigured   = fUsbConfigured;
 	out->usbCurrentState = fUsbCurrentState;
 	out->usbMaxMa        = fUsbMaxMa;
+	out->vbusPresent     = fVbusPresent;
 	out->ready           = fReady && !fStopping;
 
 	if (!fGccPrimBase || !fGccRefBase) return;
@@ -619,6 +622,46 @@ IOQcomDWC3::recordUsbConfig(bool configured, uint32_t maxMa, uint32_t dsts)
 	dwc3PublishUsbCurrent(curState, curMa);
 	SWEET_LOG_INFO("SWEET DWC3: planID=L2-3c phase=usb-current configured=%u state=%u max-ma=%u dsts=%#x\n",
 	    configured ? 1u : 0u, curState, curMa, dsts);
+}
+
+void
+IOQcomDWC3::handleVbusEvent(bool present)
+{
+	if (!fLock) return;
+	bool gadgetRunning = false;
+	uint32_t curState = (uint32_t)kIOQcomDwc3UsbCurrentNone;
+	uint32_t curMa = 0u;
+	IOLockLock(fLock);
+	if (!fReady || fStopping) {
+		IOLockUnlock(fLock);
+		return;
+	}
+	fVbusPresent = present;
+	gadgetRunning = fGadgetRunning;
+	if (!present) {
+		fUsbConfigured = false;
+		fUsbCurrentState = (uint32_t)kIOQcomDwc3UsbCurrentNone;
+		fUsbMaxMa = 0u;
+	}
+	curState = fUsbCurrentState;
+	curMa = fUsbMaxMa;
+	IOLockUnlock(fLock);
+
+	if (!present) {
+		dwc3PublishUsbCurrent((uint32_t)kIOQcomDwc3UsbCurrentNone, 0u);
+	}
+	if (gadgetRunning) {
+		sweet_dwc3_vbus_hook_t hook = NULL;
+		IOLock *slock = dwc3SinkLock();
+		if (slock) {
+			IOLockLock(slock);
+			hook = gDwc3VbusHook;
+			if (hook) hook(present ? 1 : 0);
+			IOLockUnlock(slock);
+		}
+	}
+	SWEET_LOG_INFO("SWEET DWC3: planID=L2-3d phase=vbus present=%u gadget=%u state=%u max-ma=%u\n",
+	    present ? 1u : 0u, gadgetRunning ? 1u : 0u, curState, curMa);
 }
 
 void
@@ -991,6 +1034,37 @@ sweet_dwc3_set_current_sink(sweet_dwc3_current_cb_t cb, void *context)
 	IOLockUnlock(lock);
 }
 
+extern "C" void
+sweet_dwc3_set_vbus_hook(sweet_dwc3_vbus_hook_t hook)
+{
+	IOLock *lock = dwc3SinkLock();
+	if (!lock) return;
+	IOLockLock(lock);
+	gDwc3VbusHook = hook;
+	IOLockUnlock(lock);
+}
+
+extern "C" void
+sweet_dwc3_notify_vbus(int present)
+{
+	IOQcomDWC3 *ctrl = IOQcomDWC3::copyController();
+	if (ctrl) {
+		ctrl->handleVbusEvent(present != 0);
+		ctrl->release();
+		return;
+	}
+	if (!present) {
+		gDwc3UsbConfigured = false;
+		dwc3PublishUsbCurrent((uint32_t)kIOQcomDwc3UsbCurrentNone, 0u);
+	}
+	IOLock *lock = dwc3SinkLock();
+	if (lock) {
+		IOLockLock(lock);
+		if (gDwc3VbusHook) gDwc3VbusHook(present ? 1 : 0);
+		IOLockUnlock(lock);
+	}
+}
+
 extern "C" int
 sweet_dwc3_get_windows(uint64_t *dwc3_pa, uint64_t *qscratch_pa, uint64_t *qusb2_pa)
 {
@@ -1022,6 +1096,8 @@ extern "C" void sweet_dwc3_set_current_sink(void (*cb)(void *, uint32_t, uint32_
 {
 	(void)cb; (void)context;
 }
+extern "C" void sweet_dwc3_set_vbus_hook(void (*hook)(int)) { (void)hook; }
+extern "C" void sweet_dwc3_notify_vbus(int present) { (void)present; }
 extern "C" int  sweet_dwc3_get_windows(uint64_t *a, uint64_t *b, uint64_t *c)
 {
 	(void)a; (void)b; (void)c;

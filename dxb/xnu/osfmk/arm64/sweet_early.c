@@ -25,8 +25,31 @@ static volatile uint32_t *early_fb = (volatile uint32_t *)(uintptr_t)SWEET_DEV_F
 extern unsigned char iso_font[256 * 16];
 
 /* Initialized data must remain writable until disable, including panics. */
+#define EARLY_MAX_ROWS 96u
+#define EARLY_MAX_COLS 128u
 static unsigned int early_row, early_col;
 static unsigned int early_started, early_disabled, early_panicking;
+static uint8_t early_chars[EARLY_MAX_ROWS][EARLY_MAX_COLS];
+
+static void
+sweet_early_draw_cell(unsigned int row, unsigned int col, unsigned char c)
+{
+	const unsigned char *glyph = iso_font + (unsigned int)c * 16u;
+	for (unsigned int gy = 0; gy < 16u; gy++) {
+		uint8_t bits = glyph[gy];
+		for (unsigned int sy = 0; sy < EARLY_SCALE; sy++) {
+			volatile uint32_t *line = EARLY_FB +
+			    (row * EARLY_CELL_H + gy * EARLY_SCALE + sy) * EARLY_STRIDE +
+			    col * EARLY_CELL_W;
+			for (unsigned int gx = 0; gx < 8u; gx++) {
+				uint32_t pixel = (bits & (1u << gx)) ? 0xffffffffu : 0xff000000u;
+				for (unsigned int sx = 0; sx < EARLY_SCALE; sx++) {
+					line[gx * EARLY_SCALE + sx] = pixel;
+				}
+			}
+		}
+	}
+}
 
 static void
 sweet_early_clear_row(void)
@@ -35,6 +58,38 @@ sweet_early_clear_row(void)
 		volatile uint32_t *line = EARLY_FB + (early_row * EARLY_CELL_H + y) * EARLY_STRIDE;
 		for (unsigned int x = 0; x < EARLY_WIDTH; x++) {
 			line[x] = 0xff000000u;
+		}
+	}
+	if (early_row < EARLY_MAX_ROWS) {
+		unsigned int cols = EARLY_COLS <= EARLY_MAX_COLS ? EARLY_COLS : EARLY_MAX_COLS;
+		for (unsigned int c = 0; c < cols; c++) {
+			early_chars[early_row][c] = ' ';
+		}
+	}
+}
+
+static void
+sweet_early_scroll_up(void)
+{
+	unsigned int rows = EARLY_ROWS <= EARLY_MAX_ROWS ? EARLY_ROWS : EARLY_MAX_ROWS;
+	unsigned int cols = EARLY_COLS <= EARLY_MAX_COLS ? EARLY_COLS : EARLY_MAX_COLS;
+	if (rows < 2u || cols == 0u) {
+		return;
+	}
+	for (unsigned int r = 0; r + 1u < rows; r++) {
+		for (unsigned int c = 0; c < cols; c++) {
+			uint8_t next = early_chars[r + 1u][c];
+			if (early_chars[r][c] != next) {
+				early_chars[r][c] = next;
+				sweet_early_draw_cell(r, c, next);
+			}
+		}
+	}
+	unsigned int last = rows - 1u;
+	for (unsigned int c = 0; c < cols; c++) {
+		if (early_chars[last][c] != ' ') {
+			early_chars[last][c] = ' ';
+			sweet_early_draw_cell(last, c, ' ');
 		}
 	}
 }
@@ -47,6 +102,13 @@ sweet_early_putc(char c)
 	}
 	if (!early_started) {
 		early_started = 1;
+		unsigned int rows = EARLY_ROWS <= EARLY_MAX_ROWS ? EARLY_ROWS : EARLY_MAX_ROWS;
+		unsigned int cols = EARLY_COLS <= EARLY_MAX_COLS ? EARLY_COLS : EARLY_MAX_COLS;
+		for (unsigned int r = 0; r < rows; r++) {
+			for (unsigned int col = 0; col < cols; col++) {
+				early_chars[r][col] = ' ';
+			}
+		}
 		sweet_early_clear_row();
 	}
 	if (c == '\r') {
@@ -55,26 +117,25 @@ sweet_early_putc(char c)
 	}
 	if (c == '\n' || early_col == EARLY_COLS) {
 		early_col = 0;
-		early_row = (early_row + 1) % EARLY_ROWS;
-		sweet_early_clear_row();
+		if (EARLY_ROWS > 1u && EARLY_ROWS <= EARLY_MAX_ROWS && EARLY_COLS <= EARLY_MAX_COLS) {
+			if (early_row + 1u < EARLY_ROWS) {
+				early_row++;
+				sweet_early_clear_row();
+			} else {
+				sweet_early_scroll_up();
+			}
+		} else {
+			early_row = (early_row + 1) % EARLY_ROWS;
+			sweet_early_clear_row();
+		}
 		if (c == '\n') {
 			return;
 		}
 	}
-	const unsigned char *glyph = iso_font + (unsigned char)c * 16;
-	for (unsigned int gy = 0; gy < 16; gy++) {
-		for (unsigned int sy = 0; sy < EARLY_SCALE; sy++) {
-			volatile uint32_t *line = EARLY_FB +
-			    (early_row * EARLY_CELL_H + gy * EARLY_SCALE + sy) * EARLY_STRIDE +
-			    early_col * EARLY_CELL_W;
-			for (unsigned int gx = 0; gx < 8; gx++) {
-				uint32_t pixel = (glyph[gy] & (1u << gx)) ? 0xffffffffu : 0xff000000u;
-				for (unsigned int sx = 0; sx < EARLY_SCALE; sx++) {
-					line[gx * EARLY_SCALE + sx] = pixel;
-				}
-			}
-		}
+	if (early_row < EARLY_MAX_ROWS && early_col < EARLY_MAX_COLS) {
+		early_chars[early_row][early_col] = (uint8_t)c;
 	}
+	sweet_early_draw_cell(early_row, early_col, (unsigned char)c);
 	early_col++;
 }
 

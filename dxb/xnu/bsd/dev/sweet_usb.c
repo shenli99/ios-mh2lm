@@ -30,6 +30,7 @@
 extern void sweet_dwc3_notify_gadget(int running, uint32_t dsts);
 extern void sweet_dwc3_notify_link(uint32_t link_state, uint32_t dsts);
 extern void sweet_dwc3_notify_config(int configured, uint32_t max_ma, uint32_t dsts);
+extern void sweet_dwc3_set_vbus_hook(void (*hook)(int));
 #endif
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
@@ -345,6 +346,9 @@ sweet_usb_probe(void)
 
 static struct {
 	vm_offset_t dwc;
+	vm_offset_t qs;
+	int         vbus_mode;
+	int         vbus_sync_en;
 	vm_offset_t dma;
 	uint64_t    dma_pa;
 	uint32_t    evt_pos;
@@ -884,6 +888,30 @@ ud_setup(void)
 	}
 }
 
+static void
+ud_vbus_session(int present)
+{
+	if (ud.qs == 0 || ud.vbus_mode < 1 || !ud.vbus_sync_en) {
+		return;
+	}
+	uint32_t hs = usb_rd(ud.qs, QSCRATCH_HS_PHY_CTRL);
+	uint32_t next;
+	if (present) {
+		next = hs | UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL;
+	} else {
+		next = (hs | SW_SESSVLD_SEL) & ~UTMI_OTG_VBUS_VALID;
+		ud.configured = false;
+		ud.dtr = false;
+		ud.tx_busy = false;
+	}
+	if (next != hs) {
+		*(volatile uint32_t *)(ud.qs + QSCRATCH_HS_PHY_CTRL) = next;
+		__asm__ volatile ("dsb sy" ::: "memory");
+		SWEET_LOG_INFO("SWEET USB: VBUS %s -> QSCRATCH HS_PHY_CTRL 0x%08x -> 0x%08x\n",
+		    present ? "rise" : "drop", hs, usb_rd(ud.qs, QSCRATCH_HS_PHY_CTRL));
+	}
+}
+
 /* ---- console stream ---- */
 
 extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
@@ -1265,6 +1293,11 @@ sweet_usb_gadget_start(vm_offset_t dwc)
 	SWEET_LOG_DEBUG("SWEET USB: gadget step 5: QSCRATCH mode %d (0 none, 1 HS, 2 HS+SS)\n", vbus);
 	usb_mark(SWEET_USB_MARK_STEP5);
 	vm_offset_t qs = ml_io_map(QSCRATCH_PA, 0x100);
+	ud.qs = qs;
+	ud.vbus_mode = vbus;
+	int vbus_sync = 1;
+	(void)PE_parse_boot_argn("sweetusbvbus", &vbus_sync, sizeof(vbus_sync));
+	ud.vbus_sync_en = vbus_sync ? 1 : 0;
 	if (qs != 0) {
 		uint32_t hs = usb_rd(qs, QSCRATCH_HS_PHY_CTRL), ss = usb_rd(qs, QSCRATCH_SS_PHY_CTRL);
 		SWEET_LOG_DEBUG("SWEET USB: QSCRATCH HS_PHY_CTRL 0x%08x SS_PHY_CTRL 0x%08x GENERAL_CFG 0x%08x\n",
@@ -1318,6 +1351,7 @@ sweet_usb_gadget_start(vm_offset_t dwc)
 	SWEET_LOG_INFO("SWEET USB: running (DSTS 0x%08x after %d ms), DMA at 0x%llx\n", run_dsts, i, ud.dma_pa);
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 	sweet_dwc3_notify_gadget(1, run_dsts);
+	sweet_dwc3_set_vbus_hook(ud_vbus_session);
 #endif
 	SWEET_LOG_DEBUG("SWEET USB:   - arming ep0 setup now that the controller runs\n");
 	ud_start_setup();

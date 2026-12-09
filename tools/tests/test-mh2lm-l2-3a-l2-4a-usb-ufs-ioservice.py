@@ -107,7 +107,7 @@ base_blob = make_base_adt()
 disp_blob = mk_adt.derive(base_blob, dispcc=True)
 disp_root, _ = adt.parse(disp_blob)
 disp_arm = next(n for n in disp_root.children if n.name == 'arm-io')
-opt_nodes = {'pdc', 'apps-smmu', 'qup2-clock', 'gpi-dma2', 'usb-dwc3', 'ufshci', 'qupv3-2'}
+opt_nodes = {'pdc', 'apps-smmu', 'qup2-clock', 'gpi-dma2', 'usb-dwc3', 'ufshci', 'pm8150-rtc', 'qupv3-2'}
 assert not any(n.name in opt_nodes for n in disp_arm.children)
 
 full_blob = mk_adt.derive(base_blob, dispcc=True, qupv3_2=True)

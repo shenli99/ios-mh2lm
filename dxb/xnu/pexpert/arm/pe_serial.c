@@ -716,10 +716,34 @@ extern unsigned char iso_font[256 * 16];
 #define FBCON_SCALE     2
 #define FBCON_FG        0xffffffffu
 #define FBCON_BG        0xff000000u
+#define FBCON_MAX_ROWS  128u
+#define FBCON_MAX_COLS  160u
 
 static volatile uint32_t *fbcon_base;
 static uint32_t fbcon_width, fbcon_height, fbcon_stride;
 static uint32_t fbcon_cols, fbcon_rows, fbcon_col, fbcon_row;
+static uint32_t fbcon_scroll_en = 1u;
+static uint8_t fbcon_chars[FBCON_MAX_ROWS][FBCON_MAX_COLS];
+
+static void
+fbcon_draw_cell(uint32_t row, uint32_t col, uint8_t c)
+{
+	const unsigned char *glyph = iso_font + (unsigned int)c * 16u;
+	uint32_t x0 = col * 8u * FBCON_SCALE, y0 = row * 16u * FBCON_SCALE;
+	uint32_t stride_px = fbcon_stride / 4u;
+	for (uint32_t gy = 0; gy < 16u; gy++) {
+		uint8_t bits = glyph[gy];
+		for (uint32_t sy = 0; sy < FBCON_SCALE; sy++) {
+			volatile uint32_t *line = fbcon_base + (y0 + gy * FBCON_SCALE + sy) * stride_px + x0;
+			for (uint32_t gx = 0; gx < 8u; gx++) {
+				uint32_t px = (bits & (1u << gx)) ? FBCON_FG : FBCON_BG;
+				for (uint32_t sx = 0; sx < FBCON_SCALE; sx++) {
+					line[gx * FBCON_SCALE + sx] = px;
+				}
+			}
+		}
+	}
+}
 
 static void
 fbcon_clear_row(uint32_t row)
@@ -730,12 +754,56 @@ fbcon_clear_row(uint32_t row)
 			line[x] = FBCON_BG;
 		}
 	}
+	if (row < FBCON_MAX_ROWS) {
+		uint32_t cols = fbcon_cols <= FBCON_MAX_COLS ? fbcon_cols : FBCON_MAX_COLS;
+		for (uint32_t c = 0; c < cols; c++) {
+			fbcon_chars[row][c] = ' ';
+		}
+	}
+}
+
+static void
+fbcon_scroll_up(void)
+{
+	/* Write-only differential scroll using cached RAM text shadow: avoids
+	 * slow read-backs from write-combining framebuffer memory while keeping
+	 * newest boot/panic lines chronologically at the bottom of the screen. */
+	uint32_t rows = fbcon_rows <= FBCON_MAX_ROWS ? fbcon_rows : FBCON_MAX_ROWS;
+	uint32_t cols = fbcon_cols <= FBCON_MAX_COLS ? fbcon_cols : FBCON_MAX_COLS;
+	if (rows < 2u || cols == 0u) {
+		return;
+	}
+	for (uint32_t r = 0; r + 1u < rows; r++) {
+		for (uint32_t c = 0; c < cols; c++) {
+			uint8_t next = fbcon_chars[r + 1u][c];
+			if (fbcon_chars[r][c] != next) {
+				fbcon_chars[r][c] = next;
+				fbcon_draw_cell(r, c, next);
+			}
+		}
+	}
+	uint32_t last = rows - 1u;
+	for (uint32_t c = 0; c < cols; c++) {
+		if (fbcon_chars[last][c] != ' ') {
+			fbcon_chars[last][c] = ' ';
+			fbcon_draw_cell(last, c, ' ');
+		}
+	}
 }
 
 static void
 fbcon_newline(void)
 {
 	fbcon_col = 0;
+	if (fbcon_scroll_en && fbcon_rows > 1u &&
+	    fbcon_rows <= FBCON_MAX_ROWS && fbcon_cols <= FBCON_MAX_COLS) {
+		if (fbcon_row + 1u < fbcon_rows) {
+			fbcon_row++;
+		} else {
+			fbcon_scroll_up();
+		}
+		return;
+	}
 	fbcon_row = (fbcon_row + 1) % fbcon_rows;
 	fbcon_clear_row(fbcon_row);
 	fbcon_clear_row((fbcon_row + 1) % fbcon_rows);
@@ -772,19 +840,10 @@ fbcon_transmit_data(uint8_t c)
 	if (fbcon_col >= fbcon_cols) {
 		fbcon_newline();
 	}
-	const unsigned char *glyph = iso_font + c * 16;
-	uint32_t x0 = fbcon_col * 8 * FBCON_SCALE, y0 = fbcon_row * 16 * FBCON_SCALE;
-	for (uint32_t gy = 0; gy < 16; gy++) {
-		for (uint32_t sy = 0; sy < FBCON_SCALE; sy++) {
-			volatile uint32_t *line = fbcon_base + (y0 + gy * FBCON_SCALE + sy) * (fbcon_stride / 4) + x0;
-			for (uint32_t gx = 0; gx < 8; gx++) {
-				uint32_t px = (glyph[gy] & (1u << gx)) ? FBCON_FG : FBCON_BG;
-				for (uint32_t sx = 0; sx < FBCON_SCALE; sx++) {
-					line[gx * FBCON_SCALE + sx] = px;
-				}
-			}
-		}
+	if (fbcon_row < FBCON_MAX_ROWS && fbcon_col < FBCON_MAX_COLS) {
+		fbcon_chars[fbcon_row][fbcon_col] = c;
 	}
+	fbcon_draw_cell(fbcon_row, fbcon_col, c);
 	fbcon_col++;
 }
 
@@ -834,6 +893,9 @@ fbcon_probe(void)
 	if (!fbcon_width || !fbcon_height || fbcon_stride < fbcon_width * 4) {
 		return;
 	}
+	uint32_t scroll_arg = 1u;
+	(void)PE_parse_boot_argn("sweetfbscroll", &scroll_arg, sizeof(scroll_arg));
+	fbcon_scroll_en = scroll_arg ? 1u : 0u;
 	sweet_early_mark(17, "fbcon config read; mapping");
 	fbcon_base = (volatile uint32_t *)ml_io_map_wcomb(reg[0], reg[1]);
 	sweet_early_mark(18, "fbcon mapping returned");

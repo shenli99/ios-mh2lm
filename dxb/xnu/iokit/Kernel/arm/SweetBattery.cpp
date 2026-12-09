@@ -143,6 +143,7 @@ private:
  SweetBattIclState fIcl;
  IOInterruptEventSource *fUsbEvent;
  bool fUsbEventAdded, fUsbSinkRegistered;
+ bool fVbusNotified, fVbusLastPresent;
  volatile uint32_t fUsbState, fUsbMaxMa, fUsbUpdates;
  static void usbCurrentNotify(void *context, uint32_t state, uint32_t maxMa);
  static void usbCurrentAction(OSObject *owner, IOInterruptEventSource *, int count);
@@ -336,6 +337,7 @@ SweetBattery::init(OSDictionary *dictionary)
  fIcl = {};
  fUsbEvent = NULL;
  fUsbEventAdded = fUsbSinkRegistered = false;
+ fVbusNotified = fVbusLastPresent = false;
  fUsbState = fUsbMaxMa = fUsbUpdates = 0u;
 #endif
 	fController = {};
@@ -1308,6 +1310,18 @@ SweetBattery::sampleRuntime(bool refreshInput)
 	bool batteryChanged = next.presentValid != fSnapshot.presentValid || next.present != fSnapshot.present;
  if (refreshInput) { sb_input_observe(fInputSession,next,next.completedNs); }
  fSnapshot = next;
+ if (fRuntimeMode == 3u && sb_valid(next, SB_USB)) {
+  bool vbusNow = (next.raw[SB_USB] & 0x10u) != 0u;
+  if (!fVbusNotified || vbusNow != fVbusLastPresent) {
+   fVbusNotified = true;
+   fVbusLastPresent = vbusNow;
+   if (!vbusNow) {
+    __atomic_store_n(&fUsbState, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&fUsbMaxMa, 0u, __ATOMIC_RELEASE);
+   }
+   sweet_dwc3_notify_vbus(vbusNow ? 1 : 0);
+  }
+ }
  if (fAdcClient) {
   IOLockLock(fControlLock); bool stopping = fPowerStopping; IOLockUnlock(fControlLock);
   if (stopping) { fAdcClient->invalidate(); }

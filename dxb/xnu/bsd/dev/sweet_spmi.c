@@ -1388,6 +1388,7 @@ sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
 	unsigned peripheral = addr >> 8;
 	if (!__atomic_load_n(&sp_ready, __ATOMIC_ACQUIRE) || !out || sid > 15u || addr > 0xffffu ||
 	    (!(sid == 2u && peripheral == 0x01u) &&
+	    !(sid == 0u && peripheral == 0x60u) &&
 	    peripheral != 0x10 && peripheral != 0x11 && peripheral != 0x12 &&
 	    peripheral != 0x13 && peripheral != 0x16 && peripheral != 0x40 &&
 	    peripheral != 0x41 && peripheral != 0x42 && peripheral != 0x43 &&

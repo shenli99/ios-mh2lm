@@ -58,6 +58,7 @@ prelude=r'''
 #include <string>
 #include <vector>
 #define ARM64_BOARD_CONFIG_MH2LM 1
+static void sweet_dwc3_notify_vbus(int) {}
 static std::mutex logMutex;
 static std::string logs;
 static void recordLog(const char *fmt,...) __attribute__((format(printf,1,2)));
@@ -213,7 +214,7 @@ public:
  SweetAdc5Client *fAdcClient=nullptr;void publishAdc();static void adcChanged(void *);
  IOLock controlLock;IOLock *fControlLock=&controlLock;bool fPowerStopping=false,fControlClaimed=false,fTempIrq=false;unsigned fTempIrqs=0;
  SweetChargeBasic fBasic={};static int basicCommand(void *,enum sweet_charger_operation,unsigned,unsigned *);void runBasicCharge(uint64_t);
- bool fIclCtlEnabled=false;volatile uint32_t fUsbState=0,fUsbMaxMa=0;void runActiveIcl(uint64_t,const char *){}
+ bool fIclCtlEnabled=false;bool fVbusNotified=false,fVbusLastPresent=false;volatile uint32_t fUsbState=0,fUsbMaxMa=0;void runActiveIcl(uint64_t,const char *){}
  static IOReturn runtimePowerNotice(void *,void *,UInt32,IOService *,void *,vm_size_t);
  SweetBattSnapshot fSnapshot={};SweetBattLimits fLimits={};SweetBattController fController={};
  SweetBattInputSession fInputSession={};bool inputChangePending();void refreshInputPermit(uint64_t);

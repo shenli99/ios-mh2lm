@@ -9,6 +9,9 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+#include "IOQcomRTC.h"
+#endif
 
 class SweetPlatformExpert : public IODTPlatformExpert {
 	OSDeclareDefaultStructors(SweetPlatformExpert);
@@ -19,6 +22,12 @@ public:
 	void processTopLevel(IORegistryEntry *root) APPLE_KEXT_OVERRIDE;
 	const char *deleteList(void) APPLE_KEXT_OVERRIDE;
 	const char *excludeList(void) APPLE_KEXT_OVERRIDE;
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	long getGMTTimeOfDay(void) APPLE_KEXT_OVERRIDE;
+	void setGMTTimeOfDay(long secs) APPLE_KEXT_OVERRIDE;
+	void getUTCTimeOfDay(clock_sec_t *secs, clock_nsec_t *nsecs) APPLE_KEXT_OVERRIDE;
+	void setUTCTimeOfDay(clock_sec_t secs, clock_nsec_t nsecs) APPLE_KEXT_OVERRIDE;
+#endif
 };
 
 OSDefineMetaClassAndStructors(SweetPlatformExpert, IODTPlatformExpert);
@@ -105,6 +114,35 @@ SweetPlatformExpert::processTopLevel(IORegistryEntry *root)
 		armio->release();
 	}
 }
+
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+long
+SweetPlatformExpert::getGMTTimeOfDay(void)
+{
+	clock_sec_t secs = 0;
+	clock_nsec_t nsecs = 0;
+	sweet_qcom_rtc_get_utc(&secs, &nsecs);
+	return (long)secs;
+}
+
+void
+SweetPlatformExpert::setGMTTimeOfDay(long secs)
+{
+	sweet_qcom_rtc_set_utc((clock_sec_t)secs, 0);
+}
+
+void
+SweetPlatformExpert::getUTCTimeOfDay(clock_sec_t *secs, clock_nsec_t *nsecs)
+{
+	sweet_qcom_rtc_get_utc(secs, nsecs);
+}
+
+void
+SweetPlatformExpert::setUTCTimeOfDay(clock_sec_t secs, clock_nsec_t nsecs)
+{
+	sweet_qcom_rtc_set_utc(secs, nsecs);
+}
+#endif
 
 /*
  * hw.target / hw.product come from IODTPlatformExpert: the first root

@@ -635,6 +635,18 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomDWC3.cpp 'SWEET DWC3: planID=L2-3c phase=usb-current configured=%u state=%u max-ma=%u dsts=%#x'
             require_marker xnu/iokit/Kernel/arm/SweetBattery.cpp 'SWEET BATT ICL CTL: planID=BATT-ICL reason=%s step=%u mode=%u ma=%u src=%u usb-st=%u usb-ma=%u ov=%#x opt=%#x ld=%#x settled=%#x fails=%u err=%d'
             require_marker xnu/iokit/Kernel/arm/SweetBattery.cpp 'PE_parse_boot_argn("sweetbattctl"'
+            # 0228: Standard IOKit PM8150 IOQcomRTC (publishResource IORTC) + differential scrolling fbcon/sweet_early + VBUS/QSCRATCH hot-plug session sync.
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomRTC.cpp'
+            require_marker xnu/iokit/KernelConfigTables.cpp "'IOClass'         = IOQcomRTC;"
+            require_marker xnu/iokit/Kernel/arm/IOQcomRTC.cpp 'publishResource("IORTC", this);'
+            require_marker xnu/iokit/Kernel/arm/IOQcomRTC.cpp 'SWEET RTC: planID=RTC-1 phase=start result=0 sid=%u base=%#x type=%#x sub=%#x ctrl=%#x hw-ok=%u raw-s=%u utc-s=%lld writes=0'
+            require_marker xnu/iokit/Kernel/arm/SweetPlatformExpert.cpp 'sweet_qcom_rtc_get_utc(secs, nsecs);'
+            require_marker xnu/bsd/dev/sweet_spmi.c '!(sid == 0u && peripheral == 0x60u)'
+            require_marker xnu/pexpert/arm/pe_serial.c 'fbcon_scroll_up(void)'
+            require_marker xnu/osfmk/arm64/sweet_early.c 'sweet_early_scroll_up(void)'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDWC3.cpp 'SWEET DWC3: planID=L2-3d phase=vbus present=%u gadget=%u state=%u max-ma=%u'
+            require_marker xnu/bsd/dev/sweet_usb.c 'sweet_dwc3_set_vbus_hook(ud_vbus_session);'
+            require_marker xnu/iokit/Kernel/arm/SweetBattery.cpp 'sweet_dwc3_notify_vbus(vbusNow ? 1 : 0);'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=executor result=0 channel=display drv=%u owner=%s intid=%u epoch=%u windows=%u ranges=%u stores=0 writes-at-start=0 workloop=own'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=line result=0 channel=display drv=%u intid=%u epoch=%u owner=channel; ACTIVE completion on own workloop, no status polling'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=install result=0 channel=display drv=%u epoch=%u detail=completion-client'

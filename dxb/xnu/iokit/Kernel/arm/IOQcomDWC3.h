@@ -26,11 +26,14 @@ enum IOQcomDwc3UsbCurrentState {
 };
 
 typedef void (*sweet_dwc3_current_cb_t)(void *context, uint32_t state, uint32_t max_ma);
+typedef void (*sweet_dwc3_vbus_hook_t)(int present);
 
 int  sweet_dwc3_is_active(void);
 void sweet_dwc3_notify_gadget(int running, uint32_t dsts);
 void sweet_dwc3_notify_link(uint32_t link_state, uint32_t dsts);
 void sweet_dwc3_notify_config(int configured, uint32_t max_ma, uint32_t dsts);
+void sweet_dwc3_notify_vbus(int present);
+void sweet_dwc3_set_vbus_hook(sweet_dwc3_vbus_hook_t hook);
 int  sweet_dwc3_get_usb_current(uint32_t *state_out, uint32_t *max_ma_out);
 void sweet_dwc3_set_current_sink(sweet_dwc3_current_cb_t cb, void *context);
 int  sweet_dwc3_get_windows(uint64_t *dwc3_pa, uint64_t *qscratch_pa, uint64_t *qusb2_pa);
@@ -146,6 +149,7 @@ struct IOQcomDwc3Snapshot {
 	bool     usbConfigured;
 	uint32_t usbCurrentState;
 	uint32_t usbMaxMa;
+	bool     vbusPresent;
 	bool     ready;
 };
 
@@ -184,6 +188,7 @@ public:
 	void     recordGadgetState(bool running, uint32_t dsts);
 	void     recordLinkEvent(uint32_t linkState, uint32_t dsts);
 	void     recordUsbConfig(bool configured, uint32_t maxMa, uint32_t dsts);
+	void     handleVbusEvent(bool present);
 	IOReturn configurePhyAutoSuspend(bool enable, const char *reason);
 	void     getWindows(uint64_t *dwc3Pa, uint64_t *qscratchPa, uint64_t *qusb2Pa) const;
 
@@ -225,6 +230,7 @@ private:
 	uint32_t     fUsbMaxMa;
 	uint32_t     fUsbConfiguredMa;
 	uint32_t     fUsbUnconfMa;
+	bool         fVbusPresent;
 
 	uint32_t     fPmAttachState;
 	uint32_t     fPmCurrentState;
