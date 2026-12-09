@@ -104,6 +104,44 @@ sweet_charger_execute(enum sweet_charger_operation operation,
   }
   *verified = 1; return SWEET_SPMI_OK;
  }
+ case SWEET_CHARGER_SDP_USB51_MA: {
+  /* LG smb5-lib.c set_sdp_current() + smblib_icl_override(SW_OVERRIDE_USB51_MODE):
+   * 0x1366 bits[2:0] = (CFG_USB3P0_SEL | USB51_MODE | USBIN_MODE_CHG=0),
+   * 0x1342 bit0 = 1 (ICL_OVERRIDE_BIT), 0x1365 bit4 = 0 (ICL_OVERRIDE_AFTER_APSD=0). */
+  unsigned opts;
+  switch (value) {
+  case 100u: opts = 0x00u; break; /* USB 2.0 100 mA, USB51 mode */
+  case 150u: opts = 0x04u; break; /* USB 3.0 150 mA, USB51 mode */
+  case 500u: opts = 0x02u; break; /* USB 2.0 500 mA, USB51 mode */
+  case 900u: opts = 0x06u; break; /* USB 3.0 900 mA, USB51 mode */
+  default: return SWEET_SPMI_INVALID;
+  }
+  const unsigned registers[] = {0x1366u, 0x1342u, 0x1365u};
+  const unsigned masks[]     = {0x07u,   0x01u,   0x10u};
+  const unsigned codes[]     = {opts,    0x01u,   0x00u};
+  for (unsigned i = 0; i < 3; ++i) {
+   uint8_t actual;
+   int rc = sc_update(registers[i], masks[i], codes[i], deadline_ns, &actual);
+   if (rc) { return rc; }
+   if ((actual & masks[i]) != codes[i]) { return SWEET_SPMI_VERIFY; }
+  }
+  *verified = value; return SWEET_SPMI_OK;
+ }
+ case SWEET_CHARGER_ICL_HW_AUTO: {
+  if (value != 1u) { return SWEET_SPMI_INVALID; }
+  /* LG smb5-lib.c smblib_icl_override(HW_AUTO_MODE):
+   * 0x1366 bit0 = 1 (USBIN_MODE_CHG=1), 0x1342 bit0 = 0, 0x1365 bit4 = 0. */
+  const unsigned registers[] = {0x1366u, 0x1342u, 0x1365u};
+  const unsigned masks[]     = {0x01u,   0x01u,   0x10u};
+  const unsigned codes[]     = {0x01u,   0x00u,   0x00u};
+  for (unsigned i = 0; i < 3; ++i) {
+   uint8_t actual;
+   int rc = sc_update(registers[i], masks[i], codes[i], deadline_ns, &actual);
+   if (rc) { return rc; }
+   if ((actual & masks[i]) != codes[i]) { return SWEET_SPMI_VERIFY; }
+  }
+  *verified = 1u; return SWEET_SPMI_OK;
+ }
  default: return SWEET_SPMI_INVALID;
  }
  uint8_t actual;

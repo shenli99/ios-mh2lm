@@ -19,7 +19,12 @@ enum sweet_charger_operation {
  /* Runtime3 board-bounded controller (sweet_charge_basic.h): FCC <=2800mA,
   * FV <=4430mV (LG supplement/BLT42 profile); pet allowed while charging. */
  SWEET_CHARGER_BOARD_FAST_CURRENT_MA, SWEET_CHARGER_BOARD_FLOAT_VOLTAGE_MV,
- SWEET_CHARGER_CHARGING_PET
+ SWEET_CHARGER_CHARGING_PET,
+ /* Active SMB5 ICL policy (0227): LineageOS set_sdp_current + smblib_icl_override.
+  * SDP_USB51_MA accepts 100/150/500/900 mA and engages SW_OVERRIDE_USB51_MODE
+  * (0x1366, 0x1342=1, 0x1365 bit4=0). ICL_HW_AUTO accepts 1 and releases SW
+  * override to HW_AUTO_MODE (0x1366 bit0=1, 0x1342=0, 0x1365 bit4=0). */
+ SWEET_CHARGER_SDP_USB51_MA, SWEET_CHARGER_ICL_HW_AUTO
 };
 /* Fixed MISC watchdog fault observation, no caller-supplied register address.
  * The transport owns the layout; field errors must be inspected individually. */

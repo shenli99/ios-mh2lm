@@ -29,6 +29,7 @@
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 extern void sweet_dwc3_notify_gadget(int running, uint32_t dsts);
 extern void sweet_dwc3_notify_link(uint32_t link_state, uint32_t dsts);
+extern void sweet_dwc3_notify_config(int configured, uint32_t max_ma, uint32_t dsts);
 #endif
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
@@ -841,9 +842,15 @@ ud_setup(void)
 	} else if (req == 9) {          /* SET_CONFIGURATION */
 		if (value == 1) {
 			ud_configure();
+		} else if (value == 0) {
+			ud.configured = false;
 		}
 		sweet_usb_log_notify();
 		SWEET_LOG_INFO("SWEET USB: configured (%u)\n", value);
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+		sweet_dwc3_notify_config(ud.configured ? 1 : 0,
+		    ud.configured ? ((uint32_t)ud_cfg_desc[8] * 2u) : 100u, dwc_rd(DSTS));
+#endif
 	} else if (req == 8) {          /* GET_CONFIGURATION */
 		data[0] = ud.configured ? 1 : 0; n = 1;
 	} else if (req == 0) {          /* GET_STATUS */
@@ -952,7 +959,9 @@ ud_event(uint32_t ev)
 			sweet_usb_log_notify();
 			SWEET_LOG_INFO("SWEET USB: bus reset\n");
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
-			sweet_dwc3_notify_link(1u, dwc_rd(DSTS));
+			uint32_t rst_dsts = dwc_rd(DSTS);
+			sweet_dwc3_notify_link(1u, rst_dsts);
+			sweet_dwc3_notify_config(0, 100u, rst_dsts);
 #endif
 			ud_start_setup();
 		} else if (type == 2) { /* connect done */
@@ -966,6 +975,7 @@ ud_event(uint32_t ev)
 			SWEET_LOG_INFO("SWEET USB: connected, speed %u\n", speed);
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 			sweet_dwc3_notify_link(1u, dsts);
+			sweet_dwc3_notify_config(0, (speed == 4u) ? 150u : 100u, dsts);
 #endif
 		} else if (type == 0) { /* disconnect */
 			ud.configured = false;

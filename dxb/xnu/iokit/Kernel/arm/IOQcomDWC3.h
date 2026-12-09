@@ -18,9 +18,21 @@
 extern "C" {
 #endif
 
+enum IOQcomDwc3UsbCurrentState {
+	kIOQcomDwc3UsbCurrentNone         = 0u,
+	kIOQcomDwc3UsbCurrentUnconfigured = 1u,
+	kIOQcomDwc3UsbCurrentConfigured   = 2u,
+	kIOQcomDwc3UsbCurrentSuspended    = 3u,
+};
+
+typedef void (*sweet_dwc3_current_cb_t)(void *context, uint32_t state, uint32_t max_ma);
+
 int  sweet_dwc3_is_active(void);
 void sweet_dwc3_notify_gadget(int running, uint32_t dsts);
 void sweet_dwc3_notify_link(uint32_t link_state, uint32_t dsts);
+void sweet_dwc3_notify_config(int configured, uint32_t max_ma, uint32_t dsts);
+int  sweet_dwc3_get_usb_current(uint32_t *state_out, uint32_t *max_ma_out);
+void sweet_dwc3_set_current_sink(sweet_dwc3_current_cb_t cb, void *context);
 int  sweet_dwc3_get_windows(uint64_t *dwc3_pa, uint64_t *qscratch_pa, uint64_t *qusb2_pa);
 
 #ifdef __cplusplus
@@ -131,6 +143,9 @@ struct IOQcomDwc3Snapshot {
 	uint32_t suspendExits;
 	uint32_t gadgetLastDsts;
 	uint32_t writeCount;
+	bool     usbConfigured;
+	uint32_t usbCurrentState;
+	uint32_t usbMaxMa;
 	bool     ready;
 };
 
@@ -168,6 +183,7 @@ public:
 	IOReturn copySnapshot(IOQcomDwc3Snapshot *out);
 	void     recordGadgetState(bool running, uint32_t dsts);
 	void     recordLinkEvent(uint32_t linkState, uint32_t dsts);
+	void     recordUsbConfig(bool configured, uint32_t maxMa, uint32_t dsts);
 	IOReturn configurePhyAutoSuspend(bool enable, const char *reason);
 	void     getWindows(uint64_t *dwc3Pa, uint64_t *qscratchPa, uint64_t *qusb2Pa) const;
 
@@ -204,6 +220,11 @@ private:
 	uint32_t     fSuspendExits;
 	uint32_t     fGadgetLastDsts;
 	uint32_t     fWriteCount;
+	bool         fUsbConfigured;
+	uint32_t     fUsbCurrentState;
+	uint32_t     fUsbMaxMa;
+	uint32_t     fUsbConfiguredMa;
+	uint32_t     fUsbUnconfMa;
 
 	uint32_t     fPmAttachState;
 	uint32_t     fPmCurrentState;

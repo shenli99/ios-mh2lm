@@ -34,6 +34,10 @@
 #endif
 #include "../../../bsd/dev/sweet_battery_runtime.h"
 #include "../../../bsd/dev/sweet_charge_basic.h"
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+#include "../../../bsd/dev/sweet_batt_icl.h"
+#include "IOQcomDWC3.h"
+#endif
 #include "../../../bsd/dev/sweet_pmic_power.h"
 #include "../../../bsd/dev/sweet_spmi_mux.h"
 #include "../../../bsd/dev/sweet_spmi_mux_client.h"
@@ -135,6 +139,14 @@ private:
  SweetAdc5Client *fAdcClient;
  static void adcChanged(void *);
  void publishAdc(void);
+ bool fIclCtlEnabled;
+ SweetBattIclState fIcl;
+ IOInterruptEventSource *fUsbEvent;
+ bool fUsbEventAdded, fUsbSinkRegistered;
+ volatile uint32_t fUsbState, fUsbMaxMa, fUsbUpdates;
+ static void usbCurrentNotify(void *context, uint32_t state, uint32_t maxMa);
+ static void usbCurrentAction(OSObject *owner, IOInterruptEventSource *, int count);
+ void runActiveIcl(uint64_t now, const char *reason);
 #endif
 	SweetBattSnapshot fSnapshot;
 	SweetBattLimits fLimits;
@@ -320,6 +332,11 @@ SweetBattery::init(OSDictionary *dictionary)
 	fInputSession = {};
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
  fAdcClient = NULL;
+ fIclCtlEnabled = false;
+ fIcl = {};
+ fUsbEvent = NULL;
+ fUsbEventAdded = fUsbSinkRegistered = false;
+ fUsbState = fUsbMaxMa = fUsbUpdates = 0u;
 #endif
 	fController = {};
 	fLoop = NULL;
@@ -1792,9 +1809,87 @@ SweetBattery::runBasicCharge(uint64_t now)
 	putNumber("SweetBatteryBasicChargeFailures", fBasic.failures);
 	putNumber("SweetBatteryBasicChargeWatchdogPets", fBasic.pets);
 	putNumber("SweetBatteryTemperatureIRQs", fTempIrqs);
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	runActiveIcl(now, "batt-step");
+#endif
 	/* LG polling_status_work cadence; each IRQ evaluation restarts it. */
 	if (fMonitor && fRunning && !fController.stopped) { fMonitor->setTimeoutMS(scb_period_ms(fBasic)); }
 }
+
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+void
+SweetBattery::usbCurrentNotify(void *context, uint32_t state, uint32_t maxMa)
+{
+	SweetBattery *self = (SweetBattery *)context;
+	if (!self) return;
+	__atomic_store_n(&self->fUsbState, state, __ATOMIC_RELEASE);
+	__atomic_store_n(&self->fUsbMaxMa, maxMa, __ATOMIC_RELEASE);
+	__atomic_add_fetch(&self->fUsbUpdates, 1u, __ATOMIC_RELAXED);
+	if (self->fUsbEvent) {
+		self->fUsbEvent->interruptOccurred(NULL, NULL, 0);
+	}
+}
+
+void
+SweetBattery::usbCurrentAction(OSObject *owner, IOInterruptEventSource *, int)
+{
+	SweetBattery *self = OSDynamicCast(SweetBattery, owner);
+	if (!self || !self->fRunning || self->fRuntimeMode != 3u || self->fController.stopped) {
+		return;
+	}
+	self->runActiveIcl(sweet_batt_now_ns(), "usb-event");
+	self->updateStatus();
+}
+
+void
+SweetBattery::runActiveIcl(uint64_t now, const char *reason)
+{
+	static_assert((uint32_t)SB_USB_CUR_NONE == (uint32_t)kIOQcomDwc3UsbCurrentNone &&
+	    (uint32_t)SB_USB_CUR_UNCONFIGURED == (uint32_t)kIOQcomDwc3UsbCurrentUnconfigured &&
+	    (uint32_t)SB_USB_CUR_CONFIGURED == (uint32_t)kIOQcomDwc3UsbCurrentConfigured &&
+	    (uint32_t)SB_USB_CUR_SUSPENDED == (uint32_t)kIOQcomDwc3UsbCurrentSuspended,
+	    "USB current state enums must stay aligned between IOQcomDWC3 and sweet_batt_icl");
+	bool stopping = true;
+	if (fControlLock) {
+		IOLockLock(fControlLock);
+		stopping = fPowerStopping;
+		IOLockUnlock(fControlLock);
+	}
+	uint32_t usbState = __atomic_load_n(&fUsbState, __ATOMIC_ACQUIRE);
+	uint32_t usbMaxMa = __atomic_load_n(&fUsbMaxMa, __ATOMIC_ACQUIRE);
+	SweetBattIclDecision dec = {};
+	SweetBattIclStep step = sb_icl_step(fIcl, fSnapshot, now, usbState, usbMaxMa,
+	    fIclCtlEnabled, stopping || fController.stopped, basicCommand, this, &dec);
+	putBool("SweetBatteryActiveIclEnabled", fIclCtlEnabled && !fIcl.failed);
+	putNumber("SweetBatteryActiveIclMode", (UInt32)fIcl.appliedMode);
+	putNumber("SweetBatteryActiveIclMA", (UInt32)fIcl.appliedMa);
+	putNumber("SweetBatteryUsbHostState", usbState);
+	putNumber("SweetBatteryUsbHostMaxMA", usbMaxMa);
+	if (step != SB_ICL_STEP_IDLE) {
+		uint8_t ov = 0xffu, opt = 0xffu, ld = 0xffu, settled = 0xffu;
+		if (!sweet_spmi_charger_read(SWEET_BATT_SID, 0x1342u, &ov)) {
+			fSnapshot.raw[SB_OVERRIDE] = ov;
+			fSnapshot.valid |= (1ULL << SB_OVERRIDE);
+		}
+		if (!sweet_spmi_charger_read(SWEET_BATT_SID, 0x1366u, &opt)) {
+			fSnapshot.raw[SB_MODE] = opt;
+			fSnapshot.valid |= (1ULL << SB_MODE);
+		}
+		if (!sweet_spmi_charger_read(SWEET_BATT_SID, 0x1365u, &ld)) {
+			fSnapshot.raw[SB_LOAD] = ld;
+			fSnapshot.valid |= (1ULL << SB_LOAD);
+		}
+		if (!sweet_spmi_charger_read(SWEET_BATT_SID, 0x1108u, &settled)) {
+			fSnapshot.raw[SB_SETTLED] = settled;
+			fSnapshot.valid |= (1ULL << SB_SETTLED);
+		}
+		SWEET_LOG_INFO("SWEET BATT ICL CTL: planID=BATT-ICL reason=%s step=%u mode=%u ma=%u src=%u usb-st=%u usb-ma=%u ov=%#x opt=%#x ld=%#x settled=%#x fails=%u err=%d\n",
+		    reason ? reason : "none", (unsigned)step, (unsigned)fIcl.appliedMode, fIcl.appliedMa,
+		    (unsigned)dec.source, usbState, usbMaxMa, (unsigned)ov, (unsigned)opt,
+		    (unsigned)ld, (unsigned)settled, fIcl.failures, fIcl.lastError);
+	}
+}
+#endif
 
 IOReturn
 SweetBattery::startRuntime(OSObject *owner, void *, void *, void *, void *)
@@ -1810,6 +1905,10 @@ SweetBattery::startRuntime(OSObject *owner, void *, void *, void *, void *)
       SCB_FCC_MA, SCB_FV_MV, SCB_PERIOD_GOOD_MS, SCB_PERIOD_WARNING_MS, SCB_PERIOD_EMERGENCY_MS);
   SWEET_LOG_INFO("SWEET BATT TEMP IRQ: v1 fg batt-temp-delta route=%u; battemp timer kept as fallback\n",
       self->fTempIrq ? 1u : 0u);
+  SWEET_LOG_INFO("SWEET BATT ICL CTL: planID=BATT-ICL active=%u usb-st=%u usb-ma=%u\n",
+      self->fIclCtlEnabled ? 1u : 0u,
+      __atomic_load_n(&self->fUsbState, __ATOMIC_ACQUIRE),
+      __atomic_load_n(&self->fUsbMaxMa, __ATOMIC_ACQUIRE));
   self->sampleRuntime(true);
   self->runRuntimePolicy();
   self->publishRuntime();
@@ -2093,6 +2192,9 @@ SweetBattery::start(IOService *provider)
 	if (coalesceMs < 0) coalesceMs = 0;
 	if (coalesceMs > 10000) coalesceMs = 10000;
 	fCoalesceMs = (uint32_t)coalesceMs;
+	int battCtl = 1;
+	(void)PE_parse_boot_argn("sweetbattctl", &battCtl, sizeof(battCtl));
+	fIclCtlEnabled = (battCtl != 0 && fRuntimeRequested == 3u);
 #endif
 	int diag = 0;
 	(void)PE_parse_boot_argn("sweetbattdiag", &diag, sizeof(diag));
@@ -2155,6 +2257,20 @@ SweetBattery::start(IOService *provider)
 					SWEET_LOG_ERROR("SWEET BATT RUNTIME: power transition notifier unavailable\n");
 					return false;
 				}
+				if (fRuntimeRequested == 3u) {
+					fUsbEvent = IOInterruptEventSource::interruptEventSource(this, &SweetBattery::usbCurrentAction, NULL, 0);
+					if (fUsbEvent && fLoop->addEventSource(fUsbEvent) == kIOReturnSuccess) {
+						fUsbEventAdded = true;
+						uint32_t initUsbSt = 0u, initUsbMa = 0u;
+						(void)sweet_dwc3_get_usb_current(&initUsbSt, &initUsbMa);
+						__atomic_store_n(&fUsbState, initUsbSt, __ATOMIC_RELEASE);
+						__atomic_store_n(&fUsbMaxMa, initUsbMa, __ATOMIC_RELEASE);
+						sweet_dwc3_set_current_sink(&SweetBattery::usbCurrentNotify, this);
+						fUsbSinkRegistered = true;
+					} else {
+						OSSafeReleaseNULL(fUsbEvent);
+					}
+				}
 			}
 #endif
 			fRunning = true;
@@ -2199,6 +2315,7 @@ SweetBattery::willTerminate(IOService *provider, IOOptionBits options)
 {
 	removeRuntimeNotifier();
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
+	if (fUsbSinkRegistered) { sweet_dwc3_set_current_sink(NULL, NULL); fUsbSinkRegistered = false; }
  if (fAdcClient) { fAdcClient->stop(); }
 #endif
 	if (fLoop && fTimerAdded) {
@@ -2217,6 +2334,7 @@ SweetBattery::stop(IOService *provider)
 {
 	removeRuntimeNotifier();
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
+	if (fUsbSinkRegistered) { sweet_dwc3_set_current_sink(NULL, NULL); fUsbSinkRegistered = false; }
  if (fAdcClient) { fAdcClient->stop(); }
 #endif
 	if (fLoop && fTimerAdded) {
@@ -2234,6 +2352,13 @@ SweetBattery::stop(IOService *provider)
 		fLoop->removeEventSource(fIrqEvent);
 		fIrqEventAdded = false;
 	}
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	if (fLoop && fUsbEventAdded) {
+		fUsbEvent->disable();
+		fLoop->removeEventSource(fUsbEvent);
+		fUsbEventAdded = false;
+	}
+#endif
 	if (fLoop && fMonitorAdded) {
 		fLoop->removeEventSource(fMonitor);
 		fMonitorAdded = false;
@@ -2278,6 +2403,7 @@ SweetBattery::free(void)
 {
 	removeRuntimeNotifier();
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
+	if (fUsbSinkRegistered) { sweet_dwc3_set_current_sink(NULL, NULL); fUsbSinkRegistered = false; }
  if (fAdcClient) { fAdcClient->stop(); }
 #endif
 	/* Defensive unwind also covers a start() failure before stop(). */
@@ -2290,6 +2416,12 @@ SweetBattery::free(void)
 		fMuxClient->stop();
 		OSSafeReleaseNULL(fMuxClient);
 	}
+	if (fLoop && fUsbEventAdded) {
+		fUsbEvent->disable();
+		fLoop->removeEventSource(fUsbEvent);
+		fUsbEventAdded = false;
+	}
+	OSSafeReleaseNULL(fUsbEvent);
 #endif
 	if (fLoop && fIrqEventAdded) {
 		fLoop->removeEventSource(fIrqEvent);

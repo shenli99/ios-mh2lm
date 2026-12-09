@@ -38,6 +38,51 @@ OSDefineMetaClassAndStructors(IOQcomDWC3, IOService);
 
 static IOQcomDWC3 *gDwc3Controller;
 static IOSimpleLock *gDwc3GlobalLock;
+static IOLock *gDwc3SinkLock;
+static sweet_dwc3_current_cb_t gDwc3CurrentCb;
+static void *gDwc3CurrentCtx;
+static uint32_t gDwc3UsbState;
+static uint32_t gDwc3UsbMaxMa;
+static bool gDwc3UsbConfigured;
+static uint32_t gDwc3UsbConfiguredMa = 500u;
+static uint32_t gDwc3UsbUnconfMa = 100u;
+
+static IOLock *
+dwc3SinkLock(void)
+{
+	IOLock *lock = __atomic_load_n(&gDwc3SinkLock, __ATOMIC_ACQUIRE);
+	if (!lock) {
+		IOLock *fresh = IOLockAlloc();
+		if (!fresh) return NULL;
+		IOLock *expected = NULL;
+		if (__atomic_compare_exchange_n(&gDwc3SinkLock, &expected, fresh,
+		    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+			lock = fresh;
+		} else {
+			IOLockFree(fresh);
+			lock = expected;
+		}
+	}
+	return lock;
+}
+
+static void
+dwc3PublishUsbCurrent(uint32_t state, uint32_t maxMa)
+{
+	IOLock *lock = dwc3SinkLock();
+	if (!lock) {
+		__atomic_store_n(&gDwc3UsbState, state, __ATOMIC_RELEASE);
+		__atomic_store_n(&gDwc3UsbMaxMa, maxMa, __ATOMIC_RELEASE);
+		return;
+	}
+	IOLockLock(lock);
+	gDwc3UsbState = state;
+	gDwc3UsbMaxMa = maxMa;
+	if (gDwc3CurrentCb) {
+		gDwc3CurrentCb(gDwc3CurrentCtx, state, maxMa);
+	}
+	IOLockUnlock(lock);
+}
 
 static IOSimpleLock *
 dwc3GlobalLock(void)
@@ -150,6 +195,11 @@ IOQcomDWC3::init(OSDictionary *dictionary)
 	fSuspendExits = 0u;
 	fGadgetLastDsts = 0u;
 	fWriteCount = 0u;
+	fUsbConfigured = false;
+	fUsbCurrentState = (uint32_t)kIOQcomDwc3UsbCurrentNone;
+	fUsbMaxMa = 0u;
+	fUsbConfiguredMa = 500u;
+	fUsbUnconfMa = 100u;
 	fPmAttachState = kIOQcomDwc3PmDetached;
 	fPmCurrentState = (uint32_t)kIOQcomDwc3PowerStateOn;
 	fPmOnCallbacks = 0u;
@@ -226,9 +276,12 @@ IOQcomDWC3::fillSnapshotLocked(IOQcomDwc3Snapshot *out)
 	out->disconnects    = fDisconnects;
 	out->suspendEnters  = fSuspendEnters;
 	out->suspendExits   = fSuspendExits;
-	out->gadgetLastDsts = fGadgetLastDsts;
-	out->writeCount     = fWriteCount;
-	out->ready          = fReady && !fStopping;
+	out->gadgetLastDsts  = fGadgetLastDsts;
+	out->writeCount      = fWriteCount;
+	out->usbConfigured   = fUsbConfigured;
+	out->usbCurrentState = fUsbCurrentState;
+	out->usbMaxMa        = fUsbMaxMa;
+	out->ready           = fReady && !fStopping;
 
 	if (!fGccPrimBase || !fGccRefBase) return;
 
@@ -485,16 +538,39 @@ IOQcomDWC3::recordLinkEvent(uint32_t linkState, uint32_t dsts)
 	uint32_t prev = fLinkState;
 	fLinkState = linkState;
 	fGadgetLastDsts = dsts;
+	bool notifyCurrent = false;
+	uint32_t curState = fUsbCurrentState;
+	uint32_t curMa = fUsbMaxMa;
 	if (linkState == kIOQcomDwc3LinkDisconnected) {
 		fDisconnects++;
 		stateName = "disconnected";
 		needAutoSuspend = !fPhyAutoSuspend;
+		fUsbConfigured = false;
+		fUsbCurrentState = (uint32_t)kIOQcomDwc3UsbCurrentNone;
+		fUsbMaxMa = 0u;
+		curState = fUsbCurrentState;
+		curMa = fUsbMaxMa;
+		notifyCurrent = true;
 	} else if (linkState == kIOQcomDwc3LinkSuspended) {
 		fSuspendEnters++;
 		stateName = "suspended";
 		needAutoSuspend = !fPhyAutoSuspend;
+		fUsbCurrentState = (uint32_t)kIOQcomDwc3UsbCurrentSuspended;
+		fUsbMaxMa = 100u;
+		curState = fUsbCurrentState;
+		curMa = fUsbMaxMa;
+		notifyCurrent = true;
 	} else if (linkState == kIOQcomDwc3LinkActive) {
-		if (prev == kIOQcomDwc3LinkSuspended) fSuspendExits++;
+		if (prev == kIOQcomDwc3LinkSuspended) {
+			fSuspendExits++;
+			fUsbCurrentState = fUsbConfigured
+			    ? (uint32_t)kIOQcomDwc3UsbCurrentConfigured
+			    : (uint32_t)kIOQcomDwc3UsbCurrentUnconfigured;
+			fUsbMaxMa = fUsbConfigured ? fUsbConfiguredMa : fUsbUnconfMa;
+			curState = fUsbCurrentState;
+			curMa = fUsbMaxMa;
+			notifyCurrent = true;
+		}
 		stateName = "active";
 	}
 	bool susphy = fPhyAutoSuspend;
@@ -507,8 +583,42 @@ IOQcomDWC3::recordLinkEvent(uint32_t linkState, uint32_t dsts)
 		susphy = fPhyAutoSuspend;
 		IOLockUnlock(fLock);
 	}
+	if (notifyCurrent) {
+		dwc3PublishUsbCurrent(curState, curMa);
+	}
 	SWEET_LOG_INFO("SWEET DWC3: planID=L2-3b phase=link state=%s dsts=%#x susphy=%u disc=%u susp=%u wake=%u\n",
 	    stateName, dsts, susphy ? 1u : 0u, disc, susp, wake);
+}
+
+void
+IOQcomDWC3::recordUsbConfig(bool configured, uint32_t maxMa, uint32_t dsts)
+{
+	if (!fLock) return;
+	uint32_t curState = (uint32_t)kIOQcomDwc3UsbCurrentNone;
+	uint32_t curMa = 0u;
+	IOLockLock(fLock);
+	if (!fReady || fStopping) {
+		IOLockUnlock(fLock);
+		return;
+	}
+	fGadgetLastDsts = dsts;
+	fUsbConfigured = configured;
+	if (configured) {
+		fUsbConfiguredMa = (maxMa >= 100u && maxMa <= 900u) ? maxMa : 500u;
+		fUsbCurrentState = (uint32_t)kIOQcomDwc3UsbCurrentConfigured;
+		fUsbMaxMa = fUsbConfiguredMa;
+	} else {
+		fUsbUnconfMa = (maxMa == 150u) ? 150u : 100u;
+		fUsbCurrentState = (uint32_t)kIOQcomDwc3UsbCurrentUnconfigured;
+		fUsbMaxMa = fUsbUnconfMa;
+	}
+	curState = fUsbCurrentState;
+	curMa = fUsbMaxMa;
+	IOLockUnlock(fLock);
+
+	dwc3PublishUsbCurrent(curState, curMa);
+	SWEET_LOG_INFO("SWEET DWC3: planID=L2-3c phase=usb-current configured=%u state=%u max-ma=%u dsts=%#x\n",
+	    configured ? 1u : 0u, curState, curMa, dsts);
 }
 
 void
@@ -819,9 +929,66 @@ extern "C" void
 sweet_dwc3_notify_link(uint32_t link_state, uint32_t dsts)
 {
 	IOQcomDWC3 *ctrl = IOQcomDWC3::copyController();
-	if (!ctrl) return;
-	ctrl->recordLinkEvent(link_state, dsts);
-	ctrl->release();
+	if (ctrl) {
+		ctrl->recordLinkEvent(link_state, dsts);
+		ctrl->release();
+		return;
+	}
+	if (link_state == kIOQcomDwc3LinkDisconnected) {
+		gDwc3UsbConfigured = false;
+		dwc3PublishUsbCurrent((uint32_t)kIOQcomDwc3UsbCurrentNone, 0u);
+	} else if (link_state == kIOQcomDwc3LinkSuspended) {
+		dwc3PublishUsbCurrent((uint32_t)kIOQcomDwc3UsbCurrentSuspended, 100u);
+	} else if (link_state == kIOQcomDwc3LinkActive &&
+	    __atomic_load_n(&gDwc3UsbState, __ATOMIC_ACQUIRE) == (uint32_t)kIOQcomDwc3UsbCurrentSuspended) {
+		dwc3PublishUsbCurrent(
+		    gDwc3UsbConfigured ? (uint32_t)kIOQcomDwc3UsbCurrentConfigured
+		                       : (uint32_t)kIOQcomDwc3UsbCurrentUnconfigured,
+		    gDwc3UsbConfigured ? gDwc3UsbConfiguredMa : gDwc3UsbUnconfMa);
+	}
+}
+
+extern "C" void
+sweet_dwc3_notify_config(int configured, uint32_t max_ma, uint32_t dsts)
+{
+	IOQcomDWC3 *ctrl = IOQcomDWC3::copyController();
+	if (ctrl) {
+		ctrl->recordUsbConfig(configured != 0, max_ma, dsts);
+		ctrl->release();
+		return;
+	}
+	gDwc3UsbConfigured = (configured != 0);
+	if (configured) {
+		gDwc3UsbConfiguredMa = (max_ma >= 100u && max_ma <= 900u) ? max_ma : 500u;
+		dwc3PublishUsbCurrent((uint32_t)kIOQcomDwc3UsbCurrentConfigured, gDwc3UsbConfiguredMa);
+	} else {
+		gDwc3UsbUnconfMa = (max_ma == 150u) ? 150u : 100u;
+		dwc3PublishUsbCurrent((uint32_t)kIOQcomDwc3UsbCurrentUnconfigured, gDwc3UsbUnconfMa);
+	}
+}
+
+extern "C" int
+sweet_dwc3_get_usb_current(uint32_t *state_out, uint32_t *max_ma_out)
+{
+	IOLock *lock = dwc3SinkLock();
+	if (lock) IOLockLock(lock);
+	uint32_t st = gDwc3UsbState;
+	uint32_t ma = gDwc3UsbMaxMa;
+	if (lock) IOLockUnlock(lock);
+	if (state_out)  *state_out  = st;
+	if (max_ma_out) *max_ma_out = ma;
+	return 0;
+}
+
+extern "C" void
+sweet_dwc3_set_current_sink(sweet_dwc3_current_cb_t cb, void *context)
+{
+	IOLock *lock = dwc3SinkLock();
+	if (!lock) return;
+	IOLockLock(lock);
+	gDwc3CurrentCb = cb;
+	gDwc3CurrentCtx = context;
+	IOLockUnlock(lock);
 }
 
 extern "C" int
@@ -841,6 +1008,20 @@ sweet_dwc3_get_windows(uint64_t *dwc3_pa, uint64_t *qscratch_pa, uint64_t *qusb2
 extern "C" int  sweet_dwc3_is_active(void) { return 0; }
 extern "C" void sweet_dwc3_notify_gadget(int running, uint32_t dsts) { (void)running; (void)dsts; }
 extern "C" void sweet_dwc3_notify_link(uint32_t link_state, uint32_t dsts) { (void)link_state; (void)dsts; }
+extern "C" void sweet_dwc3_notify_config(int configured, uint32_t max_ma, uint32_t dsts)
+{
+	(void)configured; (void)max_ma; (void)dsts;
+}
+extern "C" int  sweet_dwc3_get_usb_current(uint32_t *state_out, uint32_t *max_ma_out)
+{
+	if (state_out) *state_out = 0u;
+	if (max_ma_out) *max_ma_out = 0u;
+	return 0;
+}
+extern "C" void sweet_dwc3_set_current_sink(void (*cb)(void *, uint32_t, uint32_t), void *context)
+{
+	(void)cb; (void)context;
+}
 extern "C" int  sweet_dwc3_get_windows(uint64_t *a, uint64_t *b, uint64_t *c)
 {
 	(void)a; (void)b; (void)c;
