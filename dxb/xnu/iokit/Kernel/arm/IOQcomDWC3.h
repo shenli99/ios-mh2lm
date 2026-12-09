@@ -37,6 +37,8 @@ void sweet_dwc3_set_vbus_hook(sweet_dwc3_vbus_hook_t hook);
 int  sweet_dwc3_get_usb_current(uint32_t *state_out, uint32_t *max_ma_out);
 void sweet_dwc3_set_current_sink(sweet_dwc3_current_cb_t cb, void *context);
 int  sweet_dwc3_get_windows(uint64_t *dwc3_pa, uint64_t *qscratch_pa, uint64_t *qusb2_pa);
+void sweet_dwc3_epcmd_phy_begin(void);
+void sweet_dwc3_epcmd_phy_end(void);
 
 #ifdef __cplusplus
 }
@@ -87,6 +89,7 @@ enum : uint32_t {
 
 	/* L2-3b hardware PHY auto-suspend bits (Synopsys DWC3 / Linux core.h). */
 	kIOQcomDwc3Gusb2PhySusphy   = (1u << 6),
+	kIOQcomDwc3Gusb2PhyEnblslpm = (1u << 8),
 	kIOQcomDwc3Gusb3PipeSusphy  = (1u << 17),
 
 	/* QSCRATCH wrapper register offsets (read-only in L2-3a). */
@@ -190,6 +193,8 @@ public:
 	void     recordUsbConfig(bool configured, uint32_t maxMa, uint32_t dsts);
 	void     handleVbusEvent(bool present);
 	IOReturn configurePhyAutoSuspend(bool enable, const char *reason);
+	void     epcmdPhyBegin(void);
+	void     epcmdPhyEnd(void);
 	void     getWindows(uint64_t *dwc3Pa, uint64_t *qscratchPa, uint64_t *qusb2Pa) const;
 
 	IOReturn copyPowerPlaneState(IOQcomDwc3PowerPlaneState *out);
@@ -231,6 +236,8 @@ private:
 	uint32_t     fUsbConfiguredMa;
 	uint32_t     fUsbUnconfMa;
 	bool         fVbusPresent;
+	uint32_t     fEpcmdPhyDepth;
+	uint32_t     fEpcmdPhySaved;
 
 	uint32_t     fPmAttachState;
 	uint32_t     fPmCurrentState;

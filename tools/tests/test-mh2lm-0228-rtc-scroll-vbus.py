@@ -588,13 +588,26 @@ int main() {
         assert(dwc->copySnapshot(&snap) == kIOReturnSuccess);
         assert(snap.usbCurrentState == kIOQcomDwc3UsbCurrentNone && snap.usbMaxMa == 0u);
 
+        /* T12: 0231 SM8150 DEPCMD PHY guard (DWC_usb31 §3.2.2):
+         * Nested epcmdPhyBegin/End clears BOTH SUSPHY(bit6) and ENBLSLPM(bit8)
+         * and restores them only on the outermost epcmdPhyEnd. */
+        *(uint32_t *)(gDwcCore + kIOQcomDwc3OffGusb2phycfg) = 0x102540u;
+        sweet_dwc3_epcmd_phy_begin();
+        assert(*(uint32_t *)(gDwcCore + kIOQcomDwc3OffGusb2phycfg) == 0x102400u);
+        sweet_dwc3_epcmd_phy_begin(); /* nested */
+        assert(*(uint32_t *)(gDwcCore + kIOQcomDwc3OffGusb2phycfg) == 0x102400u);
+        sweet_dwc3_epcmd_phy_end(); /* inner end: must stay cleared */
+        assert(*(uint32_t *)(gDwcCore + kIOQcomDwc3OffGusb2phycfg) == 0x102400u);
+        sweet_dwc3_epcmd_phy_end(); /* outer end: restores both bits */
+        assert(*(uint32_t *)(gDwcCore + kIOQcomDwc3OffGusb2phycfg) == 0x102540u);
+
         sweet_dwc3_set_current_sink(nullptr, nullptr);
         sweet_dwc3_set_vbus_hook(nullptr);
         dwc->stop(&prov);
         dwc->release();
     }
 
-    printf("PASS: 0228/0229 IOQcomRTC + scrolling fbcon + VBUS/QSCRATCH hot-plug T1..T11 (%zu log rows <= 254B)\n", gLogs.size());
+    printf("PASS: 0228..0231 IOQcomRTC + scrolling fbcon + VBUS/QSCRATCH + DEPCMD PHY guard T1..T12 (%zu log rows <= 254B)\n", gLogs.size());
     return 0;
 }
 '''
@@ -686,6 +699,9 @@ MUTATIONS = [
     ('M9_suspend_from_none_allowed', 'dwc3',
      'if (fUsbCurrentState == (uint32_t)kIOQcomDwc3UsbCurrentUnconfigured ||\n\t\t    fUsbCurrentState == (uint32_t)kIOQcomDwc3UsbCurrentConfigured) {',
      'if (true) {'),
+    ('M10_epcmd_phy_skip_enblslpm', 'dwc3',
+     'uint32_t mask = kIOQcomDwc3Gusb2PhySusphy | kIOQcomDwc3Gusb2PhyEnblslpm;',
+     'uint32_t mask = kIOQcomDwc3Gusb2PhySusphy;'),
 ]
 
 killed = 0

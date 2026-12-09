@@ -129,6 +129,11 @@ static unsigned gLastLinkState = 99;
 static int gLastConfigured = -1;
 static uint32_t gLastMaxMa = 0;
 static unsigned gLogRows = 0;
+static uint32_t gGusb2PhyCfg = 0x102540u; /* exact 0230 SM8150 value: SUSPHY(bit6) + ENBLSLPM(bit8) */
+static uint32_t gPhySaved = 0;
+static unsigned gPhyDepth = 0;
+static unsigned gPhyBeginCalls = 0;
+static unsigned gPhyEndCalls = 0;
 
 /* Faithful SM8150 DWC3 hardware model */
 static struct {
@@ -171,6 +176,22 @@ void sweet_dwc3_notify_config(int configured, uint32_t max_ma, uint32_t dsts) {
     (void)dsts;
 }
 void sweet_dwc3_set_vbus_hook(void (*hook)(int)) { (void)hook; }
+void sweet_dwc3_epcmd_phy_begin(void) {
+    gPhyBeginCalls++;
+    if (gPhyDepth == 0u) {
+        gPhySaved = gGusb2PhyCfg & ((1u << 6) | (1u << 8));
+        gGusb2PhyCfg &= ~((1u << 6) | (1u << 8));
+    }
+    gPhyDepth++;
+}
+void sweet_dwc3_epcmd_phy_end(void) {
+    gPhyEndCalls++;
+    assert(gPhyDepth > 0u);
+    if (--gPhyDepth == 0u) {
+        gGusb2PhyCfg |= gPhySaved;
+        gPhySaved = 0u;
+    }
+}
 vm_offset_t ml_io_map(vm_offset_t pa, vm_size_t sz) { (void)pa; (void)sz; return 0; }
 kern_return_t thread_terminate(thread_t t) { (void)t; return 0; }
 ppnum_t pmap_find_phys(pmap_t p, addr64_t va) { (void)p; (void)va; return 1; }
@@ -208,6 +229,12 @@ static void mock_dwc_wr(uint32_t off, uint32_t val) {
             if (r == 0x4) { gDwc.par1[ep] = val; return; }
             if (r == 0x8) { gDwc.par0[ep] = val; return; }
             if (r == 0xc) {
+                /* Faithful SM8150 DWC_usb31 §3.2.2 erratum: issuing any DEPCMD while
+                 * GUSB2PHYCFG.SUSPHY (bit 6) or ENBLSLPM (bit 8) is set hangs CMDACT=1! */
+                if ((gGusb2PhyCfg & ((1u << 6) | (1u << 8))) != 0u) {
+                    gDwc.depcmd[ep] = val | (1u << 10); /* CMDACT stuck -> timeout! */
+                    return;
+                }
                 uint32_t op = val & 0xfu;
                 uint32_t status = 0;
                 uint32_t out_rsc = 0;
@@ -298,6 +325,11 @@ static void reset_test_env(void) {
     gLastLinkState = 99;
     gLastConfigured = -1;
     gLastMaxMa = 0;
+    gGusb2PhyCfg = 0x102540u;
+    gPhySaved = 0u;
+    gPhyDepth = 0u;
+    gPhyBeginCalls = 0u;
+    gPhyEndCalls = 0u;
     ud_tx_lock = 0;
 
     ud.dma = (vm_offset_t)gDmaBuf;
@@ -416,8 +448,10 @@ int main(void) {
     host_complete_control_nodata();
     assert(!ud.configured && !gDwc.hw_active[EP_RX] && gDwc.dalepena == 0x3u);
     assert(gWarnStatus1 == 0);
+    assert(gPhyDepth == 0u && gPhyBeginCalls > 0u && gPhyBeginCalls == gPhyEndCalls);
+    assert(gGusb2PhyCfg == 0x102540u); /* SUSPHY + ENBLSLPM restored after every DEPCMD */
 
-    fprintf(stdout, "PASS: 0230 SM8150 DWC3 hot-replug & EP0 recovery T1..T6 (%u log rows <= 254B, 0 status-1 warnings)\n", gLogRows);
+    fprintf(stdout, "PASS: 0230/0231 SM8150 DWC3 hot-replug + SUSPHY/ENBLSLPM DEPCMD guard T1..T6 (%u log rows <= 254B, %u guarded DEPCMDs, 0 warnings)\n", gLogRows, gPhyBeginCalls);
     return 0;
 }
 '''
@@ -506,6 +540,12 @@ MUTATIONS = [
     ('M7_skip_stall_on_ep0_recovery',
      'ud_end_transfer(active_ep ^ 1u, false);\n\t\tud_stall();',
      'ud_end_transfer(active_ep ^ 1u, false);\n\t\tud_start_setup();'),
+    ('M8_skip_epcmd_phy_begin',
+     'sweet_dwc3_epcmd_phy_begin();',
+     '/* mutated: skipped clearing SUSPHY/ENBLSLPM before DEPCMD */'),
+    ('M9_skip_epcmd_phy_end',
+     'sweet_dwc3_epcmd_phy_end();',
+     '/* mutated: leaked SUSPHY/ENBLSLPM cleared after DEPCMD */'),
 ]
 
 killed = 0

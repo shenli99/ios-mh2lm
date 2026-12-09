@@ -658,6 +658,12 @@ jobs:
             require_marker xnu/bsd/dev/sweet_usb.c 'ud_end_transfer(unsigned ep, bool force)'
             require_marker xnu/bsd/dev/sweet_usb.c 'ud_stop_data_eps(void)'
             require_marker xnu/bsd/dev/sweet_usb.c 'ud_ep0_reset_to_setup(const char *reason)'
+            # 0231: DWC_usb31 §3.2.2 DEPCMD PHY guard (clear GUSB2PHYCFG SUSPHY+ENBLSLPM via IOQcomDWC3 single writer around every DEPCMD).
+            require_marker xnu/iokit/Kernel/arm/IOQcomDWC3.h 'void sweet_dwc3_epcmd_phy_begin(void);'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDWC3.cpp 'IOQcomDWC3::epcmdPhyBegin(void)'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDWC3.cpp 'IOQcomDWC3::epcmdPhyEnd(void)'
+            require_marker xnu/bsd/dev/sweet_usb.c 'sweet_dwc3_epcmd_phy_begin();'
+            require_marker xnu/bsd/dev/sweet_usb.c 'sweet_dwc3_epcmd_phy_end();'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=executor result=0 channel=display drv=%u owner=%s intid=%u epoch=%u windows=%u ranges=%u stores=0 writes-at-start=0 workloop=own'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=line result=0 channel=display drv=%u intid=%u epoch=%u owner=channel; ACTIVE completion on own workloop, no status polling'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=install result=0 channel=display drv=%u epoch=%u detail=completion-client'

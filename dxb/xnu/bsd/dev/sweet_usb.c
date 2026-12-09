@@ -31,6 +31,8 @@ extern void sweet_dwc3_notify_gadget(int running, uint32_t dsts);
 extern void sweet_dwc3_notify_link(uint32_t link_state, uint32_t dsts);
 extern void sweet_dwc3_notify_config(int configured, uint32_t max_ma, uint32_t dsts);
 extern void sweet_dwc3_set_vbus_hook(void (*hook)(int));
+extern void sweet_dwc3_epcmd_phy_begin(void);
+extern void sweet_dwc3_epcmd_phy_end(void);
 #endif
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
@@ -654,17 +656,21 @@ ud_irq_arm(void)
 static int
 ud_epcmd(unsigned ep, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2)
 {
+	int rc = -1;
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	sweet_dwc3_epcmd_phy_begin();
+#endif
 	dwc_wr(DEPCMDPAR0(ep), p0);
 	dwc_wr(DEPCMDPAR1(ep), p1);
 	dwc_wr(DEPCMDPAR2(ep), p2);
 	dwc_wr(DEPCMD(ep), cmd | DEPCMD_CMDACT);
-	for (int i = 0; i < 1000; i++) {
+	for (int i = 0; i < 5000; i++) {
 		uint32_t v = dwc_rd(DEPCMD(ep));
 		if (!(v & DEPCMD_CMDACT)) {
 			uint32_t status = (v >> 12) & 0xf;
 			if (status) {
 				SWEET_LOG_WARN("SWEET USB: ep%u cmd 0x%x status %u\n", ep, cmd & 0xf, status);
-				return -1;
+				goto out;
 			}
 			if (ep < UD_MAX_EPS) {
 				uint32_t op = cmd & 0xfu;
@@ -676,12 +682,17 @@ ud_epcmd(unsigned ep, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2)
 					ud.ep_rsc[ep] = 0u;
 				}
 			}
-			return 0;
+			rc = 0;
+			goto out;
 		}
 		delay(1);
 	}
 	SWEET_LOG_ERROR("SWEET USB: ep%u cmd 0x%x timeout\n", ep, cmd & 0xf);
-	return -1;
+out:
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	sweet_dwc3_epcmd_phy_end();
+#endif
+	return rc;
 }
 
 /* One TRB (at DMA offset trb) on physical endpoint ep. */

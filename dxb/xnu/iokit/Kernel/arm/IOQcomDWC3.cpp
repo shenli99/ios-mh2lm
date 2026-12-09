@@ -202,6 +202,8 @@ IOQcomDWC3::init(OSDictionary *dictionary)
 	fUsbConfiguredMa = 500u;
 	fUsbUnconfMa = 100u;
 	fVbusPresent = true;
+	fEpcmdPhyDepth = 0u;
+	fEpcmdPhySaved = 0u;
 	fPmAttachState = kIOQcomDwc3PmDetached;
 	fPmCurrentState = (uint32_t)kIOQcomDwc3PowerStateOn;
 	fPmOnCallbacks = 0u;
@@ -506,6 +508,56 @@ IOQcomDWC3::configurePhyAutoSuspend(bool enable, const char *reason)
 	    enable ? 1u : 0u, reason ? reason : "none",
 	    u2Before, u2After, u3Before, u3After, dsts, wrs);
 	return kIOReturnSuccess;
+}
+
+/*
+ * DWC_usb31 Programming Guide §3.2.2 / SM8150 dwc3_send_gadget_ep_cmd():
+ * Clear GUSB2PHYCFG.SUSPHY (bit 6) and ENBLSLPM (bit 8) before issuing any
+ * DEPCMD in USB 2.0 mode so a suspended UTMI PHY cannot hang CMDACT=1, then
+ * restore the saved bits once the outermost DEPCMD finishes.
+ */
+void
+IOQcomDWC3::epcmdPhyBegin(void)
+{
+	if (!fLock) return;
+	IOLockLock(fLock);
+	if (!fReady || fStopping || !clocksOnLocked() || !ensureCoreMappedLocked()) {
+		IOLockUnlock(fLock);
+		return;
+	}
+	if (fEpcmdPhyDepth == 0u) {
+		uint32_t reg  = dwc3Read32(fDwc3Base, kIOQcomDwc3OffGusb2phycfg);
+		uint32_t mask = kIOQcomDwc3Gusb2PhySusphy | kIOQcomDwc3Gusb2PhyEnblslpm;
+		uint32_t saved = reg & mask;
+		fEpcmdPhySaved = saved;
+		if (saved != 0u) {
+			writePhyPmLocked(kIOQcomDwc3OffGusb2phycfg, reg & ~mask);
+		}
+	}
+	fEpcmdPhyDepth++;
+	IOLockUnlock(fLock);
+}
+
+void
+IOQcomDWC3::epcmdPhyEnd(void)
+{
+	if (!fLock) return;
+	IOLockLock(fLock);
+	if (fEpcmdPhyDepth == 0u) {
+		IOLockUnlock(fLock);
+		return;
+	}
+	fEpcmdPhyDepth--;
+	if (fEpcmdPhyDepth == 0u && fEpcmdPhySaved != 0u &&
+	    fReady && !fStopping && clocksOnLocked() && fDwc3Base) {
+		uint32_t reg  = dwc3Read32(fDwc3Base, kIOQcomDwc3OffGusb2phycfg);
+		uint32_t want = reg | fEpcmdPhySaved;
+		if (want != reg) {
+			writePhyPmLocked(kIOQcomDwc3OffGusb2phycfg, want);
+		}
+		fEpcmdPhySaved = 0u;
+	}
+	IOLockUnlock(fLock);
 }
 
 void
@@ -1083,6 +1135,24 @@ sweet_dwc3_get_windows(uint64_t *dwc3_pa, uint64_t *qscratch_pa, uint64_t *qusb2
 	return 0;
 }
 
+extern "C" void
+sweet_dwc3_epcmd_phy_begin(void)
+{
+	IOQcomDWC3 *ctrl = IOQcomDWC3::copyController();
+	if (!ctrl) return;
+	ctrl->epcmdPhyBegin();
+	ctrl->release();
+}
+
+extern "C" void
+sweet_dwc3_epcmd_phy_end(void)
+{
+	IOQcomDWC3 *ctrl = IOQcomDWC3::copyController();
+	if (!ctrl) return;
+	ctrl->epcmdPhyEnd();
+	ctrl->release();
+}
+
 #else
 
 #include <stdint.h>
@@ -1111,5 +1181,7 @@ extern "C" int  sweet_dwc3_get_windows(uint64_t *a, uint64_t *b, uint64_t *c)
 	(void)a; (void)b; (void)c;
 	return -1;
 }
+extern "C" void sweet_dwc3_epcmd_phy_begin(void) {}
+extern "C" void sweet_dwc3_epcmd_phy_end(void) {}
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */
