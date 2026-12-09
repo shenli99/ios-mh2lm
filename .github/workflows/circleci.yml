@@ -676,6 +676,18 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/SweetCPU.cpp 'SWEET CPU PSCI: planID=PSCI-2 phase=enable mode=%u state=%#x mask=%#x entry=%#llx active=%u'
             require_marker xnu/iokit/Kernel/arm/SweetCPU.cpp 'SWEET CPU PSCI: planID=PSCI-2 phase=c4 reason=%s active=%u fb=%u entries=%llu warm=%llu early=%llu denied=%llu err=%llu rc=%d ms=%llu cpus=%u mask=%#x'
             require_marker xnu/iokit/Kernel/arm/SweetCPU.cpp 'SWEET CPU QTIMER: planID=PSCI-2 phase=qtimer tidr=%#x acr0=%#x frq=%u ctl=%#x pct=%#llx delta=%llu writes=0'
+            # 0233: P3 general SM8150 PDC wakeup pins (72 GPIOs + USB3 LFPS pin 6 + TLMM/DWC3 wiring) + S5 multi-instance IOQcomSMMU (clock-gate-safe gpu-smmu @ 0x02ca0000).
+            require_marker xnu/iokit/Kernel/arm/IOQcomPDC.h 'kIOQcomPdcPinUsb3Lfps0  = 6u,'
+            require_marker xnu/iokit/Kernel/arm/IOQcomPDC.cpp 'IOQcomPDC::lookupPinForGpio(uint32_t gpio, uint32_t *pinOut, uint32_t *spiOut)'
+            require_marker xnu/iokit/Kernel/arm/IOQcomPDC.cpp 'IOQcomPDC::claimGpioWake(uint32_t gpio, const char *owner, uint32_t *pinOut, uint64_t *tokenOut)'
+            require_marker xnu/iokit/Kernel/arm/IOQcomPDC.cpp 'IOQcomPDC::copyWakeSummary(IOQcomPdcWakeSummary *out)'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDWC3.cpp 'SWEET DWC3: planID=P3 phase=pdc-wake pin=%u spi=%u cfg=%#x enabled=%u owner=IOQcomPDC writes=0'
+            require_marker xnu/iokit/Kernel/arm/TLMMGPIOController.cpp 'SWEET TLMM: planID=P3 phase=pdc-wake gpio=%u pin=%u spi=%u cfg=%#x enabled=%u owner=IOQcomPDC writes=0'
+            require_marker xnu/iokit/Kernel/arm/IOQcomSMMU.h 'kIOQcomGpuSmmuPa         = 0x02ca0000u,'
+            require_marker xnu/iokit/Kernel/arm/IOQcomSMMU.cpp 'IOQcomSMMU::copyControllerByPa(vm_offset_t physBase)'
+            require_marker xnu/iokit/Kernel/arm/IOQcomSMMU.cpp 'IOQcomSMMU::activateDeferredHardware(void)'
+            require_marker xnu/iokit/Kernel/arm/IOQcomSMMU.cpp 'SWEET SMMU: planID=S5 phase=start result=0 name=%s base=%#x clk-on=0 deferred=1 cfg-ahb=%#x memnoc=%#x snoc=%#x ddrss=%#x reg-conn=%u parent=%s writes=0'
+            require_marker xnu/iokit/KernelConfigTables.cpp "'IONameMatch'     = 'qcom,sm8150-gpu-smmu';"
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=executor result=0 channel=display drv=%u owner=%s intid=%u epoch=%u windows=%u ranges=%u stores=0 writes-at-start=0 workloop=own'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=line result=0 channel=display drv=%u intid=%u epoch=%u owner=channel; ACTIVE completion on own workloop, no status polling'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=install result=0 channel=display drv=%u epoch=%u detail=completion-client'

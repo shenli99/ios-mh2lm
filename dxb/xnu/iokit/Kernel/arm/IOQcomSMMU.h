@@ -50,8 +50,16 @@ int sweet_smmu_query_fault(uint32_t *scr0_out, uint32_t *gfsr_out,
 class IOBufferMemoryDescriptor;
 
 enum : uint32_t {
-	kIOQcomSmmuPa          = 0x15000000u,
-	kIOQcomSmmuGrSize      = 0x00002000u, /* GR0 (4K) + GR1 (4K) */
+	kIOQcomSmmuPa            = 0x15000000u, /* apps_smmu */
+	kIOQcomGpuSmmuPa         = 0x02ca0000u, /* kgsl_smmu (Adreno 640 / GMU) */
+	kIOQcomGpuSmmuGccPa      = 0x00171000u, /* GCC GPU clock status page */
+	kIOQcomGpuSmmuGccOffAhb  = 0x00000004u, /* GCC_GPU_CFG_AHB_CBCR */
+	kIOQcomGpuSmmuGccOffMem  = 0x0000000cu, /* GCC_GPU_MEMNOC_GFX_CBCR */
+	kIOQcomGpuSmmuGccOffSnoc = 0x00000018u, /* GCC_GPU_SNOC_DVM_GFX_CBCR */
+	kIOQcomGpuSmmuGccOffDdr  = 0x00000154u, /* GCC_DDRSS_GPU_AXI_CBCR */
+	kIOQcomGpuSmmuCbcrOff    = 0x80000000u, /* CLK_OFF bit 31 */
+	kIOQcomSmmuMaxInstances  = 4u,
+	kIOQcomSmmuGrSize        = 0x00002000u, /* GR0 (4K) + GR1 (4K) */
 	kIOQcomSmmuMaxSmr      = 128u,
 	kIOQcomSmmuMaxCb       = 128u,
 	kIOQcomSmmuSidMask     = 0x00007fffu,
@@ -290,8 +298,19 @@ public:
 	IOReturn powerStateWillChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 	IOReturn powerStateDidChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 
-	/* Retained singleton accessor; caller must release() when non-NULL. */
+	/* Retained instance accessors; caller must release() when non-NULL.
+	 * copyController() returns apps_smmu (0x15000000) for backward compatibility;
+	 * copyControllerByPa() / copyGpuController() address multi-instance SMMUs (S5). */
 	static IOQcomSMMU *copyController(void);
+	static IOQcomSMMU *copyControllerByPa(vm_offset_t physBase);
+	static IOQcomSMMU *copyGpuController(void);
+	static uint32_t    instanceCount(void);
+
+	/* S5: deferred clock-gated SMMU activation (e.g. gpu_smmu once GPU CX+AHB on). */
+	IOReturn activateDeferredHardware(void);
+	bool     isDeferredClockGate(void) const { return fDeferredClockGate; }
+	vm_offset_t getPhysBase(void) const { return fPhysBase; }
+	const char *getInstanceName(void) const { return fInstanceName; }
 
 	/* Kernel 4K DMA-safe page-table allocator ops for IOQcomIommuDomain (S4). */
 	static const IOQcomIommuPageOps *kernelPageOps(void);
@@ -339,6 +358,14 @@ public:
 
 private:
 	vm_offset_t  fBase;
+	vm_offset_t  fPhysBase;
+	vm_size_t    fMapSize;
+	vm_offset_t  fClockGatePa;
+	const char   *fInstanceName;
+	uint32_t     fGpuGccCfgAhb;
+	uint32_t     fGpuGccMemnoc;
+	uint32_t     fGpuGccSnoc;
+	uint32_t     fGpuGccDdrss;
 	IOLock       *fLock;
 	IOLock       *fPmLock;
 	IOService    *fPmProvider;
@@ -363,6 +390,7 @@ private:
 	uint32_t     fPmRefusedTransitions;
 	IOReturn     fPmLastRefusal;
 	bool         fReady;
+	bool         fDeferredClockGate;
 	bool         fStopping;
 	bool         fSuperStarted;
 	bool         fPmInitialized;
@@ -380,6 +408,9 @@ private:
 	void     writeCb32Locked(uint32_t cb, uint32_t off, uint32_t val);
 	void     writeCb64Locked(uint32_t cb, uint32_t off, uint64_t val);
 	IOReturn tlbSyncLocked(uint32_t cb);
+	IOReturn scanArrivalHardwareLocked(void);
+	bool     probeGpuClocksOn(uint32_t *cfgAhbOut, uint32_t *memnocOut,
+	    uint32_t *snocOut, uint32_t *ddrssOut) const;
 	bool     verifyAblSlotsIntactLocked(void) const;
 	void     shutdown(void);
 	void     releaseResources(void);

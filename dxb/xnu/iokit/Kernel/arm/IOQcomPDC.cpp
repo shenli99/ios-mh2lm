@@ -40,6 +40,34 @@ static const uint16_t kSm8150PdcSpi[kIOQcomPdcPinCount] = {
 	/* 120..125 */ 667, 668, 669, 670, 671,  95,
 };
 
+/* P3: Verbatim SM8150 TLMM GPIO -> PDC pin wakeup table (vendor pdc-sm8150.c).
+ * Note: GPIOs 39/51/88/144 use primary pins 118/116/117/115 so every wakeup
+ * GPIO resolves unambiguously 1:1. */
+struct Sm8150PdcGpioEntry {
+	uint16_t gpio;
+	uint8_t  pin;
+};
+
+static const Sm8150PdcGpioEntry kSm8150PdcGpioTable[] = {
+	{   3,  31 }, {   5,  32 }, {   8,  33 }, {   9,  34 }, {  10, 100 },
+	{  12, 104 }, {  24,  37 }, {  26,  38 }, {  27,  41 }, {  28,  42 },
+	{  30,  39 }, {  36,  43 }, {  37,  44 }, {  38,  30 }, {  39, 118 },
+	{  41,  47 }, {  42,  48 }, {  46,  50 }, {  47,  49 }, {  48,  51 },
+	{  49,  53 }, {  50,  52 }, {  51, 116 }, {  53,  54 }, {  54,  55 },
+	{  55,  56 }, {  56,  57 }, {  58,  58 }, {  60,  60 }, {  61,  61 },
+	{  68,  62 }, {  70,  63 }, {  76,  71 }, {  77,  66 }, {  81,  64 },
+	{  83,  65 }, {  86,  67 }, {  87,  84 }, {  88, 117 }, {  90,  69 },
+	{  91,  70 }, {  93,  75 }, {  95,  72 }, {  96,  73 }, {  97,  74 },
+	{ 101,  40 }, { 103,  77 }, { 104,  78 }, { 108,  79 }, { 112,  80 },
+	{ 113,  81 }, { 114,  82 }, { 117,  85 }, { 118, 101 }, { 119,  87 },
+	{ 120,  88 }, { 121,  89 }, { 122,  90 }, { 123,  91 }, { 124,  92 },
+	{ 125,  93 }, { 129,  94 }, { 132, 105 }, { 133,  83 }, { 134,  36 },
+	{ 136,  97 }, { 142, 103 }, { 144, 115 }, { 147, 102 }, { 150, 107 },
+	{ 152, 108 }, { 153, 109 },
+};
+static constexpr uint32_t kSm8150PdcGpioTableCount =
+    (uint32_t)(sizeof(kSm8150PdcGpioTable) / sizeof(kSm8150PdcGpioTable[0]));
+
 enum : unsigned long {
 	kIOQcomPdcPowerStateOff   = 0,
 	kIOQcomPdcPowerStateOn    = 1,
@@ -141,6 +169,41 @@ IOQcomPDC::lookupSpiForPin(uint32_t pin, uint32_t *spiOut)
 	if (!spiOut || pin >= kIOQcomPdcPinCount) return false;
 	*spiOut = (uint32_t)kSm8150PdcSpi[pin];
 	return true;
+}
+
+bool
+IOQcomPDC::lookupPinForGpio(uint32_t gpio, uint32_t *pinOut, uint32_t *spiOut)
+{
+	if (!pinOut) return false;
+	for (uint32_t i = 0; i < kSm8150PdcGpioTableCount; ++i) {
+		if ((uint32_t)kSm8150PdcGpioTable[i].gpio == gpio) {
+			uint32_t pin = (uint32_t)kSm8150PdcGpioTable[i].pin;
+			if (isPinReserved(pin)) return false;
+			*pinOut = pin;
+			if (spiOut) *spiOut = (uint32_t)kSm8150PdcSpi[pin];
+			return true;
+		}
+	}
+	return false;
+}
+
+bool
+IOQcomPDC::lookupGpioForPin(uint32_t pin, uint32_t *gpioOut)
+{
+	if (!gpioOut || pin >= kIOQcomPdcPinCount) return false;
+	for (uint32_t i = 0; i < kSm8150PdcGpioTableCount; ++i) {
+		if ((uint32_t)kSm8150PdcGpioTable[i].pin == pin) {
+			*gpioOut = (uint32_t)kSm8150PdcGpioTable[i].gpio;
+			return true;
+		}
+	}
+	return false;
+}
+
+uint32_t
+IOQcomPDC::wakeupGpioCount(void)
+{
+	return kSm8150PdcGpioTableCount;
 }
 
 bool
@@ -387,6 +450,25 @@ IOQcomPDC::claimSpi(uint32_t spi, const char *owner, uint32_t *pinOut, uint64_t 
 }
 
 IOReturn
+IOQcomPDC::claimGpioWake(uint32_t gpio, const char *owner, uint32_t *pinOut, uint64_t *tokenOut)
+{
+	if (!pinOut || !tokenOut) return kIOReturnBadArgument;
+	*pinOut = 0;
+	*tokenOut = 0;
+	uint32_t pin = 0;
+	if (!lookupPinForGpio(gpio, &pin, NULL)) return kIOReturnUnsupported;
+	IOReturn rc = claimPin(pin, owner, tokenOut);
+	if (rc == kIOReturnSuccess) *pinOut = pin;
+	return rc;
+}
+
+IOReturn
+IOQcomPDC::setWakeEnabled(uint32_t pin, uint64_t token, bool enable)
+{
+	return enable ? enablePin(pin, token) : disablePin(pin, token);
+}
+
+IOReturn
 IOQcomPDC::releasePin(uint32_t pin, uint64_t token)
 {
 	if (pin >= kIOQcomPdcPinCount || !token) return kIOReturnBadArgument;
@@ -533,6 +615,25 @@ IOQcomPDC::copySnapshot(IOQcomPdcSnapshot *out)
 	out->writeCount = fWriteCount;
 	out->ready = true;
 	IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IOQcomPDC::copyWakeSummary(IOQcomPdcWakeSummary *out)
+{
+	if (!out) return kIOReturnBadArgument;
+	memset(out, 0, sizeof(*out));
+	IOQcomPdcSnapshot snap;
+	IOReturn rc = copySnapshot(&snap);
+	if (rc != kIOReturnSuccess) return rc;
+	for (uint32_t b = 0; b < kIOQcomPdcBankCount; ++b) {
+		out->banks[b] = snap.banks[b];
+	}
+	out->claimedCount  = snap.claimedCount;
+	out->enabledCount  = snap.enabledCount;
+	out->writeCount    = snap.writeCount;
+	out->gpioWakeCount = kSm8150PdcGpioTableCount;
+	out->ready         = snap.ready;
 	return kIOReturnSuccess;
 }
 
@@ -856,8 +957,28 @@ sweet_pdc_query_spi(uint32_t spi, uint32_t *pin_out, uint32_t *bank_out,
 	return 0;
 }
 
+extern "C" int
+sweet_pdc_query_gpio(uint32_t gpio, uint32_t *pin_out, uint32_t *spi_out,
+    uint32_t *enabled_out, uint32_t *config_out)
+{
+	uint32_t pin = 0, spi = 0;
+	if (!IOQcomPDC::lookupPinForGpio(gpio, &pin, &spi)) return -1;
+	IOQcomPDC *ctrl = IOQcomPDC::copyController();
+	if (!ctrl) return -1;
+	IOQcomPdcPinState st = {};
+	IOReturn rc = ctrl->queryPin(pin, &st);
+	ctrl->release();
+	if (rc != kIOReturnSuccess) return -1;
+	if (pin_out) *pin_out = pin;
+	if (spi_out) *spi_out = spi;
+	if (enabled_out) *enabled_out = st.enabled ? 1u : 0u;
+	if (config_out) *config_out = st.config;
+	return 0;
+}
+
 #else
 #include <stdint.h>
 extern "C" int sweet_pdc_start(void) { return -1; }
 extern "C" int sweet_pdc_query_spi(uint32_t, uint32_t *, uint32_t *, uint32_t *, uint32_t *) { return -1; }
+extern "C" int sweet_pdc_query_gpio(uint32_t, uint32_t *, uint32_t *, uint32_t *, uint32_t *) { return -1; }
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

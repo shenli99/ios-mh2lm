@@ -486,7 +486,7 @@ mutations = [
      'if (fCbSlots[cb].smrRefCount != 0u || fCbSlots[cb].hwProgrammed)',
      'if (false && fCbSlots[cb].smrRefCount != 0u)'),
     ('M5_allow_competing_instance',
-     'bool taken = (gSmmuController != NULL);',
+     'bool taken = !smmuRegisterInstanceLocked(this, mapPa);',
      'bool taken = false;'),
     ('M6_allow_off_power_state',
      'if (powerStateOrdinal == kIOQcomSmmuPowerStateOff) {\n\t\tfPmRefusedTransitions++;\n\t\tfPmLastRefusal = kIOReturnUnsupported;\n\t\tIOLockUnlock(fPmLock);\n\t\treturn kIOReturnUnsupported;\n\t}',

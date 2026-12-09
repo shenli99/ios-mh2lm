@@ -243,6 +243,12 @@ public:
 	IOReturn ackPinIRQ(unsigned int pin);
 	bool pinIRQEnabled(unsigned int pin) const;
 	bool summaryClaimed(void) const { return fIrqClaimed; }
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	/* P3: SM8150 PDC GPIO wakeup integration (delegated to IOQcomPDC single-writer). */
+	IOReturn queryPinWakeup(unsigned int pin, uint32_t *pdcPinOut,
+	    uint32_t *spiOut, bool *claimedOut, bool *enabledOut);
+	IOReturn setPinWakeup(AGPIO *owner, bool enable);
+#endif
 	/* Diagnostic-only, thread-context recovery. The caller holds this object
 	 * alive and supplies an external-clear confirmation for this incident.
 	 * No worker/resume path supplies that confirmation automatically. */
@@ -324,6 +330,13 @@ private:
 	unsigned long fStrayLogDispatches;
 	unsigned long fStrayLogSequence;
 	unsigned int fStrayLogPads;
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	uint32_t fIrqPdcPin[TLMM_IRQ_MAX];
+	uint64_t fIrqPdcToken[TLMM_IRQ_MAX];
+	bool     fIrqPdcClaimed[TLMM_IRQ_MAX];
+	void claimSlotPdcWakeLocked(int slot, unsigned int pin, const char *owner);
+	void releaseSlotPdcWakeLocked(int slot);
+#endif
 };
 
 #endif /* ! _IOKIT_ARM_TLMM_GPIO_CONTROLLER_H */

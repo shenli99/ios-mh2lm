@@ -46,8 +46,46 @@ OSDefineMetaClassAndStructors(IOQcomSMMUDevice, IOService);
 
 OSDefineMetaClassAndStructors(IOQcomSMMU, IOService);
 
-static IOQcomSMMU *gSmmuController;
+static IOQcomSMMU *gSmmuInstances[kIOQcomSmmuMaxInstances];
 static IOSimpleLock *gSmmuGlobalLock;
+
+static bool
+smmuIsAllowedPa(uint64_t pa)
+{
+	return pa == (uint64_t)kIOQcomSmmuPa || pa == (uint64_t)kIOQcomGpuSmmuPa;
+}
+
+static const char *
+smmuNameForPa(vm_offset_t pa)
+{
+	return (pa == (vm_offset_t)kIOQcomGpuSmmuPa) ? "gpu-smmu" : "apps-smmu";
+}
+
+static bool
+smmuRegisterInstanceLocked(IOQcomSMMU *ctrl, vm_offset_t physBase)
+{
+	int freeIdx = -1;
+	for (uint32_t i = 0; i < kIOQcomSmmuMaxInstances; ++i) {
+		if (gSmmuInstances[i] == NULL) {
+			if (freeIdx < 0) freeIdx = (int)i;
+		} else if (gSmmuInstances[i]->getPhysBase() == physBase) {
+			return false; /* duplicate owner for same physical SMMU */
+		}
+	}
+	if (freeIdx < 0) return false;
+	gSmmuInstances[freeIdx] = ctrl;
+	return true;
+}
+
+static void
+smmuUnregisterInstanceLocked(IOQcomSMMU *ctrl)
+{
+	for (uint32_t i = 0; i < kIOQcomSmmuMaxInstances; ++i) {
+		if (gSmmuInstances[i] == ctrl) {
+			gSmmuInstances[i] = NULL;
+		}
+	}
+}
 
 static IOSimpleLock *
 smmuGlobalLock(void)
@@ -360,15 +398,47 @@ IOQcomSMMU::decodeAddrSizeBits(uint32_t enc)
 }
 
 IOQcomSMMU *
-IOQcomSMMU::copyController(void)
+IOQcomSMMU::copyControllerByPa(vm_offset_t physBase)
 {
 	IOSimpleLock *lock = __atomic_load_n(&gSmmuGlobalLock, __ATOMIC_ACQUIRE);
 	if (!lock) return NULL;
 	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(lock);
-	IOQcomSMMU *ctrl = gSmmuController;
-	if (ctrl) ctrl->retain();
+	IOQcomSMMU *ctrl = NULL;
+	for (uint32_t i = 0; i < kIOQcomSmmuMaxInstances; ++i) {
+		if (gSmmuInstances[i] && gSmmuInstances[i]->getPhysBase() == physBase) {
+			ctrl = gSmmuInstances[i];
+			ctrl->retain();
+			break;
+		}
+	}
 	IOSimpleLockUnlockEnableInterrupt(lock, saved);
 	return ctrl;
+}
+
+IOQcomSMMU *
+IOQcomSMMU::copyController(void)
+{
+	return copyControllerByPa((vm_offset_t)kIOQcomSmmuPa);
+}
+
+IOQcomSMMU *
+IOQcomSMMU::copyGpuController(void)
+{
+	return copyControllerByPa((vm_offset_t)kIOQcomGpuSmmuPa);
+}
+
+uint32_t
+IOQcomSMMU::instanceCount(void)
+{
+	IOSimpleLock *lock = __atomic_load_n(&gSmmuGlobalLock, __ATOMIC_ACQUIRE);
+	if (!lock) return 0u;
+	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(lock);
+	uint32_t count = 0u;
+	for (uint32_t i = 0; i < kIOQcomSmmuMaxInstances; ++i) {
+		if (gSmmuInstances[i] != NULL) count++;
+	}
+	IOSimpleLockUnlockEnableInterrupt(lock, saved);
+	return count;
 }
 
 bool
@@ -376,6 +446,14 @@ IOQcomSMMU::init(OSDictionary *dictionary)
 {
 	if (!IOService::init(dictionary)) return false;
 	fBase = 0;
+	fPhysBase = 0;
+	fMapSize = kIOQcomSmmuGrSize;
+	fClockGatePa = 0;
+	fInstanceName = "apps-smmu";
+	fGpuGccCfgAhb = 0;
+	fGpuGccMemnoc = 0;
+	fGpuGccSnoc = 0;
+	fGpuGccDdrss = 0;
 	fLock = NULL;
 	fPmLock = NULL;
 	fPmProvider = NULL;
@@ -400,6 +478,7 @@ IOQcomSMMU::init(OSDictionary *dictionary)
 	fPmRefusedTransitions = 0;
 	fPmLastRefusal = kIOReturnSuccess;
 	fReady = false;
+	fDeferredClockGate = false;
 	fStopping = false;
 	fSuperStarted = false;
 	fPmInitialized = false;
@@ -412,75 +491,36 @@ IOQcomSMMU::init(OSDictionary *dictionary)
 }
 
 bool
-IOQcomSMMU::start(IOService *provider)
+IOQcomSMMU::probeGpuClocksOn(uint32_t *cfgAhbOut, uint32_t *memnocOut,
+    uint32_t *snocOut, uint32_t *ddrssOut) const
 {
-	if (!provider || !IOService::start(provider)) return false;
-	fSuperStarted = true;
+	if (cfgAhbOut) *cfgAhbOut = 0u;
+	if (memnocOut) *memnocOut = 0u;
+	if (snocOut)   *snocOut = 0u;
+	if (ddrssOut)  *ddrssOut = 0u;
+	vm_offset_t gccPa = fClockGatePa ? fClockGatePa : (vm_offset_t)kIOQcomGpuSmmuGccPa;
+	vm_offset_t gccBase = smmuMapMMIO(gccPa, 0x1000u);
+	if (!gccBase) return false;
+	/* Strictly 0 writes: check GCC GPU clock branches before touching 0x02ca0000. */
+	uint32_t cfgAhb = smmuRead32(gccBase, kIOQcomGpuSmmuGccOffAhb);
+	uint32_t memnoc = smmuRead32(gccBase, kIOQcomGpuSmmuGccOffMem);
+	uint32_t snoc   = smmuRead32(gccBase, kIOQcomGpuSmmuGccOffSnoc);
+	uint32_t ddrss  = smmuRead32(gccBase, kIOQcomGpuSmmuGccOffDdr);
+	smmuUnmapMMIO(gccBase, 0x1000u);
+	if (cfgAhbOut) *cfgAhbOut = cfgAhb;
+	if (memnocOut) *memnocOut = memnoc;
+	if (snocOut)   *snocOut = snoc;
+	if (ddrssOut)  *ddrssOut = ddrss;
+	/* Only allow GPU SMMU MMIO reads when cfg_ahb AND memnoc/ddrss clocks are unhalted. */
+	return ((cfgAhb & kIOQcomGpuSmmuCbcrOff) == 0u) &&
+	       ((memnoc & kIOQcomGpuSmmuCbcrOff) == 0u) &&
+	       ((ddrss  & kIOQcomGpuSmmuCbcrOff) == 0u);
+}
 
-	fLock = IOLockAlloc();
-	if (!fLock) {
-		IOService::stop(provider);
-		fSuperStarted = false;
-		return false;
-	}
-
-	IOSimpleLock *glock = smmuGlobalLock();
-	if (!glock) {
-		releaseResources();
-		IOService::stop(provider);
-		fSuperStarted = false;
-		return false;
-	}
-
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-	bool taken = (gSmmuController != NULL);
-	if (!taken) {
-		gSmmuController = this;
-	}
-	IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	if (taken) {
-		SWEET_LOG_WARN("SWEET SMMU: planID=S1 phase=start result=%d detail=already-owned\n",
-		    kIOReturnBusy);
-		releaseResources();
-		IOService::stop(provider);
-		fSuperStarted = false;
-		return false;
-	}
-
-	vm_offset_t mapPa = kIOQcomSmmuPa;
-	vm_size_t mapSize = kIOQcomSmmuGrSize;
-#if defined(KERNEL)
-	if (IODeviceMemory *mem = provider->getDeviceMemoryWithIndex(0)) {
-		uint64_t pa = (uint64_t)mem->getPhysicalAddress();
-		uint64_t sz = (uint64_t)mem->getLength();
-		if (pa != kIOQcomSmmuPa || sz < kIOQcomSmmuGrSize) {
-			saved = IOSimpleLockLockDisableInterrupt(glock);
-			if (gSmmuController == this) gSmmuController = NULL;
-			IOSimpleLockUnlockEnableInterrupt(glock, saved);
-			SWEET_LOG_ERROR("SWEET SMMU: planID=S1 phase=start result=%d detail=invalid-adt-reg pa=%#llx sz=%#llx\n",
-			    kIOReturnBadArgument, (unsigned long long)pa, (unsigned long long)sz);
-			releaseResources();
-			IOService::stop(provider);
-			fSuperStarted = false;
-			return false;
-		}
-		mapPa = (vm_offset_t)pa;
-		mapSize = (vm_size_t)sz;
-	}
-#endif
-	fBase = smmuMapMMIO(mapPa, mapSize);
-	if (!fBase) {
-		saved = IOSimpleLockLockDisableInterrupt(glock);
-		if (gSmmuController == this) gSmmuController = NULL;
-		IOSimpleLockUnlockEnableInterrupt(glock, saved);
-		SWEET_LOG_ERROR("SWEET SMMU: planID=S1 phase=start result=%d detail=map-failed pa=%#x\n",
-		    kIOReturnNoMemory, (unsigned)kIOQcomSmmuPa);
-		releaseResources();
-		IOService::stop(provider);
-		fSuperStarted = false;
-		return false;
-	}
-
+IOReturn
+IOQcomSMMU::scanArrivalHardwareLocked(void)
+{
+	if (!fBase) return kIOReturnNotReady;
 	/* Strictly read-only arrival scan (0 writes at start). */
 	uint32_t scr0 = readRegister(kIOQcomSmmuGr0Scr0);
 	uint32_t id0  = readRegister(kIOQcomSmmuGr0Id0);
@@ -496,15 +536,10 @@ IOQcomSMMU::start(IOService *provider)
 	if (numSmr == 0u || numSmr > kIOQcomSmmuMaxSmr ||
 	    numCb == 0u || numCb > kIOQcomSmmuMaxCb ||
 	    pageSize != 4096u || numPagesExp > 16u) {
-		SWEET_LOG_ERROR("SWEET SMMU: planID=S1 phase=start result=%d detail=bad-geometry id0=%#x id1=%#x\n",
-		    kIOReturnUnsupported, id0, id1);
-		saved = IOSimpleLockLockDisableInterrupt(glock);
-		if (gSmmuController == this) gSmmuController = NULL;
-		IOSimpleLockUnlockEnableInterrupt(glock, saved);
-		releaseResources();
-		IOService::stop(provider);
-		fSuperStarted = false;
-		return false;
+		SWEET_LOG_ERROR("SWEET SMMU: planID=%s phase=start result=%d detail=bad-geometry base=%#x id0=%#x id1=%#x\n",
+		    (fPhysBase == (vm_offset_t)kIOQcomGpuSmmuPa) ? "S5" : "S1",
+		    kIOReturnUnsupported, (unsigned)fPhysBase, id0, id1);
+		return kIOReturnUnsupported;
 	}
 
 	fNumSmr = numSmr;
@@ -564,21 +599,184 @@ IOQcomSMMU::start(IOService *provider)
 		}
 	}
 
-	IOLockLock(fLock);
 	fReady = true;
+	fDeferredClockGate = false;
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IOQcomSMMU::activateDeferredHardware(void)
+{
+	if (!fLock) return kIOReturnNotReady;
+	IOLockLock(fLock);
+	if (fStopping) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotReady;
+	}
+	if (fReady) {
+		IOLockUnlock(fLock);
+		return kIOReturnSuccess;
+	}
+	if (!fDeferredClockGate || fPhysBase != (vm_offset_t)kIOQcomGpuSmmuPa) {
+		IOLockUnlock(fLock);
+		return kIOReturnUnsupported;
+	}
+	if (!probeGpuClocksOn(&fGpuGccCfgAhb, &fGpuGccMemnoc, &fGpuGccSnoc, &fGpuGccDdrss)) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotReady;
+	}
+	fBase = smmuMapMMIO(fPhysBase, kIOQcomSmmuGrSize);
+	if (!fBase) {
+		IOLockUnlock(fLock);
+		return kIOReturnNoMemory;
+	}
+	IOReturn rc = scanArrivalHardwareLocked();
+	if (rc != kIOReturnSuccess) {
+		smmuUnmapMMIO(fBase, kIOQcomSmmuGrSize);
+		fBase = 0;
+	}
 	IOLockUnlock(fLock);
+	return rc;
+}
+
+bool
+IOQcomSMMU::start(IOService *provider)
+{
+	if (!provider || !IOService::start(provider)) return false;
+	fSuperStarted = true;
+
+	fLock = IOLockAlloc();
+	if (!fLock) {
+		IOService::stop(provider);
+		fSuperStarted = false;
+		return false;
+	}
+
+	IOSimpleLock *glock = smmuGlobalLock();
+	if (!glock) {
+		releaseResources();
+		IOService::stop(provider);
+		fSuperStarted = false;
+		return false;
+	}
+
+	vm_offset_t mapPa = kIOQcomSmmuPa;
+	vm_size_t mapSize = kIOQcomSmmuGrSize;
+	vm_offset_t clkGatePa = 0;
+#if defined(KERNEL)
+	if (IODeviceMemory *mem = provider->getDeviceMemoryWithIndex(0)) {
+		uint64_t pa = (uint64_t)mem->getPhysicalAddress();
+		uint64_t sz = (uint64_t)mem->getLength();
+		if (!smmuIsAllowedPa(pa) || sz < kIOQcomSmmuGrSize) {
+			SWEET_LOG_ERROR("SWEET SMMU: planID=S1 phase=start result=%d detail=invalid-adt-reg pa=%#llx sz=%#llx\n",
+			    kIOReturnBadArgument, (unsigned long long)pa, (unsigned long long)sz);
+			releaseResources();
+			IOService::stop(provider);
+			fSuperStarted = false;
+			return false;
+		}
+		mapPa = (vm_offset_t)pa;
+		mapSize = (vm_size_t)sz;
+	}
+	if (mapPa == (vm_offset_t)kIOQcomGpuSmmuPa) {
+		if (IODeviceMemory *clkMem = provider->getDeviceMemoryWithIndex(1)) {
+			clkGatePa = (vm_offset_t)clkMem->getPhysicalAddress();
+		} else {
+			clkGatePa = (vm_offset_t)kIOQcomGpuSmmuGccPa;
+		}
+	}
+#endif
+	fPhysBase = mapPa;
+	fMapSize = mapSize;
+	fClockGatePa = clkGatePa;
+	fInstanceName = smmuNameForPa(mapPa);
+	bool isGpu = (mapPa == (vm_offset_t)kIOQcomGpuSmmuPa);
+
+	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
+	bool taken = !smmuRegisterInstanceLocked(this, mapPa);
+	IOSimpleLockUnlockEnableInterrupt(glock, saved);
+	if (taken) {
+		SWEET_LOG_WARN("SWEET SMMU: planID=%s phase=start result=%d detail=already-owned base=%#x\n",
+		    isGpu ? "S5" : "S1", kIOReturnBusy, (unsigned)mapPa);
+		releaseResources();
+		IOService::stop(provider);
+		fSuperStarted = false;
+		return false;
+	}
+
+	/* S5 clock-gate safety guard: never dereference gpu_smmu (0x02ca0000) while
+	 * GCC GPU AHB/MEMNOC/DDRSS branches are gated (prevents bus SError/watchdog). */
+	if (isGpu && !probeGpuClocksOn(&fGpuGccCfgAhb, &fGpuGccMemnoc, &fGpuGccSnoc, &fGpuGccDdrss)) {
+		IOLockLock(fLock);
+		fDeferredClockGate = true;
+		fReady = false;
+		IOLockUnlock(fLock);
+
+		attachPowerPlane(provider);
+		IOQcomSmmuPowerPlaneState pmState;
+		memset(&pmState, 0, sizeof(pmState));
+		copyPowerPlaneState(&pmState);
+
+#if defined(KERNEL)
+		setProperty("sweet,smmu-role", fInstanceName);
+#endif
+		registerService();
+		SWEET_LOG_INFO(
+		    "SWEET SMMU: planID=S5 phase=start result=0 name=%s base=%#x clk-on=0 deferred=1 cfg-ahb=%#x memnoc=%#x snoc=%#x ddrss=%#x reg-conn=%u parent=%s writes=0\n",
+		    fInstanceName, (unsigned)fPhysBase,
+		    fGpuGccCfgAhb, fGpuGccMemnoc, fGpuGccSnoc, fGpuGccDdrss,
+		    pmState.registryConnected ? 1u : 0u, pmState.parentName);
+		return true;
+	}
+
+	fBase = smmuMapMMIO(mapPa, kIOQcomSmmuGrSize);
+	if (!fBase) {
+		saved = IOSimpleLockLockDisableInterrupt(glock);
+		smmuUnregisterInstanceLocked(this);
+		IOSimpleLockUnlockEnableInterrupt(glock, saved);
+		SWEET_LOG_ERROR("SWEET SMMU: planID=%s phase=start result=%d detail=map-failed pa=%#x\n",
+		    isGpu ? "S5" : "S1", kIOReturnNoMemory, (unsigned)mapPa);
+		releaseResources();
+		IOService::stop(provider);
+		fSuperStarted = false;
+		return false;
+	}
+
+	IOLockLock(fLock);
+	IOReturn scanRc = scanArrivalHardwareLocked();
+	IOLockUnlock(fLock);
+	if (scanRc != kIOReturnSuccess) {
+		saved = IOSimpleLockLockDisableInterrupt(glock);
+		smmuUnregisterInstanceLocked(this);
+		IOSimpleLockUnlockEnableInterrupt(glock, saved);
+		releaseResources();
+		IOService::stop(provider);
+		fSuperStarted = false;
+		return false;
+	}
 
 	attachPowerPlane(provider);
 	IOQcomSmmuPowerPlaneState pmState;
 	memset(&pmState, 0, sizeof(pmState));
 	copyPowerPlaneState(&pmState);
 
+#if defined(KERNEL)
+	setProperty("sweet,smmu-role", fInstanceName);
+#endif
 	registerService();
-	SWEET_LOG_INFO(
-	    "SWEET SMMU: planID=S1 phase=start result=0 base=%#x smr=%u res-smr=%u free-smr=%u cb=%u res-cb=%u free-cb=%u scr0=%#x gfsr=%#x reg-conn=%u parent=%s writes=0\n",
-	    (unsigned)kIOQcomSmmuPa, fNumSmr, fReservedSmrCount, fNumSmr - fReservedSmrCount,
-	    fNumCb, fReservedCbCount, fNumCb - fReservedCbCount,
-	    fArrivalScr0, fArrivalGfsr, pmState.registryConnected ? 1u : 0u, pmState.parentName);
+	if (isGpu) {
+		SWEET_LOG_INFO(
+		    "SWEET SMMU: planID=S5 phase=start result=0 name=%s base=%#x clk-on=1 smr=%u res-smr=%u free-smr=%u cb=%u res-cb=%u free-cb=%u scr0=%#x gfsr=%#x reg-conn=%u parent=%s writes=0\n",
+		    fInstanceName, (unsigned)fPhysBase, fNumSmr, fReservedSmrCount, fNumSmr - fReservedSmrCount,
+		    fNumCb, fReservedCbCount, fNumCb - fReservedCbCount,
+		    fArrivalScr0, fArrivalGfsr, pmState.registryConnected ? 1u : 0u, pmState.parentName);
+	} else {
+		SWEET_LOG_INFO(
+		    "SWEET SMMU: planID=S1 phase=start result=0 base=%#x smr=%u res-smr=%u free-smr=%u cb=%u res-cb=%u free-cb=%u scr0=%#x gfsr=%#x reg-conn=%u parent=%s writes=0\n",
+		    (unsigned)fPhysBase, fNumSmr, fReservedSmrCount, fNumSmr - fReservedSmrCount,
+		    fNumCb, fReservedCbCount, fNumCb - fReservedCbCount,
+		    fArrivalScr0, fArrivalGfsr, pmState.registryConnected ? 1u : 0u, pmState.parentName);
+	}
 	return true;
 }
 
@@ -783,7 +981,7 @@ IOQcomSMMU::programContextBank(uint32_t cb, uint64_t cbToken,
 		return kIOReturnBusy;
 	}
 
-	vm_offset_t cbPa = (vm_offset_t)kIOQcomSmmuPa + (vm_offset_t)fGrHalfSize +
+	vm_offset_t cbPa = fPhysBase + (vm_offset_t)fGrHalfSize +
 	    (vm_offset_t)cb * (vm_offset_t)fPageSize;
 	vm_offset_t cbBase = smmuMapMMIO(cbPa, fPageSize);
 	if (!cbBase) {
@@ -1333,7 +1531,7 @@ IOQcomSMMU::copySnapshot(IOQcomSmmuSnapshot *out)
 		IOLockUnlock(fLock);
 		return kIOReturnNotReady;
 	}
-	out->basePa      = kIOQcomSmmuPa;
+	out->basePa      = (uint32_t)fPhysBase;
 	out->numSmr      = fNumSmr;
 	out->numCb       = fNumCb;
 	out->pageSize    = fPageSize;
@@ -1594,7 +1792,7 @@ IOQcomSMMU::shutdown(void)
 	IOSimpleLock *glock = __atomic_load_n(&gSmmuGlobalLock, __ATOMIC_ACQUIRE);
 	if (glock) {
 		IOInterruptState gsaved = IOSimpleLockLockDisableInterrupt(glock);
-		if (gSmmuController == this) gSmmuController = NULL;
+		smmuUnregisterInstanceLocked(this);
 		IOSimpleLockUnlockEnableInterrupt(glock, gsaved);
 	}
 

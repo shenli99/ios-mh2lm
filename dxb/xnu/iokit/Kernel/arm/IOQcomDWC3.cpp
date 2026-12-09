@@ -7,6 +7,9 @@
  */
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 #include "IOQcomDWC3.h"
+#if defined(KERNEL) || defined(SWEET_TEST_P3)
+#include "IOQcomPDC.h"
+#endif
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPM.h>
@@ -204,6 +207,9 @@ IOQcomDWC3::init(OSDictionary *dictionary)
 	fVbusPresent = true;
 	fEpcmdPhyDepth = 0u;
 	fEpcmdPhySaved = 0u;
+	fPdcWakePin = 0u;
+	fPdcWakeToken = 0ULL;
+	fPdcWakeClaimed = false;
 	fPmAttachState = kIOQcomDwc3PmDetached;
 	fPmCurrentState = (uint32_t)kIOQcomDwc3PowerStateOn;
 	fPmOnCallbacks = 0u;
@@ -424,6 +430,26 @@ IOQcomDWC3::start(IOService *provider)
 	    (unsigned long long)fDwc3Pa, snap.gdscr, snap.clocksOn ? 1u : 0u,
 	    snap.gsnpsid, snap.gctl, snap.dsts, snap.qscratchHsPhy,
 	    pmState.registryConnected ? 1u : 0u, pmState.parentName);
+
+#if defined(KERNEL) || defined(SWEET_TEST_P3)
+	/* P3: claim SM8150 USB3 LFPS RXTERM wake line (pin 6 / SPI 518) via IOQcomPDC (0 writes). */
+	if (IOQcomPDC *pdc = IOQcomPDC::copyController()) {
+		uint64_t tok = 0ULL;
+		if (pdc->claimPin(kIOQcomPdcPinUsb3Lfps0, "usb-dwc3-lfps0", &tok) == kIOReturnSuccess) {
+			fPdcWakePin = kIOQcomPdcPinUsb3Lfps0;
+			fPdcWakeToken = tok;
+			fPdcWakeClaimed = true;
+			IOQcomPdcPinState st = {};
+			uint32_t spi = 0u;
+			(void)IOQcomPDC::lookupSpiForPin(fPdcWakePin, &spi);
+			(void)pdc->queryPin(fPdcWakePin, &st);
+			SWEET_LOG_INFO(
+			    "SWEET DWC3: planID=P3 phase=pdc-wake pin=%u spi=%u cfg=%#x enabled=%u owner=IOQcomPDC writes=0\n",
+			    fPdcWakePin, spi, st.config, st.enabled ? 1u : 0u);
+		}
+		pdc->release();
+	}
+#endif
 	return true;
 }
 
@@ -943,7 +969,17 @@ IOQcomDWC3::shutdown(void)
 	}
 
 	if (!fLock) return;
+	uint32_t pdcPin = 0u;
+	uint64_t pdcTok = 0ULL;
+	bool pdcClaimed = false;
 	IOLockLock(fLock);
+	if (fPdcWakeClaimed) {
+		pdcPin = fPdcWakePin;
+		pdcTok = fPdcWakeToken;
+		pdcClaimed = true;
+		fPdcWakeClaimed = false;
+		fPdcWakeToken = 0ULL;
+	}
 	if (fSavedPhyArrival && fPhyAutoSuspend && fDwc3Base && clocksOnLocked()) {
 		writePhyPmLocked(kIOQcomDwc3OffGusb2phycfg, fArrivalUsb2PhyCfg);
 		writePhyPmLocked(kIOQcomDwc3OffGusb3pipectl, fArrivalUsb3PipeCtl);
@@ -952,6 +988,18 @@ IOQcomDWC3::shutdown(void)
 	fStopping = true;
 	fReady = false;
 	IOLockUnlock(fLock);
+#if defined(KERNEL) || defined(SWEET_TEST_P3)
+	if (pdcClaimed) {
+		if (IOQcomPDC *pdc = IOQcomPDC::copyController()) {
+			(void)pdc->releasePin(pdcPin, pdcTok);
+			pdc->release();
+		}
+	}
+#else
+	(void)pdcPin;
+	(void)pdcTok;
+	(void)pdcClaimed;
+#endif
 }
 
 void

@@ -25,6 +25,9 @@
 #if defined(ARM64_BOARD_CONFIG_MH2LM) || defined(ARM64_BOARD_CONFIG_GUACAMOLE)
 
 #include "TLMMGPIOController.h"
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+#include "IOQcomPDC.h"
+#endif
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <kern/sched_prim.h>
@@ -1868,6 +1871,9 @@ TLMMGPIOController::requestPinIRQLocked(AGPIO *owner, unsigned int detect,
 	SWEET_LOG_INFO("SWEET TLMM: gpio%u pad interrupt slot=%d detect=%u "
 	    "intr_cfg=%#x (route owned, pad config with the client)\n",
 	    pin, slot, detect, cfg);
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	claimSlotPdcWakeLocked(slot, pin, owner->getOwner());
+#endif
 	return kIOReturnSuccess;
 }
 
@@ -2054,6 +2060,9 @@ TLMMGPIOController::freePinIRQLocked(unsigned int pin)
 
 	SWEET_LOG_INFO("SWEET TLMM: gpio%u pad interrupt freed slot=%d\n", pin,
 	    slot);
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	releaseSlotPdcWakeLocked(slot);
+#endif
 
 	/* Retain the masked provider claim through an unresolved incident.
 	 * Releasing it would let a replacement client take the legacy source
@@ -2069,6 +2078,108 @@ TLMMGPIOController::freePinIRQLocked(unsigned int pin)
 	if (release) releaseSummary();
 	return kIOReturnSuccess;
 }
+
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+void
+TLMMGPIOController::claimSlotPdcWakeLocked(int slot, unsigned int pin, const char *owner)
+{
+	if (slot < 0 || (unsigned int)slot >= TLMM_IRQ_MAX) return;
+	fIrqPdcPin[slot] = 0u;
+	fIrqPdcToken[slot] = 0ULL;
+	fIrqPdcClaimed[slot] = false;
+
+	uint32_t pdcPin = 0u, spi = 0u;
+	if (!IOQcomPDC::lookupPinForGpio((uint32_t)pin, &pdcPin, &spi)) {
+		return;
+	}
+	IOQcomPDC *pdc = IOQcomPDC::copyController();
+	if (!pdc) return;
+
+	uint32_t claimedPin = 0u;
+	uint64_t tok = 0ULL;
+	const char *label = (owner && owner[0] != '\0') ? owner : "tlmm-gpio";
+	if (pdc->claimGpioWake((uint32_t)pin, label, &claimedPin, &tok) == kIOReturnSuccess) {
+		fIrqPdcPin[slot] = claimedPin;
+		fIrqPdcToken[slot] = tok;
+		fIrqPdcClaimed[slot] = true;
+		IOQcomPdcPinState st = {};
+		(void)pdc->queryPin(claimedPin, &st);
+		SWEET_LOG_INFO(
+		    "SWEET TLMM: planID=P3 phase=pdc-wake gpio=%u pin=%u spi=%u cfg=%#x enabled=%u owner=IOQcomPDC writes=0\n",
+		    pin, claimedPin, spi, st.config, st.enabled ? 1u : 0u);
+	}
+	pdc->release();
+}
+
+void
+TLMMGPIOController::releaseSlotPdcWakeLocked(int slot)
+{
+	if (slot < 0 || (unsigned int)slot >= TLMM_IRQ_MAX || !fIrqPdcClaimed[slot]) return;
+	uint32_t pdcPin = fIrqPdcPin[slot];
+	uint64_t tok = fIrqPdcToken[slot];
+	fIrqPdcClaimed[slot] = false;
+	fIrqPdcPin[slot] = 0u;
+	fIrqPdcToken[slot] = 0ULL;
+	if (IOQcomPDC *pdc = IOQcomPDC::copyController()) {
+		(void)pdc->releasePin(pdcPin, tok);
+		pdc->release();
+	}
+}
+
+IOReturn
+TLMMGPIOController::queryPinWakeup(unsigned int pin, uint32_t *pdcPinOut,
+    uint32_t *spiOut, bool *claimedOut, bool *enabledOut)
+{
+	if (pin >= fPinCount) return kIOReturnBadArgument;
+	uint32_t pdcPin = 0u, spi = 0u;
+	if (!IOQcomPDC::lookupPinForGpio((uint32_t)pin, &pdcPin, &spi)) {
+		return kIOReturnUnsupported;
+	}
+	IOQcomPDC *pdc = IOQcomPDC::copyController();
+	if (!pdc) return kIOReturnNotReady;
+	IOQcomPdcPinState st = {};
+	IOReturn rc = pdc->queryPin(pdcPin, &st);
+	pdc->release();
+	if (rc != kIOReturnSuccess) return rc;
+	if (pdcPinOut) *pdcPinOut = pdcPin;
+	if (spiOut) *spiOut = spi;
+	if (claimedOut) *claimedOut = st.claimed;
+	if (enabledOut) *enabledOut = st.enabled;
+	return kIOReturnSuccess;
+}
+
+IOReturn
+TLMMGPIOController::setPinWakeup(AGPIO *owner, bool enable)
+{
+	if (!owner || !owner->isValid()) return kIOReturnBadArgument;
+	if (getPlatform()->atInterruptLevel() || !ml_get_interrupts_enabled()) {
+		return kIOReturnNotPermitted;
+	}
+	unsigned int pin = owner->getPin();
+	if (pin >= fPinCount) return kIOReturnBadArgument;
+
+	IOLockLock(fIrqRegistrationLock);
+	IOLockLock(fLock);
+	bool mine = fPins[pin].exclusive && fPins[pin].handle == owner;
+	IOLockUnlock(fLock);
+	if (!mine) {
+		IOLockUnlock(fIrqRegistrationLock);
+		return kIOReturnNotPermitted;
+	}
+	int slot = irqSlotForPin(pin);
+	if (slot < 0 || !fIrqPdcClaimed[slot]) {
+		IOLockUnlock(fIrqRegistrationLock);
+		return kIOReturnUnsupported;
+	}
+	uint32_t pdcPin = fIrqPdcPin[slot];
+	uint64_t tok = fIrqPdcToken[slot];
+	IOQcomPDC *pdc = IOQcomPDC::copyController();
+	IOReturn rc = pdc ? pdc->setWakeEnabled(pdcPin, tok, enable) : kIOReturnNotReady;
+	if (pdc) pdc->release();
+	IOLockUnlock(fIrqRegistrationLock);
+	return rc;
+}
+#endif /* ARM64_BOARD_CONFIG_MH2LM */
 
 IOReturn
 TLMMGPIOController::maskPinIRQ(unsigned int pin)

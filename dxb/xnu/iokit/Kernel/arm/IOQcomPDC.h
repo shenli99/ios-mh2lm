@@ -22,8 +22,10 @@ extern "C" {
 /* Board publication (late IOService nub attached to IOPlatformExpert). */
 int sweet_pdc_start(void);
 
-/* Read-only C query facade for BSD diagnostics (replaces private 0x0b220000 map). */
+/* Read-only C query facades for BSD diagnostics (replaces private 0x0b220000 map). */
 int sweet_pdc_query_spi(uint32_t spi, uint32_t *pin_out, uint32_t *bank_out,
+    uint32_t *enabled_out, uint32_t *config_out);
+int sweet_pdc_query_gpio(uint32_t gpio, uint32_t *pin_out, uint32_t *spi_out,
     uint32_t *enabled_out, uint32_t *config_out);
 
 #ifdef __cplusplus
@@ -41,6 +43,9 @@ enum : uint32_t {
 	kIOQcomPdcPinCount      = 126u,
 	kIOQcomPdcBankCount     = 4u,
 	kIOQcomPdcReadbackTries = 200u,
+	kIOQcomPdcPinSpmiMux    = 1u,  /* SPI 513: ee0_apps_hlos_spmi_periph_irq */
+	kIOQcomPdcPinUsb3Lfps0  = 6u,  /* SPI 518: qmp_usb3_lfps_rxterm_irq */
+	kIOQcomPdcPinUsb3Lfps1  = 7u,  /* SPI 519: qmp_usb3_lfps_rxterm_irq */
 };
 
 /* Exact SM8150 PDC IRQ_i_CFG[2:0] inverter encoding (vendor pdc.c). */
@@ -75,6 +80,15 @@ struct IOQcomPdcSnapshot {
 	uint32_t claimedCount;
 	uint32_t enabledCount;
 	uint32_t writeCount;
+	bool     ready;
+};
+
+struct IOQcomPdcWakeSummary {
+	uint32_t banks[kIOQcomPdcBankCount];
+	uint32_t claimedCount;
+	uint32_t enabledCount;
+	uint32_t writeCount;
+	uint32_t gpioWakeCount;
 	bool     ready;
 };
 
@@ -122,20 +136,26 @@ public:
 	/* Pure SM8150 static map & validation helpers (no MMIO). */
 	static bool lookupPinForSpi(uint32_t spi, uint32_t *pinOut);
 	static bool lookupSpiForPin(uint32_t pin, uint32_t *spiOut);
+	static bool lookupPinForGpio(uint32_t gpio, uint32_t *pinOut, uint32_t *spiOut = NULL);
+	static bool lookupGpioForPin(uint32_t pin, uint32_t *gpioOut);
+	static uint32_t wakeupGpioCount(void);
 	static bool isPinReserved(uint32_t pin);
 	static bool isValidTrigger(uint32_t trigger);
 
 	/* Exclusive per-pin ownership & hardware control (single MMIO writer). */
 	IOReturn claimPin(uint32_t pin, const char *owner, uint64_t *tokenOut);
 	IOReturn claimSpi(uint32_t spi, const char *owner, uint32_t *pinOut, uint64_t *tokenOut);
+	IOReturn claimGpioWake(uint32_t gpio, const char *owner, uint32_t *pinOut, uint64_t *tokenOut);
 	IOReturn releasePin(uint32_t pin, uint64_t token);
 	IOReturn enablePin(uint32_t pin, uint64_t token);
 	IOReturn disablePin(uint32_t pin, uint64_t token);
+	IOReturn setWakeEnabled(uint32_t pin, uint64_t token, bool enable);
 	IOReturn setPinTrigger(uint32_t pin, uint64_t token, uint32_t trigger);
 
 	/* Read-only diagnostics & IOKit Power Plane state. */
 	IOReturn queryPin(uint32_t pin, IOQcomPdcPinState *out);
 	IOReturn copySnapshot(IOQcomPdcSnapshot *out);
+	IOReturn copyWakeSummary(IOQcomPdcWakeSummary *out);
 	IOReturn copyPowerPlaneState(IOQcomPdcPowerPlaneState *out);
 	IOReturn requestPowerPlaneTransition(unsigned long targetState, IOQcomPdcPowerPlaneState *out);
 

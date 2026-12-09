@@ -435,6 +435,17 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
                                ('reg', 0, encode(((0x15000000, 0x2000),))),
                                ('sweet,smmu-abi', 0, struct.pack('<I', 1))]
             arm.children.append(smmu_node)
+        if not any(n.name == 'gpu-smmu' for n in arm.children):
+            # S5: Adreno 640 / GMU kgsl_smmu (0x02ca0000, 0x10000) + GCC GPU clock
+            # status page (0x00171000, read-only gate check so unclocked GPU MMIO is
+            # never touched at boot). Opt-in under --qupv3-2; ADT_DISPCC stays bit-exact.
+            gsmmu_node = adt.Node()
+            gsmmu_node.props = [('name', 0, b'gpu-smmu\0'),
+                                ('compatible', 0, b'qcom,sm8150-gpu-smmu\0'),
+                                ('reg', 0, encode(((0x02ca0000, 0x10000),
+                                                   (0x00171000, 0x1000)))),
+                                ('sweet,smmu-abi', 0, struct.pack('<I', 1))]
+            arm.children.append(gsmmu_node)
         if not any(n.name == 'qup2-clock' for n in arm.children):
             qclk_node = adt.Node()
             qclk_node.props = [('name', 0, b'qup2-clock\0'),
