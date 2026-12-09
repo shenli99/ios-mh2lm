@@ -193,8 +193,32 @@ IOQcomQupClock::start(IOService *provider)
 		return false;
 	}
 
-	fClkBase  = qupMapMMIO(kIOQcomQup2GccClkPa, kIOQcomQup2PageSize);
-	fVoteBase = qupMapMMIO(kIOQcomQup2GccVotePa, kIOQcomQup2PageSize);
+	vm_offset_t clkPa = kIOQcomQup2GccClkPa;
+	vm_offset_t votePa = kIOQcomQup2GccVotePa;
+#if defined(KERNEL)
+	if (IODeviceMemory *m0 = provider->getDeviceMemoryWithIndex(0)) {
+		IODeviceMemory *m1 = provider->getDeviceMemoryWithIndex(1);
+		if (!m1 ||
+		    (uint64_t)m0->getPhysicalAddress() != kIOQcomQup2GccClkPa ||
+		    (uint64_t)m0->getLength() < kIOQcomQup2PageSize ||
+		    (uint64_t)m1->getPhysicalAddress() != kIOQcomQup2GccVotePa ||
+		    (uint64_t)m1->getLength() < kIOQcomQup2PageSize) {
+			saved = IOSimpleLockLockDisableInterrupt(glock);
+			if (gQupClockController == this) gQupClockController = NULL;
+			IOSimpleLockUnlockEnableInterrupt(glock, saved);
+			SWEET_LOG_ERROR("SWEET QUPV3 CLK: planID=Q1 phase=start result=%d detail=invalid-adt-reg\n",
+			    kIOReturnBadArgument);
+			releaseResources();
+			IOService::stop(provider);
+			fSuperStarted = false;
+			return false;
+		}
+		clkPa  = (vm_offset_t)m0->getPhysicalAddress();
+		votePa = (vm_offset_t)m1->getPhysicalAddress();
+	}
+#endif
+	fClkBase  = qupMapMMIO(clkPa, kIOQcomQup2PageSize);
+	fVoteBase = qupMapMMIO(votePa, kIOQcomQup2PageSize);
 	if (!fClkBase || !fVoteBase) {
 		saved = IOSimpleLockLockDisableInterrupt(glock);
 		if (gQupClockController == this) gQupClockController = NULL;
@@ -833,6 +857,14 @@ sweet_qup2_probe_clocked(void)
 {
 	IOQcomQupClock *ctrl = IOQcomQupClock::copyController();
 	if (!ctrl) return -1;
+	IOQcomQup2ClkSnapshot snap;
+	if (ctrl->copySnapshot(&snap) == kIOReturnSuccess &&
+	    (snap.refMAhb > 0u || snap.refSAhb > 0u || snap.refS0 > 0u)) {
+		SWEET_LOG_INFO("SWEET QUPV3 CLK: planID=Q1 phase=q0b-skip result=0 detail=live-consumer refs=%u,%u,%u\n",
+		    snap.refMAhb, snap.refSAhb, snap.refS0);
+		ctrl->release();
+		return 0;
+	}
 	IOReturn rc = ctrl->runClockedSe17GpiiProbe(NULL);
 	ctrl->release();
 	return (rc == kIOReturnSuccess) ? 0 : -1;

@@ -581,6 +581,24 @@ jobs:
             require_marker xnu/bsd/dev/sweet_touch_tcm.c 'SWEET TOUCH: legacy C worker skipped (native SweetSynapticsTCM active)'
             require_marker xnu/bsd/dev/sweet_touch_tcm.c 'sweet_synaptics_tcm_kick_startup();'
             require_marker xnu/iokit/Kernel/arm/SweetSynapticsTCM.cpp 'SweetSynapticsTCM::launchWorker(void)'
+            # 0221: Standard platform ADT matching (PDC/SMMU/QUP2-CLK/GPI-DMA2), zero-delay touch startup, L2-3a IOQcomDWC3 & L2-4a IOQcomUFSHCI (0-write shell).
+            require_marker xnu/iokit/KernelConfigTables.cpp "'IONameMatch'     = 'qcom,sm8150-pdc';"
+            require_marker xnu/iokit/KernelConfigTables.cpp "'IONameMatch'     = 'qcom,sm8150-apps-smmu';"
+            require_marker xnu/iokit/KernelConfigTables.cpp "'IONameMatch'     = 'qcom,sm8150-qup2-clock';"
+            require_marker xnu/iokit/KernelConfigTables.cpp "'IONameMatch'     = 'qcom,sm8150-gpi-dma2';"
+            require_marker xnu/iokit/KernelConfigTables.cpp "'IONameMatch'     = 'qcom,sm8150-dwc3';"
+            require_marker xnu/iokit/KernelConfigTables.cpp "'IONameMatch'     = 'qcom,sm8150-ufshci';"
+            require_marker xnu/iokit/Kernel/arm/SweetSynapticsTCM.cpp 'SWEET TCM: planID=Q5 phase=deps-ready wait-ms=%u panel-irq=%u delay=%u'
+            require_marker xnu/iokit/Kernel/arm/IOQcomSMMU.cpp 'SWEET SMMU: planID=S3S4 phase=skip result=0 detail=live-qup2-consumer'
+            require_marker xnu/iokit/Kernel/arm/IOQcomQupClock.cpp 'SWEET QUPV3 CLK: planID=Q1 phase=q0b-skip result=0 detail=live-consumer'
+            require_marker xnu/iokit/Kernel/arm/IOQcomGPIDMA.cpp 'SWEET GPI: planID=G2 phase=skip result=0 detail=live-session-active'
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomDWC3.cpp'
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomUFSHCI.cpp'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDWC3.h 'class IOQcomDWC3 : public IOService'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDWC3.cpp 'SWEET DWC3: planID=L2-3a phase=start result=0'
+            require_marker xnu/iokit/Kernel/arm/IOQcomUFSHCI.h 'class IOQcomUFSHCI : public IOService'
+            require_marker xnu/iokit/Kernel/arm/IOQcomUFSHCI.cpp 'SWEET UFSHCI: planID=L2-4a phase=start result=0'
+            require_marker xnu/bsd/dev/sweet_usb.c 'sweet_dwc3_notify_gadget(1, run_dsts);'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=executor result=0 channel=display drv=%u owner=%s intid=%u epoch=%u windows=%u ranges=%u stores=0 writes-at-start=0 workloop=own'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=line result=0 channel=display drv=%u intid=%u epoch=%u owner=channel; ACTIVE completion on own workloop, no status polling'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=install result=0 channel=display drv=%u epoch=%u detail=completion-client'

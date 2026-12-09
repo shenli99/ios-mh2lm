@@ -349,13 +349,15 @@ SweetSynapticsTCM::start(IOService *provider)
 	__atomic_store_n(&gSynapticsTcmInstance, this, __ATOMIC_RELEASE);
 	registerService();
 
-	/* Strictly 0 MMIO/GPIO/I2C writes at start(). Worker launch is deferred
-	 * until sweet_synaptics_tcm_kick_startup() runs inside sweet_board_init()
-	 * after IOQcomSMMU, IOQcomQupClock, and IOQcomGPIDMA have started. */
+	/* Strictly 0 MMIO/GPIO/I2C writes at start(). Launch the touch worker
+	 * directly via standard IOKit/ADT lifecycle; workerLoop() waits only for
+	 * its real IOKit dependencies (TLMM, SweetTouchPanel, QUP clock/SMMU/GPI)
+	 * rather than a 20 s blind timer or sweet_board_init(). */
 	SWEET_LOG_INFO(
 	    "SWEET TCM: planID=Q5 phase=start result=0 addr=%#x rst=%u pwr=%u,%u irq=%u delay=%u maxc=%u reg-conn=%u writes=0\n",
 	    (unsigned)fSlaveAddr, fResetGpio, fPwrAGpio, fPwrBGpio, fIrqGpio,
 	    fStartDelayS, fMaxContacts, pmState.registryConnected ? 1u : 0u);
+	(void)launchWorker();
 	return true;
 }
 
@@ -1240,11 +1242,11 @@ SweetSynapticsTCM::bringUp(void)
 
 	IOQcomGeniI2cSessionInfo sinfo;
 	memset(&sinfo, 0, sizeof(sinfo));
-	for (unsigned attempt = 0u; attempt < 20u; ++attempt) {
+	for (unsigned attempt = 0u; attempt < 100u; ++attempt) {
 		rc = fNub->openBus(&sinfo);
 		if (rc == kIOReturnSuccess) break;
 		if ((rc != kIOReturnNotReady && rc != kIOReturnBusy) || panelInterrupted()) break;
-		waitMs(250u);
+		waitMs(50u);
 	}
 	if (rc != kIOReturnSuccess) {
 		SWEET_LOG_ERROR("SWEET TOUCH I2C: planID=Q4G4 phase=transport mode=geni-gpi-dma wrap=%u se=%u result=%d\n",
@@ -1516,10 +1518,28 @@ SweetSynapticsTCM::workerEntry(void *arg, wait_result_t wr)
 void
 SweetSynapticsTCM::workerLoop(void)
 {
+	/* Wait briefly for parallel ADT-matched IOKit providers (TLMM + SweetTouchPanel)
+	 * so SweetTouchPanel claims gpio122 first deterministically, with zero 20 s delay. */
+	uint32_t depWaitMs = 0u;
+	while (depWaitMs < 1000u &&
+	       !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) &&
+	       !__atomic_load_n(&fPanelCancel, __ATOMIC_ACQUIRE)) {
+		if (TLMMGPIOController::getController() != NULL &&
+		    SweetTouchPanel::panelIrqViaTlmm()) {
+			break;
+		}
+		waitMs(50u);
+		depWaitMs += 50u;
+	}
+	SWEET_LOG_INFO(
+	    "SWEET TCM: planID=Q5 phase=deps-ready wait-ms=%u panel-irq=%u delay=%u\n",
+	    depWaitMs, SweetTouchPanel::panelIrqViaTlmm() ? 1u : 0u, fStartDelayS);
 	SWEET_LOG_INFO(
 	    "SWEET TOUCH: worker thread %p; TouchComm driver starting in %u s (flip %#x sleep %u)\n",
 	    current_thread(), fStartDelayS, fFlip, fDeepSleepMode ? 1u : 0u);
-	waitMs(fStartDelayS * 1000u);
+	if (fStartDelayS > 0u) {
+		waitMs(fStartDelayS * 1000u);
+	}
 	if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) ||
 	    __atomic_load_n(&fPanelCancel, __ATOMIC_ACQUIRE)) {
 		teardownHardware();

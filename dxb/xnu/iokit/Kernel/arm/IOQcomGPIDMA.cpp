@@ -105,6 +105,16 @@ IOQcomGPIDMA::isHlosGpiiAllowed(uint32_t gpii)
 	return ((kIOQcomGpi2HlosMask & (1u << gpii)) != 0u);
 }
 
+bool
+IOQcomGPIDMA::isSessionOpen(void)
+{
+	if (!fLock) return false;
+	IOLockLock(fLock);
+	bool open = fReady && !fStopping && fOpened;
+	IOLockUnlock(fLock);
+	return open;
+}
+
 IOQcomGPIDMA *
 IOQcomGPIDMA::copyController(void)
 {
@@ -195,6 +205,29 @@ IOQcomGPIDMA::start(IOService *provider)
 		fSuperStarted = false;
 		return false;
 	}
+#if defined(KERNEL)
+	if (IODeviceMemory *mem = provider->getDeviceMemoryWithIndex(0)) {
+		uint64_t pa = (uint64_t)mem->getPhysicalAddress();
+		uint64_t sz = (uint64_t)mem->getLength();
+		if (pa != kIOQcomGpi2Gpii1Pa || sz < kIOQcomGpi2GpiiSize) {
+			SWEET_LOG_ERROR("SWEET GPI: planID=G2 phase=start result=%d detail=invalid-adt-reg pa=%#llx sz=%#llx\n",
+			    kIOReturnBadArgument, (unsigned long long)pa, (unsigned long long)sz);
+			IOService::stop(provider);
+			fSuperStarted = false;
+			return false;
+		}
+	}
+	if (OSData *gpiiData = OSDynamicCast(OSData, provider->getProperty("qcom,gpii"))) {
+		if (gpiiData->getLength() != sizeof(uint32_t) ||
+		    *(const uint32_t *)gpiiData->getBytesNoCopy() != kIOQcomGpi2DefaultGpii) {
+			SWEET_LOG_ERROR("SWEET GPI: planID=G2 phase=start result=%d detail=invalid-adt-gpii\n",
+			    kIOReturnBadArgument);
+			IOService::stop(provider);
+			fSuperStarted = false;
+			return false;
+		}
+	}
+#endif
 
 	fLock = IOLockAlloc();
 	if (!fLock) {
@@ -1320,6 +1353,11 @@ sweet_gpi_verify_g2(void)
 {
 	IOQcomGPIDMA *ctrl = IOQcomGPIDMA::copyController();
 	if (!ctrl) return -1;
+	if (ctrl->isSessionOpen()) {
+		SWEET_LOG_INFO("SWEET GPI: planID=G2 phase=skip result=0 detail=live-session-active\n");
+		ctrl->release();
+		return 0;
+	}
 	IOReturn rc = ctrl->runG2LifecycleVerification(NULL);
 	ctrl->release();
 	return (rc == kIOReturnSuccess) ? 0 : -1;

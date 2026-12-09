@@ -248,7 +248,28 @@ IOQcomPDC::start(IOService *provider)
 		return false;
 	}
 
-	fBase = pdcMapMMIO(kIOQcomPdcPa, kIOQcomPdcSize);
+	vm_offset_t mapPa = kIOQcomPdcPa;
+	vm_size_t mapSize = kIOQcomPdcSize;
+#if defined(KERNEL)
+	if (IODeviceMemory *mem = provider->getDeviceMemoryWithIndex(0)) {
+		uint64_t pa = (uint64_t)mem->getPhysicalAddress();
+		uint64_t sz = (uint64_t)mem->getLength();
+		if (pa != kIOQcomPdcPa || sz < kIOQcomPdcSize) {
+			saved = IOSimpleLockLockDisableInterrupt(glock);
+			if (gPdcController == this) gPdcController = NULL;
+			IOSimpleLockUnlockEnableInterrupt(glock, saved);
+			SWEET_LOG_ERROR("SWEET PDC: planID=P1P2 phase=start result=%d detail=invalid-adt-reg pa=%#llx sz=%#llx\n",
+			    kIOReturnBadArgument, (unsigned long long)pa, (unsigned long long)sz);
+			releaseResources();
+			IOService::stop(provider);
+			fSuperStarted = false;
+			return false;
+		}
+		mapPa = (vm_offset_t)pa;
+		mapSize = (vm_size_t)sz;
+	}
+#endif
+	fBase = pdcMapMMIO(mapPa, mapSize);
 	if (!fBase) {
 		saved = IOSimpleLockLockDisableInterrupt(glock);
 		if (gPdcController == this) gPdcController = NULL;
@@ -788,6 +809,10 @@ IOQcomPDC::free(void)
 extern "C" int
 sweet_pdc_start(void)
 {
+	if (IOQcomPDC *existing = IOQcomPDC::copyController()) {
+		existing->release();
+		return 0;
+	}
 	static bool requested;
 	if (requested) return 0;
 	requested = true;

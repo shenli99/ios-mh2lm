@@ -26,6 +26,9 @@
 #include <pexpert/pexpert.h>
 #include <pexpert/arm64/sweet_dev.h>
 #include "sweet_log_level.h"
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+extern void sweet_dwc3_notify_gadget(int running, uint32_t dsts);
+#endif
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern kern_return_t thread_terminate(thread_t);
@@ -1277,7 +1280,11 @@ sweet_usb_gadget_start(vm_offset_t dwc)
 	for (i = 0; i < 500 && (dwc_rd(DSTS) & DSTS_DEVCTRLHLT); i++) {
 		delay(1000);
 	}
-	SWEET_LOG_INFO("SWEET USB: running (DSTS 0x%08x after %d ms), DMA at 0x%llx\n", dwc_rd(DSTS), i, ud.dma_pa);
+	uint32_t run_dsts = dwc_rd(DSTS);
+	SWEET_LOG_INFO("SWEET USB: running (DSTS 0x%08x after %d ms), DMA at 0x%llx\n", run_dsts, i, ud.dma_pa);
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	sweet_dwc3_notify_gadget(1, run_dsts);
+#endif
 	SWEET_LOG_DEBUG("SWEET USB:   - arming ep0 setup now that the controller runs\n");
 	ud_start_setup();
 	if (!ud_irq_arm()) {

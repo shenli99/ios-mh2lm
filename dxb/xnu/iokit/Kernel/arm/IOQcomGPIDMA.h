@@ -196,6 +196,7 @@ public:
 
 	static IOQcomGPIDMA *copyController(void);
 	static bool isHlosGpiiAllowed(uint32_t gpii);
+	bool isSessionOpen(void);
 
 	/* Open/close GPI DMA session on HLOS GPII (clocks + SMMU + EV/CH0/CH1 + 4K data buf). */
 	IOReturn openChannel(uint32_t gpii, uint32_t seId, uint32_t proto, IOQcomGpiDmaOpenInfo *out = NULL);

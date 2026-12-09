@@ -416,6 +416,64 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
                              # renamed it would be describing one clock twice.
                              ('sweet,rpmhcc-alias-name', 0, b'xo.lvl.ao\0')]
         arm.children.append(rpmhcc_node)
+    if qupv3_2:
+        # Platform ADT-ization (0221): standard /arm-io nodes for PDC, apps_smmu,
+        # QUPv3_2 GCC clocks, HLOS GPII 1 DMA, USB DWC3 (L2-3a), and UFS HCI
+        # (L2-4a, 0-write shell). Opt-in under --qupv3-2 so ADT_DISPCC stays
+        # bit-exact.
+        if not any(n.name == 'pdc' for n in arm.children):
+            pdc_node = adt.Node()
+            pdc_node.props = [('name', 0, b'pdc\0'),
+                              ('compatible', 0, b'qcom,sm8150-pdc\0'),
+                              ('reg', 0, encode(((0x0b220000, 0x400),))),
+                              ('sweet,pdc-abi', 0, struct.pack('<I', 1))]
+            arm.children.append(pdc_node)
+        if not any(n.name == 'apps-smmu' for n in arm.children):
+            smmu_node = adt.Node()
+            smmu_node.props = [('name', 0, b'apps-smmu\0'),
+                               ('compatible', 0, b'qcom,sm8150-apps-smmu\0'),
+                               ('reg', 0, encode(((0x15000000, 0x2000),))),
+                               ('sweet,smmu-abi', 0, struct.pack('<I', 1))]
+            arm.children.append(smmu_node)
+        if not any(n.name == 'qup2-clock' for n in arm.children):
+            qclk_node = adt.Node()
+            qclk_node.props = [('name', 0, b'qup2-clock\0'),
+                               ('compatible', 0, b'qcom,sm8150-qup2-clock\0'),
+                               ('reg', 0, encode(((0x0011e000, 0x1000),
+                                                  (0x00152000, 0x1000)))),
+                               ('sweet,qup-clock-abi', 0, struct.pack('<I', 1))]
+            arm.children.append(qclk_node)
+        if not any(n.name == 'gpi-dma2' for n in arm.children):
+            gpi_node = adt.Node()
+            gpi_node.props = [('name', 0, b'gpi-dma2\0'),
+                              ('compatible', 0, b'qcom,sm8150-gpi-dma2\0'),
+                              ('reg', 0, encode(((0x00c24000, 0x4000),))),
+                              ('qcom,gpii', 0, struct.pack('<I', 1)),
+                              ('sweet,gpi-dma-abi', 0, struct.pack('<I', 1))]
+            arm.children.append(gpi_node)
+        if not any(n.name == 'usb-dwc3' for n in arm.children):
+            # L2-3a: SM8150 primary DWC3 core, QSCRATCH wrapper, QUSB2 Femto v2
+            # PHY, and strictly disjoint GCC USB pages (0x0010f000 + 0x0018c000).
+            usb_node = adt.Node()
+            usb_node.props = [('name', 0, b'usb-dwc3\0'),
+                              ('compatible', 0, b'qcom,sm8150-dwc3\0'),
+                              ('reg', 0, encode(((0x0a600000, 0xd000),
+                                                 (0x0a6f8800, 0x100),
+                                                 (0x088e2000, 0x400),
+                                                 (0x0010f000, 0x1000),
+                                                 (0x0018c000, 0x1000)))),
+                              ('sweet,dwc3-abi', 0, struct.pack('<I', 1))]
+            arm.children.append(usb_node)
+        if not any(n.name == 'ufshci' for n in arm.children):
+            # L2-4a: Lightweight read-only UFSHCI 2.1 controller shell sharing
+            # the 0x01d84000/0x3000 window with /sweet-ufs without disturbing
+            # sweet_ufs.c rootfs mount.
+            ufs_node = adt.Node()
+            ufs_node.props = [('name', 0, b'ufshci\0'),
+                              ('compatible', 0, b'qcom,sm8150-ufshci\0'),
+                              ('reg', 0, encode(((0x01d84000, 0x3000),))),
+                              ('sweet,ufshci-abi', 0, struct.pack('<I', 1))]
+            arm.children.append(ufs_node)
     if qupv3_2 and not any(n.name == 'qupv3-2' for n in arm.children):
         # Q2/Q3/G3: ADT-driven QUPv3_2 wrapper (0x00cc0000) with child generic
         # GENI SE17 I2C controller (0x00c80000, 400 kHz, gpio55/56 func=1,
@@ -445,6 +503,8 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
                       ('sweet,geni-i2c-abi', 0, struct.pack('<I', 1))]
         # Q5: standard ADT I2C touch slave node under se17-i2c so SweetSynapticsTCM
         # matches purely from ADT without hardcoded GPIO numbers or I2C address.
+        # Platform controllers (pdc/apps-smmu/qup2-clock/gpi-dma2) are now ADT-driven
+        # too, so no 20 s blind delay is needed (start-delay-s = 0).
         tcm = adt.Node()
         tcm.props = [('name', 0, b'synaptics-tcm\0'),
                      ('compatible', 0, b'syna,tcm-i2c\0'),
@@ -452,7 +512,7 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
                      ('reset-gpio', 0, struct.pack('<I', 54)),
                      ('pwr-gpios', 0, struct.pack('<II', 59, 152)),
                      ('irq-gpio', 0, struct.pack('<I', 122)),
-                     ('start-delay-s', 0, struct.pack('<I', 20)),
+                     ('start-delay-s', 0, struct.pack('<I', 0)),
                      ('max-contacts', 0, struct.pack('<I', 10)),
                      ('sweet,tcm-abi', 0, struct.pack('<I', 1))]
         se17.children.append(tcm)

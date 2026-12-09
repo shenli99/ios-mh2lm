@@ -447,7 +447,28 @@ IOQcomSMMU::start(IOService *provider)
 		return false;
 	}
 
-	fBase = smmuMapMMIO(kIOQcomSmmuPa, kIOQcomSmmuGrSize);
+	vm_offset_t mapPa = kIOQcomSmmuPa;
+	vm_size_t mapSize = kIOQcomSmmuGrSize;
+#if defined(KERNEL)
+	if (IODeviceMemory *mem = provider->getDeviceMemoryWithIndex(0)) {
+		uint64_t pa = (uint64_t)mem->getPhysicalAddress();
+		uint64_t sz = (uint64_t)mem->getLength();
+		if (pa != kIOQcomSmmuPa || sz < kIOQcomSmmuGrSize) {
+			saved = IOSimpleLockLockDisableInterrupt(glock);
+			if (gSmmuController == this) gSmmuController = NULL;
+			IOSimpleLockUnlockEnableInterrupt(glock, saved);
+			SWEET_LOG_ERROR("SWEET SMMU: planID=S1 phase=start result=%d detail=invalid-adt-reg pa=%#llx sz=%#llx\n",
+			    kIOReturnBadArgument, (unsigned long long)pa, (unsigned long long)sz);
+			releaseResources();
+			IOService::stop(provider);
+			fSuperStarted = false;
+			return false;
+		}
+		mapPa = (vm_offset_t)pa;
+		mapSize = (vm_size_t)sz;
+	}
+#endif
+	fBase = smmuMapMMIO(mapPa, mapSize);
 	if (!fBase) {
 		saved = IOSimpleLockLockDisableInterrupt(glock);
 		if (gSmmuController == this) gSmmuController = NULL;
@@ -1691,6 +1712,15 @@ sweet_smmu_verify_s3_s4(void)
 {
 	IOQcomSMMU *ctrl = IOQcomSMMU::copyController();
 	if (!ctrl) return -1;
+	IOQcomSmmuStreamLookup lk;
+	memset(&lk, 0, sizeof(lk));
+	if (ctrl->lookupStream(kIOQcomSmmuSidQup2Gpi, &lk) == kIOReturnSuccess &&
+	    lk.found && !lk.firmwareOwned) {
+		SWEET_LOG_INFO("SWEET SMMU: planID=S3S4 phase=skip result=0 detail=live-qup2-consumer sid=%#x smr=%u cb=%u\n",
+		    (unsigned)kIOQcomSmmuSidQup2Gpi, lk.smrIndex, lk.cb);
+		ctrl->release();
+		return 0;
+	}
 	IOReturn rc = ctrl->runS3S4Qup2Verification(NULL);
 	ctrl->release();
 	return (rc == kIOReturnSuccess) ? 0 : -1;

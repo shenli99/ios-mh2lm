@@ -110,7 +110,7 @@ assert struct.unpack('<I', tprops['reg'])[0] == 0x20
 assert struct.unpack('<I', tprops['reset-gpio'])[0] == 54
 assert struct.unpack('<II', tprops['pwr-gpios']) == (59, 152)
 assert struct.unpack('<I', tprops['irq-gpio'])[0] == 122
-assert struct.unpack('<I', tprops['start-delay-s'])[0] == 20
+assert struct.unpack('<I', tprops['start-delay-s'])[0] == 0
 assert struct.unpack('<I', tprops['max-contacts'])[0] == 10
 assert struct.unpack('<I', tprops['sweet,tcm-abi'])[0] == 1
 print('PASS: 3-layer ADT (/arm-io/qupv3-2/se17-i2c/synaptics-tcm)')
