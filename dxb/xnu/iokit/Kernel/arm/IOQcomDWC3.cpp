@@ -431,26 +431,50 @@ IOQcomDWC3::start(IOService *provider)
 	    snap.gsnpsid, snap.gctl, snap.dsts, snap.qscratchHsPhy,
 	    pmState.registryConnected ? 1u : 0u, pmState.parentName);
 
+	ensurePdcWakeClaimed();
+	return true;
+}
+
+void
+IOQcomDWC3::ensurePdcWakeClaimed(void)
+{
 #if defined(KERNEL) || defined(SWEET_TEST_P3)
-	/* P3: claim SM8150 USB3 LFPS RXTERM wake line (pin 6 / SPI 518) via IOQcomPDC (0 writes). */
-	if (IOQcomPDC *pdc = IOQcomPDC::copyController()) {
-		uint64_t tok = 0ULL;
-		if (pdc->claimPin(kIOQcomPdcPinUsb3Lfps0, "usb-dwc3-lfps0", &tok) == kIOReturnSuccess) {
+	if (!fLock) return;
+	IOLockLock(fLock);
+	bool skip = fPdcWakeClaimed || !fReady || fStopping;
+	IOLockUnlock(fLock);
+	if (skip) return;
+
+	/* P3: claim SM8150 USB3 LFPS RXTERM wake line (pin 6 / SPI 518) via IOQcomPDC (0 writes).
+	 * Called at start() and retried lazily on VBUS/gadget events if IOQcomPDC starts later. */
+	IOQcomPDC *pdc = IOQcomPDC::copyController();
+	if (!pdc) return;
+
+	uint64_t tok = 0ULL;
+	if (pdc->claimPin(kIOQcomPdcPinUsb3Lfps0, "usb-dwc3-lfps0", &tok) == kIOReturnSuccess) {
+		bool committed = false;
+		IOLockLock(fLock);
+		if (!fPdcWakeClaimed && fReady && !fStopping) {
 			fPdcWakePin = kIOQcomPdcPinUsb3Lfps0;
 			fPdcWakeToken = tok;
 			fPdcWakeClaimed = true;
+			committed = true;
+		}
+		IOLockUnlock(fLock);
+		if (committed) {
 			IOQcomPdcPinState st = {};
 			uint32_t spi = 0u;
-			(void)IOQcomPDC::lookupSpiForPin(fPdcWakePin, &spi);
-			(void)pdc->queryPin(fPdcWakePin, &st);
+			(void)IOQcomPDC::lookupSpiForPin(kIOQcomPdcPinUsb3Lfps0, &spi);
+			(void)pdc->queryPin(kIOQcomPdcPinUsb3Lfps0, &st);
 			SWEET_LOG_INFO(
 			    "SWEET DWC3: planID=P3 phase=pdc-wake pin=%u spi=%u cfg=%#x enabled=%u owner=IOQcomPDC writes=0\n",
-			    fPdcWakePin, spi, st.config, st.enabled ? 1u : 0u);
+			    kIOQcomPdcPinUsb3Lfps0, spi, st.config, st.enabled ? 1u : 0u);
+		} else {
+			(void)pdc->releasePin(kIOQcomPdcPinUsb3Lfps0, tok);
 		}
-		pdc->release();
 	}
+	pdc->release();
 #endif
-	return true;
 }
 
 IOReturn
@@ -600,6 +624,7 @@ IOQcomDWC3::recordGadgetState(bool running, uint32_t dsts)
 	SWEET_LOG_INFO("SWEET DWC3: planID=L2-3a phase=gadget running=%u dsts=%#x writes=%u\n",
 	    running ? 1u : 0u, dsts, wrs);
 	if (running) {
+		ensurePdcWakeClaimed();
 		(void)configurePhyAutoSuspend(true, "gadget-ready");
 	}
 }
@@ -748,6 +773,7 @@ IOQcomDWC3::handleVbusEvent(bool present)
 	}
 	SWEET_LOG_INFO("SWEET DWC3: planID=L2-3d phase=vbus present=%u gadget=%u state=%u max-ma=%u\n",
 	    present ? 1u : 0u, gadgetRunning ? 1u : 0u, curState, curMa);
+	ensurePdcWakeClaimed();
 }
 
 void

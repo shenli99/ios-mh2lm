@@ -104,6 +104,7 @@ extern void __attribute__((noreturn)) arm64_prepare_for_sleep(boolean_t deep_sle
 #include <kern/timer_call.h>
 extern void sweet_cpu_psci_idle(void);
 boolean_t sweet_cpu_c4_timer_clear(void);
+uint64_t sweet_cpu_c4_next_deadline(void);
 #endif
 
 extern void arm64_force_wfi_clock_gate(void);
@@ -993,6 +994,41 @@ sweet_cpu_c4_timer_clear(void)
 		return FALSE;
 	}
 	return TRUE;
+}
+
+/*
+ * PSCI-2b admission helper: returns the earliest pending local timer deadline
+ * (in mach_absolute_time ticks) for the current CPU across rtclock_timer,
+ * idle_timer_deadline, running_timers, and rtcPop. Returns EndOfAllTime when
+ * no local timers are armed, or 0 if a timer has already expired (unsafe).
+ */
+uint64_t
+sweet_cpu_c4_next_deadline(void)
+{
+	cpu_data_t *cdp = getCpuDatap();
+	if (cdp == NULL) {
+		return 0ULL;
+	}
+	rtclock_timer_t *mytimer = &cdp->rtclock_timer;
+	if (mytimer->has_expired) {
+		return 0ULL;
+	}
+	uint64_t deadline = EndOfAllTime;
+	if (mytimer->deadline > 0ULL && mytimer->deadline < deadline) {
+		deadline = mytimer->deadline;
+	}
+	if (cdp->idle_timer_deadline > 0ULL && cdp->idle_timer_deadline < deadline) {
+		deadline = cdp->idle_timer_deadline;
+	}
+	processor_t proc = PERCPU_GET_RELATIVE(processor, cpu_data, cdp);
+	uint64_t run_deadline = running_timers_deadline(proc);
+	if (run_deadline < deadline) {
+		deadline = run_deadline;
+	}
+	if (cdp->rtcPop > 0ULL && cdp->rtcPop < deadline) {
+		deadline = cdp->rtcPop;
+	}
+	return deadline;
 }
 #endif /* ARM64_BOARD_CONFIG_MH2LM */
 

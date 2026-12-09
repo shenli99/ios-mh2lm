@@ -688,6 +688,15 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomSMMU.cpp 'IOQcomSMMU::activateDeferredHardware(void)'
             require_marker xnu/iokit/Kernel/arm/IOQcomSMMU.cpp 'SWEET SMMU: planID=S5 phase=start result=0 name=%s base=%#x clk-on=0 deferred=1 cfg-ahb=%#x memnoc=%#x snoc=%#x ddrss=%#x reg-conn=%u parent=%s writes=0'
             require_marker xnu/iokit/KernelConfigTables.cpp "'IONameMatch'     = 'qcom,sm8150-gpu-smmu';"
+            # 0234: PSCI-2b always-on MMIO QTimer Frame 0 (0x17c21000 / GIC SPI 8 = INTID 40) broadcast timer + cpu 0 C4 + timed-core C4 + Cluster D1+C4 (0x41000014) + P3 DWC3 lazy PDC wake claim.
+            require_marker xnu/osfmk/arm64/cpu.c 'sweet_cpu_c4_next_deadline(void)'
+            require_marker xnu/iokit/Kernel/arm/SweetCPU.cpp 'constexpr uint32_t kPsciStateClusterD1C4   = 0x41000014u;'
+            require_marker xnu/iokit/Kernel/arm/SweetCPU.cpp 'sweet_qtimer_bcast_arm(unsigned int cpu, uint64_t deadlineAbs, uint64_t nowAbs)'
+            require_marker xnu/iokit/Kernel/arm/SweetCPU.cpp 'sweet_qtimer_bcast_service(int cancelCpu)'
+            require_marker xnu/iokit/Kernel/arm/SweetCPU.cpp 'sweet_psci_init_qtimer_broadcast(uint32_t reqC4Mask)'
+            require_marker xnu/iokit/Kernel/arm/SweetCPU.cpp 'SWEET CPU QTIMER: planID=PSCI-2b phase=bcast-init intid=%u frq=%u selftest=ok irqs=%llu lat-us=%llu mask=%#x cluster=%u active=1'
+            require_marker xnu/iokit/Kernel/arm/SweetCPU.cpp 'SWEET CPU PSCI: planID=PSCI-2b phase=bcast reason=%s bcast=%u timed=%llu irqs=%llu arms=%llu sgis=%llu cl-act=%u cl-fb=%u cl-ent=%llu cl-warm=%llu cl-early=%llu cl-den=%llu cl-err=%llu cl-rc=%d cl-ms=%llu cpu0=%llu'
+            require_marker xnu/iokit/Kernel/arm/IOQcomDWC3.cpp 'IOQcomDWC3::ensurePdcWakeClaimed(void)'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=executor result=0 channel=display drv=%u owner=%s intid=%u epoch=%u windows=%u ranges=%u stores=0 writes-at-start=0 workloop=own'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=line result=0 channel=display drv=%u intid=%u epoch=%u owner=channel; ACTIVE completion on own workloop, no status polling'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=install result=0 channel=display drv=%u epoch=%u detail=completion-client'

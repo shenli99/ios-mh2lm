@@ -267,6 +267,7 @@ private:
 	void     detachPowerPlane(void);
 	bool     probePowerParent(char *nameBuf, unsigned nameSize) const;
 	void     fillPowerPlaneState(IOQcomDwc3PowerPlaneState *out) const;
+	void     ensurePdcWakeClaimed(void);
 };
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */
