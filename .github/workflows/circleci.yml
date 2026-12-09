@@ -706,6 +706,13 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/SweetFBScanout.inc 'SWEET FB FLIP: planID=D1 phase=enable mode=ab-double-buffer hz=60 A=%#llx B=%#llx pp-done-irq=1 swapwait=1'
             require_marker xnu/iokit/Kernel/arm/SweetFBPerf.inc 'SWEET FB FLIP: planID=D1 phase=stats active=%u front=%u flips=%llu pp-done=%llu timeouts=%llu swap-done=%u wait-wakes=%llu'
             require_marker xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'flushPendingFrame();'
+            # 0236: D2 zero-copy IOSurface direct scanout (32-bit contiguous SweetSurface + CleanPoC_DcacheRegion + L3 copy fallback).
+            require_marker xnu/iokit/Kernel/arm/SweetSurface.h 'uint64_t scanoutPhys() const { return scanoutPhysAddr; }'
+            require_marker xnu/iokit/Kernel/arm/SweetSurface.cpp 'sweet_surface_alloc_zc(SweetSurface *s)'
+            require_marker xnu/iokit/Kernel/arm/SweetSurface.cpp 'SWEET SURF ZC: planID=D2 id=%u pa=%#llx bytes=%u 1125x2436 BGRA bpr=4608 contiguous32=1'
+            require_marker xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'CleanPoC_DcacheRegion((vm_offset_t)(zva + 48u * 4608u), 2340u * 4608u);'
+            require_marker xnu/iokit/Kernel/arm/SweetFBScanout.inc 'SWEET FB ZC: planID=D2 phase=enable mode=direct-iosurface clean=poc-dcache fallback=ab-copy'
+            require_marker xnu/iokit/Kernel/arm/SweetFBPerf.inc 'SWEET FB ZC: planID=D2 phase=stats active=%u zc-flips=%llu copy-fallbacks=%llu clean-us=%llu front-pa=%#llx'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=executor result=0 channel=display drv=%u owner=%s intid=%u epoch=%u windows=%u ranges=%u stores=0 writes-at-start=0 workloop=own'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=line result=0 channel=display drv=%u intid=%u epoch=%u owner=channel; ACTIVE completion on own workloop, no status polling'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=install result=0 channel=display drv=%u epoch=%u detail=completion-client'

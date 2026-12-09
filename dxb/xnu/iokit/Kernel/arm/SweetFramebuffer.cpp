@@ -43,6 +43,9 @@
 #include "SweetFBPerf.h"
 
 extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+extern "C" void CleanPoC_DcacheRegion(vm_offset_t va, size_t length);
+#endif
 
 #if defined(SWEET)
 #include <IOKit/IOService.h>
@@ -149,6 +152,9 @@ public:
  void reportPerf(uint64_t);
  bool fOwnScanoutPreflight, fOwnScanoutRequested, fOwnScanoutStarted, fOwnScanoutActive, fOwnScanoutFailed;
  bool fFlipRequested, fFlipActive, fFlipInFlight;
+ bool fZeroCopyRequested, fZeroCopyActive, fFlipPendingIsZc;
+ SweetSurface *fZcFrontSurface, *fZcPendingSurface;
+ uint64_t fZcFlips, fZcCopyFallbacks, fZcCleanNS;
  uint32_t fFlipFrontIdx, fFlipPendingIdx;
  uint64_t fFlipSubmittedSeq, fFlipCompletedSeq, fFlipCount, fFlipWaitWakes;
  uint32_t fSwapLastSubmittedID, fSwapInFlightID, fSwapLastCompletedID;
@@ -594,6 +600,8 @@ AppleCLCD::start(IOService *provider)
  fOwnScanoutRequested=ownScanout==2;
  int flip=1; (void)PE_parse_boot_argn("sweetfbflip",&flip,sizeof(flip));
  fFlipRequested=fOwnScanoutRequested && flip!=0;
+ int zc=1; (void)PE_parse_boot_argn("sweetfbzc",&zc,sizeof(zc));
+ fZeroCopyRequested=fFlipRequested && zc!=0;
 #endif
  if (fHardwareVsyncRequested && (!fServiceMode || !fPanelPowerMode || mdssIRQ!=2)) {
   SWEET_LOG_ERROR("SWEET FB VSYNC: requires service1/power1/mdssirq2; refusing invalid configuration\n");
@@ -1079,6 +1087,89 @@ AppleCLCD::present(const uint8_t *rec)
 		}
 	}
 
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	if (useFlip && fZeroCopyActive && fOffX == 22 && fOffY == 48 &&
+	    fWidth == 1080u && fHeight == 2340u) {
+		uint32_t activeLayers = 0, singleLayer = 0, singleId = 0;
+		for (uint32_t l = 0; l < SWEET_FB_LAYERS; l++) {
+			uint32_t lid = get32(rec, 0x54 + 4 * l);
+			if ((mask & (1u << l)) && lid != 0) {
+				++activeLayers;
+				singleLayer = l;
+				singleId = lid;
+			}
+		}
+		if (activeLayers == 1u) {
+			const uint8_t *a = rec + 0x64 + 16 * singleLayer;
+			const uint8_t *b = rec + 0xc4 + 16 * singleLayer;
+			int32_t sx = (int32_t)get32(a, 0), sy = (int32_t)get32(a, 4);
+			uint32_t sw = get32(a, 8), sh = get32(a, 12);
+			int32_t dx = (int32_t)get32(b, 0), dy = (int32_t)get32(b, 4);
+			int32_t dw = (int32_t)get32(b, 8), dh = (int32_t)get32(b, 12);
+			bool rectMatch = (sx == 0 && sy == 0 &&
+			    (sw == 0u || sw == 1125u) && (sh == 0u || sh == 2436u) &&
+			    dx == 0 && dy == 0 &&
+			    (dw <= 0 || dw == 1125) && (dh <= 0 || dh == 2436));
+			SweetSurface *zs = rectMatch ? sweet_surface_copy(singleId) : NULL;
+			uint64_t zpa = zs ? zs->scanoutPhys() : 0ULL;
+			uintptr_t zva = (zs && zpa) ? zs->kernelAddress() : 0;
+			bool surfMatch = zs != NULL && zs != fSurface && zs->memory != NULL &&
+			    zpa != 0ULL && !(zpa & 4095u) && zpa < 0x100000000ULL &&
+			    zva != 0 && zs->width == 1125u && zs->height == 2436u &&
+			    zs->bytesPerRow == 4608u && zs->pixelFormat == SWEET_FB_FORMAT_BGRA &&
+			    zs->bytesPerElement == 4u && zs->elementWidth == 1u &&
+			    zs->elementHeight == 1u && zs->planeCount == 0u &&
+			    zs->offset == 0u && zs->memory->getLength() >= 4608u * 2436u;
+			if (surfMatch) {
+				if (sweet_fb_swaps_logged < 16) {
+					sweet_fb_swaps_logged++;
+					IOLog("SWEET FB: swap %u layer %u surface %u %ux%u fmt 0x%x bpr %u a %d,%d %ux%u b %d,%d %dx%d\n",
+					    get32(rec, 0x50), singleLayer, singleId, zs->width, zs->height,
+					    zs->pixelFormat, zs->bytesPerRow, sx, sy, sw, sh, dx, dy, dw, dh);
+				}
+				uint64_t cleanStart = fPerf.enabled ? sweet_fb_trace_now() : 0;
+				CleanPoC_DcacheRegion((vm_offset_t)(zva + 48u * 4608u), 2340u * 4608u);
+				if (fPerf.enabled) {
+					uint64_t cleanDur = sweet_fb_trace_now() - cleanStart;
+					fPerf.copy.add(cleanDur, 16666667ULL);
+					fZcCleanNS += cleanDur;
+				}
+				uint64_t seq = 0;
+				IOReturn rc = fScanoutBackend->submitFlip(zpa, 4608u, 22u, 48u, &seq);
+				if (rc == kIOReturnSuccess) {
+					zs->retain();
+					OSSafeReleaseNULL(fZcPendingSurface);
+					fZcPendingSurface = zs;
+					fFlipPendingIsZc = true;
+					fFlipInFlight = true;
+					fFlipSubmittedSeq = seq;
+					fSwapInFlightID = get32(rec, 0x50);
+					++fZcFlips;
+					if (fPerf.enabled) {
+						uint64_t ns = sweet_fb_trace_now();
+						fPerf.present.add(ns - perfStart, 33333333ULL);
+						if (fPerf.lastPresentNS) fPerf.interval.add(ns - fPerf.lastPresentNS, 33333333ULL);
+						fPerf.lastPresentNS = ns;
+						++fPerf.presents;
+					}
+					zs->release();
+					return;
+				} else if (rc == kIOReturnUnsupported || rc == kIOReturnAborted) {
+					fFlipActive = false;
+					fZeroCopyActive = false;
+					setProperty("SweetScanoutFlipActive", false);
+					setProperty("SweetScanoutZeroCopyActive", false);
+					SWEET_LOG_WARN("SWEET FB FLIP: planID=D1 phase=fallback rc=%#x; reverting to single-buffer\n", (unsigned)rc);
+				}
+				zs->release();
+				return;
+			}
+			OSSafeReleaseNULL(zs);
+		}
+		if (activeLayers > 0u) ++fZcCopyFallbacks;
+	}
+#endif
+
 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
 		uint32_t id = get32(rec, 0x54 + 4 * layer);
 		const uint8_t *a = rec + 0x64 + 16 * layer;
@@ -1171,13 +1262,17 @@ AppleCLCD::present(const uint8_t *rec)
   uint64_t seq=0;
   IOReturn rc=fScanoutBackend->submitFlip(fScanoutPool->physical(targetIdx),4608u,22u,48u,&seq);
   if (rc==kIOReturnSuccess) {
+   OSSafeReleaseNULL(fZcPendingSurface);
+   fFlipPendingIsZc=false;
    fFlipInFlight=true;
    fFlipPendingIdx=targetIdx;
    fFlipSubmittedSeq=seq;
    fSwapInFlightID=get32(rec,0x50);
   } else if (rc==kIOReturnUnsupported || rc==kIOReturnAborted) {
    fFlipActive=false;
+   fZeroCopyActive=false;
    setProperty("SweetScanoutFlipActive",false);
+   setProperty("SweetScanoutZeroCopyActive",false);
    SWEET_LOG_WARN("SWEET FB FLIP: planID=D1 phase=fallback rc=%#x; reverting to single-buffer\n",(unsigned)rc);
   }
  }

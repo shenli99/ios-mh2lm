@@ -79,13 +79,91 @@ static uint32_t      sweet_surface_users[SWEET_SURFACE_MAX_ID];
 static uint32_t      sweet_surface_next_id = 1;
 static uint32_t      sweet_surface_creates_logged;
 static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
+static volatile SInt32 sweet_surface_zc_count;  /* D2: live contiguous scanout surfaces */
 #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
+#define SWEET_SURFACE_ZC_MAX            4
+#define SWEET_SURFACE_ZC_FORMAT_BGRA    0x42475241u
+#define SWEET_SURFACE_ZC_MIN_BYTES      (4608u * 2436u)
+#define SWEET_SURFACE_ZC_MAX_BYTES      (12u << 20)
+#define SWEET_SURFACE_ABL_BASE          0x9d200000ULL
+#define SWEET_SURFACE_ABL_END           0x9e400000ULL
+
+static bool
+sweet_surface_zc_enabled(void)
+{
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	int zc = 1;
+	(void)PE_parse_boot_argn("sweetfbzc", &zc, sizeof(zc));
+	return zc != 0;
+#else
+	return false;
+#endif
+}
+
+static bool
+sweet_surface_zc_eligible(const SweetSurface *s)
+{
+	return sweet_surface_zc_enabled() &&
+	    s->width == 1125u && s->height == 2436u &&
+	    s->pixelFormat == SWEET_SURFACE_ZC_FORMAT_BGRA &&
+	    s->bytesPerElement == 4u && s->bytesPerRow == 4608u &&
+	    s->elementWidth == 1u && s->elementHeight == 1u &&
+	    s->planeCount == 0u && s->offset == 0u &&
+	    s->allocSize >= SWEET_SURFACE_ZC_MIN_BYTES &&
+	    s->allocSize <= SWEET_SURFACE_ZC_MAX_BYTES;
+}
+
+static IOBufferMemoryDescriptor *
+sweet_surface_alloc_zc(SweetSurface *s)
+{
+	if (!sweet_surface_zc_eligible(s)) {
+		return NULL;
+	}
+	if (OSIncrementAtomic(&sweet_surface_zc_count) >= SWEET_SURFACE_ZC_MAX) {
+		OSDecrementAtomic(&sweet_surface_zc_count);
+		return NULL;
+	}
+	IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+	    kernel_task,
+	    kIODirectionInOut | kIOMemoryPhysicallyContiguous |
+	    kIOMemoryKernelUserShared | kIOMemoryMapperNone,
+	    s->allocSize, 0xffffffffULL);
+	if (mem == NULL || mem->getLength() < s->allocSize || mem->getBytesNoCopy() == NULL) {
+		OSSafeReleaseNULL(mem);
+		OSDecrementAtomic(&sweet_surface_zc_count);
+		return NULL;
+	}
+	if (mem->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+		mem->release();
+		OSDecrementAtomic(&sweet_surface_zc_count);
+		return NULL;
+	}
+	IOByteCount contiguous = 0;
+	uint64_t pa = mem->getPhysicalSegment(0, &contiguous, kIOMemoryMapperNone);
+	bool overlapABL = (pa < SWEET_SURFACE_ABL_END && SWEET_SURFACE_ABL_BASE < pa + s->allocSize);
+	if (!pa || (pa & 4095u) || pa >= 0x100000000ULL ||
+	    s->allocSize > 0x100000000ULL - pa || contiguous < s->allocSize || overlapABL) {
+		(void)mem->complete(kIODirectionInOut);
+		mem->release();
+		OSDecrementAtomic(&sweet_surface_zc_count);
+		return NULL;
+	}
+	s->scanoutPhysAddr = pa;
+	s->scanoutPrepared = true;
+	return mem;
+}
 
 OSDefineMetaClassAndStructors(SweetSurface, OSObject);
 
 void
 SweetSurface::free()
 {
+	if (scanoutPrepared && memory != NULL) {
+		(void)memory->complete(kIODirectionInOut);
+		scanoutPrepared = false;
+		scanoutPhysAddr = 0;
+		OSDecrementAtomic(&sweet_surface_zc_count);
+	}
 	if (OSDynamicCast(IOBufferMemoryDescriptor, memory) != NULL) {
 		OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&sweet_surface_wired);
 	}
@@ -737,8 +815,11 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 		IOBufferMemoryDescriptor *mem = NULL;
 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
 		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
-			mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
-			    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
+			mem = sweet_surface_alloc_zc(s);
+			if (mem == NULL) {
+				mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+				    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
+			}
 		}
 		if (mem == NULL) {
 			OSAddAtomic64(-(SInt64)s->allocSize, (volatile SInt64 *)&sweet_surface_wired);
@@ -749,6 +830,9 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 			s->mapCache = kIOMapDefaultCache;
 			if (!sweet_surface_publish(s)) {
 				ret = kIOReturnNoResources;
+			} else if (s->scanoutPhysAddr != 0) {
+				SWEET_LOG_INFO("SWEET SURF ZC: planID=D2 id=%u pa=%#llx bytes=%u 1125x2436 BGRA bpr=4608 contiguous32=1\n",
+				    s->id, s->scanoutPhysAddr, s->allocSize);
 			}
 		}
 	}

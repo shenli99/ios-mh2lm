@@ -79,7 +79,7 @@ prelude = r'''
 using IOReturn=uint32_t;using UInt32=uint32_t;using SInt32=int32_t;
 using task_t=uintptr_t;using mach_port_t=uint32_t;using mach_vm_address_t=uint64_t;
 using io_user_reference_t=uint64_t;using OSAsyncReference64=uint64_t[8];
-using AbsoluteTime=uint64_t;
+using AbsoluteTime=uint64_t;using vm_offset_t=uintptr_t;
 constexpr IOReturn kIOReturnSuccess=0,kIOReturnBadArgument=0xe00002c2,kIOReturnOffline=0xe00002d7,
  kIOReturnTimeout=0xe00002d6,kIOReturnIOError=0xe00002e9,kIOReturnUnsupported=0xe00002c7,kIOReturnNoMemory=0xe00002bd,kIOReturnNotReady=0xe00002d8,kIOReturnBusy=0xe00002d5,kIOReturnAborted=0xe00002eb;
 constexpr uint32_t kMillisecondScale=1000000u,THREAD_ABORTSAFE=2u,THREAD_AWAKENED=0u;
@@ -186,9 +186,11 @@ struct IOUserClient : IOService {
 };
 struct SweetSurface : OSObject {
  uint32_t id=1,width=4,height=4,bytesPerRow=16,pixelFormat=0x42475241,bytesPerElement=4,elementWidth=1,elementHeight=1,planeCount=0;
- uint64_t offset=0,allocSize=64;IOMemoryDescriptor*memory=nullptr;uint32_t pixels[16]{};std::vector<uint8_t> bootPixels;
+ uint64_t offset=0,allocSize=64,scanoutPhysAddr=0;IOMemoryDescriptor*memory=nullptr;uint32_t pixels[16]{};std::vector<uint8_t> bootPixels;
  SweetSurface(){memory=new IOMemoryDescriptor;memory->length=64;}
- uintptr_t kernelAddress(){return bootPixels.empty()?(uintptr_t)pixels:(uintptr_t)bootPixels.data();}void free()override{memory->release();}
+ uintptr_t kernelAddress(){return bootPixels.empty()?(uintptr_t)pixels:(uintptr_t)bootPixels.data();}
+ uint64_t scanoutPhys() const {return scanoutPhysAddr;}
+ void free()override{memory->release();}
 };
 static SweetSurface *testSource=nullptr;
 static SweetSurface*sweet_surface_create_physical(uint64_t,uint32_t w,uint32_t h,uint32_t stride,uint32_t){auto*p=new SweetSurface;
@@ -259,7 +261,7 @@ static void clock_interval_to_deadline(uint32_t i,uint32_t s,AbsoluteTime*d){*d=
 static SInt32 OSIncrementAtomic(volatile SInt32*p){return __atomic_add_fetch(p,1,__ATOMIC_RELAXED);}
 static void proc_selfname(char*p,size_t n){snprintf(p,n,"fixture");}
 static int sweet_display_brightness_ready(){return 0;}
-extern "C" {int sweet_console_muted=0; int sweet_rsc_enter_display_sleep(void){return 0;} int sweet_rsc_exit_display_sleep(void){return 0;}}
+extern "C" {int sweet_console_muted=0; int sweet_rsc_enter_display_sleep(void){return 0;} int sweet_rsc_exit_display_sleep(void){return 0;} void CleanPoC_DcacheRegion(uintptr_t,size_t){}}
 static void quiet(const char*,...){}
 #define IOLog quiet
 #define SWEET_LOG_INFO quiet

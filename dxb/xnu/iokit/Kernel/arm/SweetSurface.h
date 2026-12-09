@@ -39,12 +39,16 @@ public:
 	IOOptionBits              mapCache;     /* cache mode for user mappings */
 	IOBufferMemoryDescriptor *state;        /* shared state page, read-only for users */
 	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
+	uint64_t                  scanoutPhysAddr; /* D2: 32-bit contiguous DMA PA, or 0 */
+	bool                      scanoutPrepared; /* D2: prepare(kIODirectionInOut) active */
 
 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
 	void free() APPLE_KEXT_OVERRIDE;
 
 	/* Kernel address of the pixels (mapped on first use), or 0. */
 	uintptr_t kernelAddress();
+	/* 32-bit physically contiguous scanout PA for D2 zero-copy, or 0. */
+	uint64_t scanoutPhys() const { return scanoutPhysAddr; }
 };
 
 /* Retained surface for an id, or NULL. */

@@ -19,8 +19,14 @@ AppleCLCD::reportPerf(uint64_t now)
   (void)fScanoutBackend->queryFlipStatus(&fs);
   SWEET_LOG_INFO("SWEET FB FLIP: planID=D1 phase=stats active=%u front=%u flips=%llu pp-done=%llu timeouts=%llu swap-done=%u wait-wakes=%llu\n",
       fFlipActive ? 1u : 0u,fFlipFrontIdx,fFlipCount,fs.ppDoneCount,fs.timeouts,fSwapLastCompletedID,fFlipWaitWakes);
+  if (fZeroCopyRequested) {
+   uint64_t frontPA=fZcFrontSurface ? fZcFrontSurface->scanoutPhys() : (fScanoutPool ? fScanoutPool->physical(fFlipFrontIdx) : 0ULL);
+   SWEET_LOG_INFO("SWEET FB ZC: planID=D2 phase=stats active=%u zc-flips=%llu copy-fallbacks=%llu clean-us=%llu front-pa=%#llx\n",
+       fZeroCopyActive ? 1u : 0u,fZcFlips,fZcCopyFallbacks,fZcCleanNS/1000ULL,frontPA);
+  }
  }
  fPerf.copy={}; fPerf.present={}; fPerf.query={}; fPerf.pending={}; fPerf.latest={}; fPerf.interval={};
  fPerf.swaps=fPerf.coalesced=fPerf.bytes=fPerf.presents=0;
+ fZcCleanNS=0;
  fPerf.nextReportNS=now+15000000000ULL;
 }

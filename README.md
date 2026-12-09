@@ -2,7 +2,7 @@
 
 Apple iOS 16.7.16 userland on the **LG G8X ThinQ** (`mh2lm`, Qualcomm SM8150 / Snapdragon 855), using an XNU-8796 kernel and the iPhone X / D22AP identity. This port builds on [ios-guacamole](https://github.com/wochgn/ios-guacamole) and [ios-sweet](https://github.com/dipa-studio/ios-sweet); their board parameters and boot commands are not MH2LM instructions.
 
-As of **2026-12-09**, the latest hardware-verified baseline is **`0234` (`full-source`, `mode7 / PV`, `qupv3` ADT)**. The entire **Clock/RPMh plan (`C0`–`C9`)** and the **Platform Power & Core Subsystems plan (Track L2 / P / S / Q / G + Layer-3 `PSCI-2b`)** are **100% real-silicon closed**: all 8/8 Kryo 485 cores (including `cpu 0`) enter true `C4 rail-pc` (`0x40000004`) and cluster `D1+C4` (`0x41000014`) power-collapse with always-on QTimer Frame 0 broadcast wakeup (`96.0%` of idle time in C4), touch runs over 400 kHz hardware QUPv3/GPI DMA I²C with deep-sleep parking, USB supports full hot-replug & 100/500 mA/wall-charger ICL, UFS runs UFSHCI 3.0 Auto-Hibernate8, and display performs full MDSS Core GDSC collapse & cold rebuild.
+As of **2026-12-09**, the latest hardware-verified baseline is **`0235` (`full-source`, `mode7 / PV`, `qupv3` ADT, D1 60 Hz hardware A/B page-flip)**. The entire **Clock/RPMh plan (`C0`–`C9`)** and the **Platform Power & Core Subsystems plan (Track L2 / P / S / Q / G + Layer-3 `PSCI-2b`)** are **100% real-silicon closed**: all 8/8 Kryo 485 cores (including `cpu 0`) enter true `C4 rail-pc` (`0x40000004`) and cluster `D1+C4` (`0x41000014`) power-collapse with always-on QTimer Frame 0 broadcast wakeup (`96.0%` of idle time in C4), touch runs over 400 kHz hardware QUPv3/GPI DMA I²C with deep-sleep parking, USB supports full hot-replug & 100/500 mA/wall-charger ICL, UFS runs UFSHCI 3.0 Auto-Hibernate8, and display performs full MDSS Core GDSC collapse & cold rebuild plus 60 Hz hardware A/B double-buffered page-flip (`PP0_TX_DONE` IRQ fence, `0%` frame coalescing, `8 us` pending latency).
 
 [中文说明](README.zh-CN.md) · [Current status](docs/STATUS.md) · [Documentation](docs/README.md) · [Active handoff](NOTES.md) · [Build guide](docs/BUILD-GUIDE.md)
 
@@ -21,8 +21,8 @@ As of **2026-12-09**, the latest hardware-verified baseline is **`0234` (`full-s
 ## Remaining work
 
 - **Active roadmap — Display Performance & Power (`D1–D4`)** (see [Display Plan](docs/FRAMEBUFFER-PANEL-PLAN.md)):
-  - **D1 (`0235`)**: Hardware A/B double-buffer page-flip + `PP0_TX_DONE` IRQ completion + lift 30 Hz throttle to native 60 Hz + real `SwapWait`.
-  - **D2**: Zero-copy direct `IOSurface` scanout (`L2` direct scanout + `L3` fallback).
+  - **D1 (`0235`, real-silicon closed)**: Hardware A/B double-buffer page-flip + `PP0_TX_DONE` IRQ completion + native 60 Hz + bounded `SwapWait` (`1,295/1,295` flips, `0%` coalesced, `8 us` pending-first, 3/3 L1-3 cold wakes incl. Buffer B).
+  - **D2 (`0236`, in progress)**: Zero-copy direct `IOSurface` scanout (`L2` direct scanout + `CleanPoC_DcacheRegion` + `L3` copy fallback).
   - **D3**: Per-frame command-mode kickoff (disable `INTF1 autorefresh`, 0 static DRAM/DSI traffic).
   - **D4**: Cleanup, default switches, and panic-screen kickoff/buffer adaptation.
 - **Not yet implemented**: GPU (Adreno 640 / GMU) rendering, Wi-Fi, Bluetooth, cellular, audio, and camera drivers. Setup/activation and security policies use bring-up configuration; permissive AMFI and AppleKeyStore stubs do not provide stock iOS data protection. Known issues are tracked in [BUGS](docs/BUGS.md).
