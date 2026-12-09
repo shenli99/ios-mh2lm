@@ -106,6 +106,7 @@ public:
 	IOReturn resumeInterrupt(void);
 	IOReturn ackInterrupt(void);
 	bool interruptEnabled(void) const;
+	bool isInterruptPending(void) const;
 
 	/*
 	 * Return the pin to the controller. Idempotent: a released handle keeps

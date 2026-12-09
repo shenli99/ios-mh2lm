@@ -592,7 +592,8 @@ struct AGPIO : OSObject {
  }
  IOReturn setValue(bool high){if(!valid)return kIOReturnNotOpen;
   writeReg(pinBase(pin),4,high?2u:0u);return kIOReturnSuccess;}
- bool getValue(){return (readReg(pinBase(pin),4)&1u)!=0;}
+ bool getValue() const {return (readReg(pinBase(pin),4)&1u)!=0;}
+ bool isInterruptPending() const {return (readReg(pinBase(pin),12)&1u)!=0;}
  IOReturn getConfig(struct tlmm_pin_config *c){if(!valid||!c)return kIOReturnNotOpen;
   if(pin==122&&padConfigReadHook)padConfigReadHook();
   uintptr_t b=pinBase(pin);c->cfg=readReg(b,0);c->io=readReg(b,4);c->intr_cfg=readReg(b,8);

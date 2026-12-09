@@ -565,6 +565,20 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomGPIDMA.cpp 'allocateSmr(kIOQcomSmmuSidQup2Se, 0u, fCb, fCbToken,'
             require_marker xnu/bsd/dev/sweet_ufs.c 'sweet_log_flush_now(void)'
             require_marker xnu/iokit/Kernel/arm/IOQcomGeniI2C.cpp 'SWEET GENI-I2C: planID=Q3G3 phase=open result=0 wrap=%#x se-proto=%u fifo-dis=%u cb=%u smr=%u,%u'
+            # Q5: ADT-driven standard Touch IOService stack (zero raw MMIO / zero hardcoded pins).
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/SweetSynapticsTCM.cpp'
+            require_marker xnu/iokit/KernelConfigTables.cpp "'IOClass'         = SweetSynapticsTCM;"
+            require_marker xnu/iokit/KernelConfigTables.cpp "'IOProviderClass' = IOQcomGeniI2CDevice;"
+            require_marker xnu/iokit/KernelConfigTables.cpp "'IONameMatch'     = 'syna,tcm-i2c';"
+            require_marker xnu/iokit/Kernel/arm/IOQcomGeniI2C.h 'class IOQcomGeniI2CDevice : public IOService'
+            require_marker xnu/iokit/Kernel/arm/IOQcomGeniI2C.cpp 'IOQcomGeniI2C::publishI2cClients(IOQcomGeniSEDevice *nub)'
+            require_marker xnu/iokit/Kernel/arm/TLMMGPIOController.cpp 'AGPIO::isInterruptPending(void) const'
+            require_marker xnu/iokit/Kernel/arm/SweetTouchPanel.h 'struct SweetTouchBackendOps'
+            require_marker xnu/iokit/Kernel/arm/SweetTouchPanel.cpp 'SweetTouchPanel::bindNativeBackend(const SweetTouchBackendOps *ops, void *ctx)'
+            require_marker xnu/iokit/Kernel/arm/SweetSynapticsTCM.h 'class SweetSynapticsTCM : public IOService'
+            require_marker xnu/iokit/Kernel/arm/SweetSynapticsTCM.cpp 'SWEET TCM: planID=Q5 phase=start result=0 addr=%#x rst=%u pwr=%u,%u irq=%u delay=%u maxc=%u reg-conn=%u writes=0'
+            require_marker xnu/iokit/Kernel/arm/SweetSynapticsTCM.cpp 'SWEET TCM: planID=Q5 phase=ready result=0 addr=%#x max=%ux%u irq-via=%s'
+            require_marker xnu/bsd/dev/sweet_touch_tcm.c 'SWEET TOUCH: legacy C worker skipped (native SweetSynapticsTCM active)'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=executor result=0 channel=display drv=%u owner=%s intid=%u epoch=%u windows=%u ranges=%u stores=0 writes-at-start=0 workloop=own'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=line result=0 channel=display drv=%u intid=%u epoch=%u owner=channel; ACTIVE completion on own workloop, no status polling'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=install result=0 channel=display drv=%u epoch=%u detail=completion-client'

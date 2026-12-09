@@ -111,8 +111,9 @@ public:
 	bool compareName(OSString *name, OSString **matched = NULL) const APPLE_KEXT_OVERRIDE;
 	void free(void) APPLE_KEXT_OVERRIDE;
 
-	IOQcomQUPv3 *wrapper(void) const { return fWrapper; }
-	uint32_t     wrapperId(void) const { return fWrapperId; }
+	IOQcomQUPv3     *wrapper(void) const { return fWrapper; }
+	IORegistryEntry *dtNode(void) const { return fDtNode; }
+	uint32_t         wrapperId(void) const { return fWrapperId; }
 	uint64_t     sePhysBase(void) const { return fSePhysBase; }
 	uint64_t     sePhysSize(void) const { return fSePhysSize; }
 	uint32_t     seId(void) const { return fSeId; }
@@ -127,8 +128,9 @@ public:
 	void clearWrapper(void) { fWrapper = NULL; }
 
 private:
-	IOQcomQUPv3 *fWrapper;
-	uint32_t     fWrapperId;
+	IOQcomQUPv3     *fWrapper;
+	IORegistryEntry *fDtNode;
+	uint32_t         fWrapperId;
 	uint64_t     fSePhysBase;
 	uint64_t     fSePhysSize;
 	uint32_t     fSeId;
@@ -161,6 +163,9 @@ public:
 	uint64_t wrapperPhysBase(void) const { return fWrapPhysBase; }
 	uint64_t wrapperPhysSize(void) const { return fWrapPhysSize; }
 	uint32_t publishedChildCount(void) const { return fChildCount; }
+	IOQcomGeniSEDevice *childAt(uint32_t idx) const {
+		return (idx < fChildCount) ? fChildren[idx] : NULL;
+	}
 
 	/* Clock delegation through IOQcomQupClock (single GCC writer). */
 	IOReturn acquireSeClocks(uint32_t seId, const char *owner);

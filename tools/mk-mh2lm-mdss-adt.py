@@ -433,6 +433,8 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
         se17.props = [('name', 0, b'se17-i2c\0'),
                       ('compatible', 0, b'qcom,i2c-geni\0'),
                       ('reg', 0, struct.pack('<QQ', 0x00c80000, 0x4000)),
+                      ('#address-cells', 0, struct.pack('<I', 1)),
+                      ('#size-cells', 0, struct.pack('<I', 0)),
                       ('qcom,se-id', 0, struct.pack('<I', 0)),
                       ('clock-frequency', 0, struct.pack('<I', 400000)),
                       ('qcom,sda-gpio', 0, struct.pack('<I', 55)),
@@ -441,6 +443,19 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
                       ('qcom,gpii', 0, struct.pack('<I', 1)),
                       ('qcom,dma-mode', 0, b'gpi\0'),
                       ('sweet,geni-i2c-abi', 0, struct.pack('<I', 1))]
+        # Q5: standard ADT I2C touch slave node under se17-i2c so SweetSynapticsTCM
+        # matches purely from ADT without hardcoded GPIO numbers or I2C address.
+        tcm = adt.Node()
+        tcm.props = [('name', 0, b'synaptics-tcm\0'),
+                     ('compatible', 0, b'syna,tcm-i2c\0'),
+                     ('reg', 0, struct.pack('<I', 0x20)),
+                     ('reset-gpio', 0, struct.pack('<I', 54)),
+                     ('pwr-gpios', 0, struct.pack('<II', 59, 152)),
+                     ('irq-gpio', 0, struct.pack('<I', 122)),
+                     ('start-delay-s', 0, struct.pack('<I', 20)),
+                     ('max-contacts', 0, struct.pack('<I', 10)),
+                     ('sweet,tcm-abi', 0, struct.pack('<I', 1))]
+        se17.children.append(tcm)
         qup2.children.append(se17)
         arm.children.append(qup2)
     return adt.serialize(root)

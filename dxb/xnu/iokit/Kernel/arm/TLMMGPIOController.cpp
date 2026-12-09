@@ -243,6 +243,18 @@ AGPIO::interruptEnabled(void) const
 	return fValid && fController && fController->pinIRQEnabled(fPin);
 }
 
+bool
+AGPIO::isInterruptPending(void) const
+{
+	if (!fValid || !fIntr) {
+		return false;
+	}
+	uint32_t status = *(const volatile uint32_t *)((const volatile uint8_t *)fIntr +
+	    (TLMM_GPIO_INTR_STATUS - TLMM_GPIO_INTR_CFG));
+	__asm__ volatile("dmb oshld" ::: "memory");
+	return (status & 1u) != 0u;
+}
+
 IOReturn
 AGPIO::getConfig(struct tlmm_pin_config *config)
 {

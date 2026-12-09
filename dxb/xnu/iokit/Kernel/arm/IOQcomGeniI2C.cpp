@@ -10,6 +10,9 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSIterator.h>
 #include <machine/machine_routines.h>
 #include <mach/vm_param.h>
 #include <vm/memory_types.h>
@@ -45,7 +48,126 @@ static const IOQcomGeniI2cClkTiming kGeniI2cClkTable[] = {
 	{ 1000000u, 1u,  3u,  9u, 18u },
 };
 
+OSDefineMetaClassAndStructors(IOQcomGeniI2CDevice, IOService);
 OSDefineMetaClassAndStructors(IOQcomGeniI2C, IOService);
+
+static bool
+i2cReadClientAddr(const IORegistryEntry *entry, uint8_t *addrOut)
+{
+	if (!entry || !addrOut) return false;
+	OSData *data = OSDynamicCast(OSData, entry->getProperty("reg"));
+	if (!data) return false;
+	uint64_t raw = 0ULL;
+	if (data->getLength() == sizeof(uint32_t)) {
+		uint32_t v = 0u;
+		memcpy(&v, data->getBytesNoCopy(), sizeof(v));
+		raw = v;
+	} else if (data->getLength() >= sizeof(uint64_t)) {
+		memcpy(&raw, data->getBytesNoCopy(), sizeof(raw));
+	} else {
+		return false;
+	}
+	if (raw == 0ULL || raw > 0x7fULL) return false;
+	*addrOut = (uint8_t)raw;
+	return true;
+}
+
+/* ---- IOQcomGeniI2CDevice ---- */
+
+bool
+IOQcomGeniI2CDevice::initWithAdtNode(IOQcomGeniI2C *controller, IORegistryEntry *dtNode)
+{
+	if (!controller || !dtNode) return false;
+	uint8_t addr = 0u;
+	if (!i2cReadClientAddr(dtNode, &addr)) return false;
+
+	OSDictionary *props = dtNode->dictionaryWithProperties();
+	if (!props) return false;
+	bool ok = IOService::init(props);
+	props->release();
+	if (!ok) return false;
+
+	const char *nodeName = dtNode->getName();
+	if (nodeName && nodeName[0]) {
+		setName(nodeName);
+	}
+
+	fController = controller;
+	fSlaveAddr  = addr;
+	fValidAddr  = true;
+	return true;
+}
+
+bool
+IOQcomGeniI2CDevice::compareName(OSString *name, OSString **matched) const
+{
+	return IODTCompareNubName(this, name, matched);
+}
+
+void
+IOQcomGeniI2CDevice::free(void)
+{
+	fController = NULL;
+	fValidAddr = false;
+	IOService::free();
+}
+
+uint32_t
+IOQcomGeniI2CDevice::wrapperId(void) const
+{
+	return fController ? fController->wrapperId() : 0u;
+}
+
+uint32_t
+IOQcomGeniI2CDevice::seId(void) const
+{
+	return fController ? fController->seId() : 0u;
+}
+
+uint32_t
+IOQcomGeniI2CDevice::clockFrequency(void) const
+{
+	return fController ? fController->clockFrequency() : 0u;
+}
+
+IOReturn
+IOQcomGeniI2CDevice::openBus(IOQcomGeniI2cSessionInfo *out)
+{
+	return fController ? fController->openSession(out) : kIOReturnNotReady;
+}
+
+IOReturn
+IOQcomGeniI2CDevice::closeBus(bool *clocksRestoredOut, bool *pinsRestoredOut)
+{
+	return fController ? fController->closeSession(clocksRestoredOut, pinsRestoredOut) : kIOReturnNotReady;
+}
+
+IOReturn
+IOQcomGeniI2CDevice::writeBytes(const uint8_t *tx, uint32_t txLen, bool stretch)
+{
+	if (!fController || !fValidAddr) return kIOReturnNotReady;
+	return fController->writeBytes(fSlaveAddr, tx, txLen, stretch);
+}
+
+IOReturn
+IOQcomGeniI2CDevice::readBytes(uint8_t *rx, uint32_t rxLen, bool stretch)
+{
+	if (!fController || !fValidAddr) return kIOReturnNotReady;
+	return fController->readBytes(fSlaveAddr, rx, rxLen, stretch);
+}
+
+IOReturn
+IOQcomGeniI2CDevice::transfer(const uint8_t *tx, uint32_t txLen, uint8_t *rx, uint32_t rxLen)
+{
+	if (!fController || !fValidAddr) return kIOReturnNotReady;
+	return fController->transfer(fSlaveAddr, tx, txLen, rx, rxLen);
+}
+
+IOReturn
+IOQcomGeniI2CDevice::recoverBus(void)
+{
+	return fController ? fController->recoverBus() : kIOReturnNotReady;
+}
 
 static IOQcomGeniI2C *gGeniI2cControllers[kIOQcomGeniI2cMaxControllers];
 static IOSimpleLock  *gGeniI2cGlobalLock;
@@ -123,6 +245,8 @@ IOQcomGeniI2C::init(OSDictionary *dictionary)
 	fNub = NULL;
 	fWrapper = NULL;
 	fDma = NULL;
+	memset(fClients, 0, sizeof(fClients));
+	fClientCount = 0u;
 	fSdaPin = NULL;
 	fSclPin = NULL;
 	memset(&fSavedSda, 0, sizeof(fSavedSda));
@@ -259,13 +383,64 @@ IOQcomGeniI2C::start(IOService *provider)
 	memset(&pmState, 0, sizeof(pmState));
 	copyPowerPlaneState(&pmState);
 
+	uint32_t clients = publishI2cClients(nub);
 	registerService();
 	/* Strictly 0 MMIO writes & 0 TLMM/clock/DMA calls at start(). */
 	SWEET_LOG_INFO(
-	    "SWEET GENI-I2C: planID=Q3 phase=start result=0 wrap=%u se=%u base=%#llx freq=%u sda=%u scl=%u fn=%u gpii=%u reg-conn=%u writes=0\n",
+	    "SWEET GENI-I2C: planID=Q3 phase=start result=0 wrap=%u se=%u base=%#llx freq=%u sda=%u scl=%u fn=%u gpii=%u reg-conn=%u writes=0 clients=%u\n",
 	    fWrapperId, fSeId, (unsigned long long)fSePhysBase, fClockHz,
-	    fSdaGpio, fSclGpio, fPinFunc, fGpii, pmState.registryConnected ? 1u : 0u);
+	    fSdaGpio, fSclGpio, fPinFunc, fGpii, pmState.registryConnected ? 1u : 0u, clients);
 	return true;
+}
+
+uint32_t
+IOQcomGeniI2C::publishI2cClients(IOQcomGeniSEDevice *nub)
+{
+	if (!nub) return 0u;
+	IORegistryEntry *dtNode = nub->dtNode();
+	if (!dtNode) return 0u;
+	OSIterator *iter = dtNode->getChildIterator(gIODTPlane);
+	if (!iter) return 0u;
+
+	uint32_t count = 0u;
+	OSObject *obj = NULL;
+	while ((obj = iter->getNextObject()) != NULL) {
+		if (count >= kIOQcomGeniI2cMaxClients) break;
+		IORegistryEntry *dtChild = OSDynamicCast(IORegistryEntry, obj);
+		if (!dtChild) continue;
+
+		IOQcomGeniI2CDevice *client = new IOQcomGeniI2CDevice;
+		if (!client) continue;
+		if (!client->initWithAdtNode(this, dtChild)) {
+			client->release();
+			continue;
+		}
+		if (!client->attach(this)) {
+			client->clearController();
+			client->release();
+			continue;
+		}
+		fClients[count++] = client;
+		client->registerService();
+	}
+	iter->release();
+	fClientCount = count;
+	return count;
+}
+
+void
+IOQcomGeniI2C::detachClients(void)
+{
+	for (uint32_t i = 0; i < fClientCount; ++i) {
+		IOQcomGeniI2CDevice *client = fClients[i];
+		fClients[i] = NULL;
+		if (client) {
+			client->clearController();
+			client->detach(this);
+			client->release();
+		}
+	}
+	fClientCount = 0u;
 }
 
 IOReturn
@@ -1054,6 +1229,7 @@ IOQcomGeniI2C::requestPowerPlaneTransition(unsigned long targetState, IOQcomGeni
 void
 IOQcomGeniI2C::shutdown(void)
 {
+	detachClients();
 	IOSimpleLock *glock = __atomic_load_n(&gGeniI2cGlobalLock, __ATOMIC_ACQUIRE);
 	if (glock) {
 		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);

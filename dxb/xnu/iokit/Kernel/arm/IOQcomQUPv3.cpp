@@ -117,6 +117,8 @@ IOQcomGeniSEDevice::initWithAdtNode(IOQcomQUPv3 *wrapper, IORegistryEntry *dtNod
 	}
 
 	fWrapper    = wrapper;
+	fDtNode     = dtNode;
+	fDtNode->retain();
 	fWrapperId  = wrapper->wrapperId();
 	fSePhysBase = 0ULL;
 	fSePhysSize = 0ULL;
@@ -148,6 +150,10 @@ IOQcomGeniSEDevice::compareName(OSString *name, OSString **matched) const
 void
 IOQcomGeniSEDevice::free(void)
 {
+	if (fDtNode) {
+		fDtNode->release();
+		fDtNode = NULL;
+	}
 	fWrapper = NULL;
 	IOService::free();
 }

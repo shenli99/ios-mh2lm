@@ -48,6 +48,19 @@ static inline bool sweetTouchPanelNative(int mode)
 { return mode==2 || mode==3; }
 
 class AGPIO;
+
+/*
+ * Q5 native TouchComm IOService backend operations. When a native I2C touch
+ * driver (SweetSynapticsTCM) binds, SweetTouchPanel routes panel mailbox and
+ * TLMM pad-IRQ callbacks to it instead of the legacy C worker.
+ */
+struct SweetTouchBackendOps {
+ int  (*request)(void *ctx, unsigned resume, uint64_t *token);
+ int  (*snapshot)(void *ctx, uint64_t token, struct sweet_touch_panel_status *out);
+ void (*close)(void *ctx);
+ void (*onIrq)(void *ctx);
+};
+
 class SweetTouchPanel : public IOService {
  OSDeclareDefaultStructors(SweetTouchPanel);
  IOWorkLoop *fLoop;
@@ -103,6 +116,21 @@ public:
  bool irqPrepare(void);
  bool irqProbePending(bool);
  uint32_t irqConfiguration(void);
+ bool irqConfigureInput(void);
+ bool irqLevel(void) const;
+ bool irqStatusPending(void) const;
+ bool irqViaTlmm(void) const { return fIRQViaTLMM && fIRQPin != NULL; }
+ static bool bindNativeBackend(const SweetTouchBackendOps *ops, void *ctx);
+ static void unbindNativeBackend(void *ctx);
+ static bool panelIrqViaTlmm(void);
+ static bool panelIrqConfigureInput(void);
+ static bool panelIrqPrepare(void);
+ static void panelIrqMask(void);
+ static void panelIrqUnmask(void);
+ static void panelIrqAck(void);
+ static uint32_t panelIrqConfiguration(void);
+ static bool panelIrqLevel(void);
+ static bool panelIrqStatusPending(void);
  IOReturn attachConsumer(uint64_t *);
  IOReturn detachConsumer(uint64_t);
  IOReturn copyWorkerAvailable(bool *);

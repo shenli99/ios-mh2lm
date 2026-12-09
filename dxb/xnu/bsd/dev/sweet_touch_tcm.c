@@ -42,6 +42,7 @@ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern kern_return_t thread_terminate(thread_t);
 extern void sweet_hid_touch(int finger, int down, int x, int y);
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
+extern bool sweet_synaptics_tcm_is_active(void);
 extern bool sweet_geni_i2c_available(uint32_t wrap, uint32_t se);
 extern int  sweet_geni_i2c_open(uint32_t wrap, uint32_t se);
 extern void sweet_geni_i2c_close(uint32_t wrap, uint32_t se, bool *clocks_restored, bool *pins_restored);
@@ -1825,6 +1826,12 @@ sweet_touch_init(void)
 		SWEET_LOG_INFO("SWEET TOUCH: disabled (sweettouch=0)\n");
 		return;
 	}
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	if (sweet_synaptics_tcm_is_active()) {
+		SWEET_LOG_INFO("SWEET TOUCH: legacy C worker skipped (native SweetSynapticsTCM active)\n");
+		return;
+	}
+#endif
 	kern_return_t kr = kernel_thread_start(ts_thread, NULL, &thread);
 	if (kr == KERN_SUCCESS) {
 		thread_deallocate(thread);

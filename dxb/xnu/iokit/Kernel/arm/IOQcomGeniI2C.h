@@ -50,6 +50,7 @@ int  sweet_geni_i2c_recover(uint32_t wrap, uint32_t se);
 
 enum : uint32_t {
 	kIOQcomGeniI2cMaxControllers = 4u,
+	kIOQcomGeniI2cMaxClients     = 8u,
 	kIOQcomGeniI2cPackEn         = 0x3u,      /* I2C_PACK_EN = BIT(0)|BIT(1) */
 	kIOQcomGeniI2cFlagStretch    = (1u << 2), /* STOP_STRETCH */
 
@@ -136,6 +137,44 @@ struct IOQcomGeniI2cPowerPlaneState {
 	char     parentName[32];
 };
 
+class IOQcomGeniI2C;
+
+/*
+ * Generic ADT-driven I2C client nub published by IOQcomGeniI2C for each child
+ * node under seN-i2c (e.g. synaptics-tcm with compatible "syna,tcm-i2c", reg=<0x20>).
+ * Slave drivers match this nub via IONameMatch and never hardcode wrap/se/addr.
+ */
+class IOQcomGeniI2CDevice : public IOService {
+	OSDeclareDefaultStructors(IOQcomGeniI2CDevice);
+	friend class IOQcomGeniI2C;
+
+public:
+	bool initWithAdtNode(IOQcomGeniI2C *controller, IORegistryEntry *dtNode);
+	bool compareName(OSString *name, OSString **matched = NULL) const APPLE_KEXT_OVERRIDE;
+	void free(void) APPLE_KEXT_OVERRIDE;
+
+	IOQcomGeniI2C *controller(void) const { return fController; }
+	uint8_t        slaveAddress(void) const { return fSlaveAddr; }
+	bool           hasValidAddress(void) const { return fValidAddr; }
+	uint32_t       wrapperId(void) const;
+	uint32_t       seId(void) const;
+	uint32_t       clockFrequency(void) const;
+
+	IOReturn openBus(IOQcomGeniI2cSessionInfo *out = NULL);
+	IOReturn closeBus(bool *clocksRestoredOut = NULL, bool *pinsRestoredOut = NULL);
+	IOReturn writeBytes(const uint8_t *tx, uint32_t txLen, bool stretch = false);
+	IOReturn readBytes(uint8_t *rx, uint32_t rxLen, bool stretch = false);
+	IOReturn transfer(const uint8_t *tx, uint32_t txLen, uint8_t *rx, uint32_t rxLen);
+	IOReturn recoverBus(void);
+
+	void clearController(void) { fController = NULL; }
+
+private:
+	IOQcomGeniI2C *fController;
+	uint8_t        fSlaveAddr;
+	bool           fValidAddr;
+};
+
 class IOQcomGeniI2C : public IOService {
 	OSDeclareDefaultStructors(IOQcomGeniI2C);
 
@@ -175,6 +214,10 @@ public:
 	uint32_t wrapperId(void) const { return fWrapperId; }
 	uint32_t seId(void) const { return fSeId; }
 	uint32_t clockFrequency(void) const { return fClockHz; }
+	uint32_t publishedClientCount(void) const { return fClientCount; }
+	IOQcomGeniI2CDevice *clientAt(uint32_t idx) const {
+		return (idx < fClientCount) ? fClients[idx] : NULL;
+	}
 
 private:
 	IOLock                  *fLock;
@@ -183,6 +226,8 @@ private:
 	IOQcomGeniSEDevice      *fNub;
 	IOQcomQUPv3             *fWrapper;
 	IOQcomGPIDMA            *fDma;
+	IOQcomGeniI2CDevice     *fClients[kIOQcomGeniI2cMaxClients];
+	uint32_t                 fClientCount;
 	AGPIO                   *fSdaPin;
 	AGPIO                   *fSclPin;
 	struct tlmm_pin_config   fSavedSda;
@@ -226,6 +271,8 @@ private:
 	IOReturn writeLocked(uint8_t addr7, const uint8_t *tx, uint32_t txLen, bool stretch);
 	IOReturn readLocked(uint8_t addr7, uint8_t *rx, uint32_t rxLen, bool stretch);
 	IOReturn closeLocked(bool *clocksRestoredOut, bool *pinsRestoredOut);
+	uint32_t publishI2cClients(IOQcomGeniSEDevice *nub);
+	void     detachClients(void);
 	void     shutdown(void);
 	void     releaseResources(void);
 	bool     attachPowerPlane(IOService *provider);

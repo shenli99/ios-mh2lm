@@ -99,6 +99,13 @@ assert struct.unpack('<I', se17_props['qcom,scl-gpio'])[0] == 56
 assert struct.unpack('<I', se17_props['qcom,pin-func'])[0] == 1
 assert struct.unpack('<I', se17_props['qcom,gpii'])[0] == 1
 assert se17_props['qcom,dma-mode'] == b'gpi\0'
+assert len(qup_node.children[0].children) == 1 and qup_node.children[0].children[0].name == 'synaptics-tcm'
+tcm_props = {k: v for k, _, v in qup_node.children[0].children[0].props}
+assert tcm_props['compatible'] == b'syna,tcm-i2c\0'
+assert struct.unpack('<I', tcm_props['reg'])[0] == 0x20
+assert struct.unpack('<I', tcm_props['reset-gpio'])[0] == 54
+assert struct.unpack('<II', tcm_props['pwr-gpios']) == (59, 152)
+assert struct.unpack('<I', tcm_props['irq-gpio'])[0] == 122
 print('PASS: ADT --qupv3-2 derivation & opt-in preservation')
 
 # ---- Stub headers + ASan/UBSan C++ test harness ----
