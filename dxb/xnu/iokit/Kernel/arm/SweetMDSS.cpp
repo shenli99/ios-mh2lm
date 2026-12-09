@@ -226,11 +226,13 @@ class SweetMDSS : public SweetDisplayBackend {
  uint32_t fScanoutTE, fScanoutAuto;
  SweetScanoutPool *fHardwarePool;
  SweetScanoutStatus fScanoutStatus;
- /* D1 hardware A/B page-flip + PP0_TX_DONE completion state (all under fGate). */
+ /* D1 hardware A/B page-flip + PP0_TX_DONE completion + D3 per-frame kickoff (under fGate). */
  bool fFlipEnabled, fFlipInFlight, fFlipLatched, fFlipFallback;
+ bool fKickoffEnabled, fKickoffActive, fKickoffFallback;
  uint64_t fActiveScanoutPA, fFlipPendingPA, fFlipNextSeq, fFlipPendingSeq, fFlipCompletedSeq;
  uint64_t fFlipSubmitFrame, fFlipLatchFrame, fFlipDeadlineNs;
  uint64_t fFlipCount, fFlipPpDoneCount, fFlipTimeouts;
+ uint64_t fKickoffCount, fKickoffFallbacks;
  unsigned fPpDoneStormFrames;
  uint64_t activeScanoutPhys(void) const {
   return fActiveScanoutPA ? fActiveScanoutPA : (fHardwarePool ? fHardwarePool->physical(0) : 0ULL);
@@ -736,6 +738,9 @@ SweetMDSS::start(IOService *provider)
  int flip=1; (void)PE_parse_boot_argn("sweetfbflip",&flip,sizeof(flip));
  fFlipEnabled=flip!=0;
  setProperty("SweetDisplayFlipEnabled",fFlipEnabled);
+ int kick=1; (void)PE_parse_boot_argn("sweetfbkick",&kick,sizeof(kick));
+ fKickoffEnabled=fFlipEnabled && kick!=0;
+ setProperty("SweetDisplayKickoffEnabled",fKickoffEnabled);
  int dsi=0; (void)PE_parse_boot_argn("sweetdsi",&dsi,sizeof(dsi));
  fDsiEnabled=dsi==1;
  setProperty("SweetDSISequenceEnabled",fDsiEnabled);

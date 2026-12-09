@@ -73,7 +73,9 @@ mdss_irq_lock(void)
 }
 #define MDSS_IRQ_BIT (1u<<19)
 #define MDSS_RDPTR_BIT (1u<<2)
+#ifndef MDSS_PP0_DONE_BIT
 #define MDSS_PP0_DONE_BIT (1u<<8)
+#endif
 static uint64_t
 mdss_irq_ns(uint64_t ticks)
 {
@@ -217,6 +219,17 @@ SweetMDSS::completeFlipLocked(const vm_offset_t top)
  fScanoutStatus.address=fActiveScanoutPA;
  fFlipCompletedSeq=fFlipPendingSeq;
  ++fFlipCount;
+ /* D3: right after PP0_TX_DONE (PPTX idle), transition from continuous
+  * autorefresh to per-frame CTL_START kickoff (Qualcomm TE-off->auto=0->TE-on). */
+ if (fKickoffEnabled && !fKickoffFallback && !fKickoffActive &&
+     fScanoutState==SweetScanoutActive && dp_rd(dp_intf1,0x2b4)) {
+  uint32_t te=dp_rd(dp_intf1,0x288);
+  dp_wr(dp_intf1,0x288,te&~(1u<<20));
+  dp_wr(dp_intf1,0x2b4,0u);
+  dp_wr(dp_intf1,0x288,te);
+  fKickoffActive=true;
+  SWEET_LOG_INFO("SWEET MDSS KICK: planID=D3 phase=enable autorefresh=0 ctl-start=1\n");
+ }
 }
 void
 SweetMDSS::pauseIRQ(void)
@@ -241,7 +254,7 @@ SweetMDSS::pauseIRQ(void)
   dp_wr(tear,0,dp_rd(tear,0)&~MDSS_RDPTR_BIT);
   dp_wr(tear,8,MDSS_RDPTR_BIT);
  }
- fFlipInFlight=false; fFlipLatched=false;
+ fFlipInFlight=false; fFlipLatched=false; fKickoffActive=false;
  if (fIrqPhase==2 && fIrqTimer) fIrqTimer->cancelTimeout();
  if (fWindowFrames) reportIRQ(true);
  if (fIrqPhase==2 && fIrqMode>=2) {
@@ -429,12 +442,31 @@ SweetMDSS::irqTimerAction(OSObject *owner,IOTimerEventSource *sender)
  if (self->fFlipInFlight && now>=self->fFlipDeadlineNs) {
   const vm_offset_t top=self->fMaps[9]->getVirtualAddress();
   uint32_t flush=dp_rd(self->dp_ctl,0x18), done=dp_rd(top,0x1014)&MDSS_PP0_DONE_BIT;
-  dp_wr(top,0x1010,dp_rd(top,0x1010)&~MDSS_PP0_DONE_BIT);
-  dp_wr(top,0x1018,MDSS_PP0_DONE_BIT);
-  self->fFlipInFlight=false; self->fFlipLatched=false;
-  self->fFlipFallback=true; ++self->fFlipTimeouts;
-  SWEET_LOG_ERROR("SWEET MDSS FLIP: planID=D1 phase=timeout seq=%llu pa=%#llx flush=%#x done=%#x; fallback to single-buffer\n",
-      self->fFlipPendingSeq,self->fFlipPendingPA,flush,done);
+  if (self->fKickoffActive) {
+   uint32_t start=dp_rd(self->dp_ctl,0x1c);
+   self->fKickoffActive=false; self->fKickoffFallback=true; ++self->fKickoffFallbacks;
+   dp_wr(self->dp_intf1,0x2b4,0x80000001u);
+   dp_wr(top,0x1010,dp_rd(top,0x1010)&~MDSS_PP0_DONE_BIT);
+   dp_wr(top,0x1018,MDSS_PP0_DONE_BIT);
+   self->fFlipLatched=false;
+   dp_wr(self->dp_ctl,0x18,1u);
+   self->fFlipDeadlineNs=now+100000000ULL;
+   SWEET_LOG_WARN("SWEET MDSS KICK: planID=D3 phase=fallback reason=timeout seq=%llu flush=%#x start=%#x done=%#x; restored autorefresh\n",
+       self->fFlipPendingSeq,flush,start,done);
+  } else {
+   dp_wr(top,0x1010,dp_rd(top,0x1010)&~MDSS_PP0_DONE_BIT);
+   dp_wr(top,0x1018,MDSS_PP0_DONE_BIT);
+   self->fFlipInFlight=false; self->fFlipLatched=false;
+   self->fFlipFallback=true; ++self->fFlipTimeouts;
+   SWEET_LOG_ERROR("SWEET MDSS FLIP: planID=D1 phase=timeout seq=%llu pa=%#llx flush=%#x done=%#x; fallback to single-buffer\n",
+       self->fFlipPendingSeq,self->fFlipPendingPA,flush,done);
+  }
+ }
+ if (self->fKickoffActive && now-self->fLastFrameNs>150000000ULL) {
+  self->fKickoffActive=false; self->fKickoffFallback=true; ++self->fKickoffFallbacks;
+  dp_wr(self->dp_intf1,0x2b4,0x80000001u);
+  SWEET_LOG_WARN("SWEET MDSS KICK: planID=D3 phase=fallback reason=rdptr-stall gap-ms=%llu; restored autorefresh\n",
+      (now-self->fLastFrameNs)/1000000ULL);
  }
  if (now-self->fLastFrameNs>250000000ULL) { self->failIRQ("RD_PTR watchdog >250ms"); return; }
  if (now-self->fWindowStartNs>=60000000000ULL) self->reportIRQ(false);

@@ -41,6 +41,7 @@ public:
 	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
 	uint64_t                  scanoutPhysAddr; /* D2: 32-bit contiguous DMA PA, or 0 */
 	bool                      scanoutPrepared; /* D2: prepare(kIODirectionInOut) active */
+	int8_t                    scanoutPoolSlot; /* D2b: pre-reserved ZC pool slot, or -1 */
 
 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
 	void free() APPLE_KEXT_OVERRIDE;

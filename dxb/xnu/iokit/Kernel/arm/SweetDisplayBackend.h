@@ -80,7 +80,9 @@ struct SweetVsyncSample {
 };
 struct SweetFlipStatus {
  uint64_t submittedSeq, completedSeq, activeAddress, ppDoneCount, flipCount, timeouts;
+ uint64_t kickoffCount, kickoffFallbacks;
  bool enabled, inFlight, latched, fallback;
+ bool kickoffEnabled, kickoffActive, kickoffFallback;
 };
 /* A retained, single-consumer mailbox. Provider only queues a software IES;
  * it never acquires the consumer workloop gate or calls consumer code.

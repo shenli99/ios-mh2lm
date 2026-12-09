@@ -82,11 +82,21 @@ static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
 static volatile SInt32 sweet_surface_zc_count;  /* D2: live contiguous scanout surfaces */
 #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
 #define SWEET_SURFACE_ZC_MAX            4
+#define SWEET_SURFACE_ZC_POOL_SLOTS     2
+#define SWEET_SURFACE_ZC_POOL_BYTES     11239424u /* 686 x 16 KiB: exact 1125x2436 BGRA bpr=4608 */
 #define SWEET_SURFACE_ZC_FORMAT_BGRA    0x42475241u
 #define SWEET_SURFACE_ZC_MIN_BYTES      (4608u * 2436u)
 #define SWEET_SURFACE_ZC_MAX_BYTES      (12u << 20)
 #define SWEET_SURFACE_ABL_BASE          0x9d200000ULL
 #define SWEET_SURFACE_ABL_END           0x9e400000ULL
+
+struct sweet_zc_pool_slot {
+	IOBufferMemoryDescriptor *mem;
+	uint64_t phys;
+	bool inUse;
+};
+static struct sweet_zc_pool_slot sweet_zc_pool[SWEET_SURFACE_ZC_POOL_SLOTS];
+static bool sweet_zc_pool_ready;
 
 static bool
 sweet_surface_zc_enabled(void)
@@ -114,6 +124,64 @@ sweet_surface_zc_eligible(const SweetSurface *s)
 }
 
 static IOBufferMemoryDescriptor *
+sweet_surface_alloc_contig32(uint32_t bytes, uint64_t *physOut)
+{
+	IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+	    kernel_task,
+	    kIODirectionInOut | kIOMemoryPhysicallyContiguous |
+	    kIOMemoryKernelUserShared | kIOMemoryMapperNone,
+	    bytes, 0xffffffffULL);
+	if (mem == NULL || mem->getLength() < bytes || mem->getBytesNoCopy() == NULL) {
+		OSSafeReleaseNULL(mem);
+		return NULL;
+	}
+	if (mem->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+		mem->release();
+		return NULL;
+	}
+	IOByteCount contiguous = 0;
+	uint64_t pa = mem->getPhysicalSegment(0, &contiguous, kIOMemoryMapperNone);
+	bool overlapABL = (pa < SWEET_SURFACE_ABL_END && SWEET_SURFACE_ABL_BASE < pa + bytes);
+	if (!pa || (pa & 4095u) || pa >= 0x100000000ULL ||
+	    bytes > 0x100000000ULL - pa || contiguous < bytes || overlapABL) {
+		(void)mem->complete(kIODirectionInOut);
+		mem->release();
+		return NULL;
+	}
+	*physOut = pa;
+	return mem;
+}
+
+/*
+ * D2b: Pre-reserve two <4 GiB contiguous slots at early boot (before userspace
+ * fragments low-4G RAM) so BOTH backboardd fullscreen surfaces (id=2 & id=3)
+ * achieve 100% zero-copy direct scanout.
+ */
+static void
+sweet_surface_init_zc_pool(void)
+{
+	if (!sweet_surface_zc_enabled() || sweet_zc_pool_ready) {
+		return;
+	}
+	sweet_zc_pool_ready = true;
+	uint32_t allocated = 0;
+	for (uint32_t i = 0; i < SWEET_SURFACE_ZC_POOL_SLOTS; i++) {
+		uint64_t pa = 0;
+		IOBufferMemoryDescriptor *mem = sweet_surface_alloc_contig32(
+		    SWEET_SURFACE_ZC_POOL_BYTES, &pa);
+		if (mem != NULL) {
+			sweet_zc_pool[i].mem = mem;
+			sweet_zc_pool[i].phys = pa;
+			sweet_zc_pool[i].inUse = false;
+			++allocated;
+		}
+	}
+	SWEET_LOG_INFO("SWEET SURF ZC: planID=D2b phase=pool-init slots=%u/%u slot0=%#llx slot1=%#llx bytes=%u\n",
+	    allocated, SWEET_SURFACE_ZC_POOL_SLOTS,
+	    sweet_zc_pool[0].phys, sweet_zc_pool[1].phys, SWEET_SURFACE_ZC_POOL_BYTES);
+}
+
+static IOBufferMemoryDescriptor *
 sweet_surface_alloc_zc(SweetSurface *s)
 {
 	if (!sweet_surface_zc_eligible(s)) {
@@ -123,33 +191,40 @@ sweet_surface_alloc_zc(SweetSurface *s)
 		OSDecrementAtomic(&sweet_surface_zc_count);
 		return NULL;
 	}
-	IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-	    kernel_task,
-	    kIODirectionInOut | kIOMemoryPhysicallyContiguous |
-	    kIOMemoryKernelUserShared | kIOMemoryMapperNone,
-	    s->allocSize, 0xffffffffULL);
-	if (mem == NULL || mem->getLength() < s->allocSize || mem->getBytesNoCopy() == NULL) {
-		OSSafeReleaseNULL(mem);
-		OSDecrementAtomic(&sweet_surface_zc_count);
-		return NULL;
+	/* Fast path: hand out a pre-reserved early-boot contiguous slot. */
+	if (s->allocSize <= SWEET_SURFACE_ZC_POOL_BYTES && sweet_surface_lock != NULL) {
+		IOBufferMemoryDescriptor *pooled = NULL;
+		uint64_t pa = 0;
+		int8_t slotIdx = -1;
+		IOLockLock(sweet_surface_lock);
+		for (int8_t i = 0; i < SWEET_SURFACE_ZC_POOL_SLOTS; i++) {
+			if (sweet_zc_pool[i].mem != NULL && !sweet_zc_pool[i].inUse) {
+				sweet_zc_pool[i].inUse = true;
+				pooled = sweet_zc_pool[i].mem;
+				pooled->retain();
+				pa = sweet_zc_pool[i].phys;
+				slotIdx = i;
+				break;
+			}
+		}
+		IOLockUnlock(sweet_surface_lock);
+		if (pooled != NULL) {
+			s->scanoutPhysAddr = pa;
+			s->scanoutPrepared = false; /* pool owns prepare/complete lifetime */
+			s->scanoutPoolSlot = slotIdx;
+			return pooled;
+		}
 	}
-	if (mem->prepare(kIODirectionInOut) != kIOReturnSuccess) {
-		mem->release();
-		OSDecrementAtomic(&sweet_surface_zc_count);
-		return NULL;
-	}
-	IOByteCount contiguous = 0;
-	uint64_t pa = mem->getPhysicalSegment(0, &contiguous, kIOMemoryMapperNone);
-	bool overlapABL = (pa < SWEET_SURFACE_ABL_END && SWEET_SURFACE_ABL_BASE < pa + s->allocSize);
-	if (!pa || (pa & 4095u) || pa >= 0x100000000ULL ||
-	    s->allocSize > 0x100000000ULL - pa || contiguous < s->allocSize || overlapABL) {
-		(void)mem->complete(kIODirectionInOut);
-		mem->release();
+	/* Fallback: dynamic <4 GiB contiguous allocation for extra fullscreen surfaces. */
+	uint64_t pa = 0;
+	IOBufferMemoryDescriptor *mem = sweet_surface_alloc_contig32(s->allocSize, &pa);
+	if (mem == NULL) {
 		OSDecrementAtomic(&sweet_surface_zc_count);
 		return NULL;
 	}
 	s->scanoutPhysAddr = pa;
 	s->scanoutPrepared = true;
+	s->scanoutPoolSlot = -1;
 	return mem;
 }
 
@@ -158,6 +233,8 @@ OSDefineMetaClassAndStructors(SweetSurface, OSObject);
 void
 SweetSurface::free()
 {
+	int8_t poolSlot = scanoutPoolSlot;
+	scanoutPoolSlot = -1;
 	if (scanoutPrepared && memory != NULL) {
 		(void)memory->complete(kIODirectionInOut);
 		scanoutPrepared = false;
@@ -170,6 +247,13 @@ SweetSurface::free()
 	OSSafeReleaseNULL(kernelMap);
 	OSSafeReleaseNULL(memory);
 	OSSafeReleaseNULL(state);
+	if (poolSlot >= 0 && poolSlot < SWEET_SURFACE_ZC_POOL_SLOTS && sweet_surface_lock != NULL) {
+		IOLockLock(sweet_surface_lock);
+		sweet_zc_pool[poolSlot].inUse = false;
+		IOLockUnlock(sweet_surface_lock);
+		scanoutPhysAddr = 0;
+		OSDecrementAtomic(&sweet_surface_zc_count);
+	}
 	OSObject::free();
 }
 
@@ -288,6 +372,7 @@ sweet_surface_alloc(void)
 		OSSafeReleaseNULL(s);
 		return NULL;
 	}
+	s->scanoutPoolSlot = -1;
 	s->state = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
 	    kIODirectionInOut | kIOMemoryKernelUserShared, page_size, page_size);
 	if (s->state == NULL) {
@@ -477,6 +562,7 @@ IOCoreSurfaceRoot::start(IOService *provider)
 		return false;
 	}
 	sweet_surface_init_lock();
+	sweet_surface_init_zc_pool();
 	setProperty(kIOUserClientClassKey, "IOSurfaceRootUserClient");
 	registerService();
 	IOLog("SWEET SURF: IOCoreSurfaceRoot registered\n");

@@ -24,6 +24,10 @@ AppleCLCD::reportPerf(uint64_t now)
    SWEET_LOG_INFO("SWEET FB ZC: planID=D2 phase=stats active=%u zc-flips=%llu copy-fallbacks=%llu clean-us=%llu front-pa=%#llx\n",
        fZeroCopyActive ? 1u : 0u,fZcFlips,fZcCopyFallbacks,fZcCleanNS/1000ULL,frontPA);
   }
+  if (fs.kickoffEnabled) {
+   SWEET_LOG_INFO("SWEET FB KICK: planID=D3 phase=stats active=%u enabled=%u kicks=%llu fallbacks=%llu\n",
+       fs.kickoffActive ? 1u : 0u,fs.kickoffEnabled ? 1u : 0u,fs.kickoffCount,fs.kickoffFallbacks);
+  }
  }
  fPerf.copy={}; fPerf.present={}; fPerf.query={}; fPerf.pending={}; fPerf.latest={}; fPerf.interval={};
  fPerf.swaps=fPerf.coalesced=fPerf.bytes=fPerf.presents=0;

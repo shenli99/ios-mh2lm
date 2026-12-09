@@ -370,16 +370,33 @@ SweetMDSS::flipSubmitAction(OSObject *owner,void *arg0,void *,void *,void *)
      (r->physAddr<0x9e400000ULL && 0x9d200000ULL<r->physAddr+11225088ULL) ||
      r->stride!=4608u || r->cropX!=22u || r->cropY!=48u)
   return kIOReturnBadArgument;
- /* Program VIG0 shadow source address and flush VIG0 (bit 0); hardware latches
-  * on the next TE edge (CTL_FLUSH clears), then PP0_TX_DONE confirms transfer. */
- dp_wr(s->dp_sspp,0x14,(uint32_t)r->physAddr);
- dp_wr(s->dp_ctl,0x18,1u);
- s->fFlipInFlight=true;
- s->fFlipLatched=false;
+#ifndef MDSS_PP0_DONE_BIT
+#define MDSS_PP0_DONE_BIT (1u<<8)
+#endif
+ /* Program VIG0 shadow source address and flush VIG0 (bit 0).
+  * Under D3 per-frame kickoff (autorefresh=0), arm one-shot PP0_TX_DONE before
+  * CTL_START so immediate-TE or next-TE transfers both complete cleanly. */
+ if (s->fKickoffActive) {
+  const vm_offset_t top=s->fMaps[9]->getVirtualAddress();
+  dp_wr(top,0x1018,MDSS_PP0_DONE_BIT);
+  dp_wr(top,0x1010,MDSS_PP0_DONE_BIT);
+  dp_wr(s->dp_sspp,0x14,(uint32_t)r->physAddr);
+  dp_wr(s->dp_ctl,0x18,1u);
+  dp_wr(s->dp_ctl,0x1c,1u);
+  s->fFlipInFlight=true;
+  s->fFlipLatched=true;
+  s->fFlipLatchFrame=s->fFrameCount;
+  ++s->fKickoffCount;
+ } else {
+  dp_wr(s->dp_sspp,0x14,(uint32_t)r->physAddr);
+  dp_wr(s->dp_ctl,0x18,1u);
+  s->fFlipInFlight=true;
+  s->fFlipLatched=false;
+  s->fFlipLatchFrame=0;
+ }
  s->fFlipPendingPA=r->physAddr;
  s->fFlipPendingSeq=++s->fFlipNextSeq;
  s->fFlipSubmitFrame=s->fFrameCount;
- s->fFlipLatchFrame=0;
  s->fFlipDeadlineNs=scanout_now()+100000000ULL;
  r->seq=s->fFlipPendingSeq;
  return kIOReturnSuccess;
@@ -404,9 +421,14 @@ SweetMDSS::flipStatusAction(OSObject *owner,void *arg0,void *,void *,void *)
  v->ppDoneCount=s->fFlipPpDoneCount;
  v->flipCount=s->fFlipCount;
  v->timeouts=s->fFlipTimeouts;
+ v->kickoffCount=s->fKickoffCount;
+ v->kickoffFallbacks=s->fKickoffFallbacks;
  v->enabled=s->fFlipEnabled;
  v->inFlight=s->fFlipInFlight;
  v->latched=s->fFlipLatched;
  v->fallback=s->fFlipFallback;
+ v->kickoffEnabled=s->fKickoffEnabled;
+ v->kickoffActive=s->fKickoffActive;
+ v->kickoffFallback=s->fKickoffFallback;
  return kIOReturnSuccess;
 }

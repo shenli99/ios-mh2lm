@@ -1,12 +1,12 @@
 # MH2LM 显示/面板驱动重构计划（大目标二）
 
-> **2026-12-09 状态更新（基于 `0235` 实机基线）**：原计划中 `F0`–`F3`、`PD0`–`PD5` 主体（`mode7` 管线冷重建、`MDSS Core GDSC` 真塌缩/冷恢复、`IOQcomDispCC`/`IOQcomRSCChannel`/`IOQcomSMMU` 等底座）及 **D1（`0235`）** 均已 100% 实机闭环。现聚焦剩余最高价值项，收口为 **4 张递进卡片（`D1–D4`）**：
+> **2026-12-09 状态更新（基于 `0236` 实机基线）**：原计划中 `F0`–`F3`、`PD0`–`PD5` 主体（`mode7` 管线冷重建、`MDSS Core GDSC` 真塌缩/冷恢复、`IOQcomDispCC`/`IOQcomRSCChannel`/`IOQcomSMMU` 等底座）及 **D1（`0235`）**、**D2（`0236`）** 已实机验证通过。现聚焦剩余最高价值项，收口为 **4 张递进卡片（`D1–D4`）**：
 >
 > | 卡片 | 对应原计划 | 目标 | 状态 |
 > |---|---|---|---|
 > | **D1** | **F4 完整收口** | `PP0_TX_DONE`（bit 8）真完成中断 + `SweetMDSS::submitFlip` + A/B 双缓冲硬件翻页 + 解除 30 Hz 限频至原生 **60 Hz** + 真实 `SwapWait`（`sweetfbflip=0/1`） | **已实机闭环（`0235`：`1,295/1,295` 翻页、`coalesced=0`、`pending-first=8 us`、3/3 L1-3 含 Buffer B 冷唤醒、0 `[ERR]`）** |
-> | **D2** | **F5 零拷贝直扫** | `SweetSurface` 为 `backboardd` `1125×2436 BGRA bpr=4608` 分配 32-bit 连续可缓存内存；可见裁剪区 `CleanPoC_DcacheRegion` 后直交 `VIG0` 扫描（L2 零拷贝 + L3 拷贝回退，`sweetfbzc=0/1`） | **实施中（`0236`）** |
-> | **D3** | **F6 按帧 Kickoff** | 关闭 `INTF1 autorefresh (0x2b4=0)`，仅在有新帧时发 `CTL_START` 单帧推进 R66456 GRAM，静止画面 0 DRAM/DSI 扫描流量（超时自动回退 `autorefresh`） | 待推进 |
+> | **D2 / D2b** | **F5 零拷贝直扫** | `SweetSurface` 早启动预留 2 块 32-bit 连续可缓存槽位专供 `backboardd` `id=2/3`；可见裁剪区 `CleanPoC_DcacheRegion` 后直交 `VIG0` 扫描（L2 零拷贝 + L3 拷贝回退，`sweetfbzc=0/1`） | **D2 已验证（`0236`：519 帧/15s、~35 fps、`485 us` clean、L1-3 直醒 `0xfdeb8000`）；D2b 2-slot 100% 零拷贝池合并入 `0237`** |
+> | **D3** | **F6 按帧 Kickoff** | 关闭 `INTF1 autorefresh (0x2b4=0)`，仅在有新帧时发 `CTL_START` 单帧推进 R66456 GRAM，静止画面 0 DRAM/DSI 扫描流量（100 ms/150 ms 超时自动回退 `autorefresh`，`sweetfbkick=0/1`） | **实施中（`0237` 与 D2b 合并推送）** |
 > | **D4** | **F7 收口与清理** | 移除 `sweetfb_hz=30` 遗留限频、适配 Panic/Console 在直扫/Kickoff 下的可见刷新、清理过时 ABL 回退 | 待推进 |
 >
 > **明确暂不实施（低性价比 / 归档）**：内核多图层硬件合成（实测 CA 始终单全屏 `layer 0`）、无 ABL 冷启首帧（醒屏冷重建已独立）、动态色域管理 D09、强行迁移 MDSS `CB2` 至 Stage-1（当前直通零开销，仅作未来 32-bit 连续内存吃紧时的后备）。

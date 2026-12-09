@@ -22,8 +22,8 @@
 
 - **当前活跃路线 — 显示性能与亮屏功耗升级（`D1–D4`）**（详见 [显示重构计划](docs/FRAMEBUFFER-PANEL-PLAN.md)）：
   - **D1（`0235`，已实机闭环）**：A/B 双缓冲硬件翻页 + `PP0_TX_DONE` 完成中断 + 原生 60 Hz + 真实 `SwapWait`（`1,295/1,295` 翻页、`coalesced=0`、`pending-first=8 us`、3/3 L1-3 含 Buffer B 冷唤醒）；
-  - **D2（`0236`，实施中）**：`IOSurface` 零拷贝直扫（32-bit 连续可缓存表面 + `CleanPoC_DcacheRegion` + L3 拷贝回退）；
-  - **D3**：Command-Mode 按帧 Kickoff（关闭 `autorefresh`，静止画面 0 DRAM/DSI 扫描流量）；
+  - **D2 / D2b（`0236` 已验证 / `0237` 双槽预留）**：`IOSurface` 零拷贝直扫（实机 519 帧/15 s ≈35 fps、`485 us` `CleanPoC`、L1-3 冷唤醒直指 `0xfdeb8000`；`0237` 早启动预留 2 块 `<4 GiB` 连续槽位实现 100% 零拷贝）；
+  - **D3（`0237`，实施中）**：Command-Mode 按帧 Kickoff（关闭 `INTF1 autorefresh`，仅新帧 `CTL_START`，静止画面 0 DRAM/DSI 扫描流量，超时自动回退 `autorefresh`）；
   - **D4**：收口默认开关、清理旧路径与 Panic 画面刷新适配。
 - **尚未覆盖**：GPU（Adreno 640 / GMU）渲染、Wi-Fi、蓝牙、蜂窝、音频、相机等驱动尚未实现。Setup/激活和安全策略仍是移植环境配置，AppleKeyStore/AMFI 等兼容存根不提供原机数据保护。已知问题见 [BUGS](docs/BUGS.md)。
 

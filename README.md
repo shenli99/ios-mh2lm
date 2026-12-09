@@ -22,8 +22,8 @@ As of **2026-12-09**, the latest hardware-verified baseline is **`0235` (`full-s
 
 - **Active roadmap — Display Performance & Power (`D1–D4`)** (see [Display Plan](docs/FRAMEBUFFER-PANEL-PLAN.md)):
   - **D1 (`0235`, real-silicon closed)**: Hardware A/B double-buffer page-flip + `PP0_TX_DONE` IRQ completion + native 60 Hz + bounded `SwapWait` (`1,295/1,295` flips, `0%` coalesced, `8 us` pending-first, 3/3 L1-3 cold wakes incl. Buffer B).
-  - **D2 (`0236`, in progress)**: Zero-copy direct `IOSurface` scanout (`L2` direct scanout + `CleanPoC_DcacheRegion` + `L3` copy fallback).
-  - **D3**: Per-frame command-mode kickoff (disable `INTF1 autorefresh`, 0 static DRAM/DSI traffic).
+  - **D2 / D2b (`0236` verified / `0237` 2-slot pool)**: Zero-copy direct `IOSurface` scanout (`519` presents/15 s ~35 fps, `485 us` `CleanPoC_DcacheRegion`, L1-3 wake onto ZC surface `0xfdeb8000`; `0237` adds early-boot 2-slot `<4 GiB` pool for 100% zero-copy on both `id=2/3`).
+  - **D3 (`0237`, in progress)**: Per-frame command-mode kickoff (disable `INTF1 autorefresh`, `CTL_START` only on new frame, 0 static DRAM/DSI traffic, bounded timeout fallback to `autorefresh`).
   - **D4**: Cleanup, default switches, and panic-screen kickoff/buffer adaptation.
 - **Not yet implemented**: GPU (Adreno 640 / GMU) rendering, Wi-Fi, Bluetooth, cellular, audio, and camera drivers. Setup/activation and security policies use bring-up configuration; permissive AMFI and AppleKeyStore stubs do not provide stock iOS data protection. Known issues are tracked in [BUGS](docs/BUGS.md).
 
