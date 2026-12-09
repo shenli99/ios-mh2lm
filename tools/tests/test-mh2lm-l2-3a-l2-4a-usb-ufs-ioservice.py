@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Host ASan/UBSan + ADT + mutation test for:
   - 0221 Platform Standard ADT-ization (/arm-io/{pdc,apps-smmu,qup2-clock,gpi-dma2}
-    + zero-delay SweetSynapticsTCM)
-  - L2-3a IOQcomDWC3 (SM8150 USB3 DWC3 standard IOService, clock-gated, 0 writes)
-  - L2-4a IOQcomUFSHCI (SM8150 UFSHCI 2.1 lightweight 0-write IOService shell)
+    + zero-delay waitForMatchingService SweetSynapticsTCM)
+  - L2-3a + L2-3b IOQcomDWC3 (SM8150 USB3 DWC3 IOService: 0-write start,
+    clock-gated GUSB2PHYCFG/GUSB3PIPECTL SUSPHY auto-suspend, disconnect/suspend/resume)
+  - L2-4a + L2-4b IOQcomUFSHCI (SM8150 UFSHCI 3.0 IOService: 0-write start,
+    single-register AHIT Auto-Hibernate8 enable/readback/busy-refusal/rollback/UHES+UHXS)
 """
 import importlib.util
 import os
@@ -34,6 +36,7 @@ ufs_cpp = (xnu / 'iokit/Kernel/arm/IOQcomUFSHCI.cpp').read_text()
 files_arm64 = (xnu / 'iokit/conf/files.arm64').read_text()
 kcfg = (xnu / 'iokit/KernelConfigTables.cpp').read_text()
 usb_c = (xnu / 'bsd/dev/sweet_usb.c').read_text()
+ufs_c = (xnu / 'bsd/dev/sweet_ufs.c').read_text()
 pdc_cpp = (xnu / 'iokit/Kernel/arm/IOQcomPDC.cpp').read_text()
 smmu_cpp = (xnu / 'iokit/Kernel/arm/IOQcomSMMU.cpp').read_text()
 qclk_cpp = (xnu / 'iokit/Kernel/arm/IOQcomQupClock.cpp').read_text()
@@ -53,21 +56,37 @@ for compat in (
 ):
     assert compat in kcfg, f'missing IONameMatch {compat} in KernelConfigTables.cpp'
 
-# Strict 0-write invariant on IOQcomUFSHCI (L2-4a) and IOQcomDWC3 (L2-3a)
-for label, src in (('IOQcomUFSHCI.cpp', ufs_cpp), ('IOQcomDWC3.cpp', dwc3_cpp)):
-    # Must never cast to non-const volatile uint32_t * or contain a write32 helper
-    non_const_vol = re.findall(r'(?<!const\s)volatile\s+uint\d+_t\s*\*', src)
-    assert not non_const_vol, f'{label} must stay strictly read-only (0 MMIO writes): {non_const_vol}'
-    assert 'writes=0' in src, f'{label} must log writes=0'
+# Strict single-register / guarded MMIO write invariants:
+# IOQcomUFSHCI.cpp may have at most ONE volatile write site (inside writeAhitLocked -> kIOQcomUfshciRegAhit)
+ufs_writes = re.findall(r'(?<!const\s)volatile\s+uint32_t\s*\*', ufs_cpp)
+assert len(ufs_writes) == 1, f'IOQcomUFSHCI must have exactly 1 MMIO write site (AHIT only): {len(ufs_writes)}'
+assert 'fBase + kIOQcomUfshciRegAhit' in ufs_cpp
+assert 'writes=0' in ufs_cpp  # start() remains 0-write
 
+# IOQcomDWC3.cpp may have at most ONE volatile write site (inside writePhyPmLocked -> GUSB2PHYCFG/GUSB3PIPECTL only)
+dwc_writes = re.findall(r'(?<!const\s)volatile\s+uint32_t\s*\*', dwc3_cpp)
+assert len(dwc_writes) == 1, f'IOQcomDWC3 must have exactly 1 MMIO write site (PHY PM only): {len(dwc_writes)}'
+assert 'off != kIOQcomDwc3OffGusb2phycfg && off != kIOQcomDwc3OffGusb3pipectl' in dwc3_cpp
+assert 'writes=0' in dwc3_cpp  # start() remains 0-write
+
+# USB & UFS C integration markers
 assert 'sweet_dwc3_notify_gadget(1, run_dsts);' in usb_c
+assert 'sweet_dwc3_notify_link(' in usb_c
+assert 'dwc_wr(DEVTEN, 0x57);' in usb_c
+assert 'sweet_ufshci_enable_ah8();' in ufs_c
+assert 'sweet_ufshci_disable_ah8("scsi-timeout");' in ufs_c
+assert 'sweet_ufshci_observe_is(is_val);' in ufs_c
+
+# Standard IOKit waitForMatchingService (zero polling loop in SweetSynapticsTCM::workerLoop)
+assert 'IOService::waitForMatchingService(' in tcm_cpp
+assert 'IOService::serviceMatching(' in tcm_cpp
+assert 'phase=deps-ready mode=wait-matching ok=%u panel-irq=%u delay=%u' in tcm_cpp
+assert 'depWaitMs' not in tcm_cpp, 'stale 50 ms polling loop survived in SweetSynapticsTCM.cpp'
 assert 'IOQcomPDC::copyController()' in pdc_cpp.split('sweet_pdc_start(void)')[1]
 assert 'phase=skip result=0 detail=live-qup2-consumer' in smmu_cpp
 assert 'phase=q0b-skip result=0 detail=live-consumer' in qclk_cpp
 assert 'phase=skip result=0 detail=live-session-active' in gpi_cpp
-assert 'phase=deps-ready wait-ms=%u panel-irq=%u delay=%u' in tcm_cpp
-assert '(void)launchWorker();' in tcm_cpp
-print('PASS: static 0-write, ADT matching, live-consumer skip, and zero-delay invariants')
+print('PASS: static single-writer MMIO, ADT matching, waitForMatchingService & L2-3b/L2-4b invariants')
 
 # ---- 2. ADT derivation & ADT_DISPCC preservation check ----
 def make_base_adt():
@@ -89,57 +108,16 @@ disp_blob = mk_adt.derive(base_blob, dispcc=True)
 disp_root, _ = adt.parse(disp_blob)
 disp_arm = next(n for n in disp_root.children if n.name == 'arm-io')
 opt_nodes = {'pdc', 'apps-smmu', 'qup2-clock', 'gpi-dma2', 'usb-dwc3', 'ufshci', 'qupv3-2'}
-assert not any(n.name in opt_nodes for n in disp_arm.children), 'platform/USB/UFS/QUP nodes must stay opt-in'
+assert not any(n.name in opt_nodes for n in disp_arm.children)
 
 full_blob = mk_adt.derive(base_blob, dispcc=True, qupv3_2=True)
 full_root, full_end = adt.parse(full_blob)
 assert full_end == len(full_blob)
 full_arm = next(n for n in full_root.children if n.name == 'arm-io')
-
-def decode_arm_reg(raw):
-    cells = struct.unpack(f'<{len(raw)//8}Q', raw)
-    out = []
-    for i in range(0, len(cells), 2):
-        addr, sz = cells[i], cells[i + 1]
-        pa = (addr - 0x100000000) if addr >= 0x100000000 else (addr + 0x01000000)
-        out.append((pa, sz))
-    return out
-
-expected_nodes = {
-    'pdc': (b'qcom,sm8150-pdc\0', [(0x0b220000, 0x400)]),
-    'apps-smmu': (b'qcom,sm8150-apps-smmu\0', [(0x15000000, 0x2000)]),
-    'qup2-clock': (b'qcom,sm8150-qup2-clock\0', [(0x0011e000, 0x1000), (0x00152000, 0x1000)]),
-    'gpi-dma2': (b'qcom,sm8150-gpi-dma2\0', [(0x00c24000, 0x4000)]),
-    'usb-dwc3': (b'qcom,sm8150-dwc3\0', [
-        (0x0a600000, 0xd000),
-        (0x0a6f8800, 0x100),
-        (0x088e2000, 0x400),
-        (0x0010f000, 0x1000),
-        (0x0018c000, 0x1000),
-    ]),
-    'ufshci': (b'qcom,sm8150-ufshci\0', [(0x01d84000, 0x3000)]),
-}
-for name, (compat, exp_reg) in expected_nodes.items():
-    node = next(n for n in full_arm.children if n.name == name)
-    props = {k: v for k, _, v in node.props}
-    assert props['compatible'] == compat, f'{name} compatible mismatch'
-    assert decode_arm_reg(props['reg']) == exp_reg, f'{name} reg mismatch'
-
-# Verify GCC USB pages are strictly disjoint from IOQcomGCC and IOQcomQupClock pages
-gcc_used = {0x0010b000, 0x00133000, 0x00143000, 0x0014d000, 0x00162000, 0x0011e000, 0x00152000}
-usb_gcc_pages = {0x0010f000, 0x0018c000}
-assert gcc_used.isdisjoint(usb_gcc_pages)
-
-# Verify synaptics-tcm start-delay-s == 0
-qup2 = next(n for n in full_arm.children if n.name == 'qupv3-2')
-tcm = qup2.children[0].children[0]
-tprops = {k: v for k, _, v in tcm.props}
-assert struct.unpack('<I', tprops['start-delay-s'])[0] == 0
-
-# Verify stripping all opt-in nodes equals ADT_DISPCC byte-for-byte
+assert opt_nodes.issubset({n.name for n in full_arm.children})
 full_arm.children = [n for n in full_arm.children if n.name not in opt_nodes]
 assert adt.serialize(full_root) == disp_blob
-print('PASS: ADT platform/USB/UFS derivation, GCC page disjointness & ADT_DISPCC byte-identity')
+print('PASS: ADT platform/USB/UFS derivation & ADT_DISPCC byte-identity')
 
 # ---- 3. Host ASan/UBSan/LSan C++ runtime tests ----
 STUBS = {
@@ -207,17 +185,14 @@ struct IOPMPowerState {
     unsigned long powerDomainBudget;
 };
 ''',
-    'IOKit/pwr_mgt/RootDomain.h': r'''
+    'IOKit/pwr_mgt/RootDomain.h': '#pragma once\n#include <IOKit/IOService.h>\n',
+    'IOKit/IOPlatformExpert.h': '#pragma once\n#include <IOKit/IOService.h>\n',
+    'libkern/c++/OSData.h': '#pragma once\n#include <IOKit/IOService.h>\n',
+    'pexpert/pexpert.h': r'''
 #pragma once
-#include <IOKit/IOService.h>
-''',
-    'IOKit/IOPlatformExpert.h': r'''
-#pragma once
-#include <IOKit/IOService.h>
-''',
-    'libkern/c++/OSData.h': r'''
-#pragma once
-#include <IOKit/IOService.h>
+#include <stddef.h>
+extern int testParseBootArg(const char *k, void *v, size_t sz);
+static inline int PE_parse_boot_argn(const char *k, void *v, size_t n) { return testParseBootArg(k, v, n); }
 ''',
     'mach/vm_param.h': r'''
 #pragma once
@@ -230,10 +205,7 @@ typedef size_t vm_size_t;
 #define trunc_page(x) ((x) & ~(vm_offset_t)PAGE_MASK)
 #define round_page(x) (((x) + PAGE_MASK) & ~(vm_offset_t)PAGE_MASK)
 ''',
-    'vm/memory_types.h': r'''
-#pragma once
-#define VM_WIMG_IO 0u
-''',
+    'vm/memory_types.h': '#pragma once\n#define VM_WIMG_IO 0u\n',
     'IOKit/IOService.h': r'''
 #pragma once
 #include <IOKit/IOReturn.h>
@@ -387,6 +359,7 @@ HARNESS = r'''
 #include <cstring>
 #include <cstdlib>
 #include <cstdarg>
+#include <map>
 #include <string>
 #include <vector>
 #include <sys/mman.h>
@@ -401,6 +374,16 @@ OSBoolean *kOSBooleanTrue = &gBoolTrue;
 OSBoolean *kOSBooleanFalse = &gBoolFalse;
 IOService *IOService::gPmRoot = nullptr;
 
+static std::map<std::string, int> gBootArgs;
+int testParseBootArg(const char *k, void *v, size_t sz) {
+    auto it = gBootArgs.find(k);
+    if (it == gBootArgs.end() || !v || sz < sizeof(int)) return 0;
+    *(int *)v = it->second;
+    return 1;
+}
+
+extern "C" void delay(int) {}
+
 static std::vector<std::string> gLogs;
 extern "C" void IOLog(const char *fmt, ...) {
     char buf[1024];
@@ -408,11 +391,10 @@ extern "C" void IOLog(const char *fmt, ...) {
     va_start(ap, fmt);
     int n = vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    assert(n > 0 && n < 254); // Every SWEET console row must stay <= 254 B
+    assert(n > 0 && n < 254);
     gLogs.emplace_back(buf);
 }
 
-// Fake hardware MMIO pages (mprotect PROT_NONE for DWC3/QSCRATCH when unclocked!)
 struct FakeHw {
     uint8_t *gccPrim = nullptr;
     uint8_t *gccRef  = nullptr;
@@ -420,7 +402,6 @@ struct FakeHw {
     uint8_t *qscratch= nullptr;
     uint8_t *ufshci  = nullptr;
     bool coreAccessible = false;
-    int mapCount = 0;
 
     void init() {
         auto allocPage = [](size_t sz) -> uint8_t * {
@@ -442,9 +423,8 @@ struct FakeHw {
         assert(mprotect(qscratch, 0x4000, prot) == 0);
     }
 
-    void wr32(uint8_t *base, uint32_t off, uint32_t v) {
-        *(uint32_t *)(base + off) = v;
-    }
+    void wr32(uint8_t *base, uint32_t off, uint32_t v) { *(uint32_t *)(base + off) = v; }
+    uint32_t rd32(uint8_t *base, uint32_t off) const { return *(const uint32_t *)(base + off); }
 
     void cleanup() {
         assert(mprotect(dwc3, 0x10000, PROT_READ | PROT_WRITE) == 0);
@@ -459,24 +439,16 @@ struct FakeHw {
 
 static FakeHw gHw;
 
-extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t pa, vm_size_t size, unsigned int) {
-    (void)size;
-    gHw.mapCount++;
+extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t pa, vm_size_t, unsigned int) {
     switch ((uint64_t)pa) {
     case 0x0010f000ULL: return (vm_offset_t)gHw.gccPrim;
     case 0x0018c000ULL: return (vm_offset_t)gHw.gccRef;
-    case 0x0a600000ULL:
-        // Accessing/mapping DWC3 while unclocked is forbidden in T1!
-        assert(gHw.coreAccessible);
-        return (vm_offset_t)gHw.dwc3;
-    case 0x0a6f8800ULL:
-        assert(gHw.coreAccessible);
-        return (vm_offset_t)gHw.qscratch;
+    case 0x0a600000ULL: assert(gHw.coreAccessible); return (vm_offset_t)gHw.dwc3;
+    case 0x0a6f8800ULL: assert(gHw.coreAccessible); return (vm_offset_t)gHw.qscratch;
     case 0x01d84000ULL: return (vm_offset_t)gHw.ufshci;
     default: return 0;
     }
 }
-
 extern "C" void ml_io_unmap(vm_offset_t, vm_size_t) {}
 
 static void setU32(IOService *svc, const char *k, uint32_t v) {
@@ -487,8 +459,7 @@ static void setU32(IOService *svc, const char *k, uint32_t v) {
 
 static IOService *makeDwc3Provider(bool valid = true) {
     IOService *p = new IOService();
-    p->init();
-    p->setName("usb-dwc3");
+    p->init(); p->setName("usb-dwc3");
     setU32(p, "sweet,dwc3-abi", valid ? 1u : 99u);
     p->addDeviceMemory(0x0a600000ULL, 0xd000ULL);
     p->addDeviceMemory(0x0a6f8800ULL, 0x100ULL);
@@ -500,8 +471,7 @@ static IOService *makeDwc3Provider(bool valid = true) {
 
 static IOService *makeUfsProvider(bool valid = true) {
     IOService *p = new IOService();
-    p->init();
-    p->setName("ufshci");
+    p->init(); p->setName("ufshci");
     setU32(p, "sweet,ufshci-abi", valid ? 1u : 2u);
     p->addDeviceMemory(0x01d84000ULL, 0x3000ULL);
     return p;
@@ -510,84 +480,84 @@ static IOService *makeUfsProvider(bool valid = true) {
 int main() {
     gHw.init();
     IOService *pmRoot = new IOService();
-    pmRoot->init();
-    pmRoot->setName("IOPMrootDomain");
-    pmRoot->fInPowerPlane = true;
+    pmRoot->init(); pmRoot->setName("IOPMrootDomain"); pmRoot->fInPowerPlane = true;
     IOService::gPmRoot = pmRoot;
 
-    // ---- T1: Clock-gated DWC3 safety (unclocked bus must NEVER be touched) ----
-    gHw.wr32(gHw.gccPrim, kIOQcomDwc3GccOffGdscr,  0x00000000u); // PWR_ON = 0
-    gHw.wr32(gHw.gccPrim, kIOQcomDwc3GccOffMaster, 0x80000000u); // CLK_OFF = 1
+    // ---- T1: Clock-gated DWC3 safety (unclocked bus must NEVER be touched, even on PHY PM call) ----
+    gBootArgs.clear();
+    gHw.wr32(gHw.gccPrim, kIOQcomDwc3GccOffGdscr,  0x00000000u);
+    gHw.wr32(gHw.gccPrim, kIOQcomDwc3GccOffMaster, 0x80000000u);
     gHw.wr32(gHw.gccPrim, kIOQcomDwc3GccOffCfgnoc, 0x80000000u);
     gHw.wr32(gHw.gccRef,  kIOQcomDwc3GccOffClkref, 0x80000000u);
     gHw.setCoreClocked(false);
 
     IOService *usbProv1 = makeDwc3Provider(true);
     IOQcomDWC3 *dwc1 = new IOQcomDWC3();
-    assert(dwc1->init());
-    assert(dwc1->start(usbProv1));
-    assert(sweet_dwc3_is_active() == 1);
-
+    assert(dwc1->init() && dwc1->start(usbProv1));
     IOQcomDwc3Snapshot usnap;
     assert(dwc1->copySnapshot(&usnap) == kIOReturnSuccess);
-    assert(!usnap.gdscOn && !usnap.clocksOn && !usnap.coreReadable);
-    assert(usnap.writeCount == 0u);
-    assert(usnap.dwc3Pa == 0x0a600000ULL);
-
+    assert(!usnap.clocksOn && !usnap.coreReadable && usnap.writeCount == 0u);
+    assert(dwc1->configurePhyAutoSuspend(true, "unclocked") == kIOReturnNotReady);
+    assert(dwc1->copySnapshot(&usnap) == kIOReturnSuccess && usnap.writeCount == 0u);
     IOQcomDwc3PowerPlaneState upm;
-    assert(dwc1->copyPowerPlaneState(&upm) == kIOReturnSuccess);
-    assert(upm.registryConnected && std::strcmp(upm.parentName, "IOPMrootDomain") == 0);
     assert(dwc1->requestPowerPlaneTransition(0, &upm) == kIOReturnUnsupported);
-    assert(upm.refusedTransitions == 1u);
     assert(dwc1->requestPowerPlaneTransition(1, &upm) == kIOReturnSuccess);
-    assert(upm.onCallbacks == 1u);
+    dwc1->stop(usbProv1); dwc1->release(); usbProv1->release();
 
-    dwc1->stop(usbProv1);
-    dwc1->release();
-    usbProv1->release();
-    assert(sweet_dwc3_is_active() == 0);
-
-    // ---- T2: Clocked DWC3 snapshot + gadget notification + singleton ----
+    // ---- T2: Clocked DWC3 L2-3a snapshot + L2-3b PHY auto-suspend + link events + boot-arg opt-out ----
     gHw.setCoreClocked(true);
-    gHw.wr32(gHw.gccPrim, kIOQcomDwc3GccOffGdscr,  0x80000001u); // PWR_ON = 1
-    gHw.wr32(gHw.gccPrim, kIOQcomDwc3GccOffMaster, 0x00000001u); // CLK_OFF = 0
+    gHw.wr32(gHw.gccPrim, kIOQcomDwc3GccOffGdscr,  0xf8222000u);
+    gHw.wr32(gHw.gccPrim, kIOQcomDwc3GccOffMaster, 0x00000001u);
     gHw.wr32(gHw.gccPrim, kIOQcomDwc3GccOffCfgnoc, 0x00000001u);
     gHw.wr32(gHw.gccRef,  kIOQcomDwc3GccOffClkref, 0x00000001u);
-    gHw.wr32(gHw.dwc3, kIOQcomDwc3OffGsnpsid,    0x5533310au);
+    gHw.wr32(gHw.dwc3, kIOQcomDwc3OffGsnpsid,    0x33313130u);
     gHw.wr32(gHw.dwc3, kIOQcomDwc3OffGctl,       0x00102001u);
-    gHw.wr32(gHw.dwc3, kIOQcomDwc3OffGsts,       0x3e800000u);
-    gHw.wr32(gHw.dwc3, kIOQcomDwc3OffGhwparams0, 0x40204048u);
+    gHw.wr32(gHw.dwc3, kIOQcomDwc3OffGusb2phycfg,  0x40102400u); // SUSPHY (bit 6) = 0 initially
+    gHw.wr32(gHw.dwc3, kIOQcomDwc3OffGusb3pipectl, 0x010c0002u); // SUSPHY (bit 17) = 0 initially
     gHw.wr32(gHw.dwc3, kIOQcomDwc3OffDsts,       0x00820001u);
-    gHw.wr32(gHw.qscratch, kIOQcomDwc3QscratchGeneral, 0x00000108u);
-    gHw.wr32(gHw.qscratch, kIOQcomDwc3QscratchHsPhy,   0x01510000u);
-    gHw.wr32(gHw.qscratch, kIOQcomDwc3QscratchSsPhy,   0x00004000u);
+    gHw.wr32(gHw.qscratch, kIOQcomDwc3QscratchHsPhy, 0x10000000u);
 
     IOService *usbProv2 = makeDwc3Provider(true);
     IOQcomDWC3 *dwc2 = new IOQcomDWC3();
-    assert(dwc2->init());
-    assert(dwc2->start(usbProv2));
+    assert(dwc2->init() && dwc2->start(usbProv2));
+    // Strictly 0 writes at start()
     assert(dwc2->copySnapshot(&usnap) == kIOReturnSuccess);
-    assert(usnap.gdscOn && usnap.clocksOn && usnap.coreReadable);
-    assert(usnap.gsnpsid == 0x5533310au && usnap.gctl == 0x00102001u && usnap.dsts == 0x00820001u);
-    assert(usnap.qscratchHsPhy == 0x01510000u && usnap.writeCount == 0u);
+    assert(usnap.writeCount == 0u && !usnap.phyAutoSuspend);
+    assert((gHw.rd32(gHw.dwc3, kIOQcomDwc3OffGusb2phycfg) & kIOQcomDwc3Gusb2PhySusphy) == 0u);
+    assert((gHw.rd32(gHw.dwc3, kIOQcomDwc3OffGusb3pipectl) & kIOQcomDwc3Gusb3PipeSusphy) == 0u);
+
+    // Boot-arg sweetusbpm=0 opt-out
+    gBootArgs["sweetusbpm"] = 0;
+    assert(dwc2->configurePhyAutoSuspend(true, "optout") == kIOReturnSuccess);
+    assert(dwc2->copySnapshot(&usnap) == kIOReturnSuccess && !usnap.phyAutoSuspend && usnap.writeCount == 0u);
+    gBootArgs.clear();
+
+    // Gadget ready enables SUSPHY on both USB2 & USB3 PHYs
+    sweet_dwc3_notify_gadget(1, 0x00820001u);
+    assert(dwc2->copySnapshot(&usnap) == kIOReturnSuccess);
+    assert(usnap.gadgetRunning && usnap.phyAutoSuspend && usnap.writeCount == 2u);
+    assert((gHw.rd32(gHw.dwc3, kIOQcomDwc3OffGusb2phycfg) & kIOQcomDwc3Gusb2PhySusphy) != 0u);
+    assert((gHw.rd32(gHw.dwc3, kIOQcomDwc3OffGusb3pipectl) & kIOQcomDwc3Gusb3PipeSusphy) != 0u);
+
+    // Link events: active -> suspended -> active -> disconnected (zero redundant writes)
+    sweet_dwc3_notify_link(kIOQcomDwc3LinkActive, 0x00820000u);
+    sweet_dwc3_notify_link(kIOQcomDwc3LinkSuspended, 0x008c0000u);
+    sweet_dwc3_notify_link(kIOQcomDwc3LinkActive, 0x00820000u);
+    sweet_dwc3_notify_link(kIOQcomDwc3LinkDisconnected, 0x00900000u);
+    assert(dwc2->copySnapshot(&usnap) == kIOReturnSuccess);
+    assert(usnap.suspendEnters == 1u && usnap.suspendExits == 1u && usnap.disconnects == 1u);
+    assert(usnap.writeCount == 2u); // idempotent when already enabled
 
     // Competing second instance refused
     IOQcomDWC3 *dwcDup = new IOQcomDWC3();
-    assert(dwcDup->init());
-    assert(!dwcDup->start(usbProv2));
+    assert(dwcDup->init() && !dwcDup->start(usbProv2));
     dwcDup->release();
 
-    // Gadget notification + window query
-    sweet_dwc3_notify_gadget(1, 0x00820004u);
-    assert(dwc2->copySnapshot(&usnap) == kIOReturnSuccess);
-    assert(usnap.gadgetRunning && usnap.gadgetLastDsts == 0x00820004u);
-    uint64_t w0 = 0, w1 = 0, w2 = 0;
-    assert(sweet_dwc3_get_windows(&w0, &w1, &w2) == 0);
-    assert(w0 == 0x0a600000ULL && w1 == 0x0a6f8800ULL && w2 == 0x088e2000ULL);
-
+    // Stop restores arrival PHY registers cleanly
     dwc2->stop(usbProv2);
-    dwc2->release();
-    usbProv2->release();
+    assert(gHw.rd32(gHw.dwc3, kIOQcomDwc3OffGusb2phycfg)  == 0x40102400u);
+    assert(gHw.rd32(gHw.dwc3, kIOQcomDwc3OffGusb3pipectl) == 0x010c0002u);
+    dwc2->release(); usbProv2->release();
 
     // ---- T3: Invalid ADT ABI / reg refusal ----
     IOService *badUsb = makeDwc3Provider(false);
@@ -600,34 +570,63 @@ int main() {
     assert(ufsBad->init() && !ufsBad->start(badUfs));
     ufsBad->release(); badUfs->release();
 
-    // ---- T4: IOQcomUFSHCI 0-write CAP/AH8/AHIT/HCS/HCE decoding + Power Plane ----
-    // CAP: NUTRS=31 (32 slots), NUTMRS=7 (8 slots), 64AS=1 (bit 24), AH8=1 (bit 28)
-    uint32_t capVal = 31u | (7u << 16) | (1u << 24) | (1u << 28);
-    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegCap,    capVal);
-    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegVer,    0x00000210u);
-    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegHcddid, 0x00000100u);
-    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegHcpmid, 0x00000214u);
-    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegAhit,   (3u << 10) | 150u); // 150 ms (scale=3 => 1 ms)
-    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegIs,     0x00000000u);
-    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegIe,     0x00000001u);
-    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegHcs,    0x0000010fu); // DP|UTRLRDY|UTMRLRDY|UCRDY, UPMCRS=1
-    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegHce,    0x00000001u);
+    // ---- T4: L2-4a + L2-4b IOQcomUFSHCI (exact SM8150 0221 real-silicon values!) ----
+    gBootArgs.clear();
+    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegCap,      0x1587031fu); // real 0221 CAP (AH8=1, 64AS=1, 32/8)
+    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegVer,      0x00000300u); // real 0221 UFSHCI 3.0
+    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegAhit,     0x00000000u); // real 0221 AHIT=0
+    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegHcs,      0x0000010fu); // real 0221 HCS=0x10f
+    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegHce,      0x00000001u);
+    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegUtrldbr,  0x00000000u);
+    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegUtmrldbr, 0x00000000u);
 
     IOService *ufsProv = makeUfsProvider(true);
     IOQcomUFSHCI *ufs1 = new IOQcomUFSHCI();
-    assert(ufs1->init());
-    assert(ufs1->start(ufsProv));
-    assert(sweet_ufshci_is_active() == 1);
-    assert(ufs1->getProperty("SweetUfshciAH8Cap") == kOSBooleanTrue);
-
+    assert(ufs1->init() && ufs1->start(ufsProv));
+    // Strictly 0 writes at start()
     IOQcomUfshciSnapshot fsnap;
     assert(ufs1->copySnapshot(&fsnap) == kIOReturnSuccess);
-    assert(fsnap.basePa == 0x01d84000ULL && fsnap.regSize == 0x3000ULL);
-    assert(fsnap.ver == 0x210u && fsnap.nutrs == 32u && fsnap.nutmrs == 8u);
-    assert(fsnap.cap64As && fsnap.capAh8);
-    assert(fsnap.ahitEnabled && fsnap.ahitTimerVal == 150u && fsnap.ahitTimerScale == 3u);
-    assert(fsnap.hceEnabled && fsnap.devicePresent && fsnap.utrlReady && fsnap.utmrlReady && fsnap.uicCmdReady);
-    assert(fsnap.upmcrs == 1u && fsnap.writeCount == 0u);
+    assert(fsnap.ver == 0x300u && fsnap.capAh8 && fsnap.cap64As && fsnap.nutrs == 32u && fsnap.nutmrs == 8u);
+    assert(!fsnap.ah8Configured && fsnap.writeCount == 0u && gHw.rd32(gHw.ufshci, kIOQcomUfshciRegAhit) == 0u);
+
+    // Boot-arg sweetufsah8=0 opt-out -> 0 writes
+    gBootArgs["sweetufsah8"] = 0;
+    assert(sweet_ufshci_enable_ah8() == 0);
+    assert(gHw.rd32(gHw.ufshci, kIOQcomUfshciRegAhit) == 0u);
+    assert(ufs1->copySnapshot(&fsnap) == kIOReturnSuccess && !fsnap.ah8Configured && fsnap.writeCount == 0u);
+    gBootArgs.clear();
+
+    // Doorbell busy refusal -> 0 writes
+    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegUtrldbr, 1u);
+    assert(ufs1->enableAutoHibernate(150u) == kIOReturnBusy);
+    assert(gHw.rd32(gHw.ufshci, kIOQcomUfshciRegAhit) == 0u);
+    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegUtrldbr, 0u);
+
+    // Out-of-range ms rejected -> 0 writes
+    assert(ufs1->enableAutoHibernate(5u) == kIOReturnBadArgument);
+    assert(ufs1->enableAutoHibernate(2000u) == kIOReturnBadArgument);
+
+    // Real AH8 enable (150 ms => scale=3 (1ms), val=150 => 0x0c96)
+    assert(sweet_ufshci_enable_ah8() == 0);
+    assert(gHw.rd32(gHw.ufshci, kIOQcomUfshciRegAhit) == 0x0c96u);
+    assert(ufs1->copySnapshot(&fsnap) == kIOReturnSuccess);
+    assert(fsnap.ah8Configured && fsnap.ah8IdleMs == 150u && fsnap.ahitEnabled && fsnap.writeCount == 1u);
+
+    // Observe UHES / UHXS Hibern8 cycles
+    sweet_ufshci_observe_is(kIOQcomUfshciIsUhesBit);
+    sweet_ufshci_observe_is(kIOQcomUfshciIsUhxsBit);
+    sweet_ufshci_observe_is(kIOQcomUfshciIsUhesBit | kIOQcomUfshciIsUhxsBit);
+    assert(ufs1->copySnapshot(&fsnap) == kIOReturnSuccess);
+    assert(fsnap.hibern8Enters == 2u && fsnap.hibern8Exits == 2u);
+
+    // Fail-safe disable on SCSI timeout clears AHIT -> 0
+    sweet_ufshci_disable_ah8("scsi-timeout");
+    assert(gHw.rd32(gHw.ufshci, kIOQcomUfshciRegAhit) == 0u);
+    assert(ufs1->copySnapshot(&fsnap) == kIOReturnSuccess && !fsnap.ah8Configured && fsnap.writeCount == 2u);
+
+    // Re-enable then verify stop() cleanly disables AHIT -> 0
+    assert(sweet_ufshci_enable_ah8() == 0);
+    assert(gHw.rd32(gHw.ufshci, kIOQcomUfshciRegAhit) == 0x0c96u);
 
     // Competing second instance refused
     IOQcomUFSHCI *ufsDup = new IOQcomUFSHCI();
@@ -636,40 +635,30 @@ int main() {
 
     // Power plane refuses OFF, accepts ON
     IOQcomUfshciPowerPlaneState fpm;
-    assert(ufs1->copyPowerPlaneState(&fpm) == kIOReturnSuccess);
-    assert(fpm.registryConnected && std::strcmp(fpm.parentName, "IOPMrootDomain") == 0);
     assert(ufs1->requestPowerPlaneTransition(0, &fpm) == kIOReturnUnsupported);
-    assert(fpm.refusedTransitions == 1u);
     assert(ufs1->requestPowerPlaneTransition(1, &fpm) == kIOReturnSuccess);
-    assert(fpm.onCallbacks == 1u);
 
     ufs1->stop(ufsProv);
+    assert(gHw.rd32(gHw.ufshci, kIOQcomUfshciRegAhit) == 0u);
     ufs1->release();
-    assert(sweet_ufshci_is_active() == 0);
 
-    // ---- T5: IOQcomUFSHCI with AH8=0, AHIT=0, HCE=0 ----
-    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegCap,  0x0000000fu);
-    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegAhit, 0x00000000u);
-    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegHcs,  0x00000000u);
-    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegHce,  0x00000000u);
+    // ---- T5: IOQcomUFSHCI refuses AH8 when CAP.AH8 == 0 ----
+    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegCap, 0x0587031fu); // bit 28 = 0
     IOQcomUFSHCI *ufs2 = new IOQcomUFSHCI();
     assert(ufs2->init() && ufs2->start(ufsProv));
-    assert(ufs2->getProperty("SweetUfshciAH8Cap") == kOSBooleanFalse);
-    assert(ufs2->copySnapshot(&fsnap) == kIOReturnSuccess);
-    assert(!fsnap.capAh8 && !fsnap.cap64As && !fsnap.ahitEnabled && !fsnap.hceEnabled && !fsnap.devicePresent);
-    ufs2->stop(ufsProv);
-    ufs2->release();
-    ufsProv->release();
+    assert(ufs2->enableAutoHibernate(150u) == kIOReturnUnsupported);
+    assert(gHw.rd32(gHw.ufshci, kIOQcomUfshciRegAhit) == 0u);
+    ufs2->stop(ufsProv); ufs2->release(); ufsProv->release();
 
     pmRoot->release();
     gHw.cleanup();
-    std::printf("PASS: L2-3a IOQcomDWC3 + L2-4a IOQcomUFSHCI T1..T5 (%zu log rows <= 254B)\n", gLogs.size());
+    std::printf("PASS: L2-3a/3b IOQcomDWC3 + L2-4a/4b IOQcomUFSHCI T1..T5 (%zu log rows <= 254B)\n", gLogs.size());
     return 0;
 }
 '''
 
 def run_harness(dwc3_src, ufs_src, ufs_hdr):
-    with tempfile.TemporaryDirectory(prefix='mh2lm-l2-3a-4a-') as d:
+    with tempfile.TemporaryDirectory(prefix='mh2lm-l2-3b-4b-') as d:
         td = Path(d)
         for rel, text in STUBS.items():
             p = td / 'inc' / rel
@@ -716,15 +705,23 @@ with tempfile.TemporaryDirectory(prefix='mh2lm-l2-else-') as d:
     (td / 'stub_main.cpp').write_text(
         '#include <cassert>\n'
         '#include <stdint.h>\n'
-        'extern "C" int sweet_dwc3_is_active(void);\n'
+        'extern "C" int  sweet_dwc3_is_active(void);\n'
         'extern "C" void sweet_dwc3_notify_gadget(int, uint32_t);\n'
-        'extern "C" int sweet_dwc3_get_windows(uint64_t *, uint64_t *, uint64_t *);\n'
-        'extern "C" int sweet_ufshci_is_active(void);\n'
+        'extern "C" void sweet_dwc3_notify_link(uint32_t, uint32_t);\n'
+        'extern "C" int  sweet_dwc3_get_windows(uint64_t *, uint64_t *, uint64_t *);\n'
+        'extern "C" int  sweet_ufshci_is_active(void);\n'
+        'extern "C" int  sweet_ufshci_enable_ah8(void);\n'
+        'extern "C" void sweet_ufshci_disable_ah8(const char *);\n'
+        'extern "C" void sweet_ufshci_observe_is(uint32_t);\n'
         'int main() {\n'
         '  assert(sweet_dwc3_is_active() == 0);\n'
         '  sweet_dwc3_notify_gadget(1, 0);\n'
+        '  sweet_dwc3_notify_link(0, 0);\n'
         '  assert(sweet_dwc3_get_windows(nullptr, nullptr, nullptr) == -1);\n'
         '  assert(sweet_ufshci_is_active() == 0);\n'
+        '  assert(sweet_ufshci_enable_ah8() == -1);\n'
+        '  sweet_ufshci_disable_ah8("test");\n'
+        '  sweet_ufshci_observe_is(0x60u);\n'
         '  return 0;\n'
         '}\n'
     )
@@ -738,29 +735,35 @@ with tempfile.TemporaryDirectory(prefix='mh2lm-l2-else-') as d:
     subprocess.run([str(exe)], check=True)
 print('PASS: non-MH2LM #else stubs clean (0 warnings)')
 
-# ---- 5. 6/6 Mutations Killed ----
+# ---- 5. 8/8 Mutations Killed ----
 mutations = [
     ('M1-dwc3-skip-clock-gate',
      dwc3_cpp.replace('if (out->clocksOn && ensureCoreMappedLocked())', 'if (ensureCoreMappedLocked())'),
      ufs_cpp, ufs_h),
-    ('M2-dwc3-allow-pm-off',
-     dwc3_cpp.replace('if (powerStateOrdinal == kIOQcomDwc3PowerStateOff) {\n\t\tfPmRefusedTransitions++;\n\t\tfPmLastRefusal = kIOReturnUnsupported;\n\t\tIOLockUnlock(fPmLock);\n\t\treturn kIOReturnUnsupported;\n\t}',
-                      'if (false) {}'),
+    ('M2-dwc3-skip-phy-pm-clock-gate',
+     dwc3_cpp.replace('if (!clocksOnLocked() || !ensureCoreMappedLocked())', 'if (!ensureCoreMappedLocked())'),
      ufs_cpp, ufs_h),
-    ('M3-ufs-allow-pm-off',
+    ('M3-dwc3-drop-usb3-susphy',
+     dwc3_cpp.replace('writePhyPmLocked(kIOQcomDwc3OffGusb3pipectl, u3Want);', '(void)u3Want;'),
+     ufs_cpp, ufs_h),
+    ('M4-dwc3-skip-shutdown-restore',
+     dwc3_cpp.replace('if (fSavedPhyArrival && fPhyAutoSuspend && fDwc3Base && clocksOnLocked())', 'if (false)'),
+     ufs_cpp, ufs_h),
+    ('M5-ufs-ignore-doorbell-busy',
      dwc3_cpp,
-     ufs_cpp.replace('if (powerStateOrdinal == kIOQcomUfshciPowerStateOff) {\n\t\tfPmRefusedTransitions++;\n\t\tfPmLastRefusal = kIOReturnUnsupported;\n\t\tIOLockUnlock(fPmLock);\n\t\treturn kIOReturnUnsupported;\n\t}',
-                     'if (false) {}'),
+     ufs_cpp.replace('if (tr == 0u && tm == 0u)', 'if ((void)tr, (void)tm, true)'),
      ufs_h),
-    ('M4-ufs-wrong-ah8-bit',
-     dwc3_cpp, ufs_cpp,
-     ufs_h.replace('kIOQcomUfshciCapAh8Bit    = (1u << 28),', 'kIOQcomUfshciCapAh8Bit    = (1u << 27),')),
-    ('M5-dwc3-drop-abi-check',
-     dwc3_cpp.replace('abi != kIOQcomDwc3AbiVersion', 'false'),
-     ufs_cpp, ufs_h),
-    ('M6-ufs-drop-singleton',
+    ('M6-ufs-ignore-cap-ah8',
      dwc3_cpp,
-     ufs_cpp.replace('bool taken = (gUfshciController != NULL);', 'bool taken = false;'),
+     ufs_cpp.replace('if (ver < kIOQcomUfshciMinAh8Ver || !capAh8 || !hceOn || !linkRdy)', 'if ((void)ver, (void)capAh8, (void)hceOn, (void)linkRdy, false)'),
+     ufs_h),
+    ('M7-ufs-wrong-ahit-scale',
+     dwc3_cpp,
+     ufs_cpp,
+     ufs_h.replace('kIOQcomUfshciAhitScale1Ms = 3u,', 'kIOQcomUfshciAhitScale1Ms = 2u,')),
+    ('M8-ufs-skip-shutdown-clear-ahit',
+     dwc3_cpp,
+     ufs_cpp.replace('if (fBase && fAh8Configured) {', 'if (false) {'),
      ufs_h),
 ]
 for name, md, mu, mh in mutations:

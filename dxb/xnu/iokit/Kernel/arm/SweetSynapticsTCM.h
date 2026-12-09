@@ -133,6 +133,7 @@ public:
 
 	/* Hardware lifecycle stages (called by worker thread in kernel, or directly in host tests). */
 	IOReturn launchWorker(void);
+	bool     waitForDependencies(void);
 	IOReturn bringUp(void);
 	unsigned stepPanelControl(void);
 	bool     serviceIrqPass(void);

@@ -382,6 +382,22 @@ public:
         return sFailRegisterPowerDriver ? kIOReturnError : kIOReturnSuccess;
     }
     static IOService *getPMRootDomain() { return sRootDomain; }
+    static OSDictionary *serviceMatching(const char *className) {
+        OSDictionary *d = OSDictionary::withCapacity(2);
+        if (d && className) {
+            OSString *s = OSString::withCString(className);
+            d->setObject("IOProviderClass", s);
+            s->release();
+        }
+        return d;
+    }
+    static IOService *waitForMatchingService(OSDictionary *matching, uint64_t timeout = UINT64_MAX) {
+        (void)timeout;
+        if (!matching) return nullptr;
+        IOService *svc = new IOService();
+        svc->init();
+        return svc;
+    }
     virtual IOReturn setPowerState(unsigned long, IOService *) { return kIOPMAckImplied; }
     virtual IOReturn powerStateWillChangeTo(IOPMPowerFlags, unsigned long, IOService *) { return kIOPMAckImplied; }
     virtual IOReturn powerStateDidChangeTo(IOPMPowerFlags, unsigned long, IOService *) { return kIOPMAckImplied; }

@@ -40,6 +40,11 @@
 #include <libkern/libkern.h>
 #include <machine/atomic.h>
 #include "sweet_log_level.h"
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+extern int  sweet_ufshci_enable_ah8(void);
+extern void sweet_ufshci_disable_ah8(const char *reason);
+extern void sweet_ufshci_observe_is(uint32_t is_val);
+#endif
 
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
@@ -217,6 +222,9 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
 		uint64_t now = mach_absolute_time();
 		if (now > deadline) {
 			ufs_wr(REG_UTRLCLR, ~1u);
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+			sweet_ufshci_disable_ah8("scsi-timeout");
+#endif
 			printf("SWEET UFS: command 0x%02x timed out\n", cdb[0]);
 			return ETIMEDOUT;
 		}
@@ -232,7 +240,13 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
 		}
 	}
 	__builtin_arm_dsb(0xf);
-	ufs_wr(REG_IS, ufs_rd(REG_IS));         /* acknowledge completion status */
+	uint32_t is_val = ufs_rd(REG_IS);
+	ufs_wr(REG_IS, is_val);                  /* acknowledge completion status */
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	if (is_val & ((1u << 5) | (1u << 6))) {
+		sweet_ufshci_observe_is(is_val);
+	}
+#endif
 
 	dma_sync(DMA_UTRL, sizeof(*utrd));
 	if (su.cache) {
@@ -653,6 +667,9 @@ sweet_ufs_init(void)
 	    su.writable ? "read-write" : "read-only", su.dma_pa);
 	/* Persistent logging needs this partition and write bounds. */
 	sweet_log_start();
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	(void)sweet_ufshci_enable_ah8();
+#endif
 	return 0;
 }
 

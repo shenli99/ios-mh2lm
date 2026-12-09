@@ -20,6 +20,7 @@ extern "C" {
 
 int  sweet_dwc3_is_active(void);
 void sweet_dwc3_notify_gadget(int running, uint32_t dsts);
+void sweet_dwc3_notify_link(uint32_t link_state, uint32_t dsts);
 int  sweet_dwc3_get_windows(uint64_t *dwc3_pa, uint64_t *qscratch_pa, uint64_t *qusb2_pa);
 
 #ifdef __cplusplus
@@ -63,15 +64,26 @@ enum : uint32_t {
 	kIOQcomDwc3OffGsnpsid       = 0xc120u,
 	kIOQcomDwc3OffGhwparams0    = 0xc140u,
 	kIOQcomDwc3OffGusb2phycfg   = 0xc200u,
+	kIOQcomDwc3OffGusb3pipectl  = 0xc2c0u,
 	kIOQcomDwc3OffDcfg          = 0xc700u,
 	kIOQcomDwc3OffDctl          = 0xc704u,
 	kIOQcomDwc3OffDsts          = 0xc70cu,
 	kIOQcomDwc3OffDalepena      = 0xc720u,
 
+	/* L2-3b hardware PHY auto-suspend bits (Synopsys DWC3 / Linux core.h). */
+	kIOQcomDwc3Gusb2PhySusphy   = (1u << 6),
+	kIOQcomDwc3Gusb3PipeSusphy  = (1u << 17),
+
 	/* QSCRATCH wrapper register offsets (read-only in L2-3a). */
 	kIOQcomDwc3QscratchGeneral  = 0x0008u,
 	kIOQcomDwc3QscratchHsPhy    = 0x0010u,
 	kIOQcomDwc3QscratchSsPhy    = 0x0030u,
+};
+
+enum IOQcomDwc3LinkState : uint32_t {
+	kIOQcomDwc3LinkDisconnected = 0u,
+	kIOQcomDwc3LinkActive       = 1u,
+	kIOQcomDwc3LinkSuspended    = 2u,
 };
 
 enum IOQcomDwc3PmAttachState : uint32_t {
@@ -104,6 +116,7 @@ struct IOQcomDwc3Snapshot {
 	uint32_t gsts;
 	uint32_t ghwparams0;
 	uint32_t gusb2phycfg;
+	uint32_t gusb3pipectl;
 	uint32_t dcfg;
 	uint32_t dctl;
 	uint32_t dsts;
@@ -111,6 +124,11 @@ struct IOQcomDwc3Snapshot {
 	uint32_t qscratchHsPhy;
 	uint32_t qscratchSsPhy;
 	bool     gadgetRunning;
+	bool     phyAutoSuspend;
+	uint32_t linkState;
+	uint32_t disconnects;
+	uint32_t suspendEnters;
+	uint32_t suspendExits;
 	uint32_t gadgetLastDsts;
 	uint32_t writeCount;
 	bool     ready;
@@ -149,6 +167,8 @@ public:
 
 	IOReturn copySnapshot(IOQcomDwc3Snapshot *out);
 	void     recordGadgetState(bool running, uint32_t dsts);
+	void     recordLinkEvent(uint32_t linkState, uint32_t dsts);
+	IOReturn configurePhyAutoSuspend(bool enable, const char *reason);
 	void     getWindows(uint64_t *dwc3Pa, uint64_t *qscratchPa, uint64_t *qusb2Pa) const;
 
 	IOReturn copyPowerPlaneState(IOQcomDwc3PowerPlaneState *out);
@@ -174,6 +194,14 @@ private:
 	vm_offset_t  fQscratchBase;
 
 	bool         fGadgetRunning;
+	bool         fPhyAutoSuspend;
+	bool         fSavedPhyArrival;
+	uint32_t     fArrivalUsb2PhyCfg;
+	uint32_t     fArrivalUsb3PipeCtl;
+	uint32_t     fLinkState;
+	uint32_t     fDisconnects;
+	uint32_t     fSuspendEnters;
+	uint32_t     fSuspendExits;
 	uint32_t     fGadgetLastDsts;
 	uint32_t     fWriteCount;
 
@@ -191,6 +219,8 @@ private:
 	bool         fPmRegistered;
 	bool         fPmStopping;
 
+	bool     clocksOnLocked(void) const;
+	void     writePhyPmLocked(uint32_t off, uint32_t val);
 	bool     ensureCoreMappedLocked(void);
 	void     fillSnapshotLocked(IOQcomDwc3Snapshot *out);
 	void     shutdown(void);

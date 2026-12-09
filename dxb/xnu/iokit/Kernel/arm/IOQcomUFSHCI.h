@@ -17,7 +17,10 @@
 extern "C" {
 #endif
 
-int sweet_ufshci_is_active(void);
+int  sweet_ufshci_is_active(void);
+int  sweet_ufshci_enable_ah8(void);
+void sweet_ufshci_disable_ah8(const char *reason);
+void sweet_ufshci_observe_is(uint32_t is_val);
 
 #ifdef __cplusplus
 }
@@ -44,6 +47,19 @@ enum : uint32_t {
 	kIOQcomUfshciRegIe        = 0x24u,
 	kIOQcomUfshciRegHcs       = 0x30u,
 	kIOQcomUfshciRegHce       = 0x34u,
+	kIOQcomUfshciRegUtrldbr   = 0x58u,
+	kIOQcomUfshciRegUtmrldbr  = 0x78u,
+
+	/* IS (Interrupt Status 0x20) Hibern8 transition bits. */
+	kIOQcomUfshciIsUhesBit    = (1u << 5),   /* UIC Hibernate Enter Status */
+	kIOQcomUfshciIsUhxsBit    = (1u << 6),   /* UIC Hibernate Exit Status */
+
+	/* L2-4b AH8 policy bounds (UFSHCI 2.1/3.0 scale=3 => 1 ms ticks). */
+	kIOQcomUfshciAhitScale1Ms = 3u,
+	kIOQcomUfshciAh8DefaultMs = 150u,
+	kIOQcomUfshciAh8MinMs     = 10u,
+	kIOQcomUfshciAh8MaxMs     = 1000u,
+	kIOQcomUfshciMinAh8Ver    = 0x210u,
 
 	/* CAP bitfields (UFSHCI 2.1 spec). */
 	kIOQcomUfshciCapNutrsMask = 0x1fu,
@@ -104,6 +120,10 @@ struct IOQcomUfshciSnapshot {
 	bool     utrlReady;
 	bool     utmrlReady;
 	bool     uicCmdReady;
+	bool     ah8Configured;
+	uint32_t ah8IdleMs;
+	uint32_t hibern8Enters;
+	uint32_t hibern8Exits;
 	uint32_t writeCount;
 	bool     ready;
 };
@@ -138,6 +158,12 @@ public:
 	IOReturn powerStateDidChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 
 	static IOQcomUFSHCI *copyController(void);
+	static uint32_t encodeAhitMs(uint32_t idleMs);
+
+	/* L2-4b: single-writer AHIT (0x18) hardware Auto-Hibernate8 control. */
+	IOReturn enableAutoHibernate(uint32_t idleMs = kIOQcomUfshciAh8DefaultMs);
+	IOReturn disableAutoHibernate(const char *reason);
+	void     observeInterruptStatus(uint32_t isVal);
 
 	IOReturn copySnapshot(IOQcomUfshciSnapshot *out);
 	IOReturn copyPowerPlaneState(IOQcomUfshciPowerPlaneState *out);
@@ -151,6 +177,13 @@ private:
 	uint64_t     fBasePa;
 	uint64_t     fRegSize;
 	vm_offset_t  fBase;
+
+	bool         fAh8Configured;
+	uint32_t     fAh8IdleMs;
+	uint32_t     fAh8AhitValue;
+	uint32_t     fHibern8Enters;
+	uint32_t     fHibern8Exits;
+	uint32_t     fWriteCount;
 
 	uint32_t     fPmAttachState;
 	uint32_t     fPmCurrentState;
@@ -166,6 +199,7 @@ private:
 	bool         fPmRegistered;
 	bool         fPmStopping;
 
+	void     writeAhitLocked(uint32_t val);
 	void     fillSnapshotLocked(IOQcomUfshciSnapshot *out) const;
 	void     shutdown(void);
 	void     releaseResources(void);

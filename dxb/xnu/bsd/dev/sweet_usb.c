@@ -28,6 +28,7 @@
 #include "sweet_log_level.h"
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 extern void sweet_dwc3_notify_gadget(int running, uint32_t dsts);
+extern void sweet_dwc3_notify_link(uint32_t link_state, uint32_t dsts);
 #endif
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
@@ -950,17 +951,40 @@ ud_event(uint32_t ev)
 			ud.tx_busy = false;
 			sweet_usb_log_notify();
 			SWEET_LOG_INFO("SWEET USB: bus reset\n");
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+			sweet_dwc3_notify_link(1u, dwc_rd(DSTS));
+#endif
 			ud_start_setup();
 		} else if (type == 2) { /* connect done */
-			uint32_t speed = dwc_rd(DSTS) & 7;
+			uint32_t dsts = dwc_rd(DSTS);
+			uint32_t speed = dsts & 7;
 			/* ep0 max packet: 64 at high/full speed (modify action) */
 			ud_epcmd(0, DEPCMD_SETEPCONFIG, (0u << 1) | (64u << 3) | (2u << 30),
 			    (1u << 8) | (1u << 10) | (0u << 25), 0);
 			ud_epcmd(1, DEPCMD_SETEPCONFIG, (0u << 1) | (64u << 3) | (2u << 30),
 			    (1u << 8) | (1u << 10) | (1u << 25), 0);
 			SWEET_LOG_INFO("SWEET USB: connected, speed %u\n", speed);
-		} else if (type == 0) {
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+			sweet_dwc3_notify_link(1u, dsts);
+#endif
+		} else if (type == 0) { /* disconnect */
+			ud.configured = false;
+			ud.dtr = false;
+			ud.tx_busy = false;
 			SWEET_LOG_INFO("SWEET USB: disconnect\n");
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+			sweet_dwc3_notify_link(0u, dwc_rd(DSTS));
+#endif
+		} else if (type == 4) { /* wakeup / resume */
+			SWEET_LOG_INFO("SWEET USB: resume\n");
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+			sweet_dwc3_notify_link(1u, dwc_rd(DSTS));
+#endif
+		} else if (type == 6) { /* U3/L2/L1 suspend */
+			SWEET_LOG_INFO("SWEET USB: suspend\n");
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+			sweet_dwc3_notify_link(2u, dwc_rd(DSTS));
+#endif
 		}
 		return;
 	}
@@ -1189,8 +1213,8 @@ sweet_usb_gadget_start(vm_offset_t dwc)
 	/* High speed, address 0 */
 	uint32_t dcfg = dwc_rd(DCFG) & ~(7u | (0x7fu << 3));
 	dwc_wr(DCFG, dcfg | 0);
-	/* Events: disconnect, USB reset, connect done */
-	dwc_wr(DEVTEN, 0x7);
+	/* Events: disconnect (0), USB reset (1), connect done (2), wakeup (4), U3/L2/L1 suspend (6) */
+	dwc_wr(DEVTEN, 0x57);
 
 	SWEET_LOG_DEBUG("SWEET USB: gadget step 3: endpoint 0 setup\n");
 	/* Endpoint 0 OUT/IN: start config, control type, max packet 512 until connect done. */

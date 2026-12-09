@@ -13,6 +13,7 @@
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/c++/OSData.h>
+#include <pexpert/pexpert.h>
 #include <mach/vm_param.h>
 #include <vm/memory_types.h>
 #include <string.h>
@@ -21,6 +22,7 @@
 
 extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
 extern "C" void ml_io_unmap(vm_offset_t, vm_size_t);
+extern "C" void delay(int usec);
 
 enum : unsigned long {
 	kIOQcomUfshciPowerStateOff   = 0,
@@ -83,6 +85,34 @@ ufshciRead32(vm_offset_t base, uint32_t off)
 	return v;
 }
 
+/* Single-register writer: ONLY AHIT (0x18) is ever writable from IOQcomUFSHCI. */
+void
+IOQcomUFSHCI::writeAhitLocked(uint32_t val)
+{
+	if (!fBase) return;
+#if defined(__aarch64__)
+	__asm__ volatile("dmb oshst" ::: "memory");
+#else
+	__atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
+	*(volatile uint32_t *)(fBase + kIOQcomUfshciRegAhit) = val;
+#if defined(__aarch64__)
+	__asm__ volatile("dsb osh" ::: "memory");
+#else
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+	fWriteCount++;
+}
+
+uint32_t
+IOQcomUFSHCI::encodeAhitMs(uint32_t idleMs)
+{
+	if (idleMs == 0u) return 0u;
+	if (idleMs > kIOQcomUfshciAhitValMask) idleMs = kIOQcomUfshciAhitValMask;
+	return (kIOQcomUfshciAhitScale1Ms << kIOQcomUfshciAhitScaleSh) |
+	       (idleMs & kIOQcomUfshciAhitValMask);
+}
+
 static bool
 ufshciReadU32Prop(const IORegistryEntry *entry, const char *key, uint32_t *out)
 {
@@ -132,6 +162,12 @@ IOQcomUFSHCI::init(OSDictionary *dictionary)
 	fBasePa = 0ULL;
 	fRegSize = 0ULL;
 	fBase = 0;
+	fAh8Configured = false;
+	fAh8IdleMs = 0u;
+	fAh8AhitValue = 0u;
+	fHibern8Enters = 0u;
+	fHibern8Exits = 0u;
+	fWriteCount = 0u;
 	fPmAttachState = kIOQcomUfshciPmDetached;
 	fPmCurrentState = (uint32_t)kIOQcomUfshciPowerStateOn;
 	fPmOnCallbacks = 0u;
@@ -151,10 +187,14 @@ void
 IOQcomUFSHCI::fillSnapshotLocked(IOQcomUfshciSnapshot *out) const
 {
 	memset(out, 0, sizeof(*out));
-	out->basePa     = fBasePa;
-	out->regSize    = fRegSize;
-	out->writeCount = 0u;
-	out->ready      = fReady && !fStopping;
+	out->basePa        = fBasePa;
+	out->regSize       = fRegSize;
+	out->ah8Configured = fAh8Configured;
+	out->ah8IdleMs     = fAh8IdleMs;
+	out->hibern8Enters = __atomic_load_n(&fHibern8Enters, __ATOMIC_ACQUIRE);
+	out->hibern8Exits  = __atomic_load_n(&fHibern8Exits, __ATOMIC_ACQUIRE);
+	out->writeCount    = fWriteCount;
+	out->ready         = fReady && !fStopping;
 	if (!fBase) return;
 
 	out->cap    = ufshciRead32(fBase, kIOQcomUfshciRegCap);
@@ -273,6 +313,136 @@ IOQcomUFSHCI::start(IOService *provider)
 	    snap.devicePresent ? 1u : 0u, snap.uicCmdReady ? 1u : 0u,
 	    snap.upmcrs, pmState.registryConnected ? 1u : 0u);
 	return true;
+}
+
+IOReturn
+IOQcomUFSHCI::enableAutoHibernate(uint32_t idleMs)
+{
+	int requested = (int)idleMs;
+	(void)PE_parse_boot_argn("sweetufsah8", &requested, sizeof(requested));
+	if (requested == 0) {
+		SWEET_LOG_INFO("SWEET UFSHCI: planID=L2-4b phase=ah8-skip result=0 detail=boot-arg-disabled writes=%u\n",
+		    fWriteCount);
+		return kIOReturnSuccess;
+	}
+	if (requested < (int)kIOQcomUfshciAh8MinMs || requested > (int)kIOQcomUfshciAh8MaxMs) {
+		SWEET_LOG_WARN("SWEET UFSHCI: planID=L2-4b phase=ah8-enable result=%d detail=invalid-ms ms=%d\n",
+		    kIOReturnBadArgument, requested);
+		return kIOReturnBadArgument;
+	}
+	uint32_t ms = (uint32_t)requested;
+
+	if (!fLock) return kIOReturnNotReady;
+	IOLockLock(fLock);
+	if (!fReady || fStopping || !fBase) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotReady;
+	}
+
+	uint32_t ver = ufshciRead32(fBase, kIOQcomUfshciRegVer);
+	uint32_t cap = ufshciRead32(fBase, kIOQcomUfshciRegCap);
+	uint32_t hce = ufshciRead32(fBase, kIOQcomUfshciRegHce);
+	uint32_t hcs = ufshciRead32(fBase, kIOQcomUfshciRegHcs);
+	bool capAh8  = ((cap & kIOQcomUfshciCapAh8Bit) != 0u);
+	bool hceOn   = ((hce & kIOQcomUfshciHceEnableBit) != 0u);
+	bool linkRdy = ((hcs & (kIOQcomUfshciHcsDpBit | kIOQcomUfshciHcsUtrlRdy)) ==
+	                (kIOQcomUfshciHcsDpBit | kIOQcomUfshciHcsUtrlRdy));
+	if (ver < kIOQcomUfshciMinAh8Ver || !capAh8 || !hceOn || !linkRdy) {
+		IOLockUnlock(fLock);
+		SWEET_LOG_WARN("SWEET UFSHCI: planID=L2-4b phase=ah8-refuse result=%d ver=%#x ah8=%u hce=%#x hcs=%#x\n",
+		    kIOReturnUnsupported, ver, capAh8 ? 1u : 0u, hce, hcs);
+		return kIOReturnUnsupported;
+	}
+
+	/* Wait briefly for zero in-flight doorbells before touching AHIT. */
+	bool idle = false;
+	for (unsigned tries = 0u; tries < 100u; ++tries) {
+		uint32_t tr = ufshciRead32(fBase, kIOQcomUfshciRegUtrldbr);
+		uint32_t tm = ufshciRead32(fBase, kIOQcomUfshciRegUtmrldbr);
+		if (tr == 0u && tm == 0u) {
+			idle = true;
+			break;
+		}
+		delay(100);
+	}
+	if (!idle) {
+		IOLockUnlock(fLock);
+		SWEET_LOG_WARN("SWEET UFSHCI: planID=L2-4b phase=ah8-refuse result=%d detail=doorbell-busy\n",
+		    kIOReturnBusy);
+		return kIOReturnBusy;
+	}
+
+	uint32_t before = ufshciRead32(fBase, kIOQcomUfshciRegAhit);
+	uint32_t want   = encodeAhitMs(ms);
+	writeAhitLocked(want);
+	uint32_t after  = ufshciRead32(fBase, kIOQcomUfshciRegAhit);
+	if (after != want) {
+		writeAhitLocked(0u);
+		fAh8Configured = false;
+		fAh8IdleMs = 0u;
+		fAh8AhitValue = 0u;
+		uint32_t wrs = fWriteCount;
+		IOLockUnlock(fLock);
+		SWEET_LOG_ERROR("SWEET UFSHCI: planID=L2-4b phase=ah8-enable result=%d detail=readback-mismatch want=%#x got=%#x writes=%u\n",
+		    kIOReturnIOError, want, after, wrs);
+		return kIOReturnIOError;
+	}
+
+	fAh8Configured = true;
+	fAh8IdleMs     = ms;
+	fAh8AhitValue  = want;
+	uint32_t wrs   = fWriteCount;
+	IOLockUnlock(fLock);
+
+	setProperty("SweetUfshciAH8Ms", (unsigned long long)ms, 32);
+	SWEET_LOG_INFO("SWEET UFSHCI: planID=L2-4b phase=ah8-enable result=0 ms=%u ahit=%#x->%#x ver=%#x writes=%u\n",
+	    ms, before, after, ver, wrs);
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IOQcomUFSHCI::disableAutoHibernate(const char *reason)
+{
+	if (!fLock) return kIOReturnNotReady;
+	IOLockLock(fLock);
+	if (!fBase || !fAh8Configured) {
+		IOLockUnlock(fLock);
+		return kIOReturnSuccess;
+	}
+	uint32_t before = ufshciRead32(fBase, kIOQcomUfshciRegAhit);
+	writeAhitLocked(0u);
+	uint32_t after  = ufshciRead32(fBase, kIOQcomUfshciRegAhit);
+	fAh8Configured  = false;
+	fAh8IdleMs      = 0u;
+	fAh8AhitValue   = 0u;
+	uint32_t wrs    = fWriteCount;
+	uint32_t enters = __atomic_load_n(&fHibern8Enters, __ATOMIC_ACQUIRE);
+	uint32_t exits  = __atomic_load_n(&fHibern8Exits, __ATOMIC_ACQUIRE);
+	IOLockUnlock(fLock);
+
+	SWEET_LOG_INFO("SWEET UFSHCI: planID=L2-4b phase=ah8-disable result=0 reason=%s ahit=%#x->%#x enters=%u exits=%u writes=%u\n",
+	    reason ? reason : "unspecified", before, after, enters, exits, wrs);
+	return kIOReturnSuccess;
+}
+
+void
+IOQcomUFSHCI::observeInterruptStatus(uint32_t isVal)
+{
+	bool entered = ((isVal & kIOQcomUfshciIsUhesBit) != 0u);
+	bool exited  = ((isVal & kIOQcomUfshciIsUhxsBit) != 0u);
+	if (!entered && !exited) return;
+
+	uint32_t enters = entered
+	    ? __atomic_add_fetch(&fHibern8Enters, 1u, __ATOMIC_ACQ_REL)
+	    : __atomic_load_n(&fHibern8Enters, __ATOMIC_ACQUIRE);
+	uint32_t exits = exited
+	    ? __atomic_add_fetch(&fHibern8Exits, 1u, __ATOMIC_ACQ_REL)
+	    : __atomic_load_n(&fHibern8Exits, __ATOMIC_ACQUIRE);
+	uint32_t total = enters + exits;
+	if (total <= 4u || (total & 63u) == 0u) {
+		SWEET_LOG_INFO("SWEET UFSHCI: planID=L2-4b phase=ah8-cycle enters=%u exits=%u is=%#x ahit=%#x\n",
+		    enters, exits, isVal, fAh8AhitValue);
+	}
 }
 
 IOReturn
@@ -503,6 +673,12 @@ IOQcomUFSHCI::shutdown(void)
 
 	if (!fLock) return;
 	IOLockLock(fLock);
+	if (fBase && fAh8Configured) {
+		writeAhitLocked(0u);
+		fAh8Configured = false;
+		fAh8IdleMs = 0u;
+		fAh8AhitValue = 0u;
+	}
 	fStopping = true;
 	fReady = false;
 	IOLockUnlock(fLock);
@@ -561,8 +737,40 @@ sweet_ufshci_is_active(void)
 	return 1;
 }
 
+extern "C" int
+sweet_ufshci_enable_ah8(void)
+{
+	IOQcomUFSHCI *ctrl = IOQcomUFSHCI::copyController();
+	if (!ctrl) return -1;
+	IOReturn rc = ctrl->enableAutoHibernate(kIOQcomUfshciAh8DefaultMs);
+	ctrl->release();
+	return (rc == kIOReturnSuccess) ? 0 : -1;
+}
+
+extern "C" void
+sweet_ufshci_disable_ah8(const char *reason)
+{
+	IOQcomUFSHCI *ctrl = IOQcomUFSHCI::copyController();
+	if (!ctrl) return;
+	(void)ctrl->disableAutoHibernate(reason);
+	ctrl->release();
+}
+
+extern "C" void
+sweet_ufshci_observe_is(uint32_t is_val)
+{
+	IOQcomUFSHCI *ctrl = IOQcomUFSHCI::copyController();
+	if (!ctrl) return;
+	ctrl->observeInterruptStatus(is_val);
+	ctrl->release();
+}
+
 #else
 
-extern "C" int sweet_ufshci_is_active(void) { return 0; }
+#include <stdint.h>
+extern "C" int  sweet_ufshci_is_active(void) { return 0; }
+extern "C" int  sweet_ufshci_enable_ah8(void) { return -1; }
+extern "C" void sweet_ufshci_disable_ah8(const char *reason) { (void)reason; }
+extern "C" void sweet_ufshci_observe_is(uint32_t is_val) { (void)is_val; }
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

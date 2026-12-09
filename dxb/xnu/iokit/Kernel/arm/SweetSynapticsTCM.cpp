@@ -1242,11 +1242,11 @@ SweetSynapticsTCM::bringUp(void)
 
 	IOQcomGeniI2cSessionInfo sinfo;
 	memset(&sinfo, 0, sizeof(sinfo));
-	for (unsigned attempt = 0u; attempt < 100u; ++attempt) {
+	for (unsigned attempt = 0u; attempt < 4u; ++attempt) {
 		rc = fNub->openBus(&sinfo);
 		if (rc == kIOReturnSuccess) break;
 		if ((rc != kIOReturnNotReady && rc != kIOReturnBusy) || panelInterrupted()) break;
-		waitMs(50u);
+		waitMs(10u);
 	}
 	if (rc != kIOReturnSuccess) {
 		SWEET_LOG_ERROR("SWEET TOUCH I2C: planID=Q4G4 phase=transport mode=geni-gpi-dma wrap=%u se=%u result=%d\n",
@@ -1515,25 +1515,42 @@ SweetSynapticsTCM::workerEntry(void *arg, wait_result_t wr)
 	thread_block(THREAD_CONTINUE_NULL);
 }
 
+static bool
+tcmWaitForServiceClass(const char *className, uint64_t timeoutNs)
+{
+	if (!className) return false;
+	OSDictionary *match = IOService::serviceMatching(className);
+	if (!match) return false;
+	IOService *svc = IOService::waitForMatchingService(match, timeoutNs);
+	match->release();
+	if (!svc) return false;
+	svc->release();
+	return true;
+}
+
+bool
+SweetSynapticsTCM::waitForDependencies(void)
+{
+	/* Event-driven IOKit matching waits (strictly from worker thread, never
+	 * start()) — zero polling loops. SweetTouchPanel is optional so
+	 * sweettouchpanel=0 still falls back cleanly to owned AGPIO. */
+	constexpr uint64_t kReqTimeoutNs = 5000000000ULL;
+	constexpr uint64_t kOptTimeoutNs = 1000000000ULL;
+	bool tlmmOk  = tcmWaitForServiceClass("TLMMGPIOController", kReqTimeoutNs);
+	bool smmuOk  = tcmWaitForServiceClass("IOQcomSMMU",         kReqTimeoutNs);
+	bool clkOk   = tcmWaitForServiceClass("IOQcomQupClock",     kReqTimeoutNs);
+	bool gpiOk   = tcmWaitForServiceClass("IOQcomGPIDMA",       kReqTimeoutNs);
+	(void)tcmWaitForServiceClass("SweetTouchPanel",             kOptTimeoutNs);
+	return tlmmOk && smmuOk && clkOk && gpiOk;
+}
+
 void
 SweetSynapticsTCM::workerLoop(void)
 {
-	/* Wait briefly for parallel ADT-matched IOKit providers (TLMM + SweetTouchPanel)
-	 * so SweetTouchPanel claims gpio122 first deterministically, with zero 20 s delay. */
-	uint32_t depWaitMs = 0u;
-	while (depWaitMs < 1000u &&
-	       !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) &&
-	       !__atomic_load_n(&fPanelCancel, __ATOMIC_ACQUIRE)) {
-		if (TLMMGPIOController::getController() != NULL &&
-		    SweetTouchPanel::panelIrqViaTlmm()) {
-			break;
-		}
-		waitMs(50u);
-		depWaitMs += 50u;
-	}
+	bool depsOk = waitForDependencies();
 	SWEET_LOG_INFO(
-	    "SWEET TCM: planID=Q5 phase=deps-ready wait-ms=%u panel-irq=%u delay=%u\n",
-	    depWaitMs, SweetTouchPanel::panelIrqViaTlmm() ? 1u : 0u, fStartDelayS);
+	    "SWEET TCM: planID=Q5 phase=deps-ready mode=wait-matching ok=%u panel-irq=%u delay=%u\n",
+	    depsOk ? 1u : 0u, SweetTouchPanel::panelIrqViaTlmm() ? 1u : 0u, fStartDelayS);
 	SWEET_LOG_INFO(
 	    "SWEET TOUCH: worker thread %p; TouchComm driver starting in %u s (flip %#x sleep %u)\n",
 	    current_thread(), fStartDelayS, fFlip, fDeepSleepMode ? 1u : 0u);
