@@ -60,9 +60,12 @@ struct SweetPsciCpuStats {
 	uint64_t resTicks;
 	uint64_t d1Entries;
 	uint64_t d1Ok;
+	uint64_t d1Denied;
 	uint64_t d1Errs;
 	uint64_t d1ResTicks;
 } __attribute__((aligned(64)));
+
+constexpr int32_t kPsciRetDenied = -3;
 
 static SweetPsciCpuStats gPsciCpuStats[MAX_CPUS];
 static uint32_t gPsciIdleActive;
@@ -120,15 +123,25 @@ sweet_cpu_psci_idle(void)
 	int32_t rc = sweet_psci_call(kPsciCpuSuspend64, state, 0ULL, 0ULL);
 	uint64_t t1 = __builtin_arm_rsr64("CNTVCT_EL0");
 
-	/* Two-tier fail-safe: if D1 cluster retention fails, latch D1 off and fall back to C1. */
+	/* Two-tier fail-safe:
+	 *  - PSCI_RET_DENIED (-3) on D1 is the benign ARM PSCI 1.1 cluster race when
+	 *    another CPU exits EL3 concurrently: count it and fall back to C1 for this
+	 *    single idle entry while keeping D1 active.
+	 *  - Any other non-zero D1 error latches D1 off permanently and falls back to C1. */
 	if (tryD1 && rc != 0) {
 		if (cpu < MAX_CPUS) {
 			__atomic_add_fetch(&gPsciCpuStats[cpu].d1Entries, 1ULL, __ATOMIC_RELAXED);
-			__atomic_add_fetch(&gPsciCpuStats[cpu].d1Errs, 1ULL, __ATOMIC_RELAXED);
+			if (rc == kPsciRetDenied) {
+				__atomic_add_fetch(&gPsciCpuStats[cpu].d1Denied, 1ULL, __ATOMIC_RELAXED);
+			} else {
+				__atomic_add_fetch(&gPsciCpuStats[cpu].d1Errs, 1ULL, __ATOMIC_RELAXED);
+			}
 		}
-		__atomic_store_n(&gPsciD1LastErr, rc, __ATOMIC_RELAXED);
-		__atomic_store_n(&gPsciD1Fallback, 1u, __ATOMIC_RELEASE);
-		__atomic_store_n(&gPsciD1Active, 0u, __ATOMIC_RELEASE);
+		if (rc != kPsciRetDenied) {
+			__atomic_store_n(&gPsciD1LastErr, rc, __ATOMIC_RELAXED);
+			__atomic_store_n(&gPsciD1Fallback, 1u, __ATOMIC_RELEASE);
+			__atomic_store_n(&gPsciD1Active, 0u, __ATOMIC_RELEASE);
+		}
 		tryD1 = false;
 		t0 = __builtin_arm_rsr64("CNTVCT_EL0");
 		rc = sweet_psci_call(kPsciCpuSuspend64, baseState, 0ULL, 0ULL);
@@ -171,7 +184,7 @@ sweet_cpu_psci_log_stats(const char *reason)
 		ncpus = MAX_CPUS;
 	}
 	uint64_t entries = 0ULL, ok = 0ULL, errs = 0ULL, ticks = 0ULL;
-	uint64_t d1Entries = 0ULL, d1Ok = 0ULL, d1Errs = 0ULL, d1Ticks = 0ULL;
+	uint64_t d1Entries = 0ULL, d1Ok = 0ULL, d1Denied = 0ULL, d1Errs = 0ULL, d1Ticks = 0ULL;
 	uint32_t usedCpus = 0u;
 	for (uint32_t i = 0u; i < ncpus; i++) {
 		uint64_t e = __atomic_load_n(&gPsciCpuStats[i].entries, __ATOMIC_RELAXED);
@@ -181,6 +194,7 @@ sweet_cpu_psci_log_stats(const char *reason)
 		ticks     += __atomic_load_n(&gPsciCpuStats[i].resTicks, __ATOMIC_RELAXED);
 		d1Entries += __atomic_load_n(&gPsciCpuStats[i].d1Entries, __ATOMIC_RELAXED);
 		d1Ok      += __atomic_load_n(&gPsciCpuStats[i].d1Ok, __ATOMIC_RELAXED);
+		d1Denied  += __atomic_load_n(&gPsciCpuStats[i].d1Denied, __ATOMIC_RELAXED);
 		d1Errs    += __atomic_load_n(&gPsciCpuStats[i].d1Errs, __ATOMIC_RELAXED);
 		d1Ticks   += __atomic_load_n(&gPsciCpuStats[i].d1ResTicks, __ATOMIC_RELAXED);
 		if (e > 0ULL) {
@@ -202,11 +216,12 @@ sweet_cpu_psci_log_stats(const char *reason)
 	    (unsigned long long)errs,
 	    __atomic_load_n(&gPsciLastErr, __ATOMIC_RELAXED),
 	    (unsigned long long)resMs, usedCpus, ncpus);
-	IOLog("SWEET CPU PSCI: planID=PSCI-1b phase=cluster reason=%s d1-active=%u d1-fb=%u d1-entries=%llu d1-ok=%llu d1-err=%llu d1-rc=%d d1-ms=%llu target=%u\n",
+	IOLog("SWEET CPU PSCI: planID=PSCI-1b phase=cluster reason=%s d1-active=%u d1-fb=%u d1-entries=%llu d1-ok=%llu d1-denied=%llu d1-err=%llu d1-rc=%d d1-ms=%llu target=%u\n",
 	    why,
 	    __atomic_load_n(&gPsciD1Active, __ATOMIC_ACQUIRE),
 	    __atomic_load_n(&gPsciD1Fallback, __ATOMIC_ACQUIRE),
 	    (unsigned long long)d1Entries, (unsigned long long)d1Ok,
+	    (unsigned long long)d1Denied,
 	    (unsigned long long)d1Errs,
 	    __atomic_load_n(&gPsciD1LastErr, __ATOMIC_RELAXED),
 	    (unsigned long long)d1Ms,

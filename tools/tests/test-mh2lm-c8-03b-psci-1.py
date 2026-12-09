@@ -39,7 +39,9 @@ assert 'planID=C8-03b phase=program' in tcs_cpp
 assert 'planID=C8-03b phase=cleanup' in tcs_cpp
 assert 'planID=C8-05 phase=arm-sleep' in tcs_cpp
 assert 'planID=C8-06 phase=disarm-wake' in tcs_cpp
-assert 'SWEET RPM STATS: planID=C8-06' in tcs_cpp
+assert '0x0b221200' not in tcs_cpp, 'Must not read unverified PDC profile unit 0x0b221200'
+assert '0x0c300000' not in tcs_cpp, 'Must not read unverified AOP RPM stats 0x0c300000'
+assert 'kPsciRetDenied = -3' in cpu_cpp
 fb_inc = (tree / 'iokit/Kernel/arm/SweetFBService.inc').read_text()
 assert 'sweet_rsc_enter_display_sleep()' in fb_inc
 assert 'sweet_rsc_exit_display_sleep()' in fb_inc
@@ -207,9 +209,12 @@ struct SweetPsciCpuStats {
     uint64_t resTicks;
     uint64_t d1Entries;
     uint64_t d1Ok;
+    uint64_t d1Denied;
     uint64_t d1Errs;
     uint64_t d1ResTicks;
 } __attribute__((aligned(64)));
+
+constexpr int32_t kPsciRetDenied = -3;
 
 static SweetPsciCpuStats gPsciCpuStats[MAX_CPUS];
 static uint32_t gPsciIdleActive;
@@ -473,7 +478,7 @@ int main() {
         assert(gPsciIdleCount == 7u);
     }
 
-    // T10: PSCI-1b two-tier fail-safe: D1 failure latches D1 off and immediately falls back to C1 (not WFI).
+    // T10: PSCI-1b benign PSCI_RET_DENIED (-3) vs real D1 error (-2).
     {
         resetPsciMocks();
         gPsciIdleActive = 1u;
@@ -482,18 +487,28 @@ int main() {
         gPsciTargetCpus = 8u;
         gPsciIdleCount = 7u;
         gMockCpu = 4;
-        gMockD1Rc = -2; // TZ rejects D1
-        gMockPsciRc = 0; // C1 still succeeds
+        // First: benign PSCI_RET_DENIED (-3) -> falls back to C1 for this entry, keeps D1 ACTIVE!
+        gMockD1Rc = -3;
+        gMockPsciRc = 0;
         sweet_cpu_psci_idle();
         assert(gMockSmcCalls == 2ULL && gMockWfiCalls == 0ULL);
         assert(gMockLastState == kPsciStateC1Retention);
+        assert(gPsciD1Active == 1u && gPsciD1Fallback == 0u);
+        assert(gPsciCpuStats[4].d1Entries == 1ULL && gPsciCpuStats[4].d1Denied == 1ULL && gPsciCpuStats[4].d1Errs == 0ULL);
+        assert(gPsciCpuStats[4].ok == 1ULL);
+
+        // Second: real structural D1 error (-2) -> latches D1 off permanently and falls back to C1.
+        gMockD1Rc = -2;
+        sweet_cpu_psci_idle();
+        assert(gMockSmcCalls == 4ULL && gMockWfiCalls == 0ULL);
+        assert(gMockLastState == kPsciStateC1Retention);
         assert(gPsciD1Fallback == 1u && gPsciD1Active == 0u && gPsciD1LastErr == -2);
         assert(gPsciIdleActive == 1u && gPsciIdleFallback == 0u);
-        assert(gPsciCpuStats[4].ok == 1ULL && gPsciCpuStats[4].d1Errs == 1ULL && gPsciCpuStats[4].d1Ok == 0ULL);
+        assert(gPsciCpuStats[4].ok == 2ULL && gPsciCpuStats[4].d1Errs == 1ULL && gPsciCpuStats[4].d1Ok == 0ULL);
         assert(gPsciIdleCount == 7u);
         // Next last-core entry goes straight to C1 (1 SMC call).
         sweet_cpu_psci_idle();
-        assert(gMockSmcCalls == 3ULL && gMockLastState == kPsciStateC1Retention);
+        assert(gMockSmcCalls == 5ULL && gMockLastState == kPsciStateC1Retention);
     }
 
     // T11: C8-06 SM8150 rpm-stats (3 records) & rpmh-master-stats APSS profile decode.
@@ -529,11 +544,11 @@ int main() {
     {
         char buf[512];
         int n3 = std::snprintf(buf, sizeof(buf),
-            "SWEET CPU PSCI: planID=PSCI-1b phase=cluster reason=display-wake d1-active=1 d1-fb=0 d1-entries=999999999 d1-ok=999999999 d1-err=0 d1-rc=0 d1-ms=999999999 target=8");
+            "SWEET CPU PSCI: planID=PSCI-1b phase=cluster reason=display-wake d1-active=1 d1-fb=0 d1-entries=999999999 d1-ok=999999999 d1-denied=999999 d1-err=0 d1-rc=0 d1-ms=999999999 target=8");
         int n4 = std::snprintf(buf, sizeof(buf),
             "[INFO] SWEET RSC SLEEP TCS: planID=C8-05 phase=arm-sleep result=0 cycle=99 s-slot=2 w-slot=5 addr=0x30090 s-en=0x1 w-en=0x1 writes=24");
         int n5 = std::snprintf(buf, sizeof(buf),
-            "[INFO] SWEET RPM STATS: planID=C8-06 phase=wake off=0xf000 r0=aosd:9999/999999ms r1=cxsd:9999/999999ms r2=ddr:9999/999999ms apss-ok=1 apss-v=1,1");
+            "[INFO] SWEET RSC SLEEP TCS: planID=C8-06 phase=disarm-wake result=0 cycle=99 clean=1 armed-ms=999999 s-en=0 w-en=0 writes=12");
         assert(n3 > 0 && n3 <= 254);
         assert(n4 > 0 && n4 <= 254);
         assert(n5 > 0 && n5 <= 254);
@@ -598,6 +613,9 @@ mutations = [
     ('M8_corrupt_apss_valid_bit',
      tcs_fns.replace('out->pdEndValid   = (words[10] & 1u) != 0u;', 'out->pdEndValid   = (words[0] & 1u) != 0u;'),
      psci_fns),
+    ('M9_disable_d1_on_denied',
+     tcs_fns,
+     psci_fns.replace('if (rc != kPsciRetDenied) {', 'if (true) {')),
 ]
 
 for name, mtcs, mpsci in mutations:

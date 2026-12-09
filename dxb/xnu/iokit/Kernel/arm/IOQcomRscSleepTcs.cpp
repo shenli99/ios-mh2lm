@@ -18,83 +18,29 @@ constexpr uint64_t kAppsDbLocatorPa   = 0x0c3f000cULL;
 constexpr uint64_t kAppsDbLocatorLen  = 8ULL;
 constexpr uint32_t kAppsDbMagic       = 0x0c0330dbu;
 constexpr uint32_t kAppsDbHeaderBytes = 144u;
-constexpr uint64_t kRpmStatsBasePa    = 0x0c300000ULL;
-constexpr uint64_t kRpmStatsOffPa     = 0x0c3f0004ULL;
-constexpr uint32_t kRpmStatsMaxOff    = 0x100000u - 96u;
-constexpr uint64_t kApssProfilePa     = 0x0b221200ULL;
-constexpr uint64_t kApssProfileLen    = 0x60ULL;
 
 static uint32_t gCachedXoAddr;
 static bool     gSleepTcsArmed;
 static uint32_t gSleepCycles;
 static uint32_t gWakeCycles;
+static uint64_t gSleepArmedTicks;
 
 extern "C" void sweet_cpu_psci_log_stats(const char *reason);
 
-static bool
-readPhysWordsRo(uint64_t pa, uint32_t wordCount, uint32_t *outWords)
+static uint64_t
+readArchTicks(void)
 {
-	if (!outWords || wordCount == 0u) {
-		return false;
-	}
-	IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
-	    pa, (uint64_t)wordCount * sizeof(uint32_t), kIODirectionIn);
-	if (!desc) {
-		return false;
-	}
-	IOMemoryMap *map = desc->map(kIOMapInhibitCache);
-	if (!map) {
-		desc->release();
-		return false;
-	}
-	const volatile uint32_t *src =
-	    (const volatile uint32_t *)map->getVirtualAddress();
-	for (uint32_t i = 0u; i < wordCount; i++) {
-		outWords[i] = src[i];
-	}
 #if defined(__aarch64__)
-	__asm__ volatile("dmb oshld" ::: "memory");
+	return __builtin_arm_rsr64("CNTVCT_EL0");
+#else
+	return 0ULL;
 #endif
-	map->release();
-	desc->release();
-	return true;
 }
 
-static void
-logRpmAndApssStats(const char *phase)
+static uint64_t
+ticksToMs(uint64_t dt)
 {
-	uint32_t offWord = 0u;
-	uint32_t rpmWords[IOQcomRscSleepTcs::kRpmStatWords] = {};
-	IOQcomRpmStatRecord recs[IOQcomRscSleepTcs::kRpmStatRecords] = {};
-	bool rpmOk = false;
-	if (readPhysWordsRo(kRpmStatsOffPa, 1u, &offWord) &&
-	    (offWord & 3u) == 0u && offWord <= kRpmStatsMaxOff &&
-	    readPhysWordsRo(kRpmStatsBasePa + offWord,
-	        IOQcomRscSleepTcs::kRpmStatWords, rpmWords)) {
-		rpmOk = IOQcomRscSleepTcs::decodeRpmStats(
-		    rpmWords, IOQcomRscSleepTcs::kRpmStatWords,
-		    recs, IOQcomRscSleepTcs::kRpmStatRecords);
-	}
-	uint32_t apssWords[IOQcomRscSleepTcs::kApssProfWords] = {};
-	IOQcomApssProfileStats apss = {};
-	bool apssOk = readPhysWordsRo(kApssProfilePa,
-	    IOQcomRscSleepTcs::kApssProfWords, apssWords) &&
-	    IOQcomRscSleepTcs::decodeApssProfile(
-	        apssWords, IOQcomRscSleepTcs::kApssProfWords, &apss);
-
-	if (rpmOk) {
-		SWEET_LOG_INFO("SWEET RPM STATS: planID=C8-06 phase=%s off=%#x r0=%s:%u/%llums r1=%s:%u/%llums r2=%s:%u/%llums apss-ok=%u apss-v=%u,%u\n",
-		    phase ? phase : "obs", offWord,
-		    recs[0].name, recs[0].count, (unsigned long long)recs[0].accumMs,
-		    recs[1].name, recs[1].count, (unsigned long long)recs[1].accumMs,
-		    recs[2].name, recs[2].count, (unsigned long long)recs[2].accumMs,
-		    apssOk ? 1u : 0u,
-		    apss.pdEndValid ? 1u : 0u, apss.puStartValid ? 1u : 0u);
-	} else {
-		SWEET_LOG_INFO("SWEET RPM STATS: planID=C8-06 phase=%s rpm-ok=0 off=%#x apss-ok=%u apss-v=%u,%u\n",
-		    phase ? phase : "obs", offWord, apssOk ? 1u : 0u,
-		    apss.pdEndValid ? 1u : 0u, apss.puStartValid ? 1u : 0u);
-	}
+	return dt / (uint64_t)IOQcomRscSleepTcs::kArchTimerKhz;
 }
 
 struct DbReaderCtx {
@@ -522,10 +468,10 @@ sweet_rsc_enter_display_sleep(void)
 	}
 	gSleepTcsArmed = true;
 	gSleepCycles++;
+	gSleepArmedTicks = readArchTicks();
 	SWEET_LOG_INFO("SWEET RSC SLEEP TCS: planID=C8-05 phase=arm-sleep result=0 cycle=%u s-slot=%u w-slot=%u addr=%#x s-en=%#x w-en=%#x writes=%u\n",
 	    gSleepCycles, st.sleepSlot, st.wakeSlot, gCachedXoAddr,
 	    st.sleepEnable, st.wakeEnable, st.writes);
-	logRpmAndApssStats("sleep");
 	sweet_cpu_psci_log_stats("display-sleep");
 	return 0;
 }
@@ -536,6 +482,9 @@ sweet_rsc_exit_display_sleep(void)
 	if (!gSleepTcsArmed) {
 		return 0;
 	}
+	uint64_t nowTicks = readArchTicks();
+	uint64_t armedMs = (nowTicks >= gSleepArmedTicks)
+	    ? ticksToMs(nowTicks - gSleepArmedTicks) : 0ULL;
 	const SweetAppsDoor *door = sweet_apps_door();
 	uint32_t writes = 0u;
 	IOReturn kr = IOQcomRscSleepTcs::invalidateAll(door, &writes);
@@ -549,9 +498,8 @@ sweet_rsc_exit_display_sleep(void)
 	bool cleanOk = (kr == kIOReturnSuccess && sEn == 0u && wEn == 0u);
 	gSleepTcsArmed = false;
 	gWakeCycles++;
-	SWEET_LOG_INFO("SWEET RSC SLEEP TCS: planID=C8-06 phase=disarm-wake result=%d cycle=%u clean=%u s-en=%#x w-en=%#x writes=%u\n",
-	    kr, gWakeCycles, cleanOk ? 1u : 0u, sEn, wEn, writes);
-	logRpmAndApssStats("wake");
+	SWEET_LOG_INFO("SWEET RSC SLEEP TCS: planID=C8-06 phase=disarm-wake result=%d cycle=%u clean=%u armed-ms=%llu s-en=%#x w-en=%#x writes=%u\n",
+	    kr, gWakeCycles, cleanOk ? 1u : 0u, (unsigned long long)armedMs, sEn, wEn, writes);
 	sweet_cpu_psci_log_stats("display-wake");
 	return cleanOk ? 0 : -1;
 }
@@ -601,7 +549,6 @@ sweet_rsc_verify_c8_03b(void)
 	bool cleanOk = (ckr == kIOReturnSuccess && sEnAfter == 0u && wEnAfter == 0u);
 	SWEET_LOG_INFO("SWEET RSC SLEEP TCS: planID=C8-03b phase=cleanup result=%d clean=%u s-en=%#x w-en=%#x total-writes=%u\n",
 	    ckr, cleanOk ? 1u : 0u, sEnAfter, wEnAfter, st.writes + cleanWrites);
-	logRpmAndApssStats("boot");
 	return cleanOk ? 0 : -1;
 }
 
