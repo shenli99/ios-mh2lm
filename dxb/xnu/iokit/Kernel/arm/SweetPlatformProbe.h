@@ -36,12 +36,16 @@ struct SweetPlatformProbeSummary {
 	bool qupGccOk;
 	bool qupSe17Read;
 	bool gsiRead;
+	bool rscTcsOk;
 	uint32_t pdcEnabledCount;
 	uint32_t smmuNumSmr;
 	uint32_t smmuNumCb;
 	uint32_t smmuValidSmr;
 	uint32_t smmuFreeCb;
 	uint32_t qupProto;
+	uint32_t rscTcsCount;
+	uint32_t rscNcpt;
+	uint32_t rscNonEmptySlots;
 	uint32_t totalReads;
 	uint32_t totalWrites; /* structurally always 0 */
 };

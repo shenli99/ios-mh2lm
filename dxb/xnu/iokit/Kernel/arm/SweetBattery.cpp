@@ -161,6 +161,10 @@ private:
 	SweetSpmiMuxClient *fMuxClient;
 	bool fSettlePending;
 	unsigned fIrqMode, fIrqSamples, fSettleBudget;
+	uint32_t fCoalesceMs;
+	uint64_t fLastStormSampleNs;
+	unsigned fCoalescedEvents, fCoalescedDrops;
+	bool fCoalescePending;
 	volatile unsigned fIrqPending, fIrqNotifications;
 	volatile uint64_t fIrqNotifyTime;
 	bool fTimerAdded, fRunning, fReal;
@@ -1071,6 +1075,44 @@ SweetBattery::irqAction(OSObject *owner, IOInterruptEventSource *, int count)
 		return;
 	}
 	uint64_t notified = __atomic_load_n(&self->fIrqNotifyTime, __ATOMIC_ACQUIRE);
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	/* L2-2: coalesce rapid repeat battery-chgr / battery-usbin-uv storms
+	 * (e.g. weak USB host port oscillating at ~10 Hz) into at most one full
+	 * SPMI snapshot per fCoalesceMs (default 1000 ms). First edge and all
+	 * safety / plug / Type-C / MSOC / temp / watchdog IRQs run immediately. */
+	constexpr unsigned kStormMask = SWEET_BATT_IRQ_CHG | SWEET_BATT_IRQ_INPUT_FAULT;
+	if (self->fCoalesceMs > 0u && (pending & ~kStormMask) == 0u &&
+	    self->fIrqSamples > 0u && self->fLastStormSampleNs != 0ULL && self->fTimer) {
+		uint64_t nowTicks = 0, nowNs = 0;
+		clock_get_uptime(&nowTicks);
+		absolutetime_to_nanoseconds(nowTicks, &nowNs);
+		uint64_t elapsedMs = (nowNs >= self->fLastStormSampleNs)
+		    ? ((nowNs - self->fLastStormSampleNs) / 1000000ULL)
+		    : 0ULL;
+		if (elapsedMs < (uint64_t)self->fCoalesceMs) {
+			self->fCoalescedEvents |= pending;
+			++self->fCoalescedDrops;
+			if (!self->fCoalescePending) {
+				self->fCoalescePending = true;
+				uint32_t remMs = self->fCoalesceMs - (uint32_t)elapsedMs;
+				if (remMs < 10u) remMs = 10u;
+				if (!self->fSettlePending) {
+					self->fTimer->setTimeoutMS(remMs);
+				}
+			}
+			if (self->fCoalescedDrops == 1u || (self->fCoalescedDrops & 63u) == 0u) {
+				SWEET_LOG_INFO("SWEET BATT IRQ: planID=L2-2 phase=coalesce events=%#x suppressed=%u window-ms=%u\n",
+				    self->fCoalescedEvents, self->fCoalescedDrops, self->fCoalesceMs);
+			}
+			return;
+		}
+	}
+	if (self->fCoalescedEvents) {
+		pending |= self->fCoalescedEvents;
+		self->fCoalescedEvents = 0u;
+		self->fCoalescePending = false;
+	}
+#endif
 	if ((pending & SWEET_BATT_IRQ_FAULT) && self->fRuntimeMode) {
 		self->fController.fault = true;
 		self->fController.faultReasons = SB_R_HARDWARE;
@@ -1086,6 +1128,9 @@ SweetBattery::irqAction(OSObject *owner, IOInterruptEventSource *, int count)
 	++self->fIrqSamples;
 	uint64_t now, elapsed;
 	clock_get_uptime(&now);
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	absolutetime_to_nanoseconds(now, &self->fLastStormSampleNs);
+#endif
 	absolutetime_to_nanoseconds(now >= notified ? now - notified : 0, &elapsed);
 	SWEET_LOG_INFO("SWEET BATT IRQ: refresh events=%#x source=irq notifications=%u samples=%u ies-count=%d route-to-publish-us=%llu healthy=%u\n",
 	    pending, __atomic_load_n(&self->fIrqNotifications, __ATOMIC_ACQUIRE),
@@ -1169,6 +1214,24 @@ SweetBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
 			SWEET_LOG_INFO("SWEET BATT IRQ: refresh source=bounded-confirm healthy=%u\n",
 			    self->fIrqFailed ? 0 : 1);
 		}
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+		if (self->fIrqAttached && self->fCoalescePending && self->fCoalescedEvents) {
+			unsigned ce = self->fCoalescedEvents;
+			unsigned drops = self->fCoalescedDrops;
+			self->fCoalescedEvents = 0u;
+			self->fCoalescePending = false;
+			self->fRuntimeInputEvents = ce & (SWEET_BATT_IRQ_USB | SWEET_BATT_IRQ_SOURCE |
+			    SWEET_BATT_IRQ_TYPEC | SWEET_BATT_IRQ_INPUT_FAULT);
+			self->fSettleBudget = 1;
+			self->poll();
+			++self->fIrqSamples;
+			uint64_t nowTicks = 0;
+			clock_get_uptime(&nowTicks);
+			absolutetime_to_nanoseconds(nowTicks, &self->fLastStormSampleNs);
+			SWEET_LOG_INFO("SWEET BATT IRQ: planID=L2-2 phase=flush events=%#x suppressed=%u samples=%u healthy=%u\n",
+			    ce, drops, self->fIrqSamples, self->fIrqFailed ? 0 : 1);
+		}
+#endif
 		return;
 	}
 	self->poll();
@@ -2025,6 +2088,11 @@ SweetBattery::start(IOService *provider)
 	int adcPreflight = 0;
 	(void)PE_parse_boot_argn("sweetbattadcdiag", &adcPreflight, sizeof(adcPreflight));
 	fAdcPreflightRequested = adcPreflight == 1;
+	int coalesceMs = 1000;
+	(void)PE_parse_boot_argn("sweetbattcoalesce", &coalesceMs, sizeof(coalesceMs));
+	if (coalesceMs < 0) coalesceMs = 0;
+	if (coalesceMs > 10000) coalesceMs = 10000;
+	fCoalesceMs = (uint32_t)coalesceMs;
 #endif
 	int diag = 0;
 	(void)PE_parse_boot_argn("sweetbattdiag", &diag, sizeof(diag));
@@ -2190,6 +2258,8 @@ SweetBattery::stopPolling(OSObject *owner, void *, void *, void *, void *)
 		self->fMuxClient->detach();
 	}
 	self->fIrqAttached = false;
+	self->fCoalescePending = false;
+	self->fCoalescedEvents = 0u;
 #endif
 	if (self->fMonitor) {
 		self->fMonitor->cancelTimeout();

@@ -27,17 +27,60 @@ static uint32_t sweet_cpus_registered;
 
 /* SMCCC 1.0: x0 is the signed PSCI result; do not assume x1-x17 survive. */
 static int32_t
-sweet_psci_cpu_on(uint64_t target, uint64_t entry, uint64_t context)
+sweet_psci_call(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3)
 {
-	register uint64_t x0 __asm__("x0") = 0xC4000003ULL;
-	register uint64_t x1 __asm__("x1") = target;
-	register uint64_t x2 __asm__("x2") = entry;
-	register uint64_t x3 __asm__("x3") = context;
+	register uint64_t x0 __asm__("x0") = fid;
+	register uint64_t x1 __asm__("x1") = a1;
+	register uint64_t x2 __asm__("x2") = a2;
+	register uint64_t x3 __asm__("x3") = a3;
 	__asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : :
 	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
 	    "x14", "x15", "x16", "x17", "cc", "memory");
 	return (int32_t)x0;
 }
+
+static int32_t
+sweet_psci_cpu_on(uint64_t target, uint64_t entry, uint64_t context)
+{
+	return sweet_psci_call(0xC4000003ULL, target, entry, context);
+}
+
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+/* PSCI-0: strictly read-only SMCCC PSCI capability discovery (0 state transitions). */
+static void
+sweet_psci_probe_capabilities(void)
+{
+	constexpr uint64_t kPsciVersion       = 0x84000000ULL;
+	constexpr uint64_t kPsciFeatures      = 0x8400000AULL;
+	constexpr uint64_t kPsciCpuOff        = 0x84000002ULL;
+	constexpr uint64_t kPsciCpuSuspend64  = 0xC4000001ULL;
+	constexpr uint64_t kPsciSysSuspend64  = 0xC400000EULL;
+	constexpr uint64_t kPsciStatRes64     = 0xC4000010ULL;
+	constexpr uint64_t kPsciStatCnt64     = 0xC4000011ULL;
+
+	uint32_t ver = (uint32_t)sweet_psci_call(kPsciVersion, 0, 0, 0);
+	uint32_t major = (ver >> 16) & 0xffffu;
+	uint32_t minor = ver & 0xffffu;
+	int32_t suspFeat    = -1;
+	int32_t sysSuspFeat = -1;
+	int32_t cpuOffFeat  = -1;
+	int32_t statResFeat = -1;
+	int32_t statCntFeat = -1;
+	if (major >= 1u) {
+		suspFeat    = sweet_psci_call(kPsciFeatures, kPsciCpuSuspend64, 0, 0);
+		sysSuspFeat = sweet_psci_call(kPsciFeatures, kPsciSysSuspend64, 0, 0);
+		cpuOffFeat  = sweet_psci_call(kPsciFeatures, kPsciCpuOff, 0, 0);
+		statResFeat = sweet_psci_call(kPsciFeatures, kPsciStatRes64, 0, 0);
+		statCntFeat = sweet_psci_call(kPsciFeatures, kPsciStatCnt64, 0, 0);
+	}
+	uint32_t extFmt = (suspFeat >= 0 && ((suspFeat >> 1) & 1)) ? 1u : 0u;
+	uint32_t osiMod = (suspFeat >= 0 && (suspFeat & 1)) ? 1u : 0u;
+	IOLog("SWEET CPU PSCI: planID=PSCI-0 ver=%u.%u (%#x) cpu-susp=%#x ext=%u osi=%u sys-susp=%#x cpu-off=%#x stat-res=%#x stat-cnt=%#x writes=0\n",
+	    major, minor, ver, (uint32_t)suspFeat, extFmt, osiMod,
+	    (uint32_t)sysSuspFeat, (uint32_t)cpuOffFeat,
+	    (uint32_t)statResFeat, (uint32_t)statCntFeat);
+}
+#endif
 
 class SweetCPU : public IOCPU {
 	OSDeclareDefaultStructors(SweetCPU);
@@ -175,6 +218,9 @@ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
 	ml_set_max_cpus(topology->max_cpu_id + 1);
 	IOLog("SWEET CPU: %u/%u CPUs initialized, SGI1 verified\n",
 	    topology->num_cpus, topology->num_cpus);
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	sweet_psci_probe_capabilities();
+#endif
 	thread_terminate(current_thread());
 }
 

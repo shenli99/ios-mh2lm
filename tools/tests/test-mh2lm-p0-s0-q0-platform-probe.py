@@ -178,6 +178,18 @@ int main() {
   bus.regs[0x00c24080ULL] = 0x1000000au; /* GPII 1 CH1 */
   bus.regs[0x00c25000ULL] = 0x10010002u; /* GPII 1 EV0 */
 
+  /* C8-03a: Apps RSC DRV2 (8 TCS, 16 NCPT; slot 2 pre-populated for decode test) */
+  bus.regs[0x18220000ULL + 0x00u] = 0x00020100u; /* DRV_ID */
+  bus.regs[0x18220000ULL + 0x04u] = 0x00000001u; /* SOLVER_CONFIG */
+  bus.regs[0x18220000ULL + 0x0cu] = (16u << 27) | (8u << 12); /* tcs=8, ncpt=16 */
+  bus.regs[0x18220d00ULL + 0x00u] = 0x00000003u; /* TCS_IRQ_ENABLE */
+  bus.regs[0x18220d00ULL + 0x04u] = 0x00000000u; /* TCS_IRQ_STATUS */
+  bus.regs[0x18220d00ULL + 2u * 0x2a0u + 0x14u] = 0x00000000u; /* slot 2 ctrl */
+  bus.regs[0x18220d00ULL + 2u * 0x2a0u + 0x18u] = 0x00000001u; /* slot 2 idle */
+  bus.regs[0x18220d00ULL + 2u * 0x2a0u + 0x1cu] = 0x00000001u; /* slot 2 cmdEn=1 */
+  bus.regs[0x18220d00ULL + 2u * 0x2a0u + 0x34u] = 0x00030010u; /* slot 2 cmd0 addr */
+  bus.regs[0x18220d00ULL + 2u * 0x2a0u + 0x38u] = 0x00000003u; /* slot 2 cmd0 data */
+
   SweetPlatformProbeOps ops = {&bus, FakeBus::mapRo, FakeBus::unmapRo, FakeBus::read32};
   SweetPlatformProbeSummary sum{};
   sweet_platform_probe_execute(&ops, &sum);
@@ -189,11 +201,14 @@ int main() {
   assert(sum.smmuOk && sum.smmuNumSmr == 128u && sum.smmuNumCb == 56u);
   assert(sum.smmuValidSmr == 3u && sum.smmuFreeCb == 54u);
   assert(sum.qupGccOk && sum.qupSe17Read && sum.gsiRead && sum.qupProto == 3u);
+  assert(sum.rscTcsOk && sum.rscTcsCount == 8u && sum.rscNcpt == 16u && sum.rscNonEmptySlots == 1u);
   assert(sum.totalWrites == 0u && sum.totalReads > 300u);
   assert(hasLog("SWEET PDC PROBE: base=0xb220000 banks=0x2,0x100,0,0 enabled=2 writes=0"));
   assert(hasLog("SWEET SMMU PROBE: targets mdss=i0:t0:cb2 qup2-se=none qup2-gpi=i1:t1:cb0 usb0=i2:t0:cb5 ufs=none"));
   assert(hasLog("SWEET QUPV3 PROBE: wrap2 ver=0x20040000 se17=0xc80000 st=0 mclk=0x11 fw=0x30020500 proto=3 dma=0x1 hwp0=0x800 hwp1=0 writes=0"));
   assert(hasLog("SWEET GSI PROBE: gpi2=0xc00000 gpii=1 ch0=0x10000002 ch1=0x1000000a ev0=0x10010002 "));
+  assert(hasLog("SWEET RSC TCS PROBE: planID=C8-03a drv=2 id=0x20100 solver=0x1 tcs=8 ncpt=16 irq-en=0x3 irq-st=0 writes=0"));
+  assert(hasLog("s2:c=0,st=0x1,en=0x1,a0=0x30010,d0=0x3"));
   assert(hasLog("SWEET PLATFORM PROBE: planID=P0S0Q0G0 result=0 pdc=1 smmu=1 qupv3=1 gsi=1 "));
   checkAllLineLengths();
  }

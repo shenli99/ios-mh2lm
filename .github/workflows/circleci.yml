@@ -607,6 +607,12 @@ jobs:
             require_marker xnu/bsd/dev/sweet_usb.c 'dwc_wr(DEVTEN, 0x57);'
             require_marker xnu/bsd/dev/sweet_ufs.c 'sweet_ufshci_enable_ah8();'
             require_marker xnu/bsd/dev/sweet_ufs.c 'sweet_ufshci_disable_ah8("scsi-timeout");'
+            # 0223: L2-2 SweetBattery/Mux IRQ storm coalescing + C8-03a Apps RSC SLEEP/WAKE TCS 0-write probe + PSCI-0 read-only feature discovery.
+            require_marker xnu/iokit/Kernel/arm/SweetBattery.cpp 'SWEET BATT IRQ: planID=L2-2 phase=coalesce events=%#x suppressed=%u window-ms=%u'
+            require_marker xnu/iokit/Kernel/arm/SweetBattery.cpp 'SWEET BATT IRQ: planID=L2-2 phase=flush events=%#x suppressed=%u samples=%u healthy=%u'
+            require_marker xnu/iokit/Kernel/arm/SweetSpmiInterruptMux.cpp 'bool noisyBattStorm = (route.group == MUX_BATTERY &&'
+            require_marker xnu/iokit/Kernel/arm/SweetPlatformProbe.cpp 'SWEET RSC TCS PROBE: planID=C8-03a drv=2 id=%#x solver=%#x tcs=%u ncpt=%u irq-en=%#x irq-st=%#x writes=0'
+            require_marker xnu/iokit/Kernel/arm/SweetCPU.cpp 'SWEET CPU PSCI: planID=PSCI-0 ver=%u.%u (%#x) cpu-susp=%#x ext=%u osi=%u sys-susp=%#x cpu-off=%#x stat-res=%#x stat-cnt=%#x writes=0'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=executor result=0 channel=display drv=%u owner=%s intid=%u epoch=%u windows=%u ranges=%u stores=0 writes-at-start=0 workloop=own'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=line result=0 channel=display drv=%u intid=%u epoch=%u owner=channel; ACTIVE completion on own workloop, no status polling'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=install result=0 channel=display drv=%u epoch=%u detail=completion-client'

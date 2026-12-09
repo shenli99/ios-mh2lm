@@ -47,6 +47,14 @@ constexpr uint64_t kQup2Se17Pa   = 0x00c80000ULL;
 constexpr uint64_t kQup2Gpii1Pa  = 0x00c24000ULL; /* 0x00c00000 + 0x20000 + 0x4000*1 */
 constexpr uint32_t kQup2GpiiSize = 0x00004000u;
 
+/* C8-03a: Apps RSC DRV2 (0x18220000) & TCS array (0x18220d00, stride 0x2a0). */
+constexpr uint64_t kAppsRscDrvPa   = 0x18220000ULL;
+constexpr uint32_t kAppsRscDrvSize = 0x00000100u;
+constexpr uint64_t kAppsRscTcsPa   = 0x18220d00ULL;
+constexpr uint32_t kAppsRscTcsSize = 0x00003000u;
+constexpr uint32_t kAppsRscStride  = 0x000002a0u;
+constexpr uint32_t kAppsRscMaxTcs  = 12u;
+
 uintptr_t
 hwMapRo(void *, uint64_t phys, uint32_t size)
 {
@@ -306,6 +314,71 @@ probeQupv3AndGsi(const SweetPlatformProbeOps *ops, SweetPlatformProbeSummary *su
 	}
 }
 
+void
+probeAppsRscTcs(const SweetPlatformProbeOps *ops, SweetPlatformProbeSummary *sum)
+{
+	/* C8-03a: strictly read-only arrival snapshot of Apps RSC DRV2 SLEEP/WAKE
+	 * TCS layout (slots 0..tcsCount-1, stride 0x2a0). Zero MMIO writes. */
+	uintptr_t drv = ops->map_ro(ops->ctx, kAppsRscDrvPa, kAppsRscDrvSize);
+	uintptr_t tcs = ops->map_ro(ops->ctx, kAppsRscTcsPa, kAppsRscTcsSize);
+	if (!drv || !tcs) {
+		if (tcs) ops->unmap_ro(ops->ctx, tcs, kAppsRscTcsSize);
+		if (drv) ops->unmap_ro(ops->ctx, drv, kAppsRscDrvSize);
+		SWEET_LOG_WARN("SWEET RSC TCS PROBE: planID=C8-03a map-failed writes=0\n");
+		return;
+	}
+	uint32_t id     = probeRd(ops, drv, 0x00u, sum);
+	uint32_t solver = probeRd(ops, drv, 0x04u, sum);
+	uint32_t cfg    = probeRd(ops, drv, 0x0cu, sum);
+	uint32_t irqEn  = probeRd(ops, tcs, 0x00u, sum);
+	uint32_t irqSt  = probeRd(ops, tcs, 0x04u, sum);
+
+	uint32_t tcsCount = (cfg >> 12) & 0x3fu;
+	uint32_t ncpt     = (cfg >> 27) & 0x1fu;
+	if (tcsCount > kAppsRscMaxTcs) tcsCount = kAppsRscMaxTcs;
+
+	sum->rscTcsOk    = true;
+	sum->rscTcsCount = tcsCount;
+	sum->rscNcpt     = ncpt;
+	SWEET_LOG_INFO(
+	    "SWEET RSC TCS PROBE: planID=C8-03a drv=2 id=%#x solver=%#x tcs=%u ncpt=%u irq-en=%#x irq-st=%#x writes=0\n",
+	    id, solver, tcsCount, ncpt, irqEn, irqSt);
+
+	for (uint32_t baseSlot = 0; baseSlot < tcsCount; baseSlot += 4u) {
+		char row[220];
+		size_t pos = 0;
+		uint32_t endSlot = (baseSlot + 4u < tcsCount) ? (baseSlot + 4u) : tcsCount;
+		int n = snprintf(row, sizeof(row), "slots=%u..%u", baseSlot, endSlot - 1u);
+		if (n > 0) pos = (size_t)n;
+		for (uint32_t s = baseSlot; s < endSlot; ++s) {
+			uint32_t off = s * kAppsRscStride;
+			if (off + 0x40u > kAppsRscTcsSize) break;
+			uint32_t ctrl  = probeRd(ops, tcs, off + 0x14u, sum);
+			uint32_t st    = probeRd(ops, tcs, off + 0x18u, sum);
+			uint32_t cmdEn = probeRd(ops, tcs, off + 0x1cu, sum);
+			if (cmdEn != 0u) {
+				sum->rscNonEmptySlots++;
+				uint32_t c0Addr = probeRd(ops, tcs, off + 0x34u, sum);
+				uint32_t c0Data = probeRd(ops, tcs, off + 0x38u, sum);
+				if (pos < sizeof(row)) {
+					int m = snprintf(row + pos, sizeof(row) - pos,
+					    " s%u:c=%#x,st=%#x,en=%#x,a0=%#x,d0=%#x",
+					    s, ctrl, st, cmdEn, c0Addr, c0Data);
+					if (m > 0) pos += ((size_t)m < sizeof(row) - pos) ? (size_t)m : (sizeof(row) - pos - 1u);
+				}
+			} else if (pos < sizeof(row)) {
+				int m = snprintf(row + pos, sizeof(row) - pos,
+				    " s%u:c=%#x,st=%#x,en=0", s, ctrl, st);
+				if (m > 0) pos += ((size_t)m < sizeof(row) - pos) ? (size_t)m : (sizeof(row) - pos - 1u);
+			}
+		}
+		SWEET_LOG_INFO("SWEET RSC TCS PROBE: planID=C8-03a %s writes=0\n", row);
+	}
+
+	ops->unmap_ro(ops->ctx, tcs, kAppsRscTcsSize);
+	ops->unmap_ro(ops->ctx, drv, kAppsRscDrvSize);
+}
+
 } /* namespace */
 
 extern "C" void
@@ -322,6 +395,7 @@ sweet_platform_probe_execute(const SweetPlatformProbeOps *ops,
 	probePdc(ops, sum);
 	probeSmmu(ops, sum);
 	probeQupv3AndGsi(ops, sum);
+	probeAppsRscTcs(ops, sum);
 	SWEET_LOG_INFO("SWEET PLATFORM PROBE: planID=P0S0Q0G0 result=0 pdc=%u smmu=%u qupv3=%u gsi=%u reads=%u writes=0\n",
 	    sum->pdcOk ? 1u : 0u, sum->smmuOk ? 1u : 0u,
 	    sum->qupSe17Read ? 1u : 0u, sum->gsiRead ? 1u : 0u,

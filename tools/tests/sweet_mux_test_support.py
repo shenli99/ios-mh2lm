@@ -295,6 +295,10 @@ public:
     IOInterruptEventSource *fIrqEvent;
     bool fRunning=true, fIrqAttached=false, fIrqFailed=false, fMuxWatching=false;
     bool fSettlePending=false, healthy=false, waiting=false, valid=true;
+    uint32_t fCoalesceMs=0;
+    uint64_t fLastStormSampleNs=0;
+    unsigned fCoalescedEvents=0, fCoalescedDrops=0;
+    bool fCoalescePending=false;
     unsigned fIrqMode=2, fIrqSamples=0, fSettleBudget=0, reads=0, publications=0;
     unsigned fRuntimeInputEvents=0,fDependencyMode=0;
     bool fWatchdogPending=false, fTempIrq=false;

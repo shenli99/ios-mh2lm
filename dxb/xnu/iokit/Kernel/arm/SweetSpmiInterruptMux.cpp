@@ -526,7 +526,12 @@ SweetSpmiInterruptMux::logBatch(const SweetMuxIrqTrace *batch, unsigned acknowle
 		if (!(acknowledged & (1u << i))) { continue; }
 		const MuxRoute &route = routes[i];
 		const SweetMuxIrqTrace &t = batch[i];
-		if (route.group != MUX_KEYS || routeCount <= 32 || (routeCount & 63u) == 0) {
+		bool noisyBattStorm = (route.group == MUX_BATTERY &&
+		    (route.token == SWEET_BATT_IRQ_CHG || route.token == SWEET_BATT_IRQ_INPUT_FAULT));
+		bool allowLog = (route.group == MUX_KEYS)
+		    ? (routeCount <= 32 || (routeCount & 63u) == 0)
+		    : (!noisyBattStorm || t.hits <= 32u || (t.hits & 63u) == 0u);
+		if (allowLog) {
 			if (route.group == MUX_ADC5 || (route.group == MUX_BATTERY && route.token == SWEET_BATT_IRQ_WDOG)) {
 				SWEET_LOG_INFO("SWEET MUX: hit route=%s status=%#x irq=%u work=%u route-hits=%u gic=%llu scan=%llu ack=%llu notify=%llu\n",
 				    route.name,t.status,t.irq,t.work,t.hits,(unsigned long long)t.gicNs,
