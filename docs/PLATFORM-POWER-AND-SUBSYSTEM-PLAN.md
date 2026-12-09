@@ -159,7 +159,7 @@ flowchart TD
    - **`P3`**（按需对接 `TLMMGPIOController` / USB3 LFPS 唤醒 GPIO）；
    - ~~**`L2-3a`（`IOQcomDWC3` 标准 `IOService`）+ `L2-4a`（`IOQcomUFSHCI` 0 写控制器壳与 `AH8=1` 实机实证）+ 平台控制器标准 ADT 化与零延迟触控**~~ —— **已于 `0221` 实机闭环**；
    - ~~**`L2-3b`（USB DWC3 双 PHY `SUSPHY` 自动休眠与挂起/断开跟踪）+ `L2-4b`（UFSHCI 3.0 `AHIT=150 ms` 硬件 Auto-Hibernate8）+ `SweetSynapticsTCM` `waitForMatchingService` 零轮询依赖**~~ —— **已于 `0222` 实机闭环**；
-   - **`L2-2`（息屏后台空转与 `battery-usbin-uv` 高频刷新/崩溃守护进程止血）**。
+   - ~~**`L2-2`（息屏后台空转与 `battery-usbin-uv`/`battery-chgr` 高频风暴止血）**~~ —— **已于 `0223` 实机闭环（Track L2 100% 收口：`SWEET BATT` 降 96.4%、`SWEET MUX` 降 98.5%、总日志降 80.1%）**。
 3. **第三期（打通 SMMU + QUPv3 + GPI DMA 硬件触控总线）**：
    - ~~**`S1`（`IOQcomSMMU` 单写者与 ABL 槽位保护）**~~ —— **已于 `0210` 实机闭环**；
    - ~~**`S2`（ARMv8 4K 页表）+ `G1`（GSI TRE/EV 环 FSM）+ `Q1`（`QUPv3_2` 时钟）+ `Q0b/G0b`（`SE17`/`GPII 1` 真机勘测）**~~ —— **已于 `0211` 实机闭环**；
@@ -167,6 +167,8 @@ flowchart TD
    - ~~**`Q2 + Q3 + G3`（ADT 驱动 `IOQcomQUPv3` + 通用 `IOQcomGeniI2C` + `IOQcomGPIDMA` 双 SID `0x07b6`/`0x07a3` 实机 400 kHz 硬件 GPI DMA I2C 读通 Synaptics S3618 `0x20` `IDENTIFY`）**~~ —— **已于 `0217` 实机闭环**；
    - ~~**`Q4 + G4`（`sweet_touch_tcm.c` 默认切换 400 kHz `IOQcomGeniI2C` 硬件 GPI DMA I2C、锁步通道恢复 + 息屏自动停 `GPII 1`/解绑 SMMU/退 `QUPv3_2` 时钟）**~~ —— **已于 `0218` 实机闭环（Track Q + Track G 全部收口）**。
    - ~~**`Q5`（三层 ADT 驱动的 `SweetSynapticsTCM` 标准 `IOService` 触控栈，零裸写 MMIO / 零硬编码引脚地址）**~~ —— **已于 `0220` 实机闭环**。
-4. **第四期（冲刺第三层整机深度睡眠与 GPU SMMU）**：
-   - 衔接 **`C8-03`（低功耗 TCS 编程）→ `C8-05`（PM prepare veto）→ `SweetCPU` `PSCI CPU_SUSPEND` → `C8-06`（真实深度睡眠周期观测）**；
+4. **第四期（冲刺第三层整机深度睡眠、充电/USB 完整化与 GPU SMMU）**：
+   - ~~**`C8-03a`（Apps RSC DRV2/TCS 0 写只读勘测：8 槽 `0..7` 全空闲）+ `PSCI-0`（PSCI 1.1 `CPU_SUSPEND ext=1 osi=1` 只读发现）**~~ —— **已于 `0223` 实机闭环**；
+   - 衔接 **`C8-03b`（经 `SweetAppsDoor` 编程 SLEEP `2..4`/WAKE `5..7` TCS）+ `PSCI-1`（`SweetCPU` `PSCI_CPU_SUSPEND` Retention 休眠）→ `PSCI-2`/`C8-05`/`C8-06`（核心掉电/整机深度睡眠观测）**；
+   - 专题完善 **电池主动充电限流控制（参考 LineageOS `set_sdp_current` 在 PC SDP 口写 `USBIN_ICL_OPTIONS`/`CMD_ICL_OVERRIDE` 500 mA 消除 `usbin-uv` 硬件源头抖动）+ USB 枚举电流回报与拔线深度掉电**；
    - 按需推进 **`S5`（`gpu_smmu`）** 服务后续 Adreno 640 加速。
