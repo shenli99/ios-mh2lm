@@ -88,6 +88,7 @@ void sweet_usb_probe() { calls.push_back(4); }
 void sweet_sample_start() { calls.push_back(5); }
 void sweet_display_probe_init() { calls.push_back(6); }
 void sweet_platform_probe_run() { calls.push_back(8); }
+int sweet_rsc_verify_c8_03b() { calls.push_back(15); return 0; }
 '''
 checks = r'''
 int main(int argc, char **argv) {
@@ -103,8 +104,8 @@ int main(int argc, char **argv) {
     }
     sweet_board_init();
     std::vector<int> expected = smmuFail
-        ? std::vector<int>{0,9,10,13,1,7,2,3,4,5,6,8,11,12}
-        : std::vector<int>{0,9,10,13,1,7,2,3,4,5,6,8,11,12,14};
+        ? std::vector<int>{0,9,10,13,1,7,2,3,4,5,6,8,15,11,12}
+        : std::vector<int>{0,9,10,13,1,7,2,3,4,5,6,8,15,11,12,14};
     assert(calls == expected);
     sweet_board_init(); // root mount retries must not duplicate drivers
     assert(calls.size() == expected.size());

@@ -15,6 +15,7 @@
 #include <kern/clock.h>
 #include <kern/processor.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 
@@ -46,14 +47,129 @@ sweet_psci_cpu_on(uint64_t target, uint64_t entry, uint64_t context)
 }
 
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
-/* PSCI-0: strictly read-only SMCCC PSCI capability discovery (0 state transitions). */
+/* PSCI-1: safe retention-only PSCI CPU_SUSPEND idle path (StateType=0, no CPU reset). */
+constexpr uint64_t kPsciCpuSuspend64  = 0xC4000001ULL;
+constexpr uint32_t kPsciStateC1Retention   = 0x00000001u;
+constexpr uint32_t kPsciStateD1Retention   = 0x01000011u;
+constexpr uint32_t kPsciPowerStateResetBit = 1u << 30;
+
+struct SweetPsciCpuStats {
+	uint64_t entries;
+	uint64_t ok;
+	uint64_t errs;
+	uint64_t resTicks;
+} __attribute__((aligned(64)));
+
+static SweetPsciCpuStats gPsciCpuStats[MAX_CPUS];
+static uint32_t gPsciIdleActive;
+static uint32_t gPsciIdleFallback;
+static uint32_t gPsciIdleMode;
+static uint32_t gPsciIdleState;
+static int32_t  gPsciLastErr;
+static thread_call_t gPsciStatsCall15;
+static thread_call_t gPsciStatsCall60;
+
+static uint32_t
+sweet_psci_retention_state_for_mode(uint32_t mode)
+{
+	switch (mode) {
+	case 1u:
+		return kPsciStateC1Retention;
+	case 2u:
+		return kPsciStateD1Retention;
+	default:
+		return 0u;
+	}
+}
+
+extern "C" void sweet_cpu_psci_idle(void);
+extern "C" void
+sweet_cpu_psci_idle(void)
+{
+	if (!__atomic_load_n(&gPsciIdleActive, __ATOMIC_ACQUIRE)) {
+		__builtin_arm_wfi();
+		return;
+	}
+	uint32_t state = __atomic_load_n(&gPsciIdleState, __ATOMIC_RELAXED);
+	/* Hard safety fence: never enter StateType=1 power-down reset without warm-boot resume. */
+	if (state == 0u || (state & kPsciPowerStateResetBit) != 0u) {
+		__builtin_arm_wfi();
+		return;
+	}
+	unsigned int cpu = (unsigned int)cpu_number();
+	uint64_t t0 = __builtin_arm_rsr64("CNTVCT_EL0");
+	int32_t rc = sweet_psci_call(kPsciCpuSuspend64, state, 0ULL, 0ULL);
+	uint64_t t1 = __builtin_arm_rsr64("CNTVCT_EL0");
+	if (cpu < MAX_CPUS) {
+		SweetPsciCpuStats &st = gPsciCpuStats[cpu];
+		__atomic_add_fetch(&st.entries, 1ULL, __ATOMIC_RELAXED);
+		if (rc == 0) {
+			__atomic_add_fetch(&st.ok, 1ULL, __ATOMIC_RELAXED);
+			if (t1 >= t0) {
+				__atomic_add_fetch(&st.resTicks, t1 - t0, __ATOMIC_RELAXED);
+			}
+			return;
+		}
+		__atomic_add_fetch(&st.errs, 1ULL, __ATOMIC_RELAXED);
+	} else if (rc == 0) {
+		return;
+	}
+	/* Fail-safe latch: first non-zero PSCI error immediately disables PSCI idle globally. */
+	__atomic_store_n(&gPsciLastErr, rc, __ATOMIC_RELAXED);
+	__atomic_store_n(&gPsciIdleFallback, 1u, __ATOMIC_RELEASE);
+	__atomic_store_n(&gPsciIdleActive, 0u, __ATOMIC_RELEASE);
+	__builtin_arm_wfi();
+}
+
+extern "C" void sweet_cpu_psci_log_stats(const char *reason);
+extern "C" void
+sweet_cpu_psci_log_stats(const char *reason)
+{
+	const ml_topology_info_t *topology = ml_get_topology_info();
+	uint32_t ncpus = topology ? topology->num_cpus : MAX_CPUS;
+	if (ncpus > MAX_CPUS) {
+		ncpus = MAX_CPUS;
+	}
+	uint64_t entries = 0ULL, ok = 0ULL, errs = 0ULL, ticks = 0ULL;
+	uint32_t usedCpus = 0u;
+	for (uint32_t i = 0u; i < ncpus; i++) {
+		uint64_t e = __atomic_load_n(&gPsciCpuStats[i].entries, __ATOMIC_RELAXED);
+		entries += e;
+		ok      += __atomic_load_n(&gPsciCpuStats[i].ok, __ATOMIC_RELAXED);
+		errs    += __atomic_load_n(&gPsciCpuStats[i].errs, __ATOMIC_RELAXED);
+		ticks   += __atomic_load_n(&gPsciCpuStats[i].resTicks, __ATOMIC_RELAXED);
+		if (e > 0ULL) {
+			usedCpus++;
+		}
+	}
+	uint64_t freq = __builtin_arm_rsr64("CNTFRQ_EL0");
+	uint64_t resMs = (freq >= 1000ULL) ? (ticks / (freq / 1000ULL)) : 0ULL;
+	IOLog("SWEET CPU PSCI: planID=PSCI-1 phase=stats reason=%s mode=%u state=%#x active=%u fallback=%u entries=%llu ok=%llu err=%llu last-rc=%d res-ms=%llu cpus=%u/%u\n",
+	    reason ? reason : "periodic",
+	    __atomic_load_n(&gPsciIdleMode, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gPsciIdleState, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gPsciIdleActive, __ATOMIC_ACQUIRE),
+	    __atomic_load_n(&gPsciIdleFallback, __ATOMIC_ACQUIRE),
+	    (unsigned long long)entries, (unsigned long long)ok,
+	    (unsigned long long)errs,
+	    __atomic_load_n(&gPsciLastErr, __ATOMIC_RELAXED),
+	    (unsigned long long)resMs, usedCpus, ncpus);
+}
+
+static void
+sweet_psci_stats_callback(thread_call_param_t p0, thread_call_param_t p1 __unused)
+{
+	sweet_cpu_psci_log_stats((const char *)p0);
+}
+
+/* PSCI-0: strictly read-only SMCCC PSCI capability discovery (0 state transitions),
+ * followed by PSCI-1 retention-only CPU_SUSPEND idle activation. */
 static void
 sweet_psci_probe_capabilities(void)
 {
 	constexpr uint64_t kPsciVersion       = 0x84000000ULL;
 	constexpr uint64_t kPsciFeatures      = 0x8400000AULL;
 	constexpr uint64_t kPsciCpuOff        = 0x84000002ULL;
-	constexpr uint64_t kPsciCpuSuspend64  = 0xC4000001ULL;
 	constexpr uint64_t kPsciSysSuspend64  = 0xC400000EULL;
 	constexpr uint64_t kPsciStatRes64     = 0xC4000010ULL;
 	constexpr uint64_t kPsciStatCnt64     = 0xC4000011ULL;
@@ -79,6 +195,38 @@ sweet_psci_probe_capabilities(void)
 	    major, minor, ver, (uint32_t)suspFeat, extFmt, osiMod,
 	    (uint32_t)sysSuspFeat, (uint32_t)cpuOffFeat,
 	    (uint32_t)statResFeat, (uint32_t)statCntFeat);
+
+	uint32_t reqMode = 1u;
+	(void)PE_parse_boot_argn("sweetpsciidle", &reqMode, sizeof(reqMode));
+	uint32_t state = (major >= 1u && suspFeat >= 0 && extFmt == 1u)
+	    ? sweet_psci_retention_state_for_mode(reqMode)
+	    : 0u;
+	__atomic_store_n(&gPsciIdleMode, reqMode, __ATOMIC_RELAXED);
+	__atomic_store_n(&gPsciIdleState, state, __ATOMIC_RELAXED);
+	if (state != 0u && (state & kPsciPowerStateResetBit) == 0u) {
+		__atomic_store_n(&gPsciIdleActive, 1u, __ATOMIC_RELEASE);
+		IOLog("SWEET CPU PSCI: planID=PSCI-1 phase=enable mode=%u state=%#x active=1\n",
+		    reqMode, state);
+		gPsciStatsCall15 = thread_call_allocate_with_options(
+		    sweet_psci_stats_callback, (thread_call_param_t)"boot-15s",
+		    THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+		if (gPsciStatsCall15) {
+			uint64_t dl15 = 0ULL;
+			nanoseconds_to_deadline(15ULL * NSEC_PER_SEC, &dl15);
+			thread_call_enter_delayed(gPsciStatsCall15, dl15);
+		}
+		gPsciStatsCall60 = thread_call_allocate_with_options(
+		    sweet_psci_stats_callback, (thread_call_param_t)"boot-60s",
+		    THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+		if (gPsciStatsCall60) {
+			uint64_t dl60 = 0ULL;
+			nanoseconds_to_deadline(60ULL * NSEC_PER_SEC, &dl60);
+			thread_call_enter_delayed(gPsciStatsCall60, dl60);
+		}
+	} else {
+		IOLog("SWEET CPU PSCI: planID=PSCI-1 phase=enable mode=%u state=%#x active=0\n",
+		    reqMode, state);
+	}
 }
 #endif
 

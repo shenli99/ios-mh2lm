@@ -100,6 +100,10 @@ extern void __attribute__((noreturn)) arm64_prepare_for_sleep(boolean_t deep_sle
 #else
 extern void __attribute__((noreturn)) arm64_prepare_for_sleep(boolean_t deep_sleep);
 #endif
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+extern void sweet_cpu_psci_idle(void);
+#endif
+
 extern void arm64_force_wfi_clock_gate(void);
 #if defined(APPLETYPHOON)
 // <rdar://problem/15827409>
@@ -585,7 +589,9 @@ cpu_idle(void)
 		typhoon_prepare_for_wfi();
 #endif
 		__builtin_arm_dsb(DSB_SY);
-#if HAS_RETENTION_STATE
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+		sweet_cpu_psci_idle();
+#elif HAS_RETENTION_STATE
 		arm64_retention_wfi();
 #else
 		__builtin_arm_wfi();

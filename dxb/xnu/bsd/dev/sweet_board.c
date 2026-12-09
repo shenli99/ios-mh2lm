@@ -23,6 +23,7 @@ extern int sweet_gpi_dma_start(void);
 extern int sweet_gpi_verify_g2(void);
 extern void sweet_display_probe_init(void);
 extern void sweet_platform_probe_run(void);
+extern int sweet_rsc_verify_c8_03b(void);
 extern int sweet_adc5_init(void);
 #endif
 #if defined(ARM64_BOARD_CONFIG_GUACAMOLE)
@@ -84,6 +85,7 @@ sweet_board_init(void)
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 	sweet_display_probe_init();
 	sweet_platform_probe_run();
+	(void)sweet_rsc_verify_c8_03b();
 	(void)sweet_qup2_probe_clocked();
 	if (sweet_smmu_verify_s3_s4() == 0) {
 		(void)sweet_gpi_verify_g2();

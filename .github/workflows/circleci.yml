@@ -613,6 +613,13 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/SweetSpmiInterruptMux.cpp 'bool noisyBattStorm = (route.group == MUX_BATTERY &&'
             require_marker xnu/iokit/Kernel/arm/SweetPlatformProbe.cpp 'SWEET RSC TCS PROBE: planID=C8-03a drv=2 id=%#x solver=%#x tcs=%u ncpt=%u irq-en=%#x irq-st=%#x writes=0'
             require_marker xnu/iokit/Kernel/arm/SweetCPU.cpp 'SWEET CPU PSCI: planID=PSCI-0 ver=%u.%u (%#x) cpu-susp=%#x ext=%u osi=%u sys-susp=%#x cpu-off=%#x stat-res=%#x stat-cnt=%#x writes=0'
+            # 0224: C8-03b Apps RSC SLEEP/WAKE TCS programmer via SweetAppsDoor + PSCI-1 retention CPU_SUSPEND idle.
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomRscSleepTcs.cpp'
+            require_marker xnu/iokit/Kernel/arm/IOQcomRscSleepTcs.cpp 'SWEET RSC SLEEP TCS: planID=C8-03b phase=program result=0 owner=%s drv=2 s-slot=%u w-slot=%u addr=%#x s-val=0x0 w-val=0x3 s-en=%#x w-en=%#x s-ctrl=%#x w-ctrl=%#x writes=%u'
+            require_marker xnu/iokit/Kernel/arm/IOQcomRscSleepTcs.cpp 'SWEET RSC SLEEP TCS: planID=C8-03b phase=cleanup result=%d clean=%u s-en=%#x w-en=%#x total-writes=%u'
+            require_marker xnu/iokit/Kernel/arm/SweetCPU.cpp 'SWEET CPU PSCI: planID=PSCI-1 phase=enable mode=%u state=%#x active=1'
+            require_marker xnu/iokit/Kernel/arm/SweetCPU.cpp 'SWEET CPU PSCI: planID=PSCI-1 phase=stats reason=%s mode=%u state=%#x active=%u fallback=%u entries=%llu ok=%llu err=%llu last-rc=%d res-ms=%llu cpus=%u/%u'
+            require_marker xnu/osfmk/arm64/cpu.c 'sweet_cpu_psci_idle();'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=executor result=0 channel=display drv=%u owner=%s intid=%u epoch=%u windows=%u ranges=%u stores=0 writes-at-start=0 workloop=own'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=line result=0 channel=display drv=%u intid=%u epoch=%u owner=channel; ACTIVE completion on own workloop, no status polling'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=install result=0 channel=display drv=%u epoch=%u detail=completion-client'

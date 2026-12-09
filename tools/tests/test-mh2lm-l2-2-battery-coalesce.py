@@ -33,7 +33,8 @@ assert 'planID=PSCI-0 ver=%u.%u' in cpu_cpp
 assert 'kPsciCpuSuspend64  = 0xC4000001ULL;' in cpu_cpp
 assert 'kPsciFeatures      = 0x8400000AULL;' in cpu_cpp
 # PSCI-0 must NEVER actually invoke CPU_SUSPEND as fid in SweetCPU.cpp
-assert 'sweet_psci_call(kPsciCpuSuspend64' not in cpu_cpp, 'PSCI-0 must stay strictly read-only'
+probe_body = cpu_cpp[cpu_cpp.index('sweet_psci_probe_capabilities(void)'):cpu_cpp.index('class SweetCPU')]
+assert 'sweet_psci_call(kPsciCpuSuspend64' not in probe_body, 'PSCI-0 probe must stay strictly read-only'
 print('PASS: static L2-2, C8-03a (0-write), and PSCI-0 (0-transition) invariants')
 
 # ---- 2. Extract real SweetBattery::irqAction + timerFired + stopPolling ----
