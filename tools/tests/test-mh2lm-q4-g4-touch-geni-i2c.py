@@ -287,6 +287,7 @@ static void mockIrqAck(void) {}
 static bool mockIrqPrepare(void) { return true; }
 extern "C" void sweet_log_flush_now(void) {}
 extern "C" bool sweet_synaptics_tcm_is_active(void) { return false; }
+extern "C" void sweet_synaptics_tcm_kick_startup(void) {}
 extern "C" void flush_dcache(vm_offset_t, unsigned, int) {}
 
 // ---- Stateful Mock SM8150 Hardware (QUPv3_2 + SE17 + GPII 1 + SMMU + S3618) ----

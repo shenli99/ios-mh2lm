@@ -253,6 +253,7 @@ static const uint64_t kSePa    = 0x00c80000ULL;
 struct SimHw {
     uint32_t clockRef = 0;
     bool failClockAcquire = false;
+    uint32_t transientClockNotReady = 0;
     uint32_t seWrites = 0;
     std::map<uint32_t, uint32_t> wrapRegs, seRegs, gpiiRegs;
 
@@ -286,6 +287,7 @@ struct SimHw {
     void reset(uint8_t addr) {
         clockRef = 0;
         failClockAcquire = false;
+        transientClockNotReady = 0;
         seWrites = 0;
         wrapRegs.clear(); seRegs.clear(); gpiiRegs.clear();
         wrapRegs[kIOQcomQupWrapHwVerOff] = 0x10030000u;
@@ -554,6 +556,10 @@ IOQcomQupClock *IOQcomQupClock::copyController(void) {
     return gClkCtrl;
 }
 IOReturn IOQcomQupClock::acquireClocks(uint32_t, const char *, IOQcomQup2ClkSnapshot *) {
+    if (gHw.transientClockNotReady > 0u) {
+        gHw.transientClockNotReady--;
+        return kIOReturnNotReady;
+    }
     if (gHw.failClockAcquire) return kIOReturnIOError;
     gHw.clockRef++;
     return kIOReturnSuccess;
@@ -822,8 +828,10 @@ int main() {
         fx.setup(0x24u, 60u, 61u, 62u, 123u);
         IOQcomGeniI2CDevice *tcmNub = fx.i2c->clientAt(0);
 
-        /* Strictly 0 writes at start() */
+        /* Strictly 0 writes at start(); kick startup is idempotent */
         assert(fx.tcm->start(tcmNub));
+        sweet_synaptics_tcm_kick_startup();
+        sweet_synaptics_tcm_kick_startup();
         assert(sweet_synaptics_tcm_is_active());
         assert(gBoundOps != nullptr);
         assert(gHw.seWrites == 0u);
@@ -839,8 +847,11 @@ int main() {
         assert(fx.tcm->requestPowerPlaneTransition(1, &pm) == kIOPMAckImplied);
         assert(pm.onCallbacks >= 1u);
 
-        /* T2: Bring-up via AGPIO + parent IOQcomGeniI2CDevice (at 0x24!) */
+        /* T2: Bring-up via AGPIO + parent IOQcomGeniI2CDevice (at 0x24!) with
+         * transient NotReady retry simulating late clock/DMA readiness. */
+        gHw.transientClockNotReady = 2u;
         assert(fx.tcm->bringUp() == kIOReturnSuccess);
+        assert(gHw.transientClockNotReady == 0u);
         assert(gHw.i2cWrongAddrNacks == 0u);
         assert(gHw.pinHeld[60] && gHw.pinHeld[61] && gHw.pinHeld[62]);
         assert(gHw.pinCfg[60].high == 1u && gHw.pinCfg[61].high == 1u && gHw.pinCfg[62].high == 1u);

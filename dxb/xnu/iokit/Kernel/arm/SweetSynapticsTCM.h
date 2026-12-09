@@ -30,6 +30,10 @@ extern "C" {
  * legacy BSD worker (sweet_touch_tcm.c) stands down cleanly. */
 bool sweet_synaptics_tcm_is_active(void);
 
+/* Called from sweet_touch_init() during sweet_board_init() AFTER IOQcomSMMU,
+ * IOQcomQupClock, and IOQcomGPIDMA are started, launching the deferred worker. */
+void sweet_synaptics_tcm_kick_startup(void);
+
 #ifdef __cplusplus
 }
 
@@ -128,6 +132,7 @@ public:
 	IOReturn powerStateDidChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 
 	/* Hardware lifecycle stages (called by worker thread in kernel, or directly in host tests). */
+	IOReturn launchWorker(void);
 	IOReturn bringUp(void);
 	unsigned stepPanelControl(void);
 	bool     serviceIrqPass(void);
@@ -195,6 +200,7 @@ private:
 	bool     fSuperStarted;
 	bool     fBackendBound;
 	bool     fActiveClaimed;
+	bool     fWorkerLaunched;
 	bool     fUsePanelIrq;
 	bool     fBusOpen;
 	bool     fPanelServicing;

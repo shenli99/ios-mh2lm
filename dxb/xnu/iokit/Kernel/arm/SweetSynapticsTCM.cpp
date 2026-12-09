@@ -52,6 +52,7 @@ static const uint8_t kSweetTcmReportFormat[] = {
 static const uint64_t kSweetTcmPanelLimit = (~0ULL >> 4);
 
 static bool gSynapticsTcmActive = false;
+static SweetSynapticsTCM *gSynapticsTcmInstance = NULL;
 
 OSDefineMetaClassAndStructors(SweetSynapticsTCM, IOService);
 
@@ -59,6 +60,15 @@ extern "C" bool
 sweet_synaptics_tcm_is_active(void)
 {
 	return __atomic_load_n(&gSynapticsTcmActive, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void
+sweet_synaptics_tcm_kick_startup(void)
+{
+	SweetSynapticsTCM *inst = __atomic_load_n(&gSynapticsTcmInstance, __ATOMIC_ACQUIRE);
+	if (inst) {
+		(void)inst->launchWorker();
+	}
 }
 
 static inline uint16_t
@@ -186,6 +196,7 @@ SweetSynapticsTCM::init(OSDictionary *dictionary)
 	fSuperStarted = false;
 	fBackendBound = false;
 	fActiveClaimed = false;
+	fWorkerLaunched = false;
 	fUsePanelIrq = false;
 	fBusOpen = false;
 	fPanelServicing = false;
@@ -335,13 +346,34 @@ SweetSynapticsTCM::start(IOService *provider)
 
 	setProperty("SweetTcmABI", (unsigned long long)kSweetTcmAbiVersion, 32);
 	setProperty("I2CAddress", (unsigned long long)fSlaveAddr, 32);
+	__atomic_store_n(&gSynapticsTcmInstance, this, __ATOMIC_RELEASE);
 	registerService();
 
-	/* Strictly 0 MMIO/GPIO/I2C writes at start(). */
+	/* Strictly 0 MMIO/GPIO/I2C writes at start(). Worker launch is deferred
+	 * until sweet_synaptics_tcm_kick_startup() runs inside sweet_board_init()
+	 * after IOQcomSMMU, IOQcomQupClock, and IOQcomGPIDMA have started. */
 	SWEET_LOG_INFO(
 	    "SWEET TCM: planID=Q5 phase=start result=0 addr=%#x rst=%u pwr=%u,%u irq=%u delay=%u maxc=%u reg-conn=%u writes=0\n",
 	    (unsigned)fSlaveAddr, fResetGpio, fPwrAGpio, fPwrBGpio, fIrqGpio,
 	    fStartDelayS, fMaxContacts, pmState.registryConnected ? 1u : 0u);
+	return true;
+}
+
+IOReturn
+SweetSynapticsTCM::launchWorker(void)
+{
+	if (!fLock) return kIOReturnNotReady;
+	IOLockLock(fLock);
+	if (!fReady || fStopping) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotReady;
+	}
+	if (fWorkerLaunched) {
+		IOLockUnlock(fLock);
+		return kIOReturnSuccess;
+	}
+	fWorkerLaunched = true;
+	IOLockUnlock(fLock);
 
 #if !defined(SWEET_TCM_HOST_TEST)
 	this->retain();
@@ -349,17 +381,17 @@ SweetSynapticsTCM::start(IOService *provider)
 	kern_return_t kr = kernel_thread_start(workerEntry, this, &thread);
 	if (kr == KERN_SUCCESS) {
 		thread_deallocate(thread);
-	} else {
-		this->release();
-		SWEET_LOG_ERROR("SWEET TCM: planID=Q5 phase=thread result=%d\n", kr);
-		shutdown();
-		releaseResources();
-		IOService::stop(provider);
-		fSuperStarted = false;
-		return false;
+		return kIOReturnSuccess;
 	}
+	this->release();
+	IOLockLock(fLock);
+	fWorkerLaunched = false;
+	IOLockUnlock(fLock);
+	SWEET_LOG_ERROR("SWEET TCM: planID=Q5 phase=thread result=%d\n", kr);
+	return kIOReturnNoResources;
+#else
+	return kIOReturnSuccess;
 #endif
-	return true;
 }
 
 /* ---- Timing & Panel Coordination ---- */
@@ -1208,7 +1240,12 @@ SweetSynapticsTCM::bringUp(void)
 
 	IOQcomGeniI2cSessionInfo sinfo;
 	memset(&sinfo, 0, sizeof(sinfo));
-	rc = fNub->openBus(&sinfo);
+	for (unsigned attempt = 0u; attempt < 20u; ++attempt) {
+		rc = fNub->openBus(&sinfo);
+		if (rc == kIOReturnSuccess) break;
+		if ((rc != kIOReturnNotReady && rc != kIOReturnBusy) || panelInterrupted()) break;
+		waitMs(250u);
+	}
 	if (rc != kIOReturnSuccess) {
 		SWEET_LOG_ERROR("SWEET TOUCH I2C: planID=Q4G4 phase=transport mode=geni-gpi-dma wrap=%u se=%u result=%d\n",
 		    fNub->wrapperId(), fNub->seId(), rc);
@@ -1746,6 +1783,9 @@ SweetSynapticsTCM::shutdown(void)
 		fBackendBound = false;
 	}
 	if (fActiveClaimed) {
+		SweetSynapticsTCM *expectedInst = this;
+		(void)__atomic_compare_exchange_n(&gSynapticsTcmInstance, &expectedInst,
+		    (SweetSynapticsTCM *)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 		__atomic_store_n(&gSynapticsTcmActive, false, __ATOMIC_RELEASE);
 		fActiveClaimed = false;
 	}
@@ -1798,5 +1838,9 @@ extern "C" bool
 sweet_synaptics_tcm_is_active(void)
 {
 	return false;
+}
+extern "C" void
+sweet_synaptics_tcm_kick_startup(void)
+{
 }
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

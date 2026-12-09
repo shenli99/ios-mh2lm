@@ -579,6 +579,8 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/SweetSynapticsTCM.cpp 'SWEET TCM: planID=Q5 phase=start result=0 addr=%#x rst=%u pwr=%u,%u irq=%u delay=%u maxc=%u reg-conn=%u writes=0'
             require_marker xnu/iokit/Kernel/arm/SweetSynapticsTCM.cpp 'SWEET TCM: planID=Q5 phase=ready result=0 addr=%#x max=%ux%u irq-via=%s'
             require_marker xnu/bsd/dev/sweet_touch_tcm.c 'SWEET TOUCH: legacy C worker skipped (native SweetSynapticsTCM active)'
+            require_marker xnu/bsd/dev/sweet_touch_tcm.c 'sweet_synaptics_tcm_kick_startup();'
+            require_marker xnu/iokit/Kernel/arm/SweetSynapticsTCM.cpp 'SweetSynapticsTCM::launchWorker(void)'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=executor result=0 channel=display drv=%u owner=%s intid=%u epoch=%u windows=%u ranges=%u stores=0 writes-at-start=0 workloop=own'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=line result=0 channel=display drv=%u intid=%u epoch=%u owner=channel; ACTIVE completion on own workloop, no status polling'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=install result=0 channel=display drv=%u epoch=%u detail=completion-client'
