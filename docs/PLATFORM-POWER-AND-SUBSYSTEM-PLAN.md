@@ -171,5 +171,5 @@ flowchart TD
    - ~~**`C8-03a`（Apps RSC DRV2/TCS 0 写只读勘测：8 槽 `0..7` 全空闲）+ `PSCI-0`（PSCI 1.1 `CPU_SUSPEND ext=1 osi=1` 只读发现）**~~ —— **已于 `0223` 实机闭环**；
    - ~~**`C8-03b`（经 `SweetAppsDoor` 编程 SLEEP `2..4`/WAKE `5..7` TCS）+ `PSCI-1`（`SweetCPU` 8/8 核真实 `PSCI_CPU_SUSPEND(0x1)` Retention 空闲休眠：53,083/53,083 次 0 错误、279.4 核·秒驻留）**~~ —— **已于 `0224` 实机闭环**；
    - ~~**`PSCI-1b`（8 核协同 L3 Cluster D1 Retention `0x01000011`：3,849 次成功、62.1 s 整簇休眠、良性 `DENIED` 保持激活）+ `C8-05`/`C8-06`（连续 3/3 轮息屏真装载 SLEEP/WAKE TCS + 亮屏干净回收，40.9 s 息屏窗口 8 核总休眠占比 82.0%）**~~ —— **已于 `0226` 实机闭环**；
-   - 衔接 **`PSCI-2`（核心 `C4 rail-pc` 掉电与热复位恢复）** 与 **电池主动充电限流控制（参考 LineageOS `set_sdp_current` 在 PC SDP 口写 `USBIN_ICL_OPTIONS`/`CMD_ICL_OVERRIDE` 500 mA 消除 `usbin-uv` 硬件源头抖动）+ USB 枚举电流回报与拔线深度掉电**；
-   - 按需推进 **`S5`（`gpu_smmu`）** 服务后续 Adreno 640 加速。
+   - ~~**电池主动 SMB5 USB51 限流控制（对齐 LineageOS `set_sdp_current` / `smblib_icl_override`：`settled` 3000→500/100 mA，PC `usbin-uv` 风暴 1,088→0，壁充自动释放 `HW_AUTO` 实测 `+625 mA` 快充）+ `IOQcomDWC3`/`sweet_usb.c` 枚举/挂起电流联动上报**~~ —— **已于 `0227` 实机闭环**；
+   - 衔接 **`PSCI-2`（核心 `C4 rail-pc 0x40000004` 真掉电与热复位恢复）**（主计划第三层最后一座硬骨头），并按需推进 **`P3`（PDC 唤醒引脚）**、**`S5`（`gpu_smmu`）**、**VBUS→QSCRATCH 热拔插会话同步** 或 **早期屏幕滚动日志**。
