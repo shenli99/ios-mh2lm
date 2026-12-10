@@ -21,7 +21,7 @@ iokit/Kernel/arm/IOQcomQUPv3.cpp                                 optional iokitc
 iokit/Kernel/arm/IOQcomGeniI2C.cpp                               optional iokitcpp
 iokit/Kernel/arm/SweetSynapticsTCM.cpp                           optional iokitcpp
 iokit/Kernel/arm/IOQcomDWC3.cpp                                  optional iokitcpp
-iokit/Kernel/arm/IOQcomUFSHCI.cpp                                optional iokitcpp
+iokit/Kernel/arm/IOQcomUFS.cpp                                   optional iokitcpp
 iokit/Kernel/arm/IOQcomRTC.cpp                                   optional iokitcpp
 iokit/Kernel/arm/IOQcomRscSleepTcs.cpp                           optional iokitcpp
 iokit/Kernel/arm/TLMMGPIOController.cpp                          optional iokitcpp

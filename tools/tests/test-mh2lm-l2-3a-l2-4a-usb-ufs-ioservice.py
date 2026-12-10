@@ -31,8 +31,8 @@ spec.loader.exec_module(mk_adt)
 
 dwc3_h = (xnu / 'iokit/Kernel/arm/IOQcomDWC3.h').read_text()
 dwc3_cpp = (xnu / 'iokit/Kernel/arm/IOQcomDWC3.cpp').read_text()
-ufs_h = (xnu / 'iokit/Kernel/arm/IOQcomUFSHCI.h').read_text()
-ufs_cpp = (xnu / 'iokit/Kernel/arm/IOQcomUFSHCI.cpp').read_text()
+ufs_h = (xnu / 'iokit/Kernel/arm/IOQcomUFS.h').read_text()
+ufs_cpp = (xnu / 'iokit/Kernel/arm/IOQcomUFS.cpp').read_text()
 files_arm64 = (xnu / 'iokit/conf/files.arm64').read_text()
 kcfg = (xnu / 'iokit/KernelConfigTables.cpp').read_text()
 usb_c = (xnu / 'bsd/dev/sweet_usb.c').read_text()
@@ -45,7 +45,7 @@ tcm_cpp = (xnu / 'iokit/Kernel/arm/SweetSynapticsTCM.cpp').read_text()
 
 # ---- 1. Static invariants ----
 assert 'iokit/Kernel/arm/IOQcomDWC3.cpp' in files_arm64
-assert 'iokit/Kernel/arm/IOQcomUFSHCI.cpp' in files_arm64
+assert 'iokit/Kernel/arm/IOQcomUFS.cpp' in files_arm64
 for compat in (
     "'qcom,sm8150-pdc'",
     "'qcom,sm8150-apps-smmu'",
@@ -56,12 +56,13 @@ for compat in (
 ):
     assert compat in kcfg, f'missing IONameMatch {compat} in KernelConfigTables.cpp'
 
-# Strict single-register / guarded MMIO write invariants:
-# IOQcomUFSHCI.cpp may have at most ONE volatile write site (inside writeAhitLocked -> kIOQcomUfshciRegAhit)
+# Unified IOQcomUFS single-MMIO-writer invariant:
+#   - IOQcomUFS.cpp has exactly 1 raw volatile write site (inside write32)
+#   - sweet_ufs.c has ZERO raw MMIO mappings/writes
 ufs_writes = re.findall(r'(?<!const\s)volatile\s+uint32_t\s*\*', ufs_cpp)
-assert len(ufs_writes) == 1, f'IOQcomUFSHCI must have exactly 1 MMIO write site (AHIT only): {len(ufs_writes)}'
-assert 'fBase + kIOQcomUfshciRegAhit' in ufs_cpp
+assert len(ufs_writes) == 1, f'IOQcomUFS must centralize MMIO writes in write32(): {len(ufs_writes)}'
 assert 'writes=0' in ufs_cpp  # start() remains 0-write
+assert 'ml_io_map' not in ufs_c, 'sweet_ufs.c must not map UFSHCI MMIO directly'
 
 # IOQcomDWC3.cpp may have at most ONE volatile write site (inside writePhyPmLocked -> GUSB2PHYCFG/GUSB3PIPECTL only)
 dwc_writes = re.findall(r'(?<!const\s)volatile\s+uint32_t\s*\*', dwc3_cpp)
@@ -73,9 +74,8 @@ assert 'writes=0' in dwc3_cpp  # start() remains 0-write
 assert 'sweet_dwc3_notify_gadget(1, run_dsts);' in usb_c
 assert 'sweet_dwc3_notify_link(' in usb_c
 assert 'dwc_wr(DEVTEN, 0x57);' in usb_c
-assert 'sweet_ufshci_enable_ah8();' in ufs_c
-assert 'sweet_ufshci_disable_ah8("scsi-timeout");' in ufs_c
-assert 'sweet_ufshci_observe_is(is_val);' in ufs_c
+assert 'sweet_ufs_ctrl_activate_root(&su.root, &ssd_flag)' in ufs_c
+assert 'sweet_ufs_ctrl_rw_bytes(' in ufs_c
 
 # Standard IOKit waitForMatchingService (zero polling loop in SweetSynapticsTCM::workerLoop)
 assert 'IOService::waitForMatchingService(' in tcm_cpp
@@ -135,6 +135,8 @@ enum {
     kIOReturnNotReady    = -6,
     kIOReturnTimeout     = -7,
     kIOReturnIOError     = -8,
+    kIOReturnNotWritable = -9,
+    kIOReturnNotFound    = -10,
 };
 ''',
     'IOKit/IOLib.h': r'''
@@ -206,6 +208,69 @@ typedef size_t vm_size_t;
 #define round_page(x) (((x) + PAGE_MASK) & ~(vm_offset_t)PAGE_MASK)
 ''',
     'vm/memory_types.h': '#pragma once\n#define VM_WIMG_IO 0u\n',
+    'machine/machine_routines.h': r'''
+#pragma once
+typedef int boolean_t;
+static inline boolean_t ml_get_interrupts_enabled(void) { return 1; }
+static inline boolean_t ml_at_interrupt_context(void) { return 0; }
+''',
+    'kern/clock.h': r'''
+#pragma once
+#include <stdint.h>
+static inline uint64_t mach_absolute_time(void) { return 1000000ULL; }
+static inline void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *res) { *res = ns; }
+static inline void absolutetime_to_nanoseconds(uint64_t abs, uint64_t *ns) { *ns = abs; }
+''',
+    'kern/sched_prim.h': r'''
+#pragma once
+#include <stdint.h>
+typedef void *event_t;
+typedef void (*thread_continue_t)(void *, int);
+#define THREAD_UNINT 0
+#define THREAD_WAITING 0
+#define THREAD_CONTINUE_NULL ((thread_continue_t)0)
+#define TIMEOUT_URGENCY_SYS_CRITICAL 0
+static inline int assert_wait_deadline_with_leeway(event_t, int, int, uint64_t, uint64_t) { return 0; }
+static inline void thread_block(thread_continue_t) {}
+''',
+    'sys/errno.h': '#pragma once\n#include <errno.h>\n',
+    'IOKit/IOBufferMemoryDescriptor.h': r'''
+#pragma once
+#include <IOKit/IOService.h>
+#include <stdlib.h>
+typedef uint64_t mach_vm_size_t;
+typedef uint64_t mach_vm_address_t;
+typedef uint64_t IOPhysicalAddress;
+typedef size_t IOByteCount;
+typedef void *task_t;
+inline task_t kernel_task = nullptr;
+enum {
+    kIODirectionInOut = 0x3,
+    kIOMemoryPhysicallyContiguous = 0x10,
+    kIOMemoryMapperNone = 0x20,
+};
+class IOBufferMemoryDescriptor : public OSObject {
+public:
+    void *fBuf = nullptr;
+    size_t fLen = 0;
+    ~IOBufferMemoryDescriptor() override { ::free(fBuf); }
+    static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(task_t, IOOptionBits, mach_vm_size_t cap, mach_vm_address_t) {
+        auto *d = new IOBufferMemoryDescriptor();
+        if (posix_memalign(&d->fBuf, 4096, (size_t)cap) != 0) { delete d; return nullptr; }
+        memset(d->fBuf, 0, (size_t)cap);
+        d->fLen = (size_t)cap;
+        return d;
+    }
+    void *getBytesNoCopy() const { return fBuf; }
+    size_t getLength() const { return fLen; }
+    IOReturn prepare(IOOptionBits = 0) { return kIOReturnSuccess; }
+    IOReturn complete(IOOptionBits = 0) { return kIOReturnSuccess; }
+    IOPhysicalAddress getPhysicalSegment(IOByteCount, IOByteCount *lenOut, IOOptionBits = 0) {
+        if (lenOut) *lenOut = fLen;
+        return 0xc5000000ULL;
+    }
+};
+''',
     'IOKit/IOService.h': r'''
 #pragma once
 #include <IOKit/IOReturn.h>
@@ -365,7 +430,11 @@ HARNESS = r'''
 #include <sys/mman.h>
 
 #include "IOQcomDWC3.h"
-#include "IOQcomUFSHCI.h"
+#include "IOQcomUFS.h"
+
+extern "C" void FlushPoC_DcacheRegion(vm_offset_t, size_t) {}
+extern "C" void CleanPoC_DcacheRegion(vm_offset_t, size_t) {}
+extern "C" int get_preemption_level(void) { return 0; }
 
 static IORegistryPlane gPowerPlaneObj;
 const IORegistryPlane *gIOPowerPlane = &gPowerPlaneObj;
@@ -566,89 +635,89 @@ int main() {
     dwcBad->release(); badUsb->release();
 
     IOService *badUfs = makeUfsProvider(false);
-    IOQcomUFSHCI *ufsBad = new IOQcomUFSHCI();
+    IOQcomUFS *ufsBad = new IOQcomUFS();
     assert(ufsBad->init() && !ufsBad->start(badUfs));
     ufsBad->release(); badUfs->release();
 
-    // ---- T4: L2-4a + L2-4b IOQcomUFSHCI (exact SM8150 0221 real-silicon values!) ----
+    // ---- T4: U1 IOQcomUFS (exact SM8150 0221 real-silicon values + AH8) ----
     gBootArgs.clear();
-    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegCap,      0x1587031fu); // real 0221 CAP (CS=bit28=1, AUTOH8=bit23=1, 64AS=1, 32/8)
-    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegVer,      0x00000300u); // real 0221 UFSHCI 3.0
-    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegAhit,     0x00000000u); // real 0221 AHIT=0
-    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegHcs,      0x0000010fu); // real 0221 HCS=0x10f
-    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegHce,      0x00000001u);
-    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegUtrldbr,  0x00000000u);
-    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegUtmrldbr, 0x00000000u);
+    gHw.wr32(gHw.ufshci, kIOQcomUfsRegCap,      0x1587031fu); // real 0221 CAP (CS=bit28=1, AUTOH8=bit23=1, 64AS=1, 32/8)
+    gHw.wr32(gHw.ufshci, kIOQcomUfsRegVer,      0x00000300u); // real 0221 UFSHCI 3.0
+    gHw.wr32(gHw.ufshci, kIOQcomUfsRegAhit,     0x00000000u); // real 0221 AHIT=0
+    gHw.wr32(gHw.ufshci, kIOQcomUfsRegHcs,      0x0000010fu); // real 0221 HCS=0x10f
+    gHw.wr32(gHw.ufshci, kIOQcomUfsRegHce,      0x00000001u);
+    gHw.wr32(gHw.ufshci, kIOQcomUfsRegUtrldbr,  0x00000000u);
+    gHw.wr32(gHw.ufshci, kIOQcomUfsRegUtmrldbr, 0x00000000u);
 
     IOService *ufsProv = makeUfsProvider(true);
-    IOQcomUFSHCI *ufs1 = new IOQcomUFSHCI();
+    IOQcomUFS *ufs1 = new IOQcomUFS();
     assert(ufs1->init() && ufs1->start(ufsProv));
     // Strictly 0 writes at start()
-    IOQcomUfshciSnapshot fsnap;
+    IOQcomUfsSnapshot fsnap;
     assert(ufs1->copySnapshot(&fsnap) == kIOReturnSuccess);
     assert(fsnap.ver == 0x300u && fsnap.capAh8 && fsnap.capCrypto && fsnap.cap64As && fsnap.nutrs == 32u && fsnap.nutmrs == 8u);
-    assert(!fsnap.ah8Configured && fsnap.writeCount == 0u && gHw.rd32(gHw.ufshci, kIOQcomUfshciRegAhit) == 0u);
+    assert(!fsnap.ah8Configured && fsnap.ahitWriteCount == 0u && gHw.rd32(gHw.ufshci, kIOQcomUfsRegAhit) == 0u);
 
     // Boot-arg sweetufsah8=0 opt-out -> 0 writes
     gBootArgs["sweetufsah8"] = 0;
-    assert(sweet_ufshci_enable_ah8() == 0);
-    assert(gHw.rd32(gHw.ufshci, kIOQcomUfshciRegAhit) == 0u);
-    assert(ufs1->copySnapshot(&fsnap) == kIOReturnSuccess && !fsnap.ah8Configured && fsnap.writeCount == 0u);
+    assert(sweet_ufs_ctrl_enable_ah8() == 0);
+    assert(gHw.rd32(gHw.ufshci, kIOQcomUfsRegAhit) == 0u);
+    assert(ufs1->copySnapshot(&fsnap) == kIOReturnSuccess && !fsnap.ah8Configured && fsnap.ahitWriteCount == 0u);
     gBootArgs.clear();
 
     // Doorbell busy refusal -> 0 writes
-    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegUtrldbr, 1u);
+    gHw.wr32(gHw.ufshci, kIOQcomUfsRegUtrldbr, 1u);
     assert(ufs1->enableAutoHibernate(150u) == kIOReturnBusy);
-    assert(gHw.rd32(gHw.ufshci, kIOQcomUfshciRegAhit) == 0u);
-    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegUtrldbr, 0u);
+    assert(gHw.rd32(gHw.ufshci, kIOQcomUfsRegAhit) == 0u);
+    gHw.wr32(gHw.ufshci, kIOQcomUfsRegUtrldbr, 0u);
 
     // Out-of-range ms rejected -> 0 writes
     assert(ufs1->enableAutoHibernate(5u) == kIOReturnBadArgument);
     assert(ufs1->enableAutoHibernate(2000u) == kIOReturnBadArgument);
 
     // Real AH8 enable (150 ms => scale=3 (1ms), val=150 => 0x0c96)
-    assert(sweet_ufshci_enable_ah8() == 0);
-    assert(gHw.rd32(gHw.ufshci, kIOQcomUfshciRegAhit) == 0x0c96u);
+    assert(sweet_ufs_ctrl_enable_ah8() == 0);
+    assert(gHw.rd32(gHw.ufshci, kIOQcomUfsRegAhit) == 0x0c96u);
     assert(ufs1->copySnapshot(&fsnap) == kIOReturnSuccess);
-    assert(fsnap.ah8Configured && fsnap.ah8IdleMs == 150u && fsnap.ahitEnabled && fsnap.writeCount == 1u);
+    assert(fsnap.ah8Configured && fsnap.ah8IdleMs == 150u && fsnap.ahitEnabled && fsnap.ahitWriteCount == 1u);
 
     // Observe UHES / UHXS Hibern8 cycles
-    sweet_ufshci_observe_is(kIOQcomUfshciIsUhesBit);
-    sweet_ufshci_observe_is(kIOQcomUfshciIsUhxsBit);
-    sweet_ufshci_observe_is(kIOQcomUfshciIsUhesBit | kIOQcomUfshciIsUhxsBit);
+    ufs1->observeInterruptStatus(kIOQcomUfsIsUhesBit);
+    ufs1->observeInterruptStatus(kIOQcomUfsIsUhxsBit);
+    ufs1->observeInterruptStatus(kIOQcomUfsIsUhesBit | kIOQcomUfsIsUhxsBit);
     assert(ufs1->copySnapshot(&fsnap) == kIOReturnSuccess);
     assert(fsnap.hibern8Enters == 2u && fsnap.hibern8Exits == 2u);
 
     // Fail-safe disable on SCSI timeout clears AHIT -> 0
-    sweet_ufshci_disable_ah8("scsi-timeout");
-    assert(gHw.rd32(gHw.ufshci, kIOQcomUfshciRegAhit) == 0u);
-    assert(ufs1->copySnapshot(&fsnap) == kIOReturnSuccess && !fsnap.ah8Configured && fsnap.writeCount == 2u);
+    sweet_ufs_ctrl_disable_ah8("scsi-timeout");
+    assert(gHw.rd32(gHw.ufshci, kIOQcomUfsRegAhit) == 0u);
+    assert(ufs1->copySnapshot(&fsnap) == kIOReturnSuccess && !fsnap.ah8Configured && fsnap.ahitWriteCount == 2u);
 
     // Re-enable then verify stop() cleanly disables AHIT -> 0
-    assert(sweet_ufshci_enable_ah8() == 0);
-    assert(gHw.rd32(gHw.ufshci, kIOQcomUfshciRegAhit) == 0x0c96u);
+    assert(sweet_ufs_ctrl_enable_ah8() == 0);
+    assert(gHw.rd32(gHw.ufshci, kIOQcomUfsRegAhit) == 0x0c96u);
 
     // Competing second instance refused
-    IOQcomUFSHCI *ufsDup = new IOQcomUFSHCI();
+    IOQcomUFS *ufsDup = new IOQcomUFS();
     assert(ufsDup->init() && !ufsDup->start(ufsProv));
     ufsDup->release();
 
     // Power plane refuses OFF, accepts ON
-    IOQcomUfshciPowerPlaneState fpm;
+    IOQcomUfsPowerPlaneState fpm;
     assert(ufs1->requestPowerPlaneTransition(0, &fpm) == kIOReturnUnsupported);
     assert(ufs1->requestPowerPlaneTransition(1, &fpm) == kIOReturnSuccess);
 
     ufs1->stop(ufsProv);
-    assert(gHw.rd32(gHw.ufshci, kIOQcomUfshciRegAhit) == 0u);
+    assert(gHw.rd32(gHw.ufshci, kIOQcomUfsRegAhit) == 0u);
     ufs1->release();
 
-    // ---- T5: IOQcomUFSHCI refuses AH8 when CAP.AUTOH8 (bit 23) == 0 even if CS (bit 28) == 1 ----
-    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegCap, 0x1507031fu); // bit 23 = 0 (AUTOH8=0), bit 28 = 1 (CS=1)
-    IOQcomUFSHCI *ufs2 = new IOQcomUFSHCI();
+    // ---- T5: IOQcomUFS refuses AH8 when CAP.AUTOH8 (bit 23) == 0 even if CS (bit 28) == 1 ----
+    gHw.wr32(gHw.ufshci, kIOQcomUfsRegCap, 0x1507031fu); // bit 23 = 0 (AUTOH8=0), bit 28 = 1 (CS=1)
+    IOQcomUFS *ufs2 = new IOQcomUFS();
     assert(ufs2->init() && ufs2->start(ufsProv));
     assert(ufs2->copySnapshot(&fsnap) == kIOReturnSuccess && !fsnap.capAh8 && fsnap.capCrypto);
     assert(ufs2->enableAutoHibernate(150u) == kIOReturnUnsupported);
-    assert(gHw.rd32(gHw.ufshci, kIOQcomUfshciRegAhit) == 0u);
+    assert(gHw.rd32(gHw.ufshci, kIOQcomUfsRegAhit) == 0u);
     ufs2->stop(ufsProv); ufs2->release(); ufsProv->release();
 
     pmRoot->release();
@@ -676,8 +745,8 @@ def run_harness(dwc3_src, ufs_src, ufs_hdr):
         arm.mkdir(parents=True, exist_ok=True)
         (arm / 'IOQcomDWC3.h').write_text(dwc3_h)
         (arm / 'IOQcomDWC3.cpp').write_text(dwc3_src)
-        (arm / 'IOQcomUFSHCI.h').write_text(ufs_hdr)
-        (arm / 'IOQcomUFSHCI.cpp').write_text(ufs_src)
+        (arm / 'IOQcomUFS.h').write_text(ufs_hdr)
+        (arm / 'IOQcomUFS.cpp').write_text(ufs_src)
         (td / 'main.cpp').write_text(HARNESS)
         exe = td / 'test-bin'
         cxx = os.environ.get('CXX', 'c++')
@@ -686,7 +755,7 @@ def run_harness(dwc3_src, ufs_src, ufs_hdr):
             '-fsanitize=address,undefined', '-DARM64_BOARD_CONFIG_MH2LM=1',
             f'-I{td / "inc"}', f'-I{arm}',
             str(arm / 'IOQcomDWC3.cpp'),
-            str(arm / 'IOQcomUFSHCI.cpp'),
+            str(arm / 'IOQcomUFS.cpp'),
             str(td / 'main.cpp'),
             '-o', str(exe),
         ]
@@ -710,19 +779,17 @@ with tempfile.TemporaryDirectory(prefix='mh2lm-l2-else-') as d:
         'extern "C" void sweet_dwc3_notify_gadget(int, uint32_t);\n'
         'extern "C" void sweet_dwc3_notify_link(uint32_t, uint32_t);\n'
         'extern "C" int  sweet_dwc3_get_windows(uint64_t *, uint64_t *, uint64_t *);\n'
-        'extern "C" int  sweet_ufshci_is_active(void);\n'
-        'extern "C" int  sweet_ufshci_enable_ah8(void);\n'
-        'extern "C" void sweet_ufshci_disable_ah8(const char *);\n'
-        'extern "C" void sweet_ufshci_observe_is(uint32_t);\n'
+        'extern "C" int  sweet_ufs_ctrl_is_active(void);\n'
+        'extern "C" int  sweet_ufs_ctrl_enable_ah8(void);\n'
+        'extern "C" void sweet_ufs_ctrl_disable_ah8(const char *);\n'
         'int main() {\n'
         '  assert(sweet_dwc3_is_active() == 0);\n'
         '  sweet_dwc3_notify_gadget(1, 0);\n'
         '  sweet_dwc3_notify_link(0, 0);\n'
         '  assert(sweet_dwc3_get_windows(nullptr, nullptr, nullptr) == -1);\n'
-        '  assert(sweet_ufshci_is_active() == 0);\n'
-        '  assert(sweet_ufshci_enable_ah8() == -1);\n'
-        '  sweet_ufshci_disable_ah8("test");\n'
-        '  sweet_ufshci_observe_is(0x60u);\n'
+        '  assert(sweet_ufs_ctrl_is_active() == 0);\n'
+        '  assert(sweet_ufs_ctrl_enable_ah8() == -1);\n'
+        '  sweet_ufs_ctrl_disable_ah8("test");\n'
         '  return 0;\n'
         '}\n'
     )
@@ -730,7 +797,7 @@ with tempfile.TemporaryDirectory(prefix='mh2lm-l2-else-') as d:
     subprocess.run([
         os.environ.get('CXX', 'c++'), '-std=c++17', '-Wall', '-Wextra', '-Werror',
         str(xnu / 'iokit/Kernel/arm/IOQcomDWC3.cpp'),
-        str(xnu / 'iokit/Kernel/arm/IOQcomUFSHCI.cpp'),
+        str(xnu / 'iokit/Kernel/arm/IOQcomUFS.cpp'),
         str(td / 'stub_main.cpp'), '-o', str(exe),
     ], check=True)
     subprocess.run([str(exe)], check=True)
@@ -756,12 +823,12 @@ mutations = [
      ufs_h),
     ('M6-ufs-ignore-cap-ah8',
      dwc3_cpp,
-     ufs_cpp.replace('if (ver < kIOQcomUfshciMinAh8Ver || !capAh8 || !hceOn || !linkRdy)', 'if ((void)ver, (void)capAh8, (void)hceOn, (void)linkRdy, false)'),
+     ufs_cpp.replace('if (ver < kIOQcomUfsMinAh8Ver || !capAh8 || !hceOn || !linkRdy)', 'if ((void)ver, (void)capAh8, (void)hceOn, (void)linkRdy, false)'),
      ufs_h),
     ('M7-ufs-wrong-ahit-scale',
      dwc3_cpp,
      ufs_cpp,
-     ufs_h.replace('kIOQcomUfshciAhitScale1Ms = 3u,', 'kIOQcomUfshciAhitScale1Ms = 2u,')),
+     ufs_h.replace('kIOQcomUfsAhitScale1Ms   = 3u,', 'kIOQcomUfsAhitScale1Ms   = 2u,')),
     ('M8-ufs-skip-shutdown-clear-ahit',
      dwc3_cpp,
      ufs_cpp.replace('if (fBase && fAh8Configured) {', 'if (false) {'),
@@ -769,7 +836,7 @@ mutations = [
     ('M9-ufs-wrong-cap-ah8-bit28',
      dwc3_cpp,
      ufs_cpp,
-     ufs_h.replace('kIOQcomUfshciCapAh8Bit    = (1u << 23),', 'kIOQcomUfshciCapAh8Bit    = (1u << 28),')),
+     ufs_h.replace('kIOQcomUfsCapAh8Bit      = (1u << 23),', 'kIOQcomUfsCapAh8Bit      = (1u << 28),')),
 ]
 for name, md, mu, mh in mutations:
     assert (md, mu, mh) != (dwc3_cpp, ufs_cpp, ufs_h), f'mutation {name} had no effect'

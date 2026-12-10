@@ -1,7 +1,7 @@
 # MH2LM 异核通信栈（SCM / SMEM / GLINK / SMP2P / PIL / QRTR / QMI）与 UFS 存储优化总计划
 
-> **状态**：🚀 **活跃推进中（当前启动 `U0`）**
-> **制定日期**：2026-12-09（2026-12-10 评审确认并启动执行）
+> **状态**：🚀 **活跃推进中（`U0` 已于 `0239` 实机闭环，下一步 `U1`）**
+> **制定日期**：2026-12-09（2026-12-10 评审确认并启动执行，`U0` 已实机收口）
 > **适用基线**：LG G8X ThinQ（`mh2lm` / Qualcomm SM8150），基于 `0238`（`1540962` / `effd89b`，`D1–D4` 100% 零拷贝显示 + `4.75 GiB` RAM + `PSCI-2b` 96% C4 深睡全部实机闭环）。
 > **参考来源**：`ref/hackios-raphael`（同平台 SM8150 异核实机验证经验）、`android_kernel_lge_sm8150`（LG G8X 设备树与保留内存真值）、`COM7_PartitionsList.xml`（LG G8X UFS 多 LUN 分区表）、Linux `ufshcd` / `qcom_scm` / `qcom_glink_smem` / `qcom_q6v5_pas`。
 
@@ -110,7 +110,7 @@
 | **U1：统一 `IOQcomUFS`（`IOService`）+ 多 LUN GPT + `boot-arg` 分区只读/白名单写保护** | ① 合并 `IOQcomUFSHCI` 与 `sweet_ufs.c` 底层硬件逻辑为统一 ADT `IOService` **`IOQcomUFS`**（唯一映射 `/arm-io/ufshci` MMIO，消灭双映射分裂），按 `IOBlockStorageDevice` 语义设计核心接口（`doAsyncReadWrite` / `doSynchronizeCache` / `reportBlockSize` / `reportMaxReadTransfer` / `reportIsSolidState`），`sweet_ufs.c` 瘦身为轻薄 BSD `bdevsw`/`cdevsw` 桥接层（保留 `rd=ufsroot0` 与日志线程）；<br>② 解除 `lun = 0` 硬编码，启动扫描 LUN 0 / 4 / 5 GPT，建立分区对象表，**默认全部只读（RO）**；<br>③ 实现 `boot-arg` 写权限白名单（兼容 `ufsrw=1` + 新增 `ufsrwparts=<name1>,<name2>,...`）与引导/黄金基带区硬禁写黑名单，并在敲 `UTRLDBR` 硬件门铃前强制核验 `(lun, lba, count)` 边界，未授权写入一律拒发返回 `EROFS`；<br>④ 暴露内核只读分区句柄 API（供 `IOQcomPIL`/`RMTFS` 访问 `modem_a`/`dsp_a`/`modemst1/2`/`fsg`/`fsc`），配齐宿主机 GPT + 白名单/黑名单/越界单元测试。 | 真机 `IOQcomUFS` 独占 `/arm-io/ufshci` 并正常挂载 `rd=ufsroot0` 进桌面；成功定位并校验 LUN 4 `modem_a` FAT BPB 头（`0x55AA`）及 LUN 5 `modemst1/fsg` 边界；默认无 `ufsrw` 时全盘只读，带 `ufsrw=1`/`ufsrwparts=userdata` 时仅 `userdata` 可写，黑名单及未授权分区写请求 100% 被门铃闸拦截。 |
 | **U2：`IOQcomUFS` 接入 GIC SPI 265 真中断 + 非缓存（WCOMB）描述符 + 日志解耦** | ① 在 `IOQcomUFS` 中使能 `REG_IE`（`UTRCE` + 错误中断），经 ADT 接入 **GIC SPI 265（INTID 297）** `IOInterruptEventSource`（仅在启动早期无中断阶段回退短轮询）；<br>② 将 UTRL / UCD 迁移至 `VM_WIMG_WCOMB`（非缓存写合并）映射，彻底消除每次 I/O 双次刷描述符 Cache；<br>③ 解耦 `sweet_log_thread` 每 10 s 一次的全盘 `SYNCHRONIZE CACHE(10)` 阻塞（改为仅在有脏日志时异步刷盘），消除周期性前台卡顿。 | 实机 `ufs irq_completions > 99%`，零 `delay(1)` 忙等，零 `200 us` 轮询尾延迟；日志线程不再阻塞桌面 I/O；C4 深睡无回退。 |
 | **U3：`IOQcomUFS` 32 槽位并发 UTRL 队列（`QD=32`）与直连 Scatter-Gather PRDT** | ① 将全局大锁拆分为极短的槽位位图/门铃提交锁，支持最多 32 个并发 I/O 在硬件 UTRL 并行飞行（支撑 `doAsyncReadWrite` 异步并发）；<br>② 为 32 个槽位分配独立 UCD 与 **直连调用方物理页的 Scatter-Gather PRDT**（超 4 GiB 或非对齐回退 per-slot bounce），彻底消除全局 1 MiB bounce buffer 串行锁与 `buf_map + memcpy`；<br>③ 同步上调 `DKIOCGETMAXSEGMENTCOUNT*` 与聚类大小。 | 真机观测 `max_inflight >= 8` 并发命中；随机/顺序 IOPS 与应用冷启动耗时对比 U0 基线显著提升；长时间读写零数据错乱、零超时复位。 |
-| **U4（按需）：UniPro HS-Gear / Auto-Hibernate 8 调优** | 仅在 U0 实测显示 ABL 遗留链路未达 HS-G3/G4 2-lane 或 AH8 休眠延迟拖慢随机小 I/O 时实施：在 `IOQcomUFS` 内按安全序列切换 Gear 或微调 AH8 计时器（默认不动硬件供电）。 | 若 U0 已是 HS-G3/G4 2-lane 则直接标记跳过并收口；否则验证切换后带宽提升且休眠唤醒稳定。 |
+| **U4（`0239` 实证高价值！）：UniPro 1-lane → 2-lane 链路升档** | `0239`（`U0`）实机探测实锤：**ABL 仅开启了 `lanes=1/1`（单通道 HS-G3 Rate B），而硬件 `avail=2/2`**，物理链路带宽直接少了一半！本卡在 `IOQcomUFS` 中按 UFSHCI/UniPro 标准序列将 `PA_ACTIVETXDATALANES`/`PA_ACTIVERXDATALANES` 安全升至 `2/2` 并切 `PA_PWRMODE`（附 `ufslanes=1` A/B 开关与超时自动回退），把物理带宽从 `5.8 Gbps` 翻倍至 `11.6 Gbps`。 | 实机 `unipro-probe` 确认 `lanes=2/2`、`tx-g=3 rx-g=3 ser=2 pwr=0x11`；顺序大块读吞吐较 `1/1` 显著提升，休眠/AH8/长时间读写零链路错。 |
 
 ---
 
@@ -186,11 +186,11 @@ flowchart LR
 
 | 卡片 | 轨道 | 状态 | 实机基线 / 备注 |
 |---|---|---|---|
-| `U0` | Track U | 🔄 进行中 | `CAP.AUTOH8` 位修复 + UniPro Gear 探测 + `MNTK_SSD` + 性能基线 |
-| `U1` | Track U | ⬜ 待启动 | 统一 `IOQcomUFS`（`IOService` / `IOBlockStorageDevice` 风格接口）+ 多 LUN GPT + `boot-arg` 默认只读/白名单写保护 |
+| `U0` | Track U | ✅ 已闭环（`0239`） | `4c6488a` / `sweetlog-0239-0.bin`（`7,998` 行，0 真错）：`cap=0x1587031f`（`ah8=1 cs=1`）、`MNTK_SSD=1`（`max-segs=64`）、实锤 **ABL 仅开 `lanes=1/1`（`avail=2/2`, HS-G3B）** 与 **首启 10 s 读 `734.6 MiB` 大锁争用高达 `81.21` 线程·秒（`13,563` 次阻塞，均等 `6.0 ms` vs 实际读 `277 us`）** |
+| `U1` | Track U | 🔄 进行中（`0240`） | 统一 `IOQcomUFS`（`IOService` / `IOBlockStorageDevice` 风格接口）+ 多 LUN GPT + `boot-arg` 默认只读/白名单写保护 |
 | `U2` | Track U | ⬜ 待启动 | `IOQcomUFS` 接入 GIC SPI 265 中断 + WCOMB 描述符 + 日志解耦 |
 | `U3` | Track U | ⬜ 待启动 | `IOQcomUFS` `QD=32` 并发 UTRL + 直连 SG-PRDT |
-| `U4` | Track U | ⬜ 待评估 | 视 U0 实测 UniPro Gear 决定是否需要 |
+| `U4` | Track U | ⬜ 已确认实施 | UniPro `lanes=1/1 → 2/2`（HS-G3B 双通道带宽翻倍 `5.8 → 11.6 Gbps`） |
 | `H0` | Track H | ⬜ 待启动 | `IOQcomSCM` SMC64 + PAS 只读探测 |
 | `H1` | Track H | ⬜ 待启动 | `IOQcomTcsrMutex` + `IOQcomSMEM` v12 |
 | `H2` | Track H | ⬜ 待启动 | `IOQcomAPCS` + `IOQcomQMP` (`SPI 389`) |

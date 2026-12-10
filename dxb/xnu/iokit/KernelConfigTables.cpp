@@ -147,7 +147,7 @@ const char * gIOKernelConfigTables =
     "     'IONameMatch'     = 'qcom,sm8150-dwc3';"
     "   },"
     "   {"
-    "     'IOClass'         = IOQcomUFSHCI;"
+    "     'IOClass'         = IOQcomUFS;"
     "     'IOProviderClass' = IOPlatformDevice;"
     "     'IONameMatch'     = 'qcom,sm8150-ufshci';"
     "   },"
