@@ -18,6 +18,7 @@
 #include "IOQcomSMEM.h"
 #include "SweetRPMh.h"
 #if !defined(SWEET_PIL_HOST_TEST)
+#include "IOQcomQMI.h"
 #include "IOQcomModemServices.h"
 #endif
 #define SWEET_LOG_SINK IOLog
@@ -33,13 +34,13 @@ namespace {
  * and sm8150.dtsi:1706-1810 (proxy rails & SMEM crash item IDs).
  */
 static const IOQcomPilSubsysConfig kPilSubsysTable[kIOQcomPilSubsysCount] = {
-	/* name,      fwStem,          qmpName,  pasId,            carveBase,       carveSize,       smp2pEdge,                 glinkEdge,                 proxyCxLevel,                crashSmemItem,              smemHost */
-	{ "adsp",    "image/adsp",    "adsp",   kIOQcomPasAdsp,   0x8be00000ULL,   0x02200000ULL,   kIOQcomSmp2pEdgeAdsp,      kIOQcomGlinkEdgeAdsp,      kIOQcomPilProxyCxTurboLevel, kIOQcomPilSmemCrashAdsp,    kIOQcomSmemHostAdsp  },
-	{ "modem",   "image/modem",   "modem",  kIOQcomPasMpss,   0x8e000000ULL,   0x0a000000ULL,   kIOQcomSmp2pEdgeMpss,      kIOQcomGlinkEdgeMpss,      kIOQcomPilProxyCxTurboLevel, kIOQcomPilSmemCrashModem,   kIOQcomSmemHostMpss  },
-	{ "slpi",    "image/slpi",    "slpi",   kIOQcomPasSlpi,   0x98500000ULL,   0x01400000ULL,   kIOQcomSmp2pEdgeSlpi,      kIOQcomGlinkEdgeSlpi,      kIOQcomPilProxyCxTurboLevel, kIOQcomPilSmemCrashSlpi,    kIOQcomSmemHostSlpi  },
-	{ "cdsp",    "image/cdsp",    "cdsp",   kIOQcomPasCdsp,   0x99b00000ULL,   0x01400000ULL,   kIOQcomSmp2pEdgeCdsp,      kIOQcomGlinkEdgeCdsp,      kIOQcomPilProxyCxTurboLevel, kIOQcomPilSmemCrashCdsp,    kIOQcomSmemHostCdsp  },
-	{ "venus",   "image/venus",   NULL,     kIOQcomPasVenus,  0x98000000ULL,   0x00500000ULL,   kIOQcomPilNoEdge,          kIOQcomPilNoEdge,          0u,                          0u,                         kIOQcomSmemGlobalHost },
-	{ "ipa_fws", "image/ipa_fws", NULL,     kIOQcomPasIpa,    0x99900000ULL,   0x00010000ULL,   kIOQcomPilNoEdge,          kIOQcomPilNoEdge,          0u,                          0u,                         kIOQcomSmemGlobalHost },
+	/* name,      fwStem,          qmpName,  pasId,            carveBase,       carveSize,       smp2pEdge,                 glinkEdge,                 proxyCxLevel,                proxyMssLevel,               crashSmemItem,              smemHost */
+	{ "adsp",    "image/adsp",    "adsp",   kIOQcomPasAdsp,   0x8be00000ULL,   0x02200000ULL,   kIOQcomSmp2pEdgeAdsp,      kIOQcomGlinkEdgeAdsp,      kIOQcomPilProxyCxTurboLevel, 0u,                          kIOQcomPilSmemCrashAdsp,    kIOQcomSmemHostAdsp  },
+	{ "modem",   "image/modem",   "modem",  kIOQcomPasMpss,   0x8e000000ULL,   0x0a000000ULL,   kIOQcomSmp2pEdgeMpss,      kIOQcomGlinkEdgeMpss,      kIOQcomPilProxyCxTurboLevel, kIOQcomPilProxyCxTurboLevel, kIOQcomPilSmemCrashModem,   kIOQcomSmemHostMpss  },
+	{ "slpi",    "image/slpi",    "slpi",   kIOQcomPasSlpi,   0x98500000ULL,   0x01400000ULL,   kIOQcomSmp2pEdgeSlpi,      kIOQcomGlinkEdgeSlpi,      kIOQcomPilProxyCxTurboLevel, 0u,                          kIOQcomPilSmemCrashSlpi,    kIOQcomSmemHostSlpi  },
+	{ "cdsp",    "image/cdsp",    "cdsp",   kIOQcomPasCdsp,   0x99b00000ULL,   0x01400000ULL,   kIOQcomSmp2pEdgeCdsp,      kIOQcomGlinkEdgeCdsp,      kIOQcomPilProxyCxTurboLevel, 0u,                          kIOQcomPilSmemCrashCdsp,    kIOQcomSmemHostCdsp  },
+	{ "venus",   "image/venus",   NULL,     kIOQcomPasVenus,  0x98000000ULL,   0x00500000ULL,   kIOQcomPilNoEdge,          kIOQcomPilNoEdge,          0u,                          0u,                          0u,                         kIOQcomSmemGlobalHost },
+	{ "ipa_fws", "image/ipa_fws", NULL,     kIOQcomPasIpa,    0x99900000ULL,   0x00010000ULL,   kIOQcomPilNoEdge,          kIOQcomPilNoEdge,          0u,                          0u,                          0u,                         kIOQcomSmemGlobalHost },
 };
 
 static inline uint16_t
@@ -531,6 +532,74 @@ IOQcomFatVolume::countDirFiles(const char *dirPath, uint32_t *countOut) const
 	return rc;
 }
 
+IOReturn
+IOQcomFatVolume::forEachDirFile(const char *dirPath, IOQcomPilDirEnumFn cb, void *ctx) const
+{
+	if (!fMounted || !dirPath || !cb) return kIOReturnBadArgument;
+	uint32_t dirClus = 0u;
+	bool isDir = false;
+	IOReturn rc = statFile(dirPath, NULL, &dirClus, &isDir);
+	if (rc != kIOReturnSuccess) return rc;
+	if (!isDir) return kIOReturnBadArgument;
+
+	bool isFat16Root = (fFatBits == 16u && (dirPath[0] == '\0' || (dirPath[0] == '/' && dirPath[1] == '\0')));
+	uint32_t chunkBytes = isFat16Root ? (fRootDirSectors * (uint32_t)fBytesPerSector) : fClusterBytes;
+	if (chunkBytes == 0u || chunkBytes > (256u * 1024u)) return kIOReturnIOError;
+	uint8_t *buf = (uint8_t *)IOMallocData(chunkBytes);
+	if (!buf) return kIOReturnNoMemory;
+
+	char lfnBuf[264];
+	memset(lfnBuf, 0, sizeof(lfnBuf));
+	bool hasLfn = false;
+	uint32_t cur = dirClus;
+
+	for (uint32_t hop = 0u; hop < 4096u; ++hop) {
+		uint64_t off = isFat16Root
+		    ? ((uint64_t)(fReservedSectors + (uint32_t)fNumFats * fFatSizeSectors) * (uint64_t)fBytesPerSector)
+		    : clusterToByteOffset(cur);
+		rc = readAt(off, buf, chunkBytes);
+		if (rc != kIOReturnSuccess) break;
+
+		bool hitEnd = false;
+		for (uint32_t pos = 0u; pos + 32u <= chunkBytes; pos += 32u) {
+			const uint8_t *ent = buf + pos;
+			if (ent[0] == 0x00u) { hitEnd = true; break; }
+			if (ent[0] == 0xe5u) { hasLfn = false; memset(lfnBuf, 0, sizeof(lfnBuf)); continue; }
+			uint8_t attr = ent[11];
+			if (attr == 0x0fu) {
+				if ((ent[0] & 0x40u) != 0u) {
+					memset(lfnBuf, 0, sizeof(lfnBuf));
+					hasLfn = true;
+				}
+				if (hasLfn) fatExtractLfnChars(ent, lfnBuf, (uint32_t)sizeof(lfnBuf));
+				continue;
+			}
+			if ((attr & 0x08u) != 0u || (attr & 0x10u) != 0u) {
+				hasLfn = false;
+				memset(lfnBuf, 0, sizeof(lfnBuf));
+				continue;
+			}
+			char shortName[16];
+			fatDecodeShortName(ent, shortName, (uint32_t)sizeof(shortName));
+			const char *useName = (hasLfn && lfnBuf[0] != '\0') ? lfnBuf : shortName;
+			uint32_t fsz = pilLe32(ent + 28);
+			cb(ctx, useName, fsz);
+			hasLfn = false;
+			memset(lfnBuf, 0, sizeof(lfnBuf));
+		}
+		if (hitEnd || isFat16Root) break;
+
+		uint32_t nxt = 0u;
+		bool eoc = false;
+		rc = nextCluster(cur, &nxt, &eoc);
+		if (rc != kIOReturnSuccess || eoc) break;
+		cur = nxt;
+	}
+
+	IOFreeData(buf, chunkBytes);
+	return rc;
+}
+
 /* ---- ELF32 / ELF64 Split-MDT Parser & Strict LG G8X Carve-Out Verifier ---- */
 
 IOReturn
@@ -945,6 +1014,107 @@ IOQcomPIL::setProxyCxFloor(uint32_t subsysIdx, uint32_t minRawLevel)
 	return rc;
 }
 
+IOReturn
+IOQcomPIL::setProxyMssFloor(uint32_t subsysIdx, uint32_t minRawLevel)
+{
+	if (subsysIdx >= kIOQcomPilSubsysCount) return kIOReturnBadArgument;
+
+	SweetRPMh *rpmh = NULL;
+	uint64_t clientId = 0ULL;
+
+	IOLockLock(fLock);
+	if (fRpmh && fRpmhClient != 0ULL) {
+		rpmh = fRpmh;
+		rpmh->retain();
+		clientId = fRpmhClient;
+	}
+	IOLockUnlock(fLock);
+
+	if (!rpmh) {
+		/* Reuse setProxyCxFloor's attachment flow by calling it if not attached yet. */
+		OSDictionary *match = IOService::serviceMatching("SweetRPMh");
+		if (!match) return kIOReturnNotReady;
+		IOService *svc = IOService::waitForMatchingService(match, 5000000000ULL);
+		match->release();
+		if (!svc) return kIOReturnNotReady;
+		rpmh = OSDynamicCast(SweetRPMh, svc);
+		if (!rpmh) {
+			svc->release();
+			return kIOReturnNotReady;
+		}
+		uint64_t cid = 0ULL;
+		IOReturn arc = rpmh->attachConsumer(&cid);
+		if (arc != kIOReturnSuccess || cid == 0ULL) {
+			rpmh->release();
+			return (arc == kIOReturnSuccess) ? kIOReturnNoResources : arc;
+		}
+		IOLockLock(fLock);
+		if (!fRpmh) {
+			rpmh->retain();
+			fRpmh = rpmh;
+			fRpmhClient = cid;
+			clientId = cid;
+		} else {
+			clientId = fRpmhClient;
+			rpmh->detachConsumer(cid);
+			rpmh->release();
+			rpmh = fRpmh;
+			rpmh->retain();
+		}
+		IOLockUnlock(fLock);
+	}
+
+	for (unsigned w = 0u; w < 100u && !rpmh->isExecutorReady(); ++w) {
+		if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+			rpmh->release();
+			return kIOReturnAborted;
+		}
+		IOSleep(50u);
+	}
+
+	uint64_t token = 0ULL;
+	bool cached = false;
+	IOReturn rc = kIOReturnNotReady;
+	for (unsigned attempt = 0u; attempt < 100u; ++attempt) {
+		if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+			rc = kIOReturnAborted;
+			break;
+		}
+		rc = rpmh->requestArcFloorByName(clientId, "mss.lvl", minRawLevel, &token, &cached);
+		if (rc == kIOReturnSuccess) break;
+		if (rc != kIOReturnNotReady && rc != kIOReturnBusy) break;
+		IOSleep(50u);
+	}
+	if (rc == kIOReturnSuccess && !cached) {
+		SweetClockVoteStatus st;
+		memset(&st, 0, sizeof(st));
+		rc = kIOReturnTimeout;
+		for (unsigned waitStep = 0u; waitStep < 500u; ++waitStep) {
+			if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+				rc = kIOReturnAborted;
+				break;
+			}
+			IOReturn qrc = rpmh->copyClockVoteStatus(clientId, token, &st);
+			if (qrc != kIOReturnSuccess) {
+				rc = qrc;
+				break;
+			}
+			if (st.state == SweetRPMhComplete) {
+				rc = st.result;
+				break;
+			}
+			if (st.state == SweetRPMhFailed) {
+				rc = (st.result != kIOReturnSuccess) ? st.result : kIOReturnIOError;
+				break;
+			}
+			IOSleep(2u);
+		}
+	}
+
+	rpmh->release();
+	return rc;
+}
+
 void
 IOQcomPIL::dumpCrashReason(uint32_t subsysIdx)
 {
@@ -982,6 +1152,33 @@ IOQcomPIL::dumpCrashReason(uint32_t subsysIdx)
 	SWEET_LOG_ERROR(
 	    "SWEET PIL: planID=P1 phase=fatal subsys=%s smem=%u rc=%d msg=\"%s\"\n",
 	    cfg.name, cfg.crashSmemItem, rc, msg[0] ? msg : "(empty)");
+
+	if (subsysIdx == kIOQcomPilSubsysModem) {
+		IOQcomSMEM *msmem = IOQcomSMEM::copyController();
+		if (msmem) {
+			void *mptr = NULL;
+			size_t msz = 0u;
+			IOReturn mrc = msmem->getItem(cfg.smemHost, kIOQcomPilSmemMicrodumpModem, &mptr, &msz, true);
+			if (mrc != kIOReturnSuccess) {
+				mrc = msmem->getItem(kIOQcomSmemGlobalHost, kIOQcomPilSmemMicrodumpModem, &mptr, &msz, true);
+			}
+			if (mrc == kIOReturnSuccess && mptr && msz > 0u) {
+				char hex[132];
+				size_t pos = 0u;
+				hex[0] = '\0';
+				size_t take = (msz > 40u) ? 40u : msz;
+				const uint8_t *b = (const uint8_t *)mptr;
+				for (size_t i = 0u; i < take && pos + 3u < sizeof(hex); ++i) {
+					int n = snprintf(hex + pos, sizeof(hex) - pos, "%02x", b[i]);
+					if (n > 0) pos += (size_t)n;
+				}
+				SWEET_LOG_ERROR(
+				    "SWEET PIL: planID=P4 phase=microdump subsys=modem smem=611 sz=%zu head=%s\n",
+				    msz, hex);
+			}
+			msmem->release();
+		}
+	}
 }
 
 bool
@@ -1078,13 +1275,20 @@ IOQcomPIL::logPostBootDiscovery(uint32_t subsysIdx)
 	IOQcomGLINK *glink = IOQcomGLINK::copyController();
 	IOQcomQRTR *qrtr = IOQcomQRTR::copyController();
 
-	/* Allow up to 2.5 s for GLINK IPCRTR open + QRTR NEW_SERVER burst. */
+	/* Allow up to 2.5 s for ADSP, or up to 20 s for MPSS (which loads EFS via RMTFS
+	 * and TFTP before publishing QMI DMS / UIM / NAS / WLFW on node 0). */
+	const bool isModem = (subsysIdx == kIOQcomPilSubsysModem);
+	const char *planTag = isModem ? "P4" : "P1";
+	const unsigned maxSteps = isModem ? 200u : 25u;
+
 	uint32_t svcCount = 0u;
 	uint32_t peerNode = 0xffffffffu;
+	uint32_t dmsNode = 0u, dmsPort = 0u;
+	bool dmsFound = false;
 	bool qrtrOpen = false;
 	bool settled = false;
 	bool openedIpcrtr = false;
-	for (unsigned step = 0u; step < 25u; ++step) {
+	for (unsigned step = 0u; step < maxSteps; ++step) {
 		if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) break;
 		if (glink && !openedIpcrtr) {
 			IOQcomGlinkEdgeSnapshot curG;
@@ -1103,7 +1307,16 @@ IOQcomPIL::logPostBootDiscovery(uint32_t subsysIdx)
 			}
 			uint32_t curCount = 0u;
 			if (qrtr->copyEdgeServices(cfg.glinkEdge, NULL, 0u, &curCount, &peerNode) == kIOReturnSuccess) {
-				if (curCount > 0u) {
+				svcCount = curCount;
+				if (isModem) {
+					if (!dmsFound &&
+					    qrtr->findService(2u /* QMI DMS */, 0u, 0u, &dmsNode, &dmsPort, NULL) == kIOReturnSuccess) {
+						dmsFound = true;
+						IOSleep(500u); /* Let remaining NEW_SERVER burst settle. */
+						(void)qrtr->copyEdgeServices(cfg.glinkEdge, NULL, 0u, &svcCount, &peerNode);
+						break;
+					}
+				} else if (curCount > 0u) {
 					if (!settled) {
 						settled = true;
 						IOSleep(300u); /* Let remaining NEW_SERVER burst arrive. */
@@ -1111,7 +1324,6 @@ IOQcomPIL::logPostBootDiscovery(uint32_t subsysIdx)
 						break;
 					}
 				}
-				svcCount = curCount;
 			}
 		}
 		IOSleep(100u);
@@ -1128,13 +1340,13 @@ IOQcomPIL::logPostBootDiscovery(uint32_t subsysIdx)
 	IOLockUnlock(fLock);
 
 	SWEET_LOG_INFO(
-	    "SWEET PIL: planID=P1 phase=glink-qrtr subsys=%s ver=%u open=%u rx-irqs=%llu rx-pkts=%llu qrtr-open=%u node=%u svcs=%u\n",
-	    cfg.name, gsnap.versionAgreed ? 1u : 0u, gsnap.openChannels,
+	    "SWEET PIL: planID=%s phase=glink-qrtr subsys=%s ver=%u open=%u rx-irqs=%llu rx-pkts=%llu qrtr-open=%u node=%u svcs=%u\n",
+	    planTag, cfg.name, gsnap.versionAgreed ? 1u : 0u, gsnap.openChannels,
 	    (unsigned long long)gsnap.rxIrqs, (unsigned long long)gsnap.rxPackets,
 	    qrtrOpen ? 1u : 0u, peerNode, svcCount);
 
 	if (qrtr && svcCount > 0u) {
-		uint32_t cap = (svcCount > 24u) ? 24u : svcCount;
+		uint32_t cap = (svcCount > 32u) ? 32u : svcCount;
 		IOQcomQrtrServiceInfo *list = IONewZero(IOQcomQrtrServiceInfo, cap);
 		if (list) {
 			uint32_t got = 0u;
@@ -1155,16 +1367,92 @@ IOQcomPIL::logPostBootDiscovery(uint32_t subsysIdx)
 						}
 					}
 					SWEET_LOG_INFO(
-					    "SWEET PIL: planID=P1 phase=qrtr-svc subsys=%s idx=%u/%u list=%s\n",
-					    cfg.name, base, got, line);
+					    "SWEET PIL: planID=%s phase=qrtr-svc subsys=%s idx=%u/%u list=%s\n",
+					    planTag, cfg.name, base, got, line);
 				}
 			}
 			IODelete(list, IOQcomQrtrServiceInfo, cap);
 		}
 	}
 
+	if (isModem && dmsFound) {
+		(void)queryModemDms(dmsNode, dmsPort);
+	}
+#if !defined(SWEET_PIL_HOST_TEST)
+	if (isModem && fModemServices) {
+		IOQcomP3Snapshot p3s;
+		if (fModemServices->copySnapshot(&p3s) == kIOReturnSuccess) {
+			SWEET_LOG_INFO(
+			    "SWEET P3: planID=P4 phase=p3-stats pd=%u rmtfs-r=%u rmtfs-w=%u rmtfs-err=%u tftp-r=%u tftp-w=%u tftp-err=%u\n",
+			    p3s.pdLookups, p3s.rmtfsReads, p3s.rmtfsWrites, p3s.rmtfsErrors,
+			    p3s.tftpReads, p3s.tftpWrites, p3s.tftpErrors);
+		}
+	}
+#endif
+
 	if (qrtr)  qrtr->release();
 	if (glink) glink->release();
+}
+
+IOReturn
+IOQcomPIL::queryModemDms(uint32_t dmsNode, uint32_t dmsPort)
+{
+#if !defined(SWEET_PIL_HOST_TEST)
+	IOQcomQmiClient client;
+	IOReturn rc = client.open();
+	if (rc != kIOReturnSuccess) {
+		SWEET_LOG_WARN("SWEET PIL: planID=P4 phase=qmi-dms result=%d detail=open-failed\n", rc);
+		return rc;
+	}
+
+	auto queryStr = [&](uint16_t msgId, char *out, uint32_t cap) -> IOReturn {
+		out[0] = '\0';
+		uint8_t resp[256];
+		uint32_t rlen = 0u;
+		IOReturn qrc = client.sendRequestSync(dmsNode, dmsPort, msgId, NULL, 0u,
+		    resp, (uint32_t)sizeof(resp), &rlen, 3000u);
+		if (qrc != kIOReturnSuccess) return qrc;
+		IOQcomQmiTlvReader rd(resp, rlen);
+		uint16_t res = 1u, err = 0u;
+		if (!rd.readResult(&res, &err) || res != 0u) return kIOReturnError;
+		(void)rd.readString(0x01u, out, cap);
+		/* Sanitize to single-line printable ASCII. */
+		for (uint32_t i = 0u; out[i]; ++i) {
+			if ((unsigned char)out[i] < 0x20u || (unsigned char)out[i] > 0x7eu) out[i] = ' ';
+		}
+		return kIOReturnSuccess;
+	};
+
+	char rev[80], mfr[48], model[48];
+	IOReturn revRc   = queryStr(0x0023u, rev, sizeof(rev));     /* DMS_GET_DEVICE_REV_ID */
+	IOReturn mfrRc   = queryStr(0x0021u, mfr, sizeof(mfr));     /* DMS_GET_DEVICE_MFR */
+	IOReturn modelRc = queryStr(0x0022u, model, sizeof(model)); /* DMS_GET_DEVICE_MODEL_ID */
+	(void)mfrRc; (void)modelRc;
+
+	uint8_t opMode = 0xffu;
+	{
+		uint8_t resp[64];
+		uint32_t rlen = 0u;
+		if (client.sendRequestSync(dmsNode, dmsPort, 0x002du, NULL, 0u,
+		    resp, (uint32_t)sizeof(resp), &rlen, 3000u) == kIOReturnSuccess) {
+			IOQcomQmiTlvReader rd(resp, rlen);
+			uint16_t res = 1u, err = 0u;
+			if (rd.readResult(&res, &err) && res == 0u) {
+				(void)rd.readU8(0x01u, &opMode);
+			}
+		}
+	}
+	client.close();
+
+	SWEET_LOG_INFO(
+	    "SWEET PIL: planID=P4 phase=qmi-dms result=%d node=%u port=%u rev=\"%s\" mfr=\"%s\" model=\"%s\" opmode=%u\n",
+	    revRc, dmsNode, dmsPort, rev[0] ? rev : "?", mfr[0] ? mfr : "?",
+	    model[0] ? model : "?", (unsigned)opMode);
+	return revRc;
+#else
+	(void)dmsNode; (void)dmsPort;
+	return kIOReturnSuccess;
+#endif
 }
 
 /* ---- Core PIL Operations ---- */
@@ -1207,6 +1495,21 @@ IOQcomPIL::readModemFile(const char *relPath, void *dst, uint32_t dstCap, uint32
 	IOLockUnlock(fLock);
 	if (rc != kIOReturnSuccess) return rc;
 	return fFat.readFile(relPath, dst, dstCap, actualOut);
+}
+
+IOReturn
+IOQcomPIL::forEachModemDirFile(const char *dirPath, IOQcomPilDirEnumFn cb, void *ctx)
+{
+	if (!dirPath || !cb || !fLock) return kIOReturnBadArgument;
+	IOLockLock(fLock);
+	if (!fReady || fStopping) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotReady;
+	}
+	IOReturn rc = ensureFatMountedLocked();
+	IOLockUnlock(fLock);
+	if (rc != kIOReturnSuccess) return rc;
+	return fFat.forEachDirFile(dirPath, cb, ctx);
 }
 
 IOReturn
@@ -1394,6 +1697,7 @@ IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs)
 	void *carveVa = NULL;
 	void *carveHandle = NULL;
 	bool proxyVoted = false;
+	bool proxyMssVoted = false;
 	bool qmpLoadOn = false;
 	bool pasAuthDone = false;
 	bool handoverSeen = false;
@@ -1419,7 +1723,7 @@ IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs)
 	 * copySubsysState() or shutdown() never stalls on fLock. */
 	IOLockUnlock(fLock);
 
-	/* Step 2: Vote single-writer cx.lvl TURBO proxy rail through SweetRPMh before QMP/TZ. */
+	/* Step 2: Vote single-writer cx.lvl (+ mss.lvl for MPSS) TURBO proxy rails through SweetRPMh before QMP/TZ. */
 	if (rc == kIOReturnSuccess && cfg.proxyCxLevel > 0u) {
 		IOReturn prc = setProxyCxFloor(subsysIdx, cfg.proxyCxLevel);
 		SWEET_LOG_INFO(
@@ -1429,6 +1733,17 @@ IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs)
 			proxyVoted = true;
 		} else {
 			rc = prc;
+		}
+	}
+	if (rc == kIOReturnSuccess && cfg.proxyMssLevel > 0u) {
+		IOReturn mrc = setProxyMssFloor(subsysIdx, cfg.proxyMssLevel);
+		SWEET_LOG_INFO(
+		    "SWEET PIL: planID=P4 phase=proxy-vote subsys=%s rail=mss.lvl level=%u result=%d\n",
+		    cfg.name, cfg.proxyMssLevel, mrc);
+		if (mrc == kIOReturnSuccess) {
+			proxyMssVoted = true;
+		} else {
+			rc = mrc;
 		}
 	}
 
@@ -1470,7 +1785,6 @@ IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs)
 	}
 	if (rc == kIOReturnSuccess) {
 		uint8_t *base = (uint8_t *)carveVa;
-		IOLockLock(fLock);
 		for (uint32_t i = 0u; i < plan->loadSegCount; ++i) {
 			const IOQcomPilElfSeg &seg = plan->segs[i];
 			uint8_t *dst = base + (size_t)seg.relOffset;
@@ -1492,7 +1806,6 @@ IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs)
 				memset(dst + (size_t)seg.filesz, 0, (size_t)(seg.memsz - seg.filesz));
 			}
 		}
-		IOLockUnlock(fLock);
 		if (rc == kIOReturnSuccess) {
 			flushDmaRange(carveVa, (uint32_t)plan->memSpan);
 		}
@@ -1561,7 +1874,13 @@ IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs)
 		    handoverSeen ? 1u : 0u, fatalSeen ? 1u : 0u, bits, rc);
 	}
 
-	/* Step 10: ALWAYS withdraw cx.lvl proxy vote on HANDOVER or boot failure! */
+	/* Step 10: ALWAYS withdraw mss.lvl + cx.lvl proxy votes on HANDOVER or boot failure! */
+	if (proxyMssVoted) {
+		IOReturn murc = setProxyMssFloor(subsysIdx, 0u);
+		SWEET_LOG_INFO(
+		    "SWEET PIL: planID=P4 phase=proxy-unvote subsys=%s rail=mss.lvl result=%d\n",
+		    cfg.name, murc);
+	}
 	if (proxyVoted) {
 		IOReturn urc = setProxyCxFloor(subsysIdx, 0u);
 		SWEET_LOG_INFO(
@@ -1782,6 +2101,29 @@ IOQcomPIL::runDryRunWork(void)
 			SWEET_LOG_INFO(
 			    "SWEET PIL: planID=P1 phase=ready subsys=adsp result=%d mode=%u\n",
 			    brc, fMode);
+
+			/* P4: Under default mode >= 3, bring up real-silicon MPSS (PAS 4,
+			 * 0x8E000000 / 160 MiB) once P3 host services (PD-Mapper/RMTFS/TFTP)
+			 * are up and verify QMI DMS baseband version over node 0! */
+			if (fMode >= 3u && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) &&
+			    (okMask & (1u << kIOQcomPilSubsysModem)) != 0u) {
+#if !defined(SWEET_PIL_HOST_TEST)
+				bool p3Up = (fModemServices != NULL);
+#else
+				bool p3Up = true;
+#endif
+				if (p3Up && waitForBootDeps(kIOQcomPilSubsysModem) &&
+				    !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+					IOReturn mrc = bootSubsystem(kIOQcomPilSubsysModem, kIOQcomPilMpssReadyMs);
+					SWEET_LOG_INFO(
+					    "SWEET PIL: planID=P4 phase=ready subsys=modem result=%d mode=%u\n",
+					    mrc, fMode);
+				} else {
+					SWEET_LOG_ERROR(
+					    "SWEET PIL: planID=P4 phase=ready subsys=modem result=%d detail=%s\n",
+					    kIOReturnNotReady, p3Up ? "deps-timeout" : "p3-not-ready");
+				}
+			}
 		} else {
 			SWEET_LOG_ERROR(
 			    "SWEET PIL: planID=P1 phase=ready subsys=adsp result=%d detail=deps-timeout\n",
@@ -1842,8 +2184,8 @@ IOQcomPIL::start(IOService *provider)
 		return false;
 	}
 
-	/* sweetpil=0 disabled, 1 P0 read-only dry-run only, 2 P0 + P1 live ADSP (default). */
-	uint32_t mode = 2u;
+	/* sweetpil=0 disabled, 1 P0 dry-run, 2 P0+P3+P1 ADSP, 3 P0+P3+P1 ADSP + P4 MPSS (default). */
+	uint32_t mode = 3u;
 	(void)PE_parse_boot_argn("sweetpil", &mode, sizeof(mode));
 	uint32_t p3Mode = 1u;
 	(void)PE_parse_boot_argn("sweetp3", &p3Mode, sizeof(p3Mode));

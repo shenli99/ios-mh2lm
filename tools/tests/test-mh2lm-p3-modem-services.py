@@ -266,6 +266,7 @@ class IOQcomPIL {
 public:
     IOReturn statModemFile(const char *, uint32_t *) { return kIOReturnNotFound; }
     IOReturn readModemFile(const char *, void *, uint32_t, uint32_t *) { return kIOReturnNotFound; }
+    IOReturn forEachModemDirFile(const char *, void (*)(void *, const char *, uint32_t), void *) { return kIOReturnUnsupported; }
 };
 """,
     "IOQcomSCM.h": r"""
@@ -451,6 +452,20 @@ public:
         return kIOReturnSuccess;
     }
 
+    IOReturn forEachModemDirFile(const char *dirPath,
+        void (*cb)(void *ctx, const char *name, uint32_t size), void *ctx) override {
+        if (!dirPath || strcmp(dirPath, "image") != 0) return kIOReturnUnsupported;
+        for (const auto &kv : modemFiles) {
+            if (kv.first.rfind("image/", 0) == 0) {
+                std::string name = kv.first.substr(6);
+                if (name.find('/') == std::string::npos) {
+                    cb(ctx, name.c_str(), (uint32_t)kv.second.size());
+                }
+            }
+        }
+        return kIOReturnSuccess;
+    }
+
     uint64_t nowUs(void) const override { return fakeNowUs; }
     void memoryBarrier(void) const override {}
 };
@@ -528,7 +543,7 @@ static void testJsnAndAllServices(void) {
         "{ \"sr_domain\": { \"soc\": \"msm\", \"domain\": \"adsp\", \"subdomain\": \"audio_pd\", \"qmi-instance-id\": 74 },"
         "  \"sr_service\": [ { \"provider\": \"avs\", \"service\": \"audio\" }, { \"provider\": \"tms\", \"service\": \"servreg\" } ] }";
 
-    ms->modemFiles["image/modemsr.jsn"].assign(modemJsn, modemJsn + strlen(modemJsn));
+    ms->modemFiles["image/modemuw.jsn"].assign(modemJsn, modemJsn + strlen(modemJsn));
     ms->modemFiles["image/modemr.jsn"].assign(modemRootJsn, modemRootJsn + strlen(modemRootJsn));
     ms->modemFiles["image/adspua.jsn"].assign(adspJsn, adspJsn + strlen(adspJsn));
 

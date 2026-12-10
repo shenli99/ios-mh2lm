@@ -658,6 +658,12 @@ public:
   * cache. That is what keeps an old generation from completing a new era. */
  IOReturn invalidateClockCache(const char *why,unsigned *epoch);
  IOReturn copyClockVoteStatus(uint64_t,uint64_t,SweetClockVoteStatus *);
+ /* Single-writer named ARC rail proxy floor (e.g. "mss.lvl" for MPSS PAS 4):
+  * resolves the ARC cmd-db entry internally, selects the lowest ladder index
+  * meeting minRawLevel (or withdraws to 0), and submits through the existing
+  * ACTIVE clock-vote TCS without touching the display CX/MX/MMCX chain. */
+ IOReturn requestArcFloorByName(uint64_t id,const char *name,unsigned minRawLevel,
+     uint64_t *token,bool *cached=NULL);
  /* CN0 config path uses apps RSC; pixel data must use display RSC instead.
   * Same client/gate/completion engine. Bytes/sec, no raw BCM bitfields. */
  IOReturn requestRegisterBandwidth(uint64_t,uint64_t,uint64_t *);

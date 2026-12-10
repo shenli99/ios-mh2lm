@@ -837,7 +837,7 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomQRTR.cpp 'IOQcomQRTR::copyEdgeServices('
             require_marker xnu/iokit/Kernel/arm/IOQcomPIL.cpp 'SWEET PIL: planID=P1 phase=proxy-vote subsys=%s rail=cx.lvl'
             require_marker xnu/iokit/Kernel/arm/IOQcomPIL.cpp 'SWEET PIL: planID=P1 phase=proxy-unvote subsys=%s rail=cx.lvl'
-            require_marker xnu/iokit/Kernel/arm/IOQcomPIL.cpp 'SWEET PIL: planID=P1 phase=glink-qrtr subsys=%s'
+            require_marker xnu/iokit/Kernel/arm/IOQcomPIL.cpp 'SWEET PIL: planID=%s phase=glink-qrtr subsys=%s'
             require_marker xnu/iokit/Kernel/arm/IOQcomPIL.cpp 'sweet_pil_shutdown_all(void)'
             require_marker xnu/iokit/Kernel/arm/SweetPlatformExpert.cpp 'sweet_pil_shutdown_all();'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=executor result=0 channel=display drv=%u owner=%s intid=%u epoch=%u windows=%u ranges=%u stores=0 writes-at-start=0 workloop=own'
@@ -935,6 +935,14 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomModemServices.cpp 'SWEET P3: planID=P3 phase=ready result=0'
             require_marker xnu/iokit/Kernel/arm/IOQcomPIL.cpp 'qs.state == kIOQcomQmpChannelConnected'
             require_marker xnu/iokit/Kernel/arm/IOQcomPIL.cpp 'IOQcomPIL::readModemFile('
+            # 0255: P4 MPSS (PAS 4) live boot, single-writer mss.lvl proxy floor, dynamic *.jsn scan & QMI DMS query.
+            require_marker xnu/iokit/Kernel/arm/SweetRPMh.h 'IOReturn requestArcFloorByName('
+            require_marker xnu/iokit/Kernel/arm/SweetRPMh.cpp 'SweetRPMh::requestArcFloorByName('
+            require_marker xnu/iokit/Kernel/arm/IOQcomPIL.cpp 'IOQcomPIL::setProxyMssFloor('
+            require_marker xnu/iokit/Kernel/arm/IOQcomPIL.cpp 'SWEET PIL: planID=P4 phase=proxy-vote subsys=%s rail=mss.lvl level=%u result=%d'
+            require_marker xnu/iokit/Kernel/arm/IOQcomPIL.cpp 'SWEET PIL: planID=P4 phase=qmi-dms result=%d'
+            require_marker xnu/iokit/Kernel/arm/IOQcomPIL.cpp 'SWEET PIL: planID=P4 phase=ready subsys=modem result=%d mode=%u'
+            require_marker xnu/iokit/Kernel/arm/IOQcomModemServices.cpp 'IOQcomModemServices::forEachModemDirFile('
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

@@ -65,11 +65,13 @@ enum : uint32_t {
 	kIOQcomPilMaxMdtBytes         = (256u * 1024u),
 	kIOQcomPilMaxLoadSegs         = 64u,
 	kIOQcomPilDefaultReadyMs      = 8000u,
+	kIOQcomPilMpssReadyMs         = 15000u,
 	kIOQcomPilDefaultStopMs       = 3000u,
 	kIOQcomPilProxyCxTurboLevel   = 384u,
 
 	/* SMEM crash reason item IDs (sm8150.dtsi qcom,smem-id). */
 	kIOQcomPilSmemCrashModem      = 421u,
+	kIOQcomPilSmemMicrodumpModem  = 611u,
 	kIOQcomPilSmemCrashAdsp       = 423u,
 	kIOQcomPilSmemCrashSlpi       = 424u,
 	kIOQcomPilSmemCrashCdsp       = 425u,
@@ -85,6 +87,7 @@ struct IOQcomPilSubsysConfig {
 	uint32_t    smp2pEdge;     /* 0..3 or kIOQcomPilNoEdge */
 	uint32_t    glinkEdge;     /* 0..3 or kIOQcomPilNoEdge */
 	uint32_t    proxyCxLevel;  /* Required cx.lvl raw level during boot (384=TURBO) */
+	uint32_t    proxyMssLevel; /* Required mss.lvl raw level during boot (384 for MPSS) */
 	uint32_t    crashSmemItem; /* SMEM item ID for fatal crash string (423 for ADSP) */
 	uint32_t    smemHost;      /* SMEM remote host ID for private partition lookup */
 };
@@ -143,6 +146,7 @@ struct IOQcomPilSubsysState {
 
 /* Read-only byte-range callback for FAT16/32 partition access (no write path!). */
 typedef IOReturn (*IOQcomPilPartReadFn)(void *ctx, uint64_t byteOff, void *buf, uint32_t len);
+typedef void (*IOQcomPilDirEnumFn)(void *ctx, const char *name, uint32_t size);
 
 /* Read-only FAT16/FAT32 volume parser (8.3 + VFAT LFN, case-insensitive). */
 class IOQcomFatVolume
@@ -161,6 +165,7 @@ public:
 	IOReturn readFile(const char *path, void *dst, uint32_t dstCap,
 	    uint32_t *actualOut = NULL) const;
 	IOReturn countDirFiles(const char *dirPath, uint32_t *countOut) const;
+	IOReturn forEachDirFile(const char *dirPath, IOQcomPilDirEnumFn cb, void *ctx) const;
 
 private:
 	IOReturn readAt(uint64_t off, void *buf, uint32_t len) const;
@@ -221,6 +226,7 @@ public:
 	IOReturn statModemFile(const char *relPath, uint32_t *sizeOut);
 	IOReturn readModemFile(const char *relPath, void *dst, uint32_t dstCap,
 	    uint32_t *actualOut = NULL);
+	IOReturn forEachModemDirFile(const char *dirPath, IOQcomPilDirEnumFn cb, void *ctx);
 
 	/* Trigger UFS-ready dry-run (called via UFS callback or host tests). */
 	void notifyUfsReady(void);
@@ -233,9 +239,11 @@ public:
 	virtual void     freeMdtDma(void *handle);
 	virtual void     flushDmaRange(void *va, uint32_t size);
 	virtual IOReturn setProxyCxFloor(uint32_t subsysIdx, uint32_t minRawLevel);
+	virtual IOReturn setProxyMssFloor(uint32_t subsysIdx, uint32_t minRawLevel);
 	virtual void     dumpCrashReason(uint32_t subsysIdx);
 	virtual bool     waitForBootDeps(uint32_t subsysIdx);
 	virtual void     logPostBootDiscovery(uint32_t subsysIdx);
+	virtual IOReturn queryModemDms(uint32_t dmsNode, uint32_t dmsPort);
 
 	/* Shutdown all currently booted subsystems cleanly (called on reboot/halt). */
 	void             shutdownAllBooted(uint32_t stopTimeoutMs = 1500u);

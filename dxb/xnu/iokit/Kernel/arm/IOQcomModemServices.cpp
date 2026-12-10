@@ -535,6 +535,14 @@ IOQcomModemServices::readModemFile(const char *relPath, void *dst, uint32_t dstC
 	return fPil->readModemFile(relPath, dst, dstCap, actualOut);
 }
 
+IOReturn
+IOQcomModemServices::forEachModemDirFile(const char *dirPath,
+    void (*cb)(void *ctx, const char *name, uint32_t size), void *ctx)
+{
+	if (!fPil || !dirPath || !cb) return kIOReturnUnsupported;
+	return fPil->forEachModemDirFile(dirPath, cb, ctx);
+}
+
 uint64_t
 IOQcomModemServices::nowUs(void) const
 {
@@ -758,6 +766,41 @@ IOQcomModemServices::populateStaticPdEntries(void)
 	}
 }
 
+struct PdJsnScanCtx {
+	IOQcomModemServices *self;
+	char                *jsnBuf;
+	uint32_t             filesLoaded;
+};
+
+static bool
+p3HasJsnSuffix(const char *name)
+{
+	if (!name) return false;
+	size_t n = strlen(name);
+	if (n < 5u) return false;
+	auto lower = [](char c) -> char { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; };
+	return name[n - 4u] == '.' && lower(name[n - 3u]) == 'j' &&
+	       lower(name[n - 2u]) == 's' && lower(name[n - 1u]) == 'n';
+}
+
+static void
+p3OnModemImageFile(void *ctx, const char *name, uint32_t size)
+{
+	PdJsnScanCtx *sc = (PdJsnScanCtx *)ctx;
+	if (!sc || !sc->self || !sc->jsnBuf || !p3HasJsnSuffix(name)) return;
+	if (size == 0u || size >= kIOQcomPdMaxJsnBytes) return;
+	char rel[160];
+	int n = snprintf(rel, sizeof(rel), "image/%s", name);
+	if (n <= 6 || (size_t)n >= sizeof(rel)) return;
+	uint32_t got = 0u;
+	if (sc->self->readModemFile(rel, sc->jsnBuf, size, &got) == kIOReturnSuccess && got == size) {
+		sc->jsnBuf[got] = '\0';
+		if (sc->self->parseServregJson(sc->jsnBuf, got) > 0u) {
+			sc->filesLoaded++;
+		}
+	}
+}
+
 IOReturn
 IOQcomModemServices::startPdMapper(void)
 {
@@ -767,19 +810,27 @@ IOQcomModemServices::startPdMapper(void)
 	fPdJsnFiles = 0u;
 	fPdFromJsn = false;
 
-	/* Try parsing real LG G8X *.jsn files directly from LUN 4 modem_a/image/. */
+	/* Scan ALL *.jsn files in LUN 4 modem_a/image/ (catching modemr, modemsr,
+	 * modemuw/wlan_pd, adspr, adspua, cdspr, slpir, slpius, etc.); fall back to
+	 * probing the known filenames when directory enumeration is unavailable. */
 	char *jsnBuf = (char *)IOMallocData(kIOQcomPdMaxJsnBytes);
 	if (jsnBuf) {
-		for (size_t i = 0u; i < sizeof(kPdJsnFiles) / sizeof(kPdJsnFiles[0]); ++i) {
-			uint32_t sz = 0u;
-			if (statModemFile(kPdJsnFiles[i], &sz) == kIOReturnSuccess &&
-			    sz > 0u && sz < kIOQcomPdMaxJsnBytes) {
-				uint32_t got = 0u;
-				if (readModemFile(kPdJsnFiles[i], jsnBuf, sz, &got) == kIOReturnSuccess &&
-				    got == sz) {
-					jsnBuf[got] = '\0';
-					if (parseServregJson(jsnBuf, got) > 0u) {
-						fPdJsnFiles++;
+		PdJsnScanCtx sc = { this, jsnBuf, 0u };
+		IOReturn erc = forEachModemDirFile("image", &p3OnModemImageFile, &sc);
+		if (erc == kIOReturnSuccess) {
+			fPdJsnFiles = sc.filesLoaded;
+		} else {
+			for (size_t i = 0u; i < sizeof(kPdJsnFiles) / sizeof(kPdJsnFiles[0]); ++i) {
+				uint32_t sz = 0u;
+				if (statModemFile(kPdJsnFiles[i], &sz) == kIOReturnSuccess &&
+				    sz > 0u && sz < kIOQcomPdMaxJsnBytes) {
+					uint32_t got = 0u;
+					if (readModemFile(kPdJsnFiles[i], jsnBuf, sz, &got) == kIOReturnSuccess &&
+					    got == sz) {
+						jsnBuf[got] = '\0';
+						if (parseServregJson(jsnBuf, got) > 0u) {
+							fPdJsnFiles++;
+						}
 					}
 				}
 			}

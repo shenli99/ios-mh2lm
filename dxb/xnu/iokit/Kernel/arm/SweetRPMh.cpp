@@ -65,7 +65,7 @@ struct RPMhRequest {
 };
 enum { Attach, Detach, Info, Vote, Query, Shutdown, DisplayInfo, DisplayVote, DisplayQuery,
  BCMInfo, RegisterVote, RegisterQuery, PanelVote, PanelCancel, Cancel, Withdraw,
- ClockResource, ClockVote, ClockQuery, ClockWithdraw, ClockInvalidate, CxFloorVote };
+ ClockResource, ClockVote, ClockQuery, ClockWithdraw, ClockInvalidate, CxFloorVote, ArcNamedFloor };
 
 /* C3-06: the request names where a withdrawal reports what it did. */
 
@@ -3330,6 +3330,35 @@ IOReturn SweetRPMh::action(OSObject *owner,void *arg,void *,void *,void *)
    if (result==kIOReturnSuccess) *r.idOut=self->fClients[i].displayStatus.token;
    return result;
   }
+  if (r.op==ArcNamedFloor) {
+   SweetRPMhClockDesc desc;
+   IOReturn lrc=self->clockResource(r.clockName,3,&desc);
+   if (lrc!=kIOReturnSuccess) return lrc;
+   if (!desc.address || !desc.count) return kIOReturnNotReady;
+   unsigned targetLevel=0;
+   if (r.clockValue==0) {
+    if (desc.levels[0]!=0) return kIOReturnUnsupported;
+    IOReturn hit=self->offerClockHit(i,SweetAppsRequestClockWithdraw,
+        desc.address,0,r.idOut,r.cachedOut);
+    if (hit==kIOReturnSuccess) return hit;
+    if (hit!=kIOReturnNotFound) return hit;
+    IOReturn result=self->beginClockWithdraw(i,0,desc,desc.address,0);
+    if (result==kIOReturnSuccess) *r.idOut=self->fClients[i].clockStatus.token;
+    return result;
+   }
+   bool found=false;
+   for (unsigned idx=1;idx<desc.count;++idx) {
+    if (desc.levels[idx]>=r.clockValue) { targetLevel=idx; found=true; break; }
+   }
+   if (!found) return kIOReturnUnsupported;
+   IOReturn hit=self->offerClockHit(i,SweetAppsRequestClockVote,
+       desc.address,targetLevel,r.idOut,r.cachedOut);
+   if (hit==kIOReturnSuccess) return hit;
+   if (hit!=kIOReturnNotFound) return hit;
+   IOReturn result=self->beginClockVote(i,0,desc.address,targetLevel);
+   if (result==kIOReturnSuccess) *r.idOut=self->fClients[i].clockStatus.token;
+   return result;
+  }
   if (r.op==RegisterQuery) {
    if (!r.token || self->fClients[i].registerStatus.token!=r.token) return kIOReturnNotFound;
    *r.registerStatus=self->fClients[i].registerStatus; return kIOReturnSuccess;
@@ -3424,6 +3453,8 @@ bool SweetRPMh::isExecutorReady(void) const
 { return !fDelegated || sweet_apps_door()!=NULL; }
 IOReturn SweetRPMh::requestCxFloor(uint64_t id,unsigned minRawLevel,uint64_t *token)
 { if (!token) return kIOReturnBadArgument; *token=0; RPMhRequest r={}; r.op=CxFloorVote; r.client=id; r.rail=minRawLevel; r.idOut=token; return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
+IOReturn SweetRPMh::requestArcFloorByName(uint64_t id,const char *name,unsigned minRawLevel,uint64_t *token,bool *cached)
+{ if (!name || !*name || !token) return kIOReturnBadArgument; *token=0; if (cached) *cached=false; RPMhRequest r={}; r.op=ArcNamedFloor; r.client=id; r.clockName=name; r.clockValue=minRawLevel; r.idOut=token; r.cachedOut=cached; return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
 IOReturn SweetRPMh::copyDisplayPowerStatus(uint64_t id,uint64_t token,SweetDisplayPowerStatus *status)
 { if (!status) return kIOReturnBadArgument; RPMhRequest r={}; r.op=DisplayQuery; r.client=id; r.token=token; r.displayStatus=status; return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
 IOReturn SweetRPMh::copyBCMInfo(SweetDisplayBCM bcm,SweetBCMInfo *info)

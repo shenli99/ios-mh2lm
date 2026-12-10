@@ -1,6 +1,6 @@
 # MH2LM 异核通信栈（SCM / SMEM / GLINK / SMP2P / PIL / QRTR / QMI）与 UFS 存储优化总计划
 
-> **状态**：🚀 **活跃推进中（Track U `U0–U4`、Track H `H0–H5`、`P0`、`P1` ADSP PAS 1 实机点亮及 `0252/0253` TLMM/Touch 治理均已 100% 实机闭环！当前推进 `P3`（`0254`：PD-Mapper `64:0x101` + RMTFS `14:1` + TFTP `4096:1`）→ `P4` MPSS `PAS 4`）**
+> **状态**：🚀 **活跃推进中（Track U `U0–U4`、Track H `H0–H5`、`P0`、`P1` ADSP PAS 1、`0252/0253` TLMM/Touch 治理与 `P3` RMTFS/TFTP/PD-Mapper 均已 100% 实机闭环！当前冲刺终极里程碑 `P4`（`0255`：MPSS `PAS 4` 实机点亮 + `mss.lvl` 单写者代理投票 + QMI `DMS` 基带版本验证））**
 > **制定日期**：2026-12-09（2026-12-10 评审确认并启动执行，`U0`–`U2` 已实机收口）
 > **适用基线**：LG G8X ThinQ（`mh2lm` / Qualcomm SM8150），基于 `0238`（`1540962` / `effd89b`，`D1–D4` 100% 零拷贝显示 + `4.75 GiB` RAM + `PSCI-2b` 96% C4 深睡全部实机闭环）。
 > **参考来源**：`ref/hackios-raphael`（同平台 SM8150 异核实机验证经验）、`android_kernel_lge_sm8150`（LG G8X 设备树与保留内存真值）、`COM7_PartitionsList.xml`（LG G8X UFS 多 LUN 分区表）、Linux `ufshcd` / `qcom_scm` / `qcom_glink_smem` / `qcom_q6v5_pas`。
@@ -200,5 +200,5 @@ flowchart LR
 | `P0` | Track P | ✅ 已闭环（`0249`） | `41689a3` / `sweetlog-0249-0.bin`（`5,037` 行）：LUN 4 `modem_a` 只读挂载 `fat=16 clus=16384 image-files=442 writes=0`；**4/4 颗 LG G8X 真机子系统固件 100% 匹配 LG `+18 MiB` 保留内存表**：`adsp`（`PAS 1`, `0x8be00000/0x2200000`, `segs=14(13)`）、`modem`（`PAS 4`, `0x8e000000/0xa000000`, `segs=31(28)`）、`slpi`（`PAS 12`, `0x98500000/0x1400000`, `segs=19(18)`）、`cdsp`（`PAS 18`, `0x99b00000/0x1400000`, `segs=10(7)`），`ok-mask=0xf writes=0`！ |
 | `P1` | Track P | ✅ 已闭环（`0251`） | `6f8ad6b` / `sweetlog-0251-0.bin`（`43,743` 行，ADSP 点亮后 0 错 0 杂散）：**LG G8X 首颗异核 DSP（ADSP `PAS 1`）一次全链路实机点亮！** `cx.lvl=384` 单写者代理投票（`mx/mmcx untouched`）→ `QMP load_state=on` → `SCM pasInitImage/pasMemSetup(0x8be00000/0x2200000)/pasAuthAndReset(1)` → `SMP2P SPI 158` `ready=1 handover=1 fatal=0 bits=0x6` → `cx.lvl=0` 撤票 → `GLINK SPI 156` + `QRTR node=5` 发现 **8 个在线 QMI 服务**（`SSCTL=43`、`SERVREG/PDR=66`、`SYSMON=51`、`TMD=24`、`769`、`1058`、`15×2`）；ADSP 在线期间全 8 核保持 **`1,496,478` 次真实 C4 掉电（`1,707.3` 核·秒）与 `4,331` 次整簇 `D1+C4`（`73.7 s`）**！ |
 | `P2` | Track P | ⬜ 待启动 | CDSP / SLPI 多核验证（可选） |
-| `P3` | Track P | 🔄 推进中（`0254`） | `IOQcomModemServices`：PD-Mapper（`64:0x101`, `modem_a/*.jsn` 解析+静态回退）+ RMTFS（`14:1`, LUN 5 只读快照+RAM overlay+`3 MiB` guarded WCOMB DMA+`SCM assignMem`）+ TFTP（`4096:1`, `modem_a` 只读+RAM scratch），同步根治 `IOQcomPIL::waitForBootDeps()` QMP/SMP2P 握手就绪等待 |
-| `P4` | Track P | ⬜ 待启动 | **MPSS（PAS 4）实机点亮 + QMI DMS 验证** |
+| `P3` | Track P | ✅ 已闭环（`0254`） | `36cca24` / `sweetlog-0254-0.bin`（`6,360` 行，0 真错）：PD-Mapper（`64:0x101`, `modem_a-jsn`, 在线 ADSP `node=5` 实机完成 3 次真实 QMI `0x0021` 查询！）+ RMTFS（`14:1`, LUN 5 4/4 `efs-kb=6272`, `pa=0xc8934000`, TrustZone `assignMem` 一次通过 `assign=1`, `disk-writes=0`）+ TFTP（`4096:1`, `wlanmdsp.mbn=4057088B`, `scratch=2`, `disk-writes=0`） |
+| `P4` | Track P | 🔄 推进中（`0255`） | **MPSS（`PAS 4`, `0x8E000000`, `160 MiB`）实机点亮** + `SweetRPMh::requestArcFloorByName("mss.lvl")` 单写者代理投票 + 动态扫描 `modem_a/image/*.jsn` + QMI `DMS`（`0x0021`/`0x0022`/`0x0023`/`0x002d`）基带版本只读查询 |

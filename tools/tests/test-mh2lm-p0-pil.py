@@ -290,9 +290,27 @@ struct SweetDisplayPowerStatus {
     IOReturn result;
     bool enabled, uncertain;
 };
+struct SweetClockVoteStatus {
+    uint64_t token, generation;
+    unsigned state;
+    IOReturn result;
+    uint32_t address;
+    unsigned level;
+    bool applied, uncertain, cached;
+    uint64_t sourceToken;
+};
 class SweetRPMh : public IOService {
 public:
     bool isExecutorReady(void) const { return true; }
+    IOReturn requestArcFloorByName(uint64_t, const char *, unsigned, uint64_t *tok, bool *cached = nullptr) {
+        if (tok) *tok = 1;
+        if (cached) *cached = false;
+        return kIOReturnSuccess;
+    }
+    IOReturn copyClockVoteStatus(uint64_t, uint64_t tok, SweetClockVoteStatus *st) {
+        if (st) { memset(st, 0, sizeof(*st)); st->token = tok; st->state = SweetRPMhComplete; st->result = kIOReturnSuccess; st->applied = true; }
+        return kIOReturnSuccess;
+    }
     IOReturn attachConsumer(uint64_t *idOut);
     IOReturn detachConsumer(uint64_t id);
     IOReturn requestCxFloor(uint64_t id, unsigned minRawLevel, uint64_t *tokenOut);
@@ -411,12 +429,23 @@ IOReturn IOQcomQRTR::copySnapshot(IOQcomQrtrSnapshot *out) {
 }
 IOReturn IOQcomQRTR::copyEdgeServices(uint32_t edgeIdx, IOQcomQrtrServiceInfo *out,
     uint32_t maxOut, uint32_t *countOut, uint32_t *peerNodeOut) {
-    if (peerNodeOut) *peerNodeOut = 5u;
+    if (peerNodeOut) *peerNodeOut = (edgeIdx == kIOQcomGlinkEdgeMpss) ? 0u : 5u;
     if (countOut) *countOut = 1u;
     if (out && maxOut >= 1u) {
-        out[0] = { 66u, 1u, 5u, 7u, edgeIdx, false };
+        if (edgeIdx == kIOQcomGlinkEdgeMpss) out[0] = { 2u, 1u, 0u, 70u, edgeIdx, false };
+        else out[0] = { 66u, 1u, 5u, 7u, edgeIdx, false };
     }
     return kIOReturnSuccess;
+}
+IOReturn IOQcomQRTR::findService(uint32_t service, uint32_t, uint32_t,
+    uint32_t *nodeOut, uint32_t *portOut, uint32_t *instOut) {
+    if (service == 2u) {
+        if (nodeOut) *nodeOut = 0u;
+        if (portOut) *portOut = 70u;
+        if (instOut) *instOut = 1u;
+        return kIOReturnSuccess;
+    }
+    return kIOReturnNotFound;
 }
 
 IOQcomSCM *IOQcomSCM::copyController(void) { if (gMockScm) gMockScm->retain(); return gMockScm; }
@@ -673,6 +702,14 @@ public:
         gTrace.push_back("RPMH:cx:" + std::to_string(subsysIdx) + ":" + std::to_string(minRawLevel));
         return kIOReturnSuccess;
     }
+    IOReturn setProxyMssFloor(uint32_t subsysIdx, uint32_t minRawLevel) override {
+        gTrace.push_back("RPMH:mss:" + std::to_string(subsysIdx) + ":" + std::to_string(minRawLevel));
+        return kIOReturnSuccess;
+    }
+    IOReturn queryModemDms(uint32_t node, uint32_t port) override {
+        gTrace.push_back("DMS:" + std::to_string(node) + ":" + std::to_string(port));
+        return kIOReturnSuccess;
+    }
     bool waitForBootDeps(uint32_t) override { return true; }
 };
 
@@ -743,6 +780,12 @@ int main() {
         assert(vol.fatBits() == 16u && vol.clusterBytes() == 2048u);
         uint32_t fcnt = 0;
         assert(vol.countDirFiles("image", &fcnt) == kIOReturnSuccess && fcnt == 4u);
+        std::vector<std::string> enumNames;
+        auto enumCb = [](void *ctx, const char *name, uint32_t) {
+            ((std::vector<std::string> *)ctx)->push_back(name);
+        };
+        assert(vol.forEachDirFile("image", enumCb, &enumNames) == kIOReturnSuccess && enumNames.size() == 4u);
+        assert(std::find(enumNames.begin(), enumNames.end(), "long_firmware_name.mbn") != enumNames.end());
         std::vector<uint8_t> got(5000);
         uint32_t act = 0;
         assert(vol.readFile("image/adsp.b01", got.data(), (uint32_t)got.size(), &act) == kIOReturnSuccess);
@@ -896,6 +939,22 @@ int main() {
         assert(std::find(gTrace.begin(), gTrace.end(), "QMP:{class: image, res: load_state, name: adsp, val: off}") != gTrace.end());
         assert(pil->copySubsysState(kIOQcomPilSubsysAdsp, &st) == kIOReturnSuccess);
         assert(!st.booted && st.fatalSeen);
+
+        /* Also verify P4 MPSS (PAS 4) boots with BOTH cx.lvl=384 AND mss.lvl=384 and withdraws BOTH on HANDOVER! */
+        fat.addImageFile("MODEM   MDT", adspMdt);
+        fat.addImageFile("MODEM   B01", adspB01);
+        fat.addImageFile("MODEM   B02", adspB02);
+        gTrace.clear(); gLogs.clear();
+        gSmp2pNextBits = kIOQcomSmp2pInReady | kIOQcomSmp2pInHandover;
+        assert(pil->bootSubsystem(kIOQcomPilSubsysModem) == kIOReturnSuccess);
+        assert(std::find(gTrace.begin(), gTrace.end(), "RPMH:cx:1:384") != gTrace.end());
+        assert(std::find(gTrace.begin(), gTrace.end(), "RPMH:mss:1:384") != gTrace.end());
+        assert(std::find(gTrace.begin(), gTrace.end(), "QMP:{class: image, res: load_state, name: modem, val: on}") != gTrace.end());
+        assert(std::find(gTrace.begin(), gTrace.end(), "SCM:auth:4") != gTrace.end());
+        assert(std::find(gTrace.begin(), gTrace.end(), "RPMH:mss:1:0") != gTrace.end());
+        assert(std::find(gTrace.begin(), gTrace.end(), "RPMH:cx:1:0") != gTrace.end());
+        assert(std::find(gTrace.begin(), gTrace.end(), "DMS:0:70") != gTrace.end());
+        sweet_pil_shutdown_all();
 
         pil->stop(prov); pil->free(); delete pil; prov->release();
         smem->stop(nullptr); smem->free(); delete smem;
