@@ -801,6 +801,15 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomGLINK.cpp 'IOQcomGLINK::processEdgeRx('
             require_marker xnu/iokit/Kernel/arm/IOQcomGLINK.cpp 'IOQcomGLINK::send('
             require_marker xnu/iokit/Kernel/arm/IOQcomGLINK.cpp 'SWEET GLINK: planID=H4 phase=ready result=0'
+            # 0248: H5 IOQcomQRTR (multi-edge GLINK IPCRTR + explicit peerKnown for MPSS node 0) + IOQcomQMI.
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomQRTR.cpp'
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomQMI.cpp'
+            require_marker xnu/iokit/KernelConfigTables.cpp "'IONameMatch'     = 'qcom,sm8150-qrtr';"
+            require_marker xnu/iokit/Kernel/arm/IOQcomQRTR.cpp 'IOQcomQRTR::handleEdgePacket('
+            require_marker xnu/iokit/Kernel/arm/IOQcomQRTR.cpp 'IOQcomQRTR::publishLocalService('
+            require_marker xnu/iokit/Kernel/arm/IOQcomQRTR.cpp 'SWEET QRTR: planID=H5 phase=ready result=0'
+            require_marker xnu/iokit/Kernel/arm/IOQcomQMI.cpp 'IOQcomQmiClient::sendRequestSync('
+            require_marker xnu/iokit/Kernel/arm/IOQcomQMI.cpp 'IOQcomQmiServer::sendResponse('
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=executor result=0 channel=display drv=%u owner=%s intid=%u epoch=%u windows=%u ranges=%u stores=0 writes-at-start=0 workloop=own'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=line result=0 channel=display drv=%u intid=%u epoch=%u owner=channel; ACTIVE completion on own workloop, no status polling'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=install result=0 channel=display drv=%u epoch=%u detail=completion-client'

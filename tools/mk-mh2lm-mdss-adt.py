@@ -593,6 +593,15 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
                                                   606, 0, 1)),
                 ])
             arm.children.append(glink_node)
+        if not any(n.name == 'qrtr' for n in arm.children):
+            # H5 (0248): SM8150 QRTR multi-edge IPC router over GLINK "IPCRTR"
+            # (APPS local-node = 1, MPSS = node 0 tracked via explicit peerKnown).
+            qrtr_node = adt.Node()
+            qrtr_node.props = [('name', 0, b'qrtr\0'),
+                               ('compatible', 0, b'qcom,sm8150-qrtr\0'),
+                               ('sweet,qrtr-abi', 0, struct.pack('<I', 1)),
+                               ('sweet,qrtr-local-node', 0, struct.pack('<I', 1))]
+            arm.children.append(qrtr_node)
     if qupv3_2 and not any(n.name == 'qupv3-2' for n in arm.children):
         # Q2/Q3/G3: ADT-driven QUPv3_2 wrapper (0x00cc0000) with child generic
         # GENI SE17 I2C controller (0x00c80000, 400 kHz, gpio55/56 func=1,

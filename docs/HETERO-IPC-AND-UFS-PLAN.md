@@ -195,8 +195,8 @@ flowchart LR
 | `H1` | Track H | ✅ 已闭环（`0244`） | `ea1514c` / `sweetlog-0244-0.bin`：`IOQcomTcsrMutex` `0x1f40000/0x20000 locks=32 owner3=0 writes=0`；`IOQcomSMEM` `0x86000000/2048KB ver=0xc0000(v12) toc=17 items=625 gprt=1(712KB/679KB) pmask=0x12e(5: MPSS/ADSP/SLPI/CDSP/TZ) soc137=1(252B) writes=0`（WCOMB 映射） |
 | `H2` | Track H | ✅ 已闭环（`0245`） | `edef6d7` / `sweetlog-0245-0.bin` & `0245-1.bin`（2/2 次不同匹配顺序全绿，0 真 `[ERR]`）：`IOQcomAPCS`（`0x17c00000 +0x0c` 0 写启动）+ `IOQcomQMP`（`0x0c300000 magic=0x4d41494c ver=1 ubox=0xc0/104 mbox=0x128/728`）在 APCS 先/后两种时序下均完成 **`handshake result=0 state=open intid=421 irq-en=1 tx-rings=3 rx-irqs=4 wakes=2 polls=0`**（纯 SPI 389 真中断零轮询）；同步实锤 `PAS=1` `0x0207` STD/FAST 均返回 `(0, 0)` |
 | `H3` | Track H | ✅ 已闭环（`0246`） | `ae372bd` / `sweetlog-0246-0.bin`（`4,649` 行，0 真 `[ERR]`，0 杂散中断）：`IOQcomQMP` 异步 `thread_call` 握手一次通过（`handshake result=0 state=open intid=421 tx-rings=3 rx-irqs=4 wakes=2 polls=0`）；**`IOQcomSMP2P`** 首次真机验通 `IOQcomTcsrMutex #3` + `IOQcomSMEM::allocItem()` 写穿全部 4 个私有分区（`428/429/430/432`）并接入 4 条 GIC 边沿 SPI（`483/190/204/608`）：**`planID=H3 phase=ready result=0 mode=2 edges=4 irq=0xf out=0xf existed=0 in=0 rings=0`** |
-| `H4` | Track H | 🔄 构建验证中（`0247`） | `IOQcomGLINK`（4 条 GLINK-SMEM 边 MPSS/ADSP/SLPI/CDSP GIC SPI `481/188/202/606` + SMEM `478`/`479`/`480` + ARM64 `dsb ld` + 完整 GLINK v1 协议状态机与分片/回绕/背压） |
-| `H5` | Track H | ⬜ 待启动 | `IOQcomQRTR`（含 `node 0`）+ `IOQcomQMI` |
+| `H4` | Track H | ✅ 已闭环（`0247`） | `3e1c4c3` / `sweetlog-0247-0.bin`（`4,633` 行，0 真 `[ERR]`，0 杂散中断）：**`IOQcomGLINK`** 4 边 SMEM `478`/`479`（MPSS/ADSP/SLPI/CDSP 共 64 KiB TX FIFO）与 `IOQcomSMP2P` 零冲突并发通过 `IOQcomTcsrMutex #3`，接入全部 4 条 GIC 边沿 SPI（`481/188/202/606`，全机 9/9 条异核 SPI 全注册零杂散）：**`planID=H4 phase=ready result=0 mode=2 edges=4 irq=0xf smem=0xf rx=0 tx-sz=16384 rings=0`** |
+| `H5` | Track H | 🔄 构建验证中（`0248`） | `IOQcomQRTR`（4 边 GLINK `"IPCRTR"` 路由器，显式 `peerKnown` 支持 MPSS `node 0`，v1/v2 解码、`RESUME_TX` 与本地服务发布）+ `IOQcomQMI`（7 B 头部/TLV 编解码、同步客户端与服务端引擎） |
 | `P0` | Track P | ⬜ 待启动 | `IOQcomPIL` + LUN 4 FAT/ELF 干跑校验 |
 | `P1` | Track P | ⬜ 待启动 | **ADSP（PAS 1）全栈实机点亮** |
 | `P2` | Track P | ⬜ 待启动 | CDSP / SLPI 多核验证（可选） |
