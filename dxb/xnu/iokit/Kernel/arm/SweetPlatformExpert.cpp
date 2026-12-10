@@ -11,6 +11,7 @@
 #include <IOKit/IOLib.h>
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 #include "IOQcomRTC.h"
+#include "IOQcomPIL.h"
 #endif
 
 class SweetPlatformExpert : public IODTPlatformExpert {
@@ -65,6 +66,11 @@ SweetPlatformExpert::haltRestart(unsigned int type)
 {
 	if (type == kPEHaltCPU || type == kPERestartCPU) {
 		const bool off = (type == kPEHaltCPU);
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+		/* Cleanly stop any live DSP/Modem subsystem (SMP2P DSP_STOP -> STOP_ACK
+		 * -> GLINK reset -> SCM pasShutdown -> QMP load_state=off) before PSCI. */
+		sweet_pil_shutdown_all();
+#endif
 		IOLog("SWEET: PSCI SYSTEM_%s\n", off ? "OFF" : "RESET");
 		IODelay(100000);        /* 100 ms for the console line to reach the panel */
 		sweet_psci_system(off ? 0x84000008ULL : 0x84000009ULL);

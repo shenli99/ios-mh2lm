@@ -1,5 +1,5 @@
 /*
- * Qualcomm SM8150 Peripheral Image Loader (IOQcomPIL) — P0 Core + FAT16/32 + Split-ELF MDT.
+ * Qualcomm SM8150 Peripheral Image Loader (IOQcomPIL) — P0 Core + P1 Live ADSP Bring-Up.
  */
 #include "IOQcomPIL.h"
 
@@ -15,6 +15,8 @@
 #include <libkern/libkern.h>
 #include <string.h>
 #include "IOQcomUFS.h"
+#include "IOQcomSMEM.h"
+#include "SweetRPMh.h"
 #define SWEET_LOG_SINK IOLog
 #include "../../../bsd/dev/sweet_log_level.h"
 
@@ -24,16 +26,17 @@ namespace {
 
 /*
  * Strict LG G8X (mh2lm) +18 MiB shifted PIL carve-out table.
- * Cross-verified against android_kernel_lge_sm8150/.../sm8150-mh2lm_common.dtsi:84-118.
+ * Cross-verified against android_kernel_lge_sm8150/.../sm8150-mh2lm_common.dtsi:84-118
+ * and sm8150.dtsi:1706-1810 (proxy rails & SMEM crash item IDs).
  */
 static const IOQcomPilSubsysConfig kPilSubsysTable[kIOQcomPilSubsysCount] = {
-	/* name,      fwStem,          qmpName,  pasId,            carveBase,       carveSize,       smp2pEdge,                 glinkEdge */
-	{ "adsp",    "image/adsp",    "adsp",   kIOQcomPasAdsp,   0x8be00000ULL,   0x02200000ULL,   kIOQcomSmp2pEdgeAdsp,      kIOQcomGlinkEdgeAdsp },
-	{ "modem",   "image/modem",   "modem",  kIOQcomPasMpss,   0x8e000000ULL,   0x0a000000ULL,   kIOQcomSmp2pEdgeMpss,      kIOQcomGlinkEdgeMpss },
-	{ "slpi",    "image/slpi",    "slpi",   kIOQcomPasSlpi,   0x98500000ULL,   0x01400000ULL,   kIOQcomSmp2pEdgeSlpi,      kIOQcomGlinkEdgeSlpi },
-	{ "cdsp",    "image/cdsp",    "cdsp",   kIOQcomPasCdsp,   0x99b00000ULL,   0x01400000ULL,   kIOQcomSmp2pEdgeCdsp,      kIOQcomGlinkEdgeCdsp },
-	{ "venus",   "image/venus",   NULL,     kIOQcomPasVenus,  0x98000000ULL,   0x00500000ULL,   kIOQcomPilNoEdge,          kIOQcomPilNoEdge     },
-	{ "ipa_fws", "image/ipa_fws", NULL,     kIOQcomPasIpa,    0x99900000ULL,   0x00010000ULL,   kIOQcomPilNoEdge,          kIOQcomPilNoEdge     },
+	/* name,      fwStem,          qmpName,  pasId,            carveBase,       carveSize,       smp2pEdge,                 glinkEdge,                 proxyCxLevel,                crashSmemItem,              smemHost */
+	{ "adsp",    "image/adsp",    "adsp",   kIOQcomPasAdsp,   0x8be00000ULL,   0x02200000ULL,   kIOQcomSmp2pEdgeAdsp,      kIOQcomGlinkEdgeAdsp,      kIOQcomPilProxyCxTurboLevel, kIOQcomPilSmemCrashAdsp,    kIOQcomSmemHostAdsp  },
+	{ "modem",   "image/modem",   "modem",  kIOQcomPasMpss,   0x8e000000ULL,   0x0a000000ULL,   kIOQcomSmp2pEdgeMpss,      kIOQcomGlinkEdgeMpss,      kIOQcomPilProxyCxTurboLevel, kIOQcomPilSmemCrashModem,   kIOQcomSmemHostMpss  },
+	{ "slpi",    "image/slpi",    "slpi",   kIOQcomPasSlpi,   0x98500000ULL,   0x01400000ULL,   kIOQcomSmp2pEdgeSlpi,      kIOQcomGlinkEdgeSlpi,      kIOQcomPilProxyCxTurboLevel, kIOQcomPilSmemCrashSlpi,    kIOQcomSmemHostSlpi  },
+	{ "cdsp",    "image/cdsp",    "cdsp",   kIOQcomPasCdsp,   0x99b00000ULL,   0x01400000ULL,   kIOQcomSmp2pEdgeCdsp,      kIOQcomGlinkEdgeCdsp,      kIOQcomPilProxyCxTurboLevel, kIOQcomPilSmemCrashCdsp,    kIOQcomSmemHostCdsp  },
+	{ "venus",   "image/venus",   NULL,     kIOQcomPasVenus,  0x98000000ULL,   0x00500000ULL,   kIOQcomPilNoEdge,          kIOQcomPilNoEdge,          0u,                          0u,                         kIOQcomSmemGlobalHost },
+	{ "ipa_fws", "image/ipa_fws", NULL,     kIOQcomPasIpa,    0x99900000ULL,   0x00010000ULL,   kIOQcomPilNoEdge,          kIOQcomPilNoEdge,          0u,                          0u,                         kIOQcomSmemGlobalHost },
 };
 
 static inline uint16_t
@@ -690,8 +693,10 @@ IOQcomPIL::init(OSDictionary *dictionary)
 	if (!IOService::init(dictionary)) return false;
 	fLock = NULL;
 	fProvider = NULL;
+	fRpmh = NULL;
+	fRpmhClient = 0ULL;
 	fDryRunCall = NULL;
-	fMode = 1u;
+	fMode = 2u;
 	fReady = false;
 	fStopping = false;
 	fSuperStarted = false;
@@ -817,6 +822,276 @@ IOQcomPIL::flushDmaRange(void *va, uint32_t size)
 	if (!va || size == 0u) return;
 	FlushPoC_DcacheRegion((vm_offset_t)va, (size_t)size);
 	pilMemoryBarrier();
+}
+
+static bool
+pilWaitForServiceClass(const char *className, uint64_t timeoutNs)
+{
+	if (!className) return false;
+	OSDictionary *match = IOService::serviceMatching(className);
+	if (!match) return false;
+	IOService *svc = IOService::waitForMatchingService(match, timeoutNs);
+	match->release();
+	if (!svc) return false;
+	svc->release();
+	return true;
+}
+
+IOReturn
+IOQcomPIL::setProxyCxFloor(uint32_t subsysIdx, uint32_t minRawLevel)
+{
+	if (subsysIdx >= kIOQcomPilSubsysCount) return kIOReturnBadArgument;
+
+	SweetRPMh *rpmh = NULL;
+	uint64_t clientId = 0ULL;
+
+	IOLockLock(fLock);
+	if (fRpmh && fRpmhClient != 0ULL) {
+		rpmh = fRpmh;
+		rpmh->retain();
+		clientId = fRpmhClient;
+	}
+	IOLockUnlock(fLock);
+
+	if (!rpmh) {
+		OSDictionary *match = IOService::serviceMatching("SweetRPMh");
+		if (!match) return kIOReturnNotReady;
+		IOService *svc = IOService::waitForMatchingService(match, 5000000000ULL);
+		match->release();
+		if (!svc) return kIOReturnNotReady;
+		rpmh = OSDynamicCast(SweetRPMh, svc);
+		if (!rpmh) {
+			svc->release();
+			return kIOReturnNotReady;
+		}
+		uint64_t cid = 0ULL;
+		IOReturn arc = rpmh->attachConsumer(&cid);
+		if (arc != kIOReturnSuccess || cid == 0ULL) {
+			rpmh->release();
+			return (arc == kIOReturnSuccess) ? kIOReturnNoResources : arc;
+		}
+		IOLockLock(fLock);
+		if (!fRpmh) {
+			rpmh->retain();
+			fRpmh = rpmh;
+			fRpmhClient = cid;
+			clientId = cid;
+		} else {
+			clientId = fRpmhClient;
+			rpmh->detachConsumer(cid);
+			rpmh->release();
+			rpmh = fRpmh;
+			rpmh->retain();
+		}
+		IOLockUnlock(fLock);
+	}
+
+	/* Submit single-writer CX-only ARC floor vote through SweetRPMh / IOQcomRSCChannel.
+	 * Retry briefly if SweetRPMh is still adopting IOQcomRSCChannel or draining a prior request. */
+	uint64_t token = 0ULL;
+	IOReturn rc = kIOReturnNotReady;
+	for (unsigned attempt = 0u; attempt < 40u; ++attempt) {
+		if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+			rc = kIOReturnAborted;
+			break;
+		}
+		rc = rpmh->requestCxFloor(clientId, minRawLevel, &token);
+		if (rc == kIOReturnSuccess) break;
+		if (rc != kIOReturnNotReady && rc != kIOReturnBusy) break;
+		IOSleep(50u);
+	}
+	if (rc == kIOReturnSuccess) {
+		SweetDisplayPowerStatus st;
+		memset(&st, 0, sizeof(st));
+		rc = kIOReturnTimeout;
+		for (unsigned waitStep = 0u; waitStep < 500u; ++waitStep) {
+			if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+				rc = kIOReturnAborted;
+				break;
+			}
+			IOReturn qrc = rpmh->copyDisplayPowerStatus(clientId, token, &st);
+			if (qrc != kIOReturnSuccess) {
+				rc = qrc;
+				break;
+			}
+			if (st.state == SweetRPMhComplete) {
+				rc = st.result;
+				break;
+			}
+			if (st.state == SweetRPMhFailed) {
+				rc = (st.result != kIOReturnSuccess) ? st.result : kIOReturnIOError;
+				break;
+			}
+			IOSleep(2u);
+		}
+	}
+
+	rpmh->release();
+	return rc;
+}
+
+void
+IOQcomPIL::dumpCrashReason(uint32_t subsysIdx)
+{
+	if (subsysIdx >= kIOQcomPilSubsysCount) return;
+	const IOQcomPilSubsysConfig &cfg = kPilSubsysTable[subsysIdx];
+	if (cfg.crashSmemItem == 0u) return;
+
+	IOQcomSMEM *smem = IOQcomSMEM::copyController();
+	if (!smem) return;
+
+	void *ptr = NULL;
+	size_t sz = 0u;
+	IOReturn rc = smem->getItem(cfg.smemHost, cfg.crashSmemItem, &ptr, &sz, true);
+	if (rc != kIOReturnSuccess) {
+		rc = smem->getItem(kIOQcomSmemGlobalHost, cfg.crashSmemItem, &ptr, &sz, true);
+	}
+	char msg[128];
+	memset(msg, 0, sizeof(msg));
+	if (rc == kIOReturnSuccess && ptr && sz > 0u) {
+		const uint8_t *src = (const uint8_t *)ptr;
+		size_t outLen = 0u;
+		for (size_t i = 0u; i < sz && outLen + 1u < sizeof(msg); ++i) {
+			uint8_t c = src[i];
+			if (c == 0u) break;
+			if (c == '\r' || c == '\n' || c == '\t') {
+				msg[outLen++] = ' ';
+			} else if (c >= 0x20u && c <= 0x7eu) {
+				msg[outLen++] = (char)c;
+			}
+		}
+		msg[outLen] = '\0';
+	}
+	smem->release();
+
+	SWEET_LOG_ERROR(
+	    "SWEET PIL: planID=P1 phase=fatal subsys=%s smem=%u rc=%d msg=\"%s\"\n",
+	    cfg.name, cfg.crashSmemItem, rc, msg[0] ? msg : "(empty)");
+}
+
+bool
+IOQcomPIL::waitForBootDeps(uint32_t subsysIdx)
+{
+	if (subsysIdx >= kIOQcomPilSubsysCount) return false;
+	const IOQcomPilSubsysConfig &cfg = kPilSubsysTable[subsysIdx];
+	constexpr uint64_t kDepTimeoutNs = 10000000000ULL;
+
+	bool scmOk  = pilWaitForServiceClass("IOQcomSCM", kDepTimeoutNs);
+	bool qmpOk  = cfg.qmpName ? pilWaitForServiceClass("IOQcomQMP", kDepTimeoutNs) : true;
+	bool smpOk  = (cfg.smp2pEdge != kIOQcomPilNoEdge) ? pilWaitForServiceClass("IOQcomSMP2P", kDepTimeoutNs) : true;
+	bool glOk   = (cfg.glinkEdge != kIOQcomPilNoEdge) ? pilWaitForServiceClass("IOQcomGLINK", kDepTimeoutNs) : true;
+	bool qrtrOk = (cfg.glinkEdge != kIOQcomPilNoEdge) ? pilWaitForServiceClass("IOQcomQRTR", kDepTimeoutNs) : true;
+	bool rpmhOk = true;
+	if (cfg.proxyCxLevel > 0u) {
+		bool r1 = pilWaitForServiceClass("IOQcomRSCChannel", kDepTimeoutNs);
+		bool r2 = pilWaitForServiceClass("SweetRPMh", kDepTimeoutNs);
+		bool r3 = pilWaitForServiceClass("IOQcomRPMhCC", kDepTimeoutNs);
+		rpmhOk = r1 && r2 && r3;
+	}
+	SWEET_LOG_INFO(
+	    "SWEET PIL: planID=P1 phase=deps-ready subsys=%s scm=%u qmp=%u smp2p=%u glink=%u qrtr=%u rpmh=%u\n",
+	    cfg.name, scmOk ? 1u : 0u, qmpOk ? 1u : 0u, smpOk ? 1u : 0u,
+	    glOk ? 1u : 0u, qrtrOk ? 1u : 0u, rpmhOk ? 1u : 0u);
+	return scmOk && qmpOk && smpOk && glOk && qrtrOk && rpmhOk;
+}
+
+void
+IOQcomPIL::logPostBootDiscovery(uint32_t subsysIdx)
+{
+	if (subsysIdx >= kIOQcomPilSubsysCount) return;
+	const IOQcomPilSubsysConfig &cfg = kPilSubsysTable[subsysIdx];
+	if (cfg.glinkEdge == kIOQcomPilNoEdge) return;
+
+	IOQcomGLINK *glink = IOQcomGLINK::copyController();
+	IOQcomQRTR *qrtr = IOQcomQRTR::copyController();
+
+	/* Allow up to 2.5 s for GLINK IPCRTR open + QRTR NEW_SERVER burst. */
+	uint32_t svcCount = 0u;
+	uint32_t peerNode = 0xffffffffu;
+	bool qrtrOpen = false;
+	bool settled = false;
+	bool openedIpcrtr = false;
+	for (unsigned step = 0u; step < 25u; ++step) {
+		if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) break;
+		if (glink && !openedIpcrtr) {
+			IOQcomGlinkEdgeSnapshot curG;
+			memset(&curG, 0, sizeof(curG));
+			if (glink->copyEdgeSnapshot(cfg.glinkEdge, &curG) == kIOReturnSuccess &&
+			    curG.versionAgreed && curG.openChannels == 0u && step >= 3u) {
+				openedIpcrtr = true;
+				(void)glink->openChannel(cfg.glinkEdge, "IPCRTR", 1000u);
+			}
+		}
+		if (qrtr) {
+			IOQcomQrtrSnapshot qsnap;
+			memset(&qsnap, 0, sizeof(qsnap));
+			if (qrtr->copySnapshot(&qsnap) == kIOReturnSuccess) {
+				qrtrOpen = ((qsnap.edgesOpenMask & (1u << cfg.glinkEdge)) != 0u);
+			}
+			uint32_t curCount = 0u;
+			if (qrtr->copyEdgeServices(cfg.glinkEdge, NULL, 0u, &curCount, &peerNode) == kIOReturnSuccess) {
+				if (curCount > 0u) {
+					if (!settled) {
+						settled = true;
+						IOSleep(300u); /* Let remaining NEW_SERVER burst arrive. */
+						(void)qrtr->copyEdgeServices(cfg.glinkEdge, NULL, 0u, &svcCount, &peerNode);
+						break;
+					}
+				}
+				svcCount = curCount;
+			}
+		}
+		IOSleep(100u);
+	}
+
+	IOQcomGlinkEdgeSnapshot gsnap;
+	memset(&gsnap, 0, sizeof(gsnap));
+	if (glink) {
+		(void)glink->copyEdgeSnapshot(cfg.glinkEdge, &gsnap);
+	}
+
+	IOLockLock(fLock);
+	fStates[subsysIdx].qrtrServiceCount = svcCount;
+	IOLockUnlock(fLock);
+
+	SWEET_LOG_INFO(
+	    "SWEET PIL: planID=P1 phase=glink-qrtr subsys=%s ver=%u open=%u rx-irqs=%llu rx-pkts=%llu qrtr-open=%u node=%u svcs=%u\n",
+	    cfg.name, gsnap.versionAgreed ? 1u : 0u, gsnap.openChannels,
+	    (unsigned long long)gsnap.rxIrqs, (unsigned long long)gsnap.rxPackets,
+	    qrtrOpen ? 1u : 0u, peerNode, svcCount);
+
+	if (qrtr && svcCount > 0u) {
+		uint32_t cap = (svcCount > 24u) ? 24u : svcCount;
+		IOQcomQrtrServiceInfo *list = IONewZero(IOQcomQrtrServiceInfo, cap);
+		if (list) {
+			uint32_t got = 0u;
+			if (qrtr->copyEdgeServices(cfg.glinkEdge, list, cap, &got, &peerNode) == kIOReturnSuccess) {
+				uint32_t shown = (got < cap) ? got : cap;
+				for (uint32_t base = 0u; base < shown; base += 4u) {
+					char line[160];
+					size_t pos = 0u;
+					line[0] = '\0';
+					for (uint32_t j = base; j < shown && j < base + 4u; ++j) {
+						int n = snprintf(line + pos, sizeof(line) - pos,
+						    "%s%u:%u@%u:%u",
+						    (j > base) ? "," : "",
+						    list[j].service, list[j].instance,
+						    list[j].node, list[j].port);
+						if (n > 0 && (size_t)n < (sizeof(line) - pos)) {
+							pos += (size_t)n;
+						}
+					}
+					SWEET_LOG_INFO(
+					    "SWEET PIL: planID=P1 phase=qrtr-svc subsys=%s idx=%u/%u list=%s\n",
+					    cfg.name, base, got, line);
+				}
+			}
+			IODelete(list, IOQcomQrtrServiceInfo, cap);
+		}
+	}
+
+	if (qrtr)  qrtr->release();
+	if (glink) glink->release();
 }
 
 /* ---- Core PIL Operations ---- */
@@ -983,7 +1258,7 @@ IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs)
 		if (smp2p) smp2p->release();
 		return kIOReturnNotReady;
 	}
-	if (fStates[subsysIdx].booted) {
+	if (fStates[subsysIdx].booted || fStates[subsysIdx].booting) {
 		IOLockUnlock(fLock);
 		if (glink) glink->release();
 		if (qmp)   qmp->release();
@@ -991,6 +1266,9 @@ IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs)
 		if (smp2p) smp2p->release();
 		return kIOReturnBusy;
 	}
+	fStates[subsysIdx].booting = true;
+	fStates[subsysIdx].handoverSeen = false;
+	fStates[subsysIdx].fatalSeen = false;
 
 	IOReturn rc = ensureFatMountedLocked();
 	char mdtPath[96];
@@ -1009,7 +1287,11 @@ IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs)
 	void *mdtDmaHandle = NULL;
 	void *carveVa = NULL;
 	void *carveHandle = NULL;
+	bool proxyVoted = false;
 	bool qmpLoadOn = false;
+	bool pasAuthDone = false;
+	bool handoverSeen = false;
+	bool fatalSeen = false;
 
 	if (rc == kIOReturnSuccess) {
 		plan = IONewZero(IOQcomPilElfPlan, 1u);
@@ -1027,32 +1309,62 @@ IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs)
 		rc = ioQcomPilParseAndValidateMdt(mdtDmaVa, mdtSize, cfg.carveBase, cfg.carveSize, plan);
 	}
 
-	/* Step 2: Notify AOSS QMP load_state=on (if configured and QMP is ready). */
+	/* Unlock fLock before RPMh / QMP / TZ / SMP2P blocking operations so concurrent
+	 * copySubsysState() or shutdown() never stalls on fLock. */
+	IOLockUnlock(fLock);
+
+	/* Step 2: Vote single-writer cx.lvl TURBO proxy rail through SweetRPMh before QMP/TZ. */
+	if (rc == kIOReturnSuccess && cfg.proxyCxLevel > 0u) {
+		IOReturn prc = setProxyCxFloor(subsysIdx, cfg.proxyCxLevel);
+		SWEET_LOG_INFO(
+		    "SWEET PIL: planID=P1 phase=proxy-vote subsys=%s rail=cx.lvl level=%u result=%d\n",
+		    cfg.name, cfg.proxyCxLevel, prc);
+		if (prc == kIOReturnSuccess) {
+			proxyVoted = true;
+		} else {
+			rc = prc;
+		}
+	}
+
+	/* Step 3: Notify AOSS QMP load_state=on (if configured and QMP is ready). */
 	if (rc == kIOReturnSuccess && qmp && cfg.qmpName) {
 		char msg[96];
 		snprintf(msg, sizeof(msg), "{class: image, res: load_state, name: %s, val: on}", cfg.qmpName);
 		IOReturn qrc = qmp->sendText(msg);
+		SWEET_LOG_INFO(
+		    "SWEET PIL: planID=P1 phase=qmp-on subsys=%s result=%d\n",
+		    cfg.name, qrc);
 		if (qrc == kIOReturnSuccess) {
 			qmpLoadOn = true;
+		} else {
+			rc = qrc;
 		}
 	}
 
-	/* Step 3: Flush .mdt metadata to PoC + dsb sy and call TZ pasInitImage + pasMemSetup. */
+	/* Step 4: Flush .mdt metadata to PoC + dsb sy and call TZ pasInitImage + pasMemSetup. */
 	if (rc == kIOReturnSuccess) {
 		flushDmaRange(mdtDmaVa, mdtSize);
 		rc = scm->pasInitImage(cfg.pasId, mdtDmaPa);
+		SWEET_LOG_INFO(
+		    "SWEET PIL: planID=P1 phase=pas-init subsys=%s pas=%u mdt=%u pa=%#llx result=%d\n",
+		    cfg.name, cfg.pasId, mdtSize, (unsigned long long)mdtDmaPa, rc);
 	}
 	if (rc == kIOReturnSuccess) {
 		rc = scm->pasMemSetup(cfg.pasId, cfg.carveBase, plan->memSpan);
+		SWEET_LOG_INFO(
+		    "SWEET PIL: planID=P1 phase=pas-mem subsys=%s base=%#llx span=%#llx result=%d\n",
+		    cfg.name, (unsigned long long)cfg.carveBase,
+		    (unsigned long long)plan->memSpan, rc);
 	}
 
-	/* Step 4: Map LG G8X carve-out WCOMB, load all ELF segments, zero BSS, flush & unmap! */
+	/* Step 5: Map LG G8X carve-out WCOMB, load all ELF segments, zero BSS, flush & unmap! */
 	if (rc == kIOReturnSuccess) {
 		carveVa = mapCarveout(cfg.carveBase, cfg.carveSize, &carveHandle);
 		if (!carveVa) rc = kIOReturnNoMemory;
 	}
 	if (rc == kIOReturnSuccess) {
 		uint8_t *base = (uint8_t *)carveVa;
+		IOLockLock(fLock);
 		for (uint32_t i = 0u; i < plan->loadSegCount; ++i) {
 			const IOQcomPilElfSeg &seg = plan->segs[i];
 			uint8_t *dst = base + (size_t)seg.relOffset;
@@ -1074,6 +1386,7 @@ IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs)
 				memset(dst + (size_t)seg.filesz, 0, (size_t)(seg.memsz - seg.filesz));
 			}
 		}
+		IOLockUnlock(fLock);
 		if (rc == kIOReturnSuccess) {
 			flushDmaRange(carveVa, (uint32_t)plan->memSpan);
 		}
@@ -1087,34 +1400,108 @@ IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs)
 		mdtDmaHandle = NULL;
 	}
 
-	/* Step 5: Authenticate and release subsystem from reset via TrustZone! */
+	/* Step 6: Prepare GLINK local FIFO pointers BEFORE releasing subsystem from reset! */
+	if (rc == kIOReturnSuccess && glink && cfg.glinkEdge != kIOQcomPilNoEdge) {
+		(void)glink->prepareEdge(cfg.glinkEdge);
+	}
+
+	/* Step 7: Authenticate and release subsystem from reset via TrustZone! */
 	if (rc == kIOReturnSuccess) {
 		rc = scm->pasAuthAndReset(cfg.pasId);
+		if (rc == kIOReturnSuccess) {
+			pasAuthDone = true;
+		}
+		SWEET_LOG_INFO(
+		    "SWEET PIL: planID=P1 phase=pas-auth subsys=%s pas=%u result=%d\n",
+		    cfg.name, cfg.pasId, rc);
 	}
 
-	/* Step 6: Start GLINK edge and wait for SMP2P READY/HANDOVER via true IRQ. */
+	/* Step 8: Kick GLINK VERSION only if remote DSP hasn't already initiated it. */
 	if (rc == kIOReturnSuccess && glink && cfg.glinkEdge != kIOQcomPilNoEdge) {
-		(void)glink->startEdge(cfg.glinkEdge);
-	}
-	if (rc == kIOReturnSuccess && smp2p && cfg.smp2pEdge != kIOQcomPilNoEdge) {
-		uint32_t finalBits = 0u;
-		rc = smp2p->waitForInboundBits(cfg.smp2pEdge, "slave-kernel",
-		    kIOQcomSmp2pInReady, kIOQcomSmp2pInReady, readyTimeoutMs, &finalBits);
+		(void)glink->startEdgeIfNeeded(cfg.glinkEdge);
 	}
 
-	if (rc == kIOReturnSuccess) {
-		fStates[subsysIdx].booted = true;
-		fStates[subsysIdx].bootCount++;
-		fStates[subsysIdx].lastError = kIOReturnSuccess;
-	} else {
-		fStates[subsysIdx].lastError = rc;
+	/* Step 9: Wait via true GIC SPI for SMP2P READY + HANDOVER (catching FATAL immediately!). */
+	if (rc == kIOReturnSuccess && smp2p && cfg.smp2pEdge != kIOQcomPilNoEdge) {
+		uint32_t bits = 0u;
+		rc = smp2p->waitForInboundAnyBits(cfg.smp2pEdge, "slave-kernel",
+		    kIOQcomSmp2pInReady | kIOQcomSmp2pInFatal, readyTimeoutMs, &bits);
+		if (rc == kIOReturnSuccess && (bits & kIOQcomSmp2pInFatal) != 0u) {
+			fatalSeen = true;
+			dumpCrashReason(subsysIdx);
+			rc = kIOReturnAborted;
+		} else if (rc == kIOReturnSuccess) {
+			if ((bits & kIOQcomSmp2pInHandover) != 0u) {
+				handoverSeen = true;
+			} else {
+				uint32_t hbits = 0u;
+				IOReturn hrc = smp2p->waitForInboundAnyBits(cfg.smp2pEdge, "slave-kernel",
+				    kIOQcomSmp2pInHandover | kIOQcomSmp2pInFatal, readyTimeoutMs, &hbits);
+				if (hrc == kIOReturnSuccess) {
+					bits = hbits;
+					if ((hbits & kIOQcomSmp2pInFatal) != 0u) {
+						fatalSeen = true;
+						dumpCrashReason(subsysIdx);
+						rc = kIOReturnAborted;
+					} else if ((hbits & kIOQcomSmp2pInHandover) != 0u) {
+						handoverSeen = true;
+					}
+				}
+			}
+		}
+		SWEET_LOG_INFO(
+		    "SWEET PIL: planID=P1 phase=smp2p subsys=%s ready=%u handover=%u fatal=%u bits=%#x rc=%d\n",
+		    cfg.name, (bits & kIOQcomSmp2pInReady) ? 1u : 0u,
+		    handoverSeen ? 1u : 0u, fatalSeen ? 1u : 0u, bits, rc);
+	}
+
+	/* Step 10: ALWAYS withdraw cx.lvl proxy vote on HANDOVER or boot failure! */
+	if (proxyVoted) {
+		IOReturn urc = setProxyCxFloor(subsysIdx, 0u);
+		SWEET_LOG_INFO(
+		    "SWEET PIL: planID=P1 phase=proxy-unvote subsys=%s rail=cx.lvl result=%d\n",
+		    cfg.name, urc);
+	}
+
+	if (rc != kIOReturnSuccess) {
+		/* Clean rollback so a failed boot never leaves a wedged DSP running. */
+		if (glink && cfg.glinkEdge != kIOQcomPilNoEdge && pasAuthDone) {
+			(void)glink->resetEdge(cfg.glinkEdge);
+		}
+		if (pasAuthDone) {
+			(void)scm->pasShutdown(cfg.pasId);
+		}
 		if (qmpLoadOn && qmp && cfg.qmpName) {
 			char offMsg[96];
 			snprintf(offMsg, sizeof(offMsg), "{class: image, res: load_state, name: %s, val: off}", cfg.qmpName);
 			(void)qmp->sendText(offMsg);
 		}
 	}
+
+	IOLockLock(fLock);
+	fStates[subsysIdx].booting = false;
+	fStates[subsysIdx].handoverSeen = handoverSeen;
+	fStates[subsysIdx].fatalSeen = fatalSeen;
+	if (rc == kIOReturnSuccess) {
+		fStates[subsysIdx].booted = true;
+		fStates[subsysIdx].bootCount++;
+		fStates[subsysIdx].lastError = kIOReturnSuccess;
+	} else {
+		fStates[subsysIdx].lastError = rc;
+	}
 	IOLockUnlock(fLock);
+
+	SWEET_LOG_INFO(
+	    "SWEET PIL: planID=P1 phase=boot subsys=%s pas=%u result=%d\n",
+	    cfg.name, cfg.pasId, rc);
+
+	if (rc == kIOReturnSuccess) {
+		/* Re-kick GLINK if needed after READY and log discovered QRTR services. */
+		if (glink && cfg.glinkEdge != kIOQcomPilNoEdge) {
+			(void)glink->startEdgeIfNeeded(cfg.glinkEdge);
+		}
+		logPostBootDiscovery(subsysIdx);
+	}
 
 	if (plan)  IODelete(plan, IOQcomPilElfPlan, 1u);
 	if (glink) glink->release();
@@ -1258,6 +1645,48 @@ IOQcomPIL::runDryRunWork(void)
 	SWEET_LOG_INFO(
 	    "SWEET PIL: planID=P0 phase=ready result=0 mode=%u ok-mask=%#x writes=0\n",
 	    fMode, okMask);
+
+	/* P1: Under default mode >= 2, bring up real-silicon ADSP (PAS 1) cleanly once all
+	 * hetero IPC + single-writer SweetRPMh dependencies are live! */
+	if (fMode >= 2u && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) &&
+	    (okMask & (1u << kIOQcomPilSubsysAdsp)) != 0u) {
+		if (waitForBootDeps(kIOQcomPilSubsysAdsp) &&
+		    !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+			IOReturn brc = bootSubsystem(kIOQcomPilSubsysAdsp, kIOQcomPilDefaultReadyMs);
+			SWEET_LOG_INFO(
+			    "SWEET PIL: planID=P1 phase=ready subsys=adsp result=%d mode=%u\n",
+			    brc, fMode);
+		} else {
+			SWEET_LOG_ERROR(
+			    "SWEET PIL: planID=P1 phase=ready subsys=adsp result=%d detail=deps-timeout\n",
+			    kIOReturnNotReady);
+		}
+	}
+}
+
+void
+IOQcomPIL::shutdownAllBooted(uint32_t stopTimeoutMs)
+{
+	if (!fLock) return;
+	for (uint32_t i = 0u; i < kIOQcomPilSubsysCount; ++i) {
+		IOLockLock(fLock);
+		bool isUp = fStates[i].booted;
+		IOLockUnlock(fLock);
+		if (!isUp) continue;
+		IOReturn rc = shutdownSubsystem(i, stopTimeoutMs);
+		SWEET_LOG_INFO(
+		    "SWEET PIL: planID=P1 phase=shutdown subsys=%s pas=%u result=%d\n",
+		    kPilSubsysTable[i].name, kPilSubsysTable[i].pasId, rc);
+	}
+}
+
+extern "C" void
+sweet_pil_shutdown_all(void)
+{
+	IOQcomPIL *pil = IOQcomPIL::copyController();
+	if (!pil) return;
+	pil->shutdownAllBooted(1500u);
+	pil->release();
 }
 
 /* ---- IOService Lifecycle ---- */
@@ -1277,8 +1706,8 @@ IOQcomPIL::start(IOService *provider)
 		return false;
 	}
 
-	/* sweetpil=0 disabled, 1 P0 read-only dry-run (default), 2 live PAS enabled. */
-	uint32_t mode = 1u;
+	/* sweetpil=0 disabled, 1 P0 read-only dry-run only, 2 P0 + P1 live ADSP (default). */
+	uint32_t mode = 2u;
 	(void)PE_parse_boot_argn("sweetpil", &mode, sizeof(mode));
 	fMode = mode;
 	if (mode == 0u) {
@@ -1369,6 +1798,14 @@ IOQcomPIL::releaseResources(void)
 		thread_call_cancel_wait(fDryRunCall);
 		thread_call_free(fDryRunCall);
 		fDryRunCall = NULL;
+	}
+	if (fRpmh) {
+		if (fRpmhClient != 0ULL) {
+			(void)fRpmh->detachConsumer(fRpmhClient);
+			fRpmhClient = 0ULL;
+		}
+		fRpmh->release();
+		fRpmh = NULL;
 	}
 	if (fProvider) { fProvider->release(); fProvider = NULL; }
 	if (fLock) { IOLockFree(fLock); fLock = NULL; }

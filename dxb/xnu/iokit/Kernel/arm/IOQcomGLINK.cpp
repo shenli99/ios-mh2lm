@@ -998,6 +998,36 @@ IOQcomGLINK::initEdgeSmemLocked(uint32_t edgeIdx)
 }
 
 IOReturn
+IOQcomGLINK::prepareEdge(uint32_t edgeIdx)
+{
+	if (edgeIdx >= kIOQcomGlinkEdgeCount) return kIOReturnBadArgument;
+	EdgeState &e = fEdges[edgeIdx];
+	if (!e.lock) return kIOReturnNotReady;
+
+	IOLockLock(e.lock);
+	if (!fReady || fStopping) {
+		IOLockUnlock(e.lock);
+		return kIOReturnNotReady;
+	}
+	IOReturn rc = initEdgeSmemLocked(edgeIdx);
+	if (rc != kIOReturnSuccess || !e.desc) {
+		IOLockUnlock(e.lock);
+		return (rc == kIOReturnSuccess) ? kIOReturnNotReady : rc;
+	}
+	e.inReset = false;
+	e.versionSent = false;
+	e.versionAgreed = false;
+	e.rxFifo = NULL;
+	e.rxFifoLen = 0u;
+	e.features = kIOQcomGlinkFeatIntentReuse;
+	*(volatile uint32_t *)&e.desc->txHead = 0u;
+	*(volatile uint32_t *)&e.desc->rxTail = 0u;
+	glinkTxWriteBarrier();
+	IOLockUnlock(e.lock);
+	return kIOReturnSuccess;
+}
+
+IOReturn
 IOQcomGLINK::startEdge(uint32_t edgeIdx)
 {
 	if (edgeIdx >= kIOQcomGlinkEdgeCount) return kIOReturnBadArgument;
@@ -1023,6 +1053,46 @@ IOQcomGLINK::startEdge(uint32_t edgeIdx)
 	*(volatile uint32_t *)&e.desc->rxTail = 0u;
 	glinkTxWriteBarrier();
 
+	IOQcomGlinkWireMsg ver;
+	ver.cmd    = (uint16_t)kIOQcomGlinkCmdVersion;
+	ver.param1 = (uint16_t)kIOQcomGlinkVersion1;
+	ver.param2 = e.features;
+	rc = txSendCmdLocked(edgeIdx, &ver, sizeof(ver), NULL, 0u, &needRing);
+	if (rc == kIOReturnSuccess) {
+		e.versionSent = true;
+	}
+	IOLockUnlock(e.lock);
+
+	if (needRing) {
+		(void)ringEdgeDoorbell(edgeIdx);
+	}
+	return rc;
+}
+
+IOReturn
+IOQcomGLINK::startEdgeIfNeeded(uint32_t edgeIdx)
+{
+	if (edgeIdx >= kIOQcomGlinkEdgeCount) return kIOReturnBadArgument;
+	EdgeState &e = fEdges[edgeIdx];
+	if (!e.lock) return kIOReturnNotReady;
+
+	bool needRing = false;
+	IOLockLock(e.lock);
+	if (!fReady || fStopping) {
+		IOLockUnlock(e.lock);
+		return kIOReturnNotReady;
+	}
+	IOReturn rc = initEdgeSmemLocked(edgeIdx);
+	if (rc != kIOReturnSuccess || !e.desc) {
+		IOLockUnlock(e.lock);
+		return (rc == kIOReturnSuccess) ? kIOReturnNotReady : rc;
+	}
+	if (e.versionAgreed || e.versionSent) {
+		IOLockUnlock(e.lock);
+		return kIOReturnSuccess;
+	}
+	e.inReset = false;
+	e.features = kIOQcomGlinkFeatIntentReuse;
 	IOQcomGlinkWireMsg ver;
 	ver.cmd    = (uint16_t)kIOQcomGlinkCmdVersion;
 	ver.param1 = (uint16_t)kIOQcomGlinkVersion1;

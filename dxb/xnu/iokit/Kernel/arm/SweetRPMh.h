@@ -217,7 +217,9 @@ enum SweetAppsRequestKind : unsigned { SweetAppsRequestNone,
   * rather than to this service. It is a separate kind on purpose: the ring has
   * to show which of the two owners decided, and the other three rails keep the
   * compatibility kind unchanged. */
- SweetAppsRequestRailProgram };
+ SweetAppsRequestRailProgram,
+ /* Single-writer CX-only ARC proxy floor (used by IOQcomPIL for DSP boot). */
+ SweetAppsRequestCxFloor };
 
 class SweetRPMh : public IOService {
  friend bool sweet_rpmh_irq(unsigned int);
@@ -379,6 +381,7 @@ class SweetRPMh : public IOService {
  bool cn0Owned(void) const;
  IOReturn launchRail(const SweetAppsRequest &);
  IOReturn launchDisplayPower(const SweetAppsRequest &);
+ IOReturn launchCxFloor(const SweetAppsRequest &);
  IOReturn launchRegisterBandwidth(const SweetAppsRequest &);
  unsigned fSelfStores;
  uint32_t fIdentityId, fIdentitySolver, fIdentityConfig;
@@ -430,7 +433,7 @@ class SweetRPMh : public IOService {
   * fArcOwned[]/fArcApplied[]/fArcStages[]/fClients[].displayVote are the
   * client's now, and the detach screen asks the client instead. */
  SweetArcSupply fArc[SweetDisplaySupplyCount];
- bool fArcMetadataTried, fArcAvailable, fArcRequest;
+ bool fArcMetadataTried, fArcAvailable, fArcRequest, fCxFloorRequest;
  IOQcomRPMhARC *fARC;
  uint64_t fStageDeadline;
  SweetBCMInfo fBCM[SweetDisplayBCMCount];
@@ -548,6 +551,7 @@ class SweetRPMh : public IOService {
  IOReturn beginRegisterBandwidth(unsigned,uint64_t);
  bool loadDisplayPower(void);
  IOReturn beginDisplayPower(unsigned,SweetDisplayCorner);
+ IOReturn beginCxFloor(unsigned,unsigned);
  IOReturn selectArcTCS(unsigned *);
  IOReturn queueArcStage(void);
  void completeTransaction(void);
@@ -599,6 +603,7 @@ public:
   * NoC votes and cold clock/GDSC readiness are separate. */
  IOReturn displayPowerInfo(SweetDisplayPowerInfo *);
  IOReturn requestDisplayPower(uint64_t,SweetDisplayCorner,uint64_t *);
+ IOReturn requestCxFloor(uint64_t,unsigned,uint64_t *);
  IOReturn copyDisplayPowerStatus(uint64_t,uint64_t,SweetDisplayPowerStatus *);
  IOReturn copyBCMInfo(SweetDisplayBCM,SweetBCMInfo *);
  /* C4-01: the command DB's answer for one clock resource, by the name the

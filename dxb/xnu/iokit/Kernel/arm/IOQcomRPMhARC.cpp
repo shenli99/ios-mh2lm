@@ -27,10 +27,10 @@ static void refuseRow(unsigned slot,const char *detail,SweetDisplayCorner propos
 
 IOQcomRPMhARC::IOQcomRPMhARC()
  : fSupplies(NULL), fCount(0), fStage(0), fAcked(0), fSlot(0),
-   fProposal(SweetDisplayOff)
+   fProposal(SweetDisplayOff), fCxProposal(0), fCxOnly(false)
 {
  for (unsigned r=0;r<kSupplies;++r) { fTargets[r]=0; fOwned[r]=false; fApplied[r]=0; }
- for (unsigned i=0;i<kSlots;++i) fVotes[i]=SweetDisplayOff;
+ for (unsigned i=0;i<kSlots;++i) { fVotes[i]=SweetDisplayOff; fCxFloors[i]=0; }
  for (unsigned s=0;s<kStages;++s) fPlan[s]={0,0};
 }
 
@@ -40,8 +40,9 @@ void IOQcomRPMhARC::init(const SweetArcSupply *supplies)
  /* A chain adopted from the command DB starts with no vote of this file's own
   * and no claim about the levels it inherited. */
  for (unsigned r=0;r<kSupplies;++r) { fOwned[r]=false; fApplied[r]=0; }
- for (unsigned i=0;i<kSlots;++i) fVotes[i]=SweetDisplayOff;
+ for (unsigned i=0;i<kSlots;++i) { fVotes[i]=SweetDisplayOff; fCxFloors[i]=0; }
  fCount=fStage=fAcked=0;
+ fCxProposal=0; fCxOnly=false;
  /* The rows name the three addresses and how deep each level table is, because
   * every later selector is an index into one of them. */
  SWEET_LOG_INFO("SWEET RPMH ARC: supplies=%u cx=%#x/%u mx=%#x/%u mmcx=%#x/%u owner=arc-corner; one chain, no new corner\n",
@@ -56,22 +57,46 @@ const char *IOQcomRPMhARC::name(unsigned supply)
  return supply==SweetDisplayCX ? "cx" : (supply==SweetDisplayMX ? "mx" : "mmcx");
 }
 
+bool IOQcomRPMhARC::mapCxLevel(unsigned required, unsigned *selectorOut) const
+{
+ if (!fSupplies || !selectorOut) return false;
+ if (required==0) { *selectorOut=0; return true; }
+ unsigned index=1;
+ while (index<fSupplies[SweetDisplayCX].count && fSupplies[SweetDisplayCX].levels[index]<required) ++index;
+ if (index==fSupplies[SweetDisplayCX].count) return false;
+ *selectorOut=index;
+ return true;
+}
+
+unsigned IOQcomRPMhARC::maxCxFloorExcluding(unsigned skipSlot) const
+{
+ unsigned best=0;
+ for (unsigned i=0;i<kSlots;++i)
+  if (i!=skipSlot && fCxFloors[i]>best) best=fCxFloors[i];
+ return best;
+}
+
 /* The channel's own level map, moved verbatim: LG MMCX has min-dropout=-1 in
  * its level ABI (raw DB level+1), so MMCX is selected first, MX is then the
  * first level >= selected raw MMCX-1 with a 16 floor, and CX keeps its fixed
- * MIN_SVS 48 floor. No CX=MMCX voltage relationship is invented. Pure. */
-bool IOQcomRPMhARC::map(SweetDisplayCorner corner,unsigned *selectors) const
+ * MIN_SVS 48 floor (or higher if a single-writer CX proxy floor is active). */
+bool IOQcomRPMhARC::map(SweetDisplayCorner corner,unsigned *selectors,unsigned cxFloor) const
 {
  if ((unsigned)corner>=SweetDisplayCornerCount || !fSupplies) return false;
  for (unsigned r=0;r<kSupplies;++r) selectors[r]=0;
- if (corner==SweetDisplayOff) return true;
+ if (corner==SweetDisplayOff) {
+  if (cxFloor==0) return true;
+  return mapCxLevel(cxFloor,&selectors[SweetDisplayCX]);
+ }
  unsigned required=displayMinimums[corner];
  for (unsigned step=0;step<kSupplies;++step) {
   unsigned r=SweetDisplayMMCX-step;
   if (r==SweetDisplayMX) {
    required=fSupplies[SweetDisplayMMCX].levels[selectors[SweetDisplayMMCX]]-1;
    if (required<16) required=16;
-  } else if (r==SweetDisplayCX) required=48;
+  } else if (r==SweetDisplayCX) {
+   required=cxFloor>48 ? cxFloor : 48;
+  }
   unsigned index=1;
   while (index<fSupplies[r].count && fSupplies[r].levels[index]<required) ++index;
   if (index==fSupplies[r].count) return false;
@@ -83,7 +108,7 @@ bool IOQcomRPMhARC::map(SweetDisplayCorner corner,unsigned *selectors) const
 bool IOQcomRPMhARC::supports(SweetDisplayCorner corner) const
 {
  unsigned selectors[kSupplies]={};
- return map(corner,selectors);
+ return map(corner,selectors,0);
 }
 
 IOReturn IOQcomRPMhARC::veto(unsigned slot,SweetDisplayCorner proposal,
@@ -101,11 +126,32 @@ IOReturn IOQcomRPMhARC::veto(unsigned slot,SweetDisplayCorner proposal,
  for (unsigned i=0;i<kSlots;++i)
   if (i!=slot && fVotes[i]>next) next=fVotes[i];
  unsigned target[kSupplies]={};
- if (!map(next,target)) {
+ const unsigned activeCxFloor=maxCxFloorExcluding(kSlots);
+ if (!map(next,target,activeCxFloor)) {
   refuseRow(slot,"corner-unmappable",proposal,kIOReturnBadArgument); return kIOReturnBadArgument;
  }
  if (aggregate) *aggregate=next;
  if (selectors) for (unsigned r=0;r<kSupplies;++r) selectors[r]=target[r];
+ return kIOReturnSuccess;
+}
+
+IOReturn IOQcomRPMhARC::vetoCxFloor(unsigned slot,unsigned minRawLevel,unsigned *cxSelector) const
+{
+ if (!fSupplies) { refuseRow(slot,"unbound",SweetDisplayOff,kIOReturnNotReady); return kIOReturnNotReady; }
+ if (slot>=kSlots) { refuseRow(slot,"bad-slot",SweetDisplayOff,kIOReturnBadArgument); return kIOReturnBadArgument; }
+ unsigned nextFloor=maxCxFloorExcluding(slot);
+ if (minRawLevel>nextFloor) nextFloor=minRawLevel;
+ SweetDisplayCorner dispAgg=SweetDisplayOff;
+ for (unsigned i=0;i<kSlots;++i)
+  if (fVotes[i]>dispAgg) dispAgg=fVotes[i];
+ unsigned required=nextFloor;
+ if (dispAgg!=SweetDisplayOff && required<48u) required=48u;
+ unsigned sel=0;
+ if (!mapCxLevel(required,&sel)) {
+  refuseRow(slot,"cx-floor-unmappable",SweetDisplayOff,kIOReturnBadArgument);
+  return kIOReturnBadArgument;
+ }
+ if (cxSelector) *cxSelector=sel;
  return kIOReturnSuccess;
 }
 
@@ -118,7 +164,7 @@ IOReturn IOQcomRPMhARC::veto(unsigned slot,SweetDisplayCorner proposal,
 unsigned IOQcomRPMhARC::plan(unsigned slot,uint64_t token,SweetDisplayCorner proposal,
     SweetDisplayCorner aggregate,const unsigned *selectors)
 {
- fSlot=slot; fProposal=proposal;
+ fSlot=slot; fProposal=proposal; fCxOnly=false;
  for (unsigned r=0;r<kSupplies;++r) fTargets[r]=selectors?selectors[r]:0;
  fCount=fStage=fAcked=0;
  /* An unbound client cannot plan against level tables it does not have. The
@@ -158,6 +204,32 @@ unsigned IOQcomRPMhARC::plan(unsigned slot,uint64_t token,SweetDisplayCorner pro
  return fCount;
 }
 
+unsigned IOQcomRPMhARC::planCxFloor(unsigned slot,uint64_t token,unsigned minRawLevel,
+    unsigned cxSelector)
+{
+ fSlot=slot; fCxProposal=minRawLevel; fCxOnly=true;
+ fCount=fStage=fAcked=0;
+ if (!fSupplies) {
+  SWEET_LOG_ERROR("SWEET RPMH ARC: token=%llu phase=refuse detail=unbound cx-floor=%u; no plan, ledger unchanged\n",
+      token,minRawLevel);
+  return 0;
+ }
+ fTargets[SweetDisplayCX]=cxSelector;
+ fTargets[SweetDisplayMX]=fApplied[SweetDisplayMX];
+ fTargets[SweetDisplayMMCX]=fApplied[SweetDisplayMMCX];
+ if (!fOwned[SweetDisplayCX] || fApplied[SweetDisplayCX]!=cxSelector) {
+  fPlan[fCount++]={SweetDisplayCX,cxSelector};
+ }
+ SWEET_LOG_INFO("SWEET RPMH ARC: token=%llu cx-floor=%u stages=%u target-cx=%u applied-cx=%u; cx-only, mx/mmcx untouched\n",
+     token,minRawLevel,fCount,cxSelector,fApplied[SweetDisplayCX]);
+ for (unsigned s=0;s<fCount;++s)
+  SWEET_LOG_INFO("SWEET RPMH ARC: token=%llu stage=%u/%u supply=%s selector=%u address=%#x; one command, no aggregate\n",
+      token,s+1,fCount,name(fPlan[s].supply),fPlan[s].selector,
+      fSupplies[fPlan[s].supply].address);
+ if (!fCount) fCxFloors[fSlot]=fCxProposal;
+ return fCount;
+}
+
 void IOQcomRPMhARC::entry(unsigned stage,uint32_t *address,uint32_t *value) const
 {
  if (!fSupplies || stage>=fCount) { if (address) *address=0; if (value) *value=0; return; }
@@ -178,7 +250,10 @@ void IOQcomRPMhARC::retire(unsigned stage,IOReturn result)
      fStage,fCount,name(step.supply),step.selector,fAcked);
  /* The vote is held only when the whole chain acknowledged: a chain that
   * stopped half way has no corner this file can name. */
- if (fStage>=fCount) fVotes[fSlot]=fProposal;
+ if (fStage>=fCount) {
+  if (fCxOnly) fCxFloors[fSlot]=fCxProposal;
+  else fVotes[fSlot]=fProposal;
+ }
 }
 
 void IOQcomRPMhARC::describe(SweetDisplayPowerStatus &status) const
@@ -198,10 +273,11 @@ void IOQcomRPMhARC::forget(unsigned slot)
 {
  if (slot>=kSlots) return;
  fVotes[slot]=SweetDisplayOff;
+ fCxFloors[slot]=0;
 }
 
 bool IOQcomRPMhARC::holds(unsigned slot) const
 {
- return slot<kSlots && fVotes[slot]!=SweetDisplayOff;
+ return slot<kSlots && (fVotes[slot]!=SweetDisplayOff || fCxFloors[slot]!=0u);
 }
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

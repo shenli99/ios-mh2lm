@@ -1,5 +1,5 @@
 /*
- * Qualcomm SM8150 Peripheral Image Loader (IOQcomPIL) — P0 Core + FAT16/32 + Split-ELF MDT.
+ * Qualcomm SM8150 Peripheral Image Loader (IOQcomPIL) — P0 Core + P1 Live ADSP Bring-Up.
  *
  * ADT-matched singleton (/arm-io/qcom-pil, "qcom,sm8150-pil"):
  *   - Strict LG G8X (mh2lm) +18 MiB shifted PIL carve-out table (sm8150-mh2lm_common.dtsi):
@@ -12,11 +12,13 @@
  *   - Read-only FAT16/FAT32 parser (8.3 + VFAT LFN) reading directly from UFS LUN 4 `modem_a`
  *     via IOQcomUFS (zero writes, zero RAM-disk firmware copies).
  *   - ELF32/ELF64 split-MDT parser & hard carve-out bounds verifier.
- *   - Full PAS lifecycle state machine (SMP2P reload fence -> QMP load_state -> SCM pasInitImage
- *     with FlushPoC+dsb sy -> pasMemSetup -> WCOMB segment load -> pasAuthAndReset -> GLINK start
- *     -> SMP2P READY/HANDOVER wait -> clean DSP_STOP -> STOP_ACK -> pasShutdown).
- *   - Default P0 boot-arg mode (`sweetpil=1`): 100% read-only dry-run verification on real silicon
- *     (0 UFS writes, 0 PIL RAM writes, 0 TZ/QMP/APCS mutations).
+ *   - Full PAS lifecycle state machine:
+ *     SMP2P reload fence -> single-writer SweetRPMh cx.lvl TURBO proxy vote -> QMP load_state=on
+ *     -> SCM pasInitImage (FlushPoC + dsb sy) -> pasMemSetup -> WCOMB segment load -> GLINK
+ *     prepareEdge -> pasAuthAndReset -> GLINK startEdgeIfNeeded -> SMP2P READY/HANDOVER/FATAL
+ *     (SMEM 423 crash dump on FATAL) -> cx.lvl proxy unvote -> QRTR service discovery -> clean
+ *     DSP_STOP -> STOP_ACK -> GLINK reset -> pasShutdown -> QMP load_state=off on reboot/stop.
+ *   - Boot-arg `sweetpil`: 0=disabled, 1=P0 read-only dry-run only, 2=P0 + P1 live ADSP (default).
  */
 #ifndef IOQCOM_PIL_H
 #define IOQCOM_PIL_H
@@ -35,6 +37,9 @@
 #include "IOQcomQMP.h"
 #include "IOQcomSMP2P.h"
 #include "IOQcomGLINK.h"
+#include "IOQcomQRTR.h"
+
+class SweetRPMh;
 
 enum : uint32_t {
 	kIOQcomPilAbiVersion          = 1u,
@@ -58,8 +63,15 @@ enum : uint32_t {
 	/* Parser & loader safety limits. */
 	kIOQcomPilMaxMdtBytes         = (256u * 1024u),
 	kIOQcomPilMaxLoadSegs         = 64u,
-	kIOQcomPilDefaultReadyMs      = 5000u,
+	kIOQcomPilDefaultReadyMs      = 8000u,
 	kIOQcomPilDefaultStopMs       = 3000u,
+	kIOQcomPilProxyCxTurboLevel   = 384u,
+
+	/* SMEM crash reason item IDs (sm8150.dtsi qcom,smem-id). */
+	kIOQcomPilSmemCrashModem      = 421u,
+	kIOQcomPilSmemCrashAdsp       = 423u,
+	kIOQcomPilSmemCrashSlpi       = 424u,
+	kIOQcomPilSmemCrashCdsp       = 425u,
 };
 
 struct IOQcomPilSubsysConfig {
@@ -71,6 +83,9 @@ struct IOQcomPilSubsysConfig {
 	uint64_t    carveSize;     /* Strict LG G8X carve-out size */
 	uint32_t    smp2pEdge;     /* 0..3 or kIOQcomPilNoEdge */
 	uint32_t    glinkEdge;     /* 0..3 or kIOQcomPilNoEdge */
+	uint32_t    proxyCxLevel;  /* Required cx.lvl raw level during boot (384=TURBO) */
+	uint32_t    crashSmemItem; /* SMEM item ID for fatal crash string (423 for ADSP) */
+	uint32_t    smemHost;      /* SMEM remote host ID for private partition lookup */
 };
 
 struct IOQcomPilElfSeg {
@@ -114,10 +129,14 @@ struct IOQcomPilDryRunReport {
 
 struct IOQcomPilSubsysState {
 	bool     booted;
+	bool     booting;
 	bool     dryRunDone;
 	bool     dryRunOk;
+	bool     handoverSeen;
+	bool     fatalSeen;
 	uint32_t bootCount;
 	uint32_t shutdownCount;
+	uint32_t qrtrServiceCount;
 	IOReturn lastError;
 };
 
@@ -207,6 +226,13 @@ public:
 	virtual IOReturn allocMdtDma(uint32_t size, void **vaOut, uint64_t *paOut, void **handleOut);
 	virtual void     freeMdtDma(void *handle);
 	virtual void     flushDmaRange(void *va, uint32_t size);
+	virtual IOReturn setProxyCxFloor(uint32_t subsysIdx, uint32_t minRawLevel);
+	virtual void     dumpCrashReason(uint32_t subsysIdx);
+	virtual bool     waitForBootDeps(uint32_t subsysIdx);
+	virtual void     logPostBootDiscovery(uint32_t subsysIdx);
+
+	/* Shutdown all currently booted subsystems cleanly (called on reboot/halt). */
+	void             shutdownAllBooted(uint32_t stopTimeoutMs = 1500u);
 
 protected:
 	static void ufsReadyTrampoline(void *ctx);
@@ -220,10 +246,12 @@ protected:
 
 	IOLock               *fLock;
 	IOService            *fProvider;
+	SweetRPMh            *fRpmh;
+	uint64_t              fRpmhClient;
 	thread_call_t         fDryRunCall;
 	IOQcomFatVolume       fFat;
 
-	uint32_t              fMode;          /* 0=disabled, 1=P0 dry-run RO, 2=live PAS */
+	uint32_t              fMode;          /* 0=disabled, 1=P0 dry-run RO, 2=P1 live ADSP */
 	bool                  fReady;
 	bool                  fStopping;
 	bool                  fSuperStarted;
@@ -235,5 +263,15 @@ protected:
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */
 #endif /* __cplusplus */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+void sweet_pil_shutdown_all(void);
+#endif
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* IOQCOM_PIL_H */

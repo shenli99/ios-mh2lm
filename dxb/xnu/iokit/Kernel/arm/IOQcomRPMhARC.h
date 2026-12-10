@@ -60,12 +60,19 @@ public:
   * ask, because the ledger can move while a request waits. */
  IOReturn veto(unsigned slot, SweetDisplayCorner proposal,
      SweetDisplayCorner *aggregate, unsigned *selectors) const;
+ /* Single-writer CX-only floor vote (e.g. PIL proxy rail for ADSP/CDSP/SLPI):
+  * computes max(display CX floor, max consumer CX floor) without ever touching
+  * MX or MMCX. */
+ IOReturn vetoCxFloor(unsigned slot, unsigned minRawLevel, unsigned *cxSelector) const;
  /* The plan for the request that is about to be written: aggregate, targets,
   * then the ordered stages against the ledger as it stands now. Commits the
   * request when the plan is empty - nothing will retire, so that is where the
   * ledger moves. Returns the number of stages. */
  unsigned plan(unsigned slot, uint64_t token, SweetDisplayCorner proposal,
      SweetDisplayCorner aggregate, const unsigned *selectors);
+ /* Plan a CX-only stage without touching MX or MMCX. */
+ unsigned planCxFloor(unsigned slot, uint64_t token, unsigned minRawLevel,
+     unsigned cxSelector);
  /* What stage i writes. */
  void entry(unsigned stage, uint32_t *address, uint32_t *value) const;
  /* The array acknowledged stage i. Only success moves the ledger. */
@@ -83,7 +90,9 @@ public:
   * because the vote no longer lives in the channel's client row. */
  bool holds(unsigned slot) const;
 private:
- bool map(SweetDisplayCorner corner, unsigned *selectors) const;
+ bool map(SweetDisplayCorner corner, unsigned *selectors, unsigned cxFloor = 0) const;
+ bool mapCxLevel(unsigned required, unsigned *selectorOut) const;
+ unsigned maxCxFloorExcluding(unsigned skipSlot) const;
  /* The supply legend, named once: CX and MX are the inherited parents of MMCX
   * in the LG SM8150 display graph, and the order is the dependency order. */
  static const char *name(unsigned supply);
@@ -94,7 +103,10 @@ private:
  unsigned fTargets[kSupplies];
  unsigned fSlot;
  SweetDisplayCorner fProposal;
+ unsigned fCxProposal;
+ bool fCxOnly;
  SweetDisplayCorner fVotes[kSlots];
+ unsigned fCxFloors[kSlots];
  bool fOwned[kSupplies];
  unsigned fApplied[kSupplies];
 };

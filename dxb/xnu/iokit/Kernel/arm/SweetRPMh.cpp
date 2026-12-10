@@ -65,7 +65,7 @@ struct RPMhRequest {
 };
 enum { Attach, Detach, Info, Vote, Query, Shutdown, DisplayInfo, DisplayVote, DisplayQuery,
  BCMInfo, RegisterVote, RegisterQuery, PanelVote, PanelCancel, Cancel, Withdraw,
- ClockResource, ClockVote, ClockQuery, ClockWithdraw, ClockInvalidate };
+ ClockResource, ClockVote, ClockQuery, ClockWithdraw, ClockInvalidate, CxFloorVote };
 
 /* C3-06: the request names where a withdrawal reports what it did. */
 
@@ -538,6 +538,7 @@ static const char *sweetRequestName(unsigned kind)
  case SweetAppsRequestClockVote: return "clock-vote";
  case SweetAppsRequestClockWithdraw: return "clock-withdraw";
  case SweetAppsRequestRailProgram: return "vrm-rail";
+ case SweetAppsRequestCxFloor: return "cx-floor";
  default: return "unknown";
  }
 }
@@ -1274,6 +1275,10 @@ SweetRPMh::validate(const SweetAppsRequest &request)
    * asked through the same rule the dispatch asks again. */
   if (!loadDisplayPower()) return kIOReturnNotReady;
   return fARC->veto(request.client,corner,NULL,NULL); }
+ case SweetAppsRequestCxFloor: {
+  unsigned minRawLevel=(unsigned)request.param[0];
+  if (!loadDisplayPower()) return kIOReturnNotReady;
+  return fARC->vetoCxFloor(request.client,minRawLevel,NULL); }
  case SweetAppsRequestRegisterBandwidth: {
   /* C4-09: the fold, the aggregate and the rule that a rate the CN0 field
    * cannot carry is refused all belong to the client now, asked through the
@@ -1346,7 +1351,8 @@ SweetRPMh::admit(SweetAppsRequest &request)
      request.kind!=SweetAppsRequestRegisterBandwidth &&
      request.kind!=SweetAppsRequestClockVote &&
      request.kind!=SweetAppsRequestClockWithdraw &&
-     request.kind!=SweetAppsRequestRailProgram) return kIOReturnBadArgument;
+     request.kind!=SweetAppsRequestRailProgram &&
+     request.kind!=SweetAppsRequestCxFloor) return kIOReturnBadArgument;
  /* A request that cannot run is refused before it costs a token, so the
   * caller's previous completion stays readable and its sequence number does
   * not advance - the contract the single-flight path already had. */
@@ -1410,6 +1416,7 @@ SweetRPMh::launch(const SweetAppsRequest &request)
  switch (request.kind) {
  case SweetAppsRequestRailVote: result=launchRail(request); break;
  case SweetAppsRequestDisplayCorner: result=launchDisplayPower(request); break;
+ case SweetAppsRequestCxFloor: result=launchCxFloor(request); break;
  case SweetAppsRequestRegisterBandwidth: result=launchRegisterBandwidth(request); break;
  case SweetAppsRequestClockVote: result=launchClockVote(request); break;
  case SweetAppsRequestClockWithdraw: result=launchClockWithdraw(request); break;
@@ -1634,6 +1641,11 @@ SweetRPMh::markPending(const SweetAppsRequest &request)
   status={}; status.token=request.token; status.state=SweetRPMhPending;
   status.result=kIOReturnSuccess; status.corner=(SweetDisplayCorner)request.param[0];
   status.enabled=status.corner!=SweetDisplayOff; break; }
+ case SweetAppsRequestCxFloor: {
+  SweetDisplayPowerStatus &status=fClients[request.client].displayStatus;
+  status={}; status.token=request.token; status.state=SweetRPMhPending;
+  status.result=kIOReturnSuccess; status.corner=SweetDisplayOff;
+  status.enabled=request.param[0]!=0; break; }
  case SweetAppsRequestRegisterBandwidth: {
   SweetRegisterBandwidthStatus &status=fClients[request.client].registerStatus;
   status={}; status.token=request.token; status.state=SweetRPMhPending;
@@ -1681,6 +1693,10 @@ SweetRPMh::markFailure(const SweetAppsRequest &request,IOReturn result)
  case SweetAppsRequestDisplayCorner: {
   SweetDisplayPowerStatus &status=fClients[request.client].displayStatus;
   status.token=request.token; status.corner=(SweetDisplayCorner)request.param[0];
+  status.state=SweetRPMhFailed; status.result=result; status.uncertain=false; break; }
+ case SweetAppsRequestCxFloor: {
+  SweetDisplayPowerStatus &status=fClients[request.client].displayStatus;
+  status.token=request.token; status.corner=SweetDisplayOff;
   status.state=SweetRPMhFailed; status.result=result; status.uncertain=false; break; }
  case SweetAppsRequestRegisterBandwidth: {
   SweetRegisterBandwidthStatus &status=fClients[request.client].registerStatus;
@@ -2154,7 +2170,43 @@ IOReturn SweetRPMh::launchDisplayPower(const SweetAppsRequest &request)
  status.result=kIOReturnSuccess; status.enabled=aggregate!=SweetDisplayOff;
  fARC->describe(status);
  fClients[client].displayStatus=status;
- fArcRequest=true; fRegisterRequest=false; fClockRequest=false; fClientIndex=client;
+ fArcRequest=true; fCxFloorRequest=false; fRegisterRequest=false; fClockRequest=false; fClientIndex=client;
+ fBusy=true; fDeadline=nowNS()+500000000ULL;
+ if (!stages) finish(kIOReturnSuccess,false);
+ return kIOReturnSuccess;
+}
+
+IOReturn SweetRPMh::beginCxFloor(unsigned client,unsigned minRawLevel)
+{
+ SweetAppsRequest request={};
+ request.kind=SweetAppsRequestCxFloor; request.client=client;
+ request.param[0]=(uint64_t)minRawLevel;
+ return admit(request);
+}
+
+IOReturn SweetRPMh::launchCxFloor(const SweetAppsRequest &request)
+{
+ unsigned client=request.client;
+ unsigned minRawLevel=(unsigned)request.param[0];
+ if (fMode!=2) return kIOReturnNotPermitted;
+ if (fPoisoned) return kIOReturnNotReady;
+ if (!ensureExecutor()) return kIOReturnNotReady;
+ if (!loadDisplayPower()) return kIOReturnNotReady;
+ if (!fARC) return kIOReturnNotReady;
+ unsigned cxSel=0;
+ IOReturn screened=fARC->vetoCxFloor(client,minRawLevel,&cxSel);
+ if (screened!=kIOReturnSuccess) return screened;
+ const unsigned stages=fARC->planCxFloor(client,request.token,minRawLevel,cxSel);
+ if (stages) {
+  IOReturn result=queueArcStage();
+  if (result!=kIOReturnSuccess) return result;
+ }
+ SweetDisplayPowerStatus status={};
+ status.token=request.token; status.state=SweetRPMhPending; status.corner=SweetDisplayOff;
+ status.result=kIOReturnSuccess; status.enabled=(minRawLevel!=0);
+ fARC->describe(status);
+ fClients[client].displayStatus=status;
+ fArcRequest=true; fCxFloorRequest=true; fRegisterRequest=false; fClockRequest=false; fClientIndex=client;
  fBusy=true; fDeadline=nowNS()+500000000ULL;
  if (!stages) finish(kIOReturnSuccess,false);
  return kIOReturnSuccess;
@@ -2933,7 +2985,9 @@ void SweetRPMh::finish(IOReturn result,bool uncertain)
    SWEET_LOG_ERROR("SWEET RPMH: token=%llu display ARC failed rc=%#x acked=%#x uncertain=%u; votes retained, no rollback/reset\n",
        s.token,(unsigned)result,s.acknowledged,uncertain);
   }
-  settle(s.token,SweetAppsRequestDisplayCorner,fClientIndex,result,uncertain);
+  const unsigned arcKind=fCxFloorRequest ? SweetAppsRequestCxFloor : SweetAppsRequestDisplayCorner;
+  fCxFloorRequest=false;
+  settle(s.token,arcKind,fClientIndex,result,uncertain);
   retireFlight(); return;
  }
  if (fRailClientRequest) {
@@ -3271,6 +3325,11 @@ IOReturn SweetRPMh::action(OSObject *owner,void *arg,void *,void *,void *)
    if (result==kIOReturnSuccess) *r.idOut=self->fClients[i].displayStatus.token;
    return result;
   }
+  if (r.op==CxFloorVote) {
+   IOReturn result=self->beginCxFloor(i,r.rail);
+   if (result==kIOReturnSuccess) *r.idOut=self->fClients[i].displayStatus.token;
+   return result;
+  }
   if (r.op==RegisterQuery) {
    if (!r.token || self->fClients[i].registerStatus.token!=r.token) return kIOReturnNotFound;
    *r.registerStatus=self->fClients[i].registerStatus; return kIOReturnSuccess;
@@ -3361,6 +3420,8 @@ IOReturn SweetRPMh::displayPowerInfo(SweetDisplayPowerInfo *info)
 { if (!info) return kIOReturnBadArgument; *info={}; RPMhRequest r={}; r.op=DisplayInfo; r.displayInfo=info; return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
 IOReturn SweetRPMh::requestDisplayPower(uint64_t id,SweetDisplayCorner corner,uint64_t *token)
 { if (!token) return kIOReturnBadArgument; *token=0; if ((unsigned)corner>=SweetDisplayCornerCount) return kIOReturnBadArgument; RPMhRequest r={}; r.op=DisplayVote; r.client=id; r.rail=(unsigned)corner; r.idOut=token; return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
+IOReturn SweetRPMh::requestCxFloor(uint64_t id,unsigned minRawLevel,uint64_t *token)
+{ if (!token) return kIOReturnBadArgument; *token=0; RPMhRequest r={}; r.op=CxFloorVote; r.client=id; r.rail=minRawLevel; r.idOut=token; return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
 IOReturn SweetRPMh::copyDisplayPowerStatus(uint64_t id,uint64_t token,SweetDisplayPowerStatus *status)
 { if (!status) return kIOReturnBadArgument; RPMhRequest r={}; r.op=DisplayQuery; r.client=id; r.token=token; r.displayStatus=status; return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
 IOReturn SweetRPMh::copyBCMInfo(SweetDisplayBCM bcm,SweetBCMInfo *info)

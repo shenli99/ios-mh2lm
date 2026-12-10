@@ -138,9 +138,13 @@ public:
 	/* Read current 32-bit value of a named inbound entry (e.g. "slave-kernel"). */
 	IOReturn readInboundBits(uint32_t edgeIdx, const char *entryName, uint32_t *valOut);
 
-	/* IRQ-driven wait until (inboundVal & mask) matches expected (or any of anyMask). */
+	/* IRQ-driven wait until (inboundVal & mask) matches expected. */
 	IOReturn waitForInboundBits(uint32_t edgeIdx, const char *entryName,
 	    uint32_t mask, uint32_t expected, uint32_t timeoutMs, uint32_t *finalValOut = NULL);
+
+	/* IRQ-driven wait until ANY bit in anyMask becomes set (e.g. READY | FATAL). */
+	IOReturn waitForInboundAnyBits(uint32_t edgeIdx, const char *entryName,
+	    uint32_t anyMask, uint32_t timeoutMs, uint32_t *finalValOut = NULL);
 
 	/*
 	 * Mandatory clean-shutdown fence (Plan §3.3):

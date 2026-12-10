@@ -210,6 +210,8 @@ static uint32_t gPanelIrqMasks = 0;
 static uint32_t gPanelIrqUnmasks = 0;
 static uint32_t gPanelIrqAcks = 0;
 static uint32_t gPanelCfgInputs = 0;
+static uint32_t gPanelRaceFlipAfter = 0;
+static uint32_t gPanelIrqChecks = 0;
 
 bool SweetTouchPanel::bindNativeBackend(const SweetTouchBackendOps *ops, void *ctx) {
     if (!ops || !ctx || gBoundOps) return false;
@@ -220,7 +222,13 @@ bool SweetTouchPanel::bindNativeBackend(const SweetTouchBackendOps *ops, void *c
 void SweetTouchPanel::unbindNativeBackend(void *ctx) {
     if (gBoundCtx == ctx) { gBoundOps = nullptr; gBoundCtx = nullptr; }
 }
-bool SweetTouchPanel::panelIrqViaTlmm(void) { return gPanelViaTlmm; }
+bool SweetTouchPanel::panelIrqViaTlmm(void) {
+    gPanelIrqChecks++;
+    if (gPanelRaceFlipAfter > 0u && gPanelIrqChecks >= gPanelRaceFlipAfter) {
+        gPanelViaTlmm = true;
+    }
+    return gPanelViaTlmm;
+}
 bool SweetTouchPanel::panelIrqConfigureInput(void) { gPanelCfgInputs++; return gPanelViaTlmm; }
 bool SweetTouchPanel::panelIrqPrepare(void) {
     if (!gPanelViaTlmm) return false;
@@ -980,6 +988,28 @@ int main() {
         fx.setup(0x20u, 54u, 59u, 152u, 122u);
         assert(!fx.tcm->start(fx.i2c->clientAt(0)));
         assert(!sweet_synaptics_tcm_is_active());
+        fx.teardown();
+    }
+
+    /* T5b: Mid-claim gpio122 race recovery (SweetTouchPanel holds gpio122 before flipping panelIrqViaTlmm) */
+    {
+        gBootArgs.clear();
+        gBootArgs["sweettouchpanel"] = 3u;
+        StackFixture fx;
+        fx.setup(0x20u, 54u, 59u, 152u, 122u);
+        gHw.pinHeld[122u] = true; /* Simulate SweetTouchPanel mid-claim on gpio122! */
+        gPanelViaTlmm = false;
+        gPanelIrqChecks = 0u;
+        gPanelRaceFlipAfter = 3u; /* Flips true on 2nd retry inside acquireAndPowerOnGpios()! */
+        assert(fx.tcm->start(fx.i2c->clientAt(0)));
+        assert(fx.tcm->bringUp() == kIOReturnSuccess);
+        bool sawAdopted = false;
+        for (const auto &s : gLogs) {
+            if (s.find("detail=adopted-panel-irq") != std::string::npos) sawAdopted = true;
+        }
+        assert(sawAdopted);
+        gPanelRaceFlipAfter = 0u;
+        gHw.pinHeld[122u] = false;
         fx.teardown();
     }
 

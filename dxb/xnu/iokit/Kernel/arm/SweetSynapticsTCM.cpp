@@ -1189,10 +1189,37 @@ SweetSynapticsTCM::acquireAndPowerOnGpios(void)
 	} else {
 		fUsePanelIrq = false;
 		fOwnedIrqPin = tlmm->acquirePin(fIrqGpio, "synaptics-tcm-attn");
-		if (!fOwnedIrqPin) return kIOReturnBusy;
-		IOReturn irc = fOwnedIrqPin->setInterrupt(TLMM_IRQ_LEVEL_LOW,
-		    ownedIrqTrampoline, this);
-		if (irc != kIOReturnSuccess) return irc;
+		if (!fOwnedIrqPin) {
+			/* SweetTouchPanel may be mid-claim on gpio122 between acquirePin()
+			 * and publishing fIRQViaTLMM. Retry briefly so we adopt the panel
+			 * facade cleanly instead of aborting the touch worker with Busy. */
+			for (unsigned retry = 1u; retry <= 20u; ++retry) {
+				if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) ||
+				    __atomic_load_n(&fPanelCancel, __ATOMIC_ACQUIRE)) {
+					return kIOReturnNotReady;
+				}
+				waitMs(50u);
+				if (SweetTouchPanel::panelIrqViaTlmm()) {
+					fUsePanelIrq = true;
+					SWEET_LOG_INFO(
+					    "SWEET TCM: planID=Q5 phase=gpio-power detail=adopted-panel-irq retries=%u\n",
+					    retry);
+					break;
+				}
+				fOwnedIrqPin = tlmm->acquirePin(fIrqGpio, "synaptics-tcm-attn");
+				if (fOwnedIrqPin) {
+					break;
+				}
+			}
+			if (!fUsePanelIrq && !fOwnedIrqPin) {
+				return kIOReturnBusy;
+			}
+		}
+		if (!fUsePanelIrq) {
+			IOReturn irc = fOwnedIrqPin->setInterrupt(TLMM_IRQ_LEVEL_LOW,
+			    ownedIrqTrampoline, this);
+			if (irc != kIOReturnSuccess) return irc;
+		}
 	}
 
 	/* LG PEP D0 sequence strictly through AGPIO handles (0 raw TLMM). */
@@ -1532,15 +1559,21 @@ bool
 SweetSynapticsTCM::waitForDependencies(void)
 {
 	/* Event-driven IOKit matching waits (strictly from worker thread, never
-	 * start()) — zero polling loops. SweetTouchPanel is optional so
-	 * sweettouchpanel=0 still falls back cleanly to owned AGPIO. */
-	constexpr uint64_t kReqTimeoutNs = 5000000000ULL;
-	constexpr uint64_t kOptTimeoutNs = 1000000000ULL;
+	 * start()) — zero polling loops. When sweettouchpanel != 0, SweetTouchPanel
+	 * owns gpio122 and registers only after attachTlmmIrq() + installIrqHooks(),
+	 * so wait the full matching timeout to eliminate the gpio122 boot race.
+	 * When sweettouchpanel == 0, skip waiting and fall back directly to owned AGPIO. */
+	constexpr uint64_t kReqTimeoutNs   = 5000000000ULL;
+	constexpr uint64_t kPanelTimeoutNs = 10000000000ULL;
 	bool tlmmOk  = tcmWaitForServiceClass("TLMMGPIOController", kReqTimeoutNs);
 	bool smmuOk  = tcmWaitForServiceClass("IOQcomSMMU",         kReqTimeoutNs);
 	bool clkOk   = tcmWaitForServiceClass("IOQcomQupClock",     kReqTimeoutNs);
 	bool gpiOk   = tcmWaitForServiceClass("IOQcomGPIDMA",       kReqTimeoutNs);
-	(void)tcmWaitForServiceClass("SweetTouchPanel",             kOptTimeoutNs);
+	int panelMode = 0;
+	(void)PE_parse_boot_argn("sweettouchpanel", &panelMode, sizeof(panelMode));
+	if (panelMode != 0) {
+		(void)tcmWaitForServiceClass("SweetTouchPanel", kPanelTimeoutNs);
+	}
 	return tlmmOk && smmuOk && clkOk && gpiOk;
 }
 

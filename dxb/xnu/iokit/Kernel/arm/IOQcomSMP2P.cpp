@@ -811,6 +811,66 @@ IOQcomSMP2P::waitForInboundBits(uint32_t edgeIdx, const char *entryName,
 }
 
 IOReturn
+IOQcomSMP2P::waitForInboundAnyBits(uint32_t edgeIdx, const char *entryName,
+    uint32_t anyMask, uint32_t timeoutMs, uint32_t *finalValOut)
+{
+	if (edgeIdx >= kIOQcomSmp2pEdgeCount || !entryName || anyMask == 0u) {
+		return kIOReturnBadArgument;
+	}
+	if (timeoutMs == 0u) timeoutMs = kIOQcomSmp2pDefaultTimeoutMs;
+	EdgeState &e = fEdges[edgeIdx];
+	if (!e.lock || !e.irqLock) return kIOReturnNotReady;
+
+	uint64_t timeoutAbs = 0ULL, stepAbs = 0ULL;
+	clock_interval_to_absolutetime_interval(timeoutMs, kMillisecondScale, &timeoutAbs);
+	clock_interval_to_absolutetime_interval(20u, kMillisecondScale, &stepAbs);
+	uint64_t deadline = mach_absolute_time() + timeoutAbs;
+
+	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(e.irqLock);
+	uint64_t seenEpoch = e.irqEpoch;
+	IOSimpleLockUnlockEnableInterrupt(e.irqLock, saved);
+
+	uint32_t curVal = 0u;
+	for (;;) {
+		processEdgeInbound(edgeIdx);
+		if (readInboundBits(edgeIdx, entryName, &curVal) == kIOReturnSuccess) {
+			if ((curVal & anyMask) != 0u) {
+				if (finalValOut) *finalValOut = curVal;
+				return kIOReturnSuccess;
+			}
+		}
+		if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+			if (finalValOut) *finalValOut = curVal;
+			return kIOReturnNotReady;
+		}
+		uint64_t now = mach_absolute_time();
+		if (now >= deadline) {
+			if (finalValOut) *finalValOut = curVal;
+			return kIOReturnTimeout;
+		}
+		if (__atomic_load_n(&e.irqEnabled, __ATOMIC_ACQUIRE)) {
+			saved = IOSimpleLockLockDisableInterrupt(e.irqLock);
+			if (e.irqEpoch != seenEpoch) {
+				seenEpoch = e.irqEpoch;
+				IOSimpleLockUnlockEnableInterrupt(e.irqLock, saved);
+				continue;
+			}
+			uint64_t rem = deadline - now;
+			uint64_t wake = now + ((stepAbs < rem) ? stepAbs : rem);
+			wait_result_t wr = assert_wait_deadline_with_leeway(
+			    (event_t)&e.irqWaitChan, THREAD_UNINT,
+			    TIMEOUT_URGENCY_SYS_CRITICAL, wake, 0);
+			IOSimpleLockUnlockEnableInterrupt(e.irqLock, saved);
+			if (wr == THREAD_WAITING) {
+				thread_block(THREAD_CONTINUE_NULL);
+			}
+		} else {
+			IOSleep(1);
+		}
+	}
+}
+
+IOReturn
 IOQcomSMP2P::requestStop(uint32_t edgeIdx, uint32_t timeoutMs, bool *ackedOut)
 {
 	if (ackedOut) *ackedOut = false;

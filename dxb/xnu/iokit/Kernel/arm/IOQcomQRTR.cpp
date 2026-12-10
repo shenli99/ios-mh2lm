@@ -1037,6 +1037,43 @@ IOQcomQRTR::findService(uint32_t service, uint32_t instanceMask, uint32_t instan
 	return kIOReturnNotFound;
 }
 
+IOReturn
+IOQcomQRTR::copyEdgeServices(uint32_t edgeIdx, IOQcomQrtrServiceInfo *out,
+    uint32_t maxOut, uint32_t *countOut, uint32_t *peerNodeOut)
+{
+	if (edgeIdx >= kIOQcomGlinkEdgeCount || !countOut || !fLock) return kIOReturnBadArgument;
+	*countOut = 0u;
+	if (peerNodeOut) *peerNodeOut = 0xffffffffu;
+
+	IOLockLock(fLock);
+	if (!fReady || fStopping) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotReady;
+	}
+	if (peerNodeOut && fEdges[edgeIdx].peerKnown) {
+		*peerNodeOut = fEdges[edgeIdx].peerNode;
+	}
+	uint32_t total = 0u;
+	if (fServices) {
+		for (uint32_t i = 0u; i < kIOQcomQrtrMaxServices; ++i) {
+			const ServiceEntry &se = fServices[i];
+			if (!se.used || se.isLocal || se.edgeIdx != edgeIdx) continue;
+			if (out && total < maxOut) {
+				out[total].service  = se.service;
+				out[total].instance = se.instance;
+				out[total].node     = se.node;
+				out[total].port     = se.port;
+				out[total].edgeIdx  = se.edgeIdx;
+				out[total].isLocal  = false;
+			}
+			total++;
+		}
+	}
+	IOLockUnlock(fLock);
+	*countOut = total;
+	return kIOReturnSuccess;
+}
+
 /* ---- IOService Lifecycle & Async GLINK Binding ---- */
 
 bool

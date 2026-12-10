@@ -168,8 +168,15 @@ public:
 	void stop(IOService *provider) override;
 	void free(void) override;
 
+	/* Prepare an edge before subsystem pasAuthAndReset (clears local FIFO pointers
+	 * and arms RX without sending VERSION or ringing APCS yet). */
+	IOReturn prepareEdge(uint32_t edgeIdx);
+
 	/* Prepare/start an edge for live communication (resets local pointers & sends VERSION). */
 	IOReturn startEdge(uint32_t edgeIdx);
+
+	/* Initiate VERSION only if remote DSP has not already started negotiation. */
+	IOReturn startEdgeIfNeeded(uint32_t edgeIdx);
 
 	/* Reset edge state cleanly (before/after DSP shutdown). */
 	IOReturn resetEdge(uint32_t edgeIdx);

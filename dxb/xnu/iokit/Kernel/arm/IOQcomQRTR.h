@@ -123,6 +123,15 @@ struct IOQcomQrtrSnapshot {
 	uint64_t rxErrors;
 };
 
+struct IOQcomQrtrServiceInfo {
+	uint32_t service;
+	uint32_t instance;
+	uint32_t node;
+	uint32_t port;
+	uint32_t edgeIdx;
+	bool     isLocal;
+};
+
 typedef void (*IOQcomQrtrRxCallback)(void *ctx, uint32_t srcNode, uint32_t srcPort,
     const void *data, uint32_t len);
 typedef void (*IOQcomQrtrServerCallback)(void *ctx, bool arrived, uint32_t service,
@@ -176,6 +185,10 @@ public:
 	void handleEdgeState(uint32_t edgeIdx, bool open);
 
 	IOReturn copySnapshot(IOQcomQrtrSnapshot *out);
+
+	/* Snapshot remote services learned over a specific GLINK edge (e.g. ADSP edge 1). */
+	IOReturn copyEdgeServices(uint32_t edgeIdx, IOQcomQrtrServiceInfo *out,
+	    uint32_t maxOut, uint32_t *countOut, uint32_t *peerNodeOut = NULL);
 
 	/* Virtual transport hook for host unit & mutation tests. */
 	virtual IOReturn sendEdgeRaw(uint32_t edgeIdx, const void *data, uint32_t len);

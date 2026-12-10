@@ -74,7 +74,7 @@ for line in pil_cpp.splitlines():
 REAL_HEADERS = [
     'IOQcomTcsrMutex.h', 'IOQcomSMEM.h', 'IOQcomAPCS.h',
     'IOQcomSCM.h', 'IOQcomQMP.h', 'IOQcomSMP2P.h', 'IOQcomGLINK.h',
-    'IOQcomUFS.h', 'IOQcomPIL.h',
+    'IOQcomQRTR.h', 'IOQcomUFS.h', 'IOQcomPIL.h',
 ]
 
 STUBS = {
@@ -98,6 +98,7 @@ enum {
     kIOReturnNoResources = -11,
     kIOReturnNoSpace     = -12,
     kIOReturnNotPermitted= -13,
+    kIOReturnAborted     = -14,
 };
 ''',
     'IOKit/IOLib.h': r'''
@@ -270,6 +271,31 @@ public:
     void setProperty(const char *k, unsigned long long v, unsigned bits) {
         uint64_t val = v; setPropObj(k, OSData::withBytes(&val, bits / 8));
     }
+    static OSDictionary *serviceMatching(const char *cls) {
+        auto *d = new OSDictionary(); if (cls) d->matchClass = cls; return d;
+    }
+    static IOService *waitForMatchingService(OSDictionary *, uint64_t = 0ULL) {
+        return nullptr;
+    }
+};
+''',
+    'iokit/Kernel/arm/SweetRPMh.h': r'''
+#pragma once
+#include <IOKit/IOService.h>
+enum SweetRPMhState { SweetRPMhIdle, SweetRPMhPending, SweetRPMhComplete, SweetRPMhFailed };
+struct SweetDisplayPowerStatus {
+    uint64_t token;
+    unsigned state;
+    unsigned corner;
+    IOReturn result;
+    bool enabled, uncertain;
+};
+class SweetRPMh : public IOService {
+public:
+    IOReturn attachConsumer(uint64_t *idOut);
+    IOReturn detachConsumer(uint64_t id);
+    IOReturn requestCxFloor(uint64_t id, unsigned minRawLevel, uint64_t *tokenOut);
+    IOReturn copyDisplayPowerStatus(uint64_t id, uint64_t token, SweetDisplayPowerStatus *out);
 };
 ''',
     'bsd/dev/sweet_log_level.h': r'''
@@ -285,6 +311,7 @@ HARNESS = r'''
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <algorithm>
 #include <map>
 #include <string>
 #include <vector>
@@ -292,10 +319,13 @@ HARNESS = r'''
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include "IOQcomUFS.h"
+#include "IOQcomSMEM.h"
 #include "IOQcomSCM.h"
 #include "IOQcomQMP.h"
 #include "IOQcomSMP2P.h"
 #include "IOQcomGLINK.h"
+#include "IOQcomQRTR.h"
+#include "SweetRPMh.h"
 #include "IOQcomPIL.h"
 
 static std::map<std::string, uint32_t> gBootArgs;
@@ -330,13 +360,63 @@ extern "C" void sweet_ufs_ctrl_unregister_ready_callback(void (*cb)(void *), voi
     if (gUfsCb == cb && gUfsCbCtx == ctx) { gUfsCb = nullptr; gUfsCbCtx = nullptr; }
 }
 
-/* ---- Mock H0..H4 Controllers conforming 100% to REAL headers ---- */
+/* ---- Mock H0..H5 + RPMh Controllers conforming 100% to REAL headers ---- */
 static std::vector<std::string> gTrace;
 static IOReturn gReloadFenceRc = kIOReturnSuccess;
+static uint32_t gSmp2pNextBits = kIOQcomSmp2pInReady | kIOQcomSmp2pInHandover;
+static char gMockCrashMsg[64] = "ADSP err_fatal test reason";
 static IOQcomSCM *gMockScm = nullptr;
 static IOQcomQMP *gMockQmp = nullptr;
 static IOQcomSMP2P *gMockSmp2p = nullptr;
 static IOQcomGLINK *gMockGlink = nullptr;
+static IOQcomQRTR *gMockQrtr = nullptr;
+static IOQcomSMEM *gMockSmem = nullptr;
+
+IOReturn SweetRPMh::attachConsumer(uint64_t *idOut) { if (idOut) *idOut = 1ULL; return kIOReturnSuccess; }
+IOReturn SweetRPMh::detachConsumer(uint64_t) { return kIOReturnSuccess; }
+IOReturn SweetRPMh::requestCxFloor(uint64_t, unsigned, uint64_t *tokenOut) { if (tokenOut) *tokenOut = 1ULL; return kIOReturnSuccess; }
+IOReturn SweetRPMh::copyDisplayPowerStatus(uint64_t, uint64_t token, SweetDisplayPowerStatus *out) {
+    if (out) { out->token = token; out->state = SweetRPMhComplete; out->result = kIOReturnSuccess; }
+    return kIOReturnSuccess;
+}
+
+IOQcomSMEM *IOQcomSMEM::copyController(void) { if (gMockSmem) gMockSmem->retain(); return gMockSmem; }
+bool IOQcomSMEM::init(OSDictionary *d) { return IOService::init(d); }
+bool IOQcomSMEM::start(IOService *) { gMockSmem = this; return true; }
+bool IOQcomSMEM::willTerminate(IOService *, IOOptionBits) { return true; }
+void IOQcomSMEM::stop(IOService *) { if (gMockSmem == this) gMockSmem = nullptr; }
+void IOQcomSMEM::free(void) { if (gMockSmem == this) gMockSmem = nullptr; }
+IOReturn IOQcomSMEM::getItem(uint32_t, uint32_t item, void **ptrOut, size_t *sizeOut, bool) {
+    if (item == kIOQcomPilSmemCrashAdsp) {
+        if (ptrOut) *ptrOut = gMockCrashMsg;
+        if (sizeOut) *sizeOut = strlen(gMockCrashMsg) + 1u;
+        return kIOReturnSuccess;
+    }
+    return kIOReturnNotFound;
+}
+
+IOQcomQRTR *IOQcomQRTR::copyController(void) { if (gMockQrtr) gMockQrtr->retain(); return gMockQrtr; }
+bool IOQcomQRTR::init(OSDictionary *d) { return IOService::init(d); }
+bool IOQcomQRTR::start(IOService *) { gMockQrtr = this; return true; }
+bool IOQcomQRTR::willTerminate(IOService *, IOOptionBits) { return true; }
+void IOQcomQRTR::stop(IOService *) { if (gMockQrtr == this) gMockQrtr = nullptr; }
+void IOQcomQRTR::free(void) { if (gMockQrtr == this) gMockQrtr = nullptr; }
+IOReturn IOQcomQRTR::sendEdgeRaw(uint32_t, const void *, uint32_t) { return kIOReturnSuccess; }
+IOReturn IOQcomQRTR::copySnapshot(IOQcomQrtrSnapshot *out) {
+    if (!out) return kIOReturnBadArgument;
+    memset(out, 0, sizeof(*out));
+    out->ready = true; out->edgesOpenMask = (1u << kIOQcomGlinkEdgeAdsp);
+    return kIOReturnSuccess;
+}
+IOReturn IOQcomQRTR::copyEdgeServices(uint32_t edgeIdx, IOQcomQrtrServiceInfo *out,
+    uint32_t maxOut, uint32_t *countOut, uint32_t *peerNodeOut) {
+    if (peerNodeOut) *peerNodeOut = 5u;
+    if (countOut) *countOut = 1u;
+    if (out && maxOut >= 1u) {
+        out[0] = { 66u, 1u, 5u, 7u, edgeIdx, false };
+    }
+    return kIOReturnSuccess;
+}
 
 IOQcomSCM *IOQcomSCM::copyController(void) { if (gMockScm) gMockScm->retain(); return gMockScm; }
 bool IOQcomSCM::init(OSDictionary *d) { return IOService::init(d); }
@@ -391,7 +471,12 @@ IOReturn IOQcomSMP2P::checkReloadSafe(uint32_t edgeIdx, bool) {
 }
 IOReturn IOQcomSMP2P::waitForInboundBits(uint32_t edgeIdx, const char *, uint32_t, uint32_t, uint32_t, uint32_t *out) {
     gTrace.push_back("SMP2P:waitReady:" + std::to_string(edgeIdx));
-    if (out) *out = kIOQcomSmp2pInReady;
+    if (out) *out = gSmp2pNextBits;
+    return kIOReturnSuccess;
+}
+IOReturn IOQcomSMP2P::waitForInboundAnyBits(uint32_t edgeIdx, const char *, uint32_t, uint32_t, uint32_t *out) {
+    gTrace.push_back("SMP2P:waitAny:" + std::to_string(edgeIdx));
+    if (out) *out = gSmp2pNextBits;
     return kIOReturnSuccess;
 }
 IOReturn IOQcomSMP2P::requestStop(uint32_t edgeIdx, uint32_t, bool *ackedOut) {
@@ -406,12 +491,25 @@ bool IOQcomGLINK::start(IOService *) { gMockGlink = this; return true; }
 bool IOQcomGLINK::willTerminate(IOService *, IOOptionBits) { return true; }
 void IOQcomGLINK::stop(IOService *) { if (gMockGlink == this) gMockGlink = nullptr; }
 void IOQcomGLINK::free(void) { if (gMockGlink == this) gMockGlink = nullptr; }
+IOReturn IOQcomGLINK::prepareEdge(uint32_t edgeIdx) {
+    gTrace.push_back("GLINK:prepare:" + std::to_string(edgeIdx));
+    return kIOReturnSuccess;
+}
 IOReturn IOQcomGLINK::startEdge(uint32_t edgeIdx) {
     gTrace.push_back("GLINK:start:" + std::to_string(edgeIdx));
     return kIOReturnSuccess;
 }
+IOReturn IOQcomGLINK::startEdgeIfNeeded(uint32_t edgeIdx) {
+    gTrace.push_back("GLINK:startIfNeeded:" + std::to_string(edgeIdx));
+    return kIOReturnSuccess;
+}
 IOReturn IOQcomGLINK::resetEdge(uint32_t edgeIdx) {
     gTrace.push_back("GLINK:reset:" + std::to_string(edgeIdx));
+    return kIOReturnSuccess;
+}
+IOReturn IOQcomGLINK::openChannel(uint32_t, const char *, uint32_t) { return kIOReturnSuccess; }
+IOReturn IOQcomGLINK::copyEdgeSnapshot(uint32_t, IOQcomGlinkEdgeSnapshot *out) {
+    if (out) { memset(out, 0, sizeof(*out)); out->versionAgreed = true; out->openChannels = 1u; }
     return kIOReturnSuccess;
 }
 IOReturn IOQcomGLINK::ringEdgeDoorbell(uint32_t) { return kIOReturnSuccess; }
@@ -570,6 +668,11 @@ public:
     }
     void freeMdtDma(void *handle) override { assert(handle == (void *)0x5678); }
     void flushDmaRange(void *, uint32_t) override { flushCount++; }
+    IOReturn setProxyCxFloor(uint32_t subsysIdx, uint32_t minRawLevel) override {
+        gTrace.push_back("RPMH:cx:" + std::to_string(subsysIdx) + ":" + std::to_string(minRawLevel));
+        return kIOReturnSuccess;
+    }
+    bool waitForBootDeps(uint32_t) override { return true; }
 };
 
 static IOService *makePilProv() {
@@ -709,20 +812,25 @@ int main() {
     }
     printf("PASS T3: ELF32/ELF64 carve-out bounds, raphael-addr, overflow & HASH-filter verified\n");
 
-    /* ---- T4: P0 Dry-Run + PAS Boot/Reload-Fence/BSS-Zero/Shutdown Lifecycle ---- */
+    /* ---- T4: P0 Dry-Run (mode=1) + P1 Live ADSP Proxy/HANDOVER/FATAL/Shutdown Lifecycle ---- */
     {
-        gBootArgs.clear(); gLogs.clear(); gTrace.clear(); gUfsActive = false; gReloadFenceRc = kIOReturnSuccess;
-        auto *scm = new IOQcomSCM(); scm->init(); scm->start(nullptr);
-        auto *qmp = new IOQcomQMP(); qmp->init(); qmp->start(nullptr);
-        auto *smp = new IOQcomSMP2P(); smp->init(); smp->start(nullptr);
-        auto *gl  = new IOQcomGLINK(); gl->init(); gl->start(nullptr);
+        gBootArgs.clear(); gLogs.clear(); gTrace.clear(); gUfsActive = false;
+        gBootArgs["sweetpil"] = 1u; /* Verify explicit P0 read-only dry-run fallback mode! */
+        gReloadFenceRc = kIOReturnSuccess;
+        gSmp2pNextBits = kIOQcomSmp2pInReady | kIOQcomSmp2pInHandover;
+        auto *scm  = new IOQcomSCM();   scm->init();  scm->start(nullptr);
+        auto *qmp  = new IOQcomQMP();   qmp->init();  qmp->start(nullptr);
+        auto *smp  = new IOQcomSMP2P(); smp->init();  smp->start(nullptr);
+        auto *gl   = new IOQcomGLINK(); gl->init();   gl->start(nullptr);
+        auto *qrtr = new IOQcomQRTR();  qrtr->init(); qrtr->start(nullptr);
+        auto *smem = new IOQcomSMEM();  smem->init(); smem->start(nullptr);
         auto *prov = makePilProv();
         auto *pil = new TestPil();
         pil->backing = &fat.img;
         assert(pil->init());
         assert(pil->start(prov));
 
-        /* Fire UFS-ready callback -> runs P0 read-only dry-run with ZERO TZ/QMP/carveout writes! */
+        /* Fire UFS-ready callback under sweetpil=1 -> runs P0 read-only dry-run with ZERO TZ/QMP/carveout writes! */
         assert(gUfsCb != nullptr);
         gUfsCb(gUfsCbCtx);
         assert(gTrace.empty());
@@ -731,14 +839,15 @@ int main() {
         assert(hasLog("SWEET PIL: planID=P0 phase=dryrun subsys=adsp pas=1 elf=32 rel=1 segs=2(2) span=0x11000 carve=0x8be00000/0x2200000 ok=1 rc=0"));
         assert(hasLog("SWEET PIL: planID=P0 phase=ready result=0 mode=1 ok-mask=0x1 writes=0"));
 
-        /* Reload fence refusal: dirty SMP2P MUST block bootSubsystem BEFORE QMP/SCM! */
+        /* Reload fence refusal: dirty SMP2P MUST block bootSubsystem BEFORE RPMh/QMP/SCM! */
         gReloadFenceRc = kIOReturnNotPermitted;
         assert(pil->bootSubsystem(kIOQcomPilSubsysAdsp) == kIOReturnNotPermitted);
         assert(gTrace.size() == 1u && gTrace[0] == "SMP2P:fence:1");
 
-        /* Clean PAS live boot of ADSP (PAS 1)! */
-        gTrace.clear();
+        /* Clean P1 live boot of ADSP (PAS 1) with cx.lvl=384 proxy vote + HANDOVER unvote + QRTR discovery! */
+        gTrace.clear(); gLogs.clear();
         gReloadFenceRc = kIOReturnSuccess;
+        gSmp2pNextBits = kIOQcomSmp2pInReady | kIOQcomSmp2pInHandover;
         assert(pil->bootSubsystem(kIOQcomPilSubsysAdsp) == kIOReturnSuccess);
         assert(pil->flushCount == 2u); /* 1 for .mdt + 1 for carve-out */
         /* Verify exact loaded bytes & zeroed BSS in mock carve-out! */
@@ -747,32 +856,55 @@ int main() {
         assert(memcmp(pil->mockCarveout.data() + 0x10000, adspB02.data(), adspB02.size()) == 0);
         for (size_t i = 0x10000 + 1024; i < 0x10000 + 4096; ++i) assert(pil->mockCarveout[i] == 0u);
 
-        /* Verify exact PAS sequence order! */
-        assert(gTrace.size() == 7u);
-        assert(gTrace[0] == "SMP2P:fence:1");
-        assert(gTrace[1] == "QMP:{class: image, res: load_state, name: adsp, val: on}");
-        assert(gTrace[2] == "SCM:init:1");
-        assert(gTrace[3] == "SCM:mem:1:8be00000:11000");
-        assert(gTrace[4] == "SCM:auth:1");
-        assert(gTrace[5] == "GLINK:start:1");
-        assert(gTrace[6] == "SMP2P:waitReady:1");
+        /* Verify exact P1 PAS + proxy rail + GLINK prepare/start sequence order! */
+        assert(gTrace.size() == 11u);
+        assert(gTrace[0]  == "SMP2P:fence:1");
+        assert(gTrace[1]  == "RPMH:cx:0:384");
+        assert(gTrace[2]  == "QMP:{class: image, res: load_state, name: adsp, val: on}");
+        assert(gTrace[3]  == "SCM:init:1");
+        assert(gTrace[4]  == "SCM:mem:1:8be00000:11000");
+        assert(gTrace[5]  == "GLINK:prepare:1");
+        assert(gTrace[6]  == "SCM:auth:1");
+        assert(gTrace[7]  == "GLINK:startIfNeeded:1");
+        assert(gTrace[8]  == "SMP2P:waitAny:1");
+        assert(gTrace[9]  == "RPMH:cx:0:0");
+        assert(gTrace[10] == "GLINK:startIfNeeded:1");
+        assert(hasLog("SWEET PIL: planID=P1 phase=glink-qrtr subsys=adsp"));
+        assert(hasLog("SWEET PIL: planID=P1 phase=qrtr-svc subsys=adsp idx=0/1 list=66:1@5:7"));
+        IOQcomPilSubsysState st;
+        assert(pil->copySubsysState(kIOQcomPilSubsysAdsp, &st) == kIOReturnSuccess);
+        assert(st.booted && st.handoverSeen && !st.fatalSeen && st.qrtrServiceCount == 1u);
 
-        /* Clean PAS shutdown with mandatory SMP2P DSP_STOP -> STOP_ACK fence! */
+        /* Verify sweet_pil_shutdown_all() cleanly stops booted ADSP (reboot/halt hook)! */
         gTrace.clear();
-        assert(pil->shutdownSubsystem(kIOQcomPilSubsysAdsp) == kIOReturnSuccess);
+        sweet_pil_shutdown_all();
         assert(gTrace.size() == 4u);
         assert(gTrace[0] == "SMP2P:stop:1");
         assert(gTrace[1] == "GLINK:reset:1");
         assert(gTrace[2] == "SCM:shut:1");
         assert(gTrace[3] == "QMP:{class: image, res: load_state, name: adsp, val: off}");
+        assert(pil->copySubsysState(kIOQcomPilSubsysAdsp, &st) == kIOReturnSuccess && !st.booted);
+
+        /* Verify FATAL handling: reads SMEM crash item 423, withdraws cx.lvl=0, resets GLINK, calls pasShutdown + QMP off! */
+        gTrace.clear(); gLogs.clear();
+        gSmp2pNextBits = kIOQcomSmp2pInFatal;
+        assert(pil->bootSubsystem(kIOQcomPilSubsysAdsp) == kIOReturnAborted);
+        assert(hasLog("SWEET PIL: planID=P1 phase=fatal subsys=adsp smem=423 rc=0 msg=\"ADSP err_fatal test reason\""));
+        assert(std::find(gTrace.begin(), gTrace.end(), "RPMH:cx:0:0") != gTrace.end());
+        assert(std::find(gTrace.begin(), gTrace.end(), "SCM:shut:1") != gTrace.end());
+        assert(std::find(gTrace.begin(), gTrace.end(), "QMP:{class: image, res: load_state, name: adsp, val: off}") != gTrace.end());
+        assert(pil->copySubsysState(kIOQcomPilSubsysAdsp, &st) == kIOReturnSuccess);
+        assert(!st.booted && st.fatalSeen);
 
         pil->stop(prov); pil->free(); delete pil; prov->release();
+        smem->stop(nullptr); smem->free(); delete smem;
+        qrtr->stop(nullptr); qrtr->free(); delete qrtr;
         gl->stop(nullptr); gl->free(); delete gl;
         smp->stop(nullptr); smp->free(); delete smp;
         qmp->stop(nullptr); qmp->free(); delete qmp;
         scm->stop(nullptr); scm->free(); delete scm;
     }
-    printf("PASS T4: P0 dry-run (0 writes) + full PAS boot/fence/BSS-zero/shutdown verified\n");
+    printf("PASS T4: P0 dry-run + P1 live ADSP (cx.lvl proxy, HANDOVER, QRTR, FATAL SMEM 423, reboot shutdown) verified\n");
     return 0;
 }
 '''
@@ -848,6 +980,12 @@ MUTATIONS = [
     ('M10_skip_stop_on_shutdown',
      'stopRc = smp2p->requestStop(cfg.smp2pEdge, stopTimeoutMs, &acked);',
      'stopRc = kIOReturnSuccess; (void)acked;'),
+    ('M11_skip_proxy_unvote',
+     'IOReturn urc = setProxyCxFloor(subsysIdx, 0u);',
+     'IOReturn urc = kIOReturnSuccess;'),
+    ('M12_skip_fatal_crash_dump',
+     'dumpCrashReason(subsysIdx);',
+     '/* mutated: skip SMEM 423 crash dump */'),
 ]
 
 for name, old, _ in MUTATIONS:
