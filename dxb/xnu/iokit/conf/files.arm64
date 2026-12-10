@@ -74,3 +74,6 @@ iokit/Kernel/arm/SweetRSCDatabase.cpp                              optional ioki
 iokit/Kernel/arm/SweetPanelPins.cpp                               optional iokitcpp
 
 iokit/Kernel/arm/SweetTouchPanel.cpp                              optional iokitcpp
+iokit/Kernel/arm/IOQcomSCM.cpp                                    optional iokitcpp
+iokit/Kernel/arm/IOQcomTcsrMutex.cpp                              optional iokitcpp
+iokit/Kernel/arm/IOQcomSMEM.cpp                                   optional iokitcpp

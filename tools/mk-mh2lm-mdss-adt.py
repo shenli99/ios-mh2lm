@@ -500,6 +500,31 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
                               ('sweet,rtc-base', 0, struct.pack('<I', 0x6000)),
                               ('sweet,rtc-abi', 0, struct.pack('<I', 1))]
             arm.children.append(rtc_node)
+        if not any(n.name == 'qcom-scm' for n in arm.children):
+            # H0 (0244): Qualcomm SM8150 TrustZone SCM (SMC64 SiP service, 0 MMIO).
+            scm_node = adt.Node()
+            scm_node.props = [('name', 0, b'qcom-scm\0'),
+                              ('compatible', 0, b'qcom,sm8150-scm\0'),
+                              ('sweet,scm-abi', 0, struct.pack('<I', 1))]
+            arm.children.append(scm_node)
+        if not any(n.name == 'tcsr-mutex' for n in arm.children):
+            # H1a (0244): SM8150 TCSR hardware spinlock bank (0x01f40000 / 0x20000,
+            # stride 0x1000, lock #3 = SMEM remote mutex at 0x01f43000).
+            tcsr_node = adt.Node()
+            tcsr_node.props = [('name', 0, b'tcsr-mutex\0'),
+                               ('compatible', 0, b'qcom,sm8150-tcsr-mutex\0'),
+                               ('reg', 0, encode(((0x01f40000, 0x20000),))),
+                               ('sweet,tcsr-mutex-abi', 0, struct.pack('<I', 1))]
+            arm.children.append(tcsr_node)
+        if not any(n.name == 'smem' for n in arm.children):
+            # H1b (0244): LG G8X SM8150 SMEM v12 shared memory (0x86000000 / 2 MiB,
+            # mapped WCOMB via ml_io_map_unmappable; strictly 0 writes at start).
+            smem_node = adt.Node()
+            smem_node.props = [('name', 0, b'smem\0'),
+                               ('compatible', 0, b'qcom,sm8150-smem\0'),
+                               ('reg', 0, encode(((0x86000000, 0x200000),))),
+                               ('sweet,smem-abi', 0, struct.pack('<I', 1))]
+            arm.children.append(smem_node)
     if qupv3_2 and not any(n.name == 'qupv3-2' for n in arm.children):
         # Q2/Q3/G3: ADT-driven QUPv3_2 wrapper (0x00cc0000) with child generic
         # GENI SE17 I2C controller (0x00c80000, 400 kHz, gpio55/56 func=1,

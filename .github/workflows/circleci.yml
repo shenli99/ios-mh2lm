@@ -762,6 +762,19 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomUFS.cpp 'IOQcomUFS::dmeSetPwrModeLocked('
             require_marker xnu/iokit/Kernel/arm/IOQcomUFS.cpp 'IOQcomUFS::upgradeUniProLanesLocked('
             require_marker xnu/iokit/Kernel/arm/IOQcomUFS.cpp 'SWEET UFS: planID=U4 phase=lane-upgrade result=0 lanes=%u/%u->%u/%u'
+            # 0244: H0+H1 IOQcomSCM (SMC64 + PAS read-only probe) + IOQcomTcsrMutex + IOQcomSMEM v12.
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomSCM.cpp'
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomTcsrMutex.cpp'
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomSMEM.cpp'
+            require_marker xnu/iokit/KernelConfigTables.cpp "'IONameMatch'     = 'qcom,sm8150-scm';"
+            require_marker xnu/iokit/KernelConfigTables.cpp "'IONameMatch'     = 'qcom,sm8150-tcsr-mutex';"
+            require_marker xnu/iokit/KernelConfigTables.cpp "'IONameMatch'     = 'qcom,sm8150-smem';"
+            require_marker xnu/iokit/Kernel/arm/IOQcomSCM.cpp 'IOQcomSCM::call('
+            require_marker xnu/iokit/Kernel/arm/IOQcomSCM.cpp 'IOQcomSCM::assignMem('
+            require_marker xnu/iokit/Kernel/arm/IOQcomSCM.cpp 'SWEET SCM: planID=H0 phase=probe result=0'
+            require_marker xnu/iokit/Kernel/arm/IOQcomTcsrMutex.cpp 'SWEET TCSR: planID=H1 phase=start result=0'
+            require_marker xnu/iokit/Kernel/arm/IOQcomSMEM.cpp 'SWEET SMEM: planID=H1 phase=start result=0'
+            require_marker xnu/iokit/Kernel/arm/IOQcomSMEM.cpp 'IOQcomSMEM::allocItem('
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=executor result=0 channel=display drv=%u owner=%s intid=%u epoch=%u windows=%u ranges=%u stores=0 writes-at-start=0 workloop=own'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=line result=0 channel=display drv=%u intid=%u epoch=%u owner=channel; ACTIVE completion on own workloop, no status polling'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=install result=0 channel=display drv=%u epoch=%u detail=completion-client'
