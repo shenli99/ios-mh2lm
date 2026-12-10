@@ -44,6 +44,9 @@ typedef struct sweet_ufs_stats {
 	uint64_t log_sync_cmds, log_sync_us;
 	uint64_t lock_waits, lock_wait_us, lock_wait_max_us;
 	uint64_t write_refusals;
+	uint64_t irq_cmds, poll_cmds, irq_hits, irq_spurious, irq_errors;
+	uint32_t desc_wcomb;
+	uint32_t irq_active;
 	uint64_t lat_hist[5];   /* <100us, <500us, <2ms, <10ms, >=10ms */
 } sweet_ufs_stats_t;
 
@@ -84,12 +87,12 @@ enum : uint32_t {
 	kIOQcomUfsBounceSize     = (1u << 20),
 	kIOQcomUfsPrdtChunk      = (256u << 10),
 	kIOQcomUfsPrdtMax        = (kIOQcomUfsBounceSize / kIOQcomUfsPrdtChunk),
-	kIOQcomUfsDmaUtrlOff     = 0x0000u,
-	kIOQcomUfsDmaUcdOff      = 0x1000u,
-	kIOQcomUfsDmaBounceOff   = 0x4000u,
-	kIOQcomUfsDmaTotalSize   = (kIOQcomUfsDmaBounceOff + kIOQcomUfsBounceSize),
+	kIOQcomUfsDescUtrlOff    = 0x0000u,     /* 32 x 32 B = 1 KiB (1 KiB aligned) */
+	kIOQcomUfsDescUcdOff     = 0x1000u,     /* 32 x 1536 B = 48 KiB (pre-sized for U3 QD=32) */
+	kIOQcomUfsDescTotalSize  = 0x10000u,    /* 64 KiB WCOMB descriptor ring */
 	kIOQcomUfsMaxPartitions  = 160u,
-	kIOQcomUfsCommandPool    = 1u,          /* U1 QD=1; scales to 32 in U3 */
+	kIOQcomUfsCommandPool    = 1u,          /* U1/U2 QD=1; scales to 32 in U3 */
+	kIOQcomUfsIntId          = 297u,        /* GIC SPI 265 */
 
 	/* UFSHCI 2.1/3.0 registers. */
 	kIOQcomUfsRegCap         = 0x00u,
@@ -112,11 +115,19 @@ enum : uint32_t {
 	kIOQcomUfsRegUicArg2     = 0x98u,
 	kIOQcomUfsRegUicArg3     = 0x9cu,
 
-	/* IS (0x20) status bits. */
-	kIOQcomUfsIsUtrcsBit     = (1u << 0),
+	/* IS (0x20) / IE (0x24) status & interrupt-enable bits. */
+	kIOQcomUfsIsUtrcsBit     = (1u << 0),   /* UTRL Completion Status */
 	kIOQcomUfsIsUhesBit      = (1u << 5),   /* UIC Hibernate Enter Status */
 	kIOQcomUfsIsUhxsBit      = (1u << 6),   /* UIC Hibernate Exit Status */
 	kIOQcomUfsIsUccsBit      = (1u << 10),  /* UIC Command Completion Status */
+	kIOQcomUfsIsSbfesBit     = (1u << 11),  /* System Bus Fatal Error */
+	kIOQcomUfsIsHcfesBit     = (1u << 12),  /* Host Controller Fatal Error */
+	kIOQcomUfsIsUtpesBit     = (1u << 16),  /* UTP Error */
+	kIOQcomUfsIsDfesBit      = (1u << 17),  /* Device Fatal Error */
+	kIOQcomUfsIsErrMask      = (kIOQcomUfsIsSbfesBit | kIOQcomUfsIsHcfesBit |
+	                            kIOQcomUfsIsUtpesBit | kIOQcomUfsIsDfesBit),
+	/* Deliberately omit UHES/UHXS from REG_IE so idle Hibern8 never wakes C4 CPUs. */
+	kIOQcomUfsIeEnableMask   = (kIOQcomUfsIsUtrcsBit | kIOQcomUfsIsErrMask),
 
 	/* AH8 policy bounds (scale=3 => 1 ms ticks). */
 	kIOQcomUfsAhitScale1Ms   = 3u,
@@ -204,6 +215,8 @@ struct IOQcomUfsSnapshot {
 	uint32_t hibern8Exits;
 	uint32_t ahitWriteCount;
 	bool     storageActive;
+	bool     descWcomb;
+	bool     irqEnabled;
 	uint32_t partitionCount;
 	uint32_t writablePartitionCount;
 	bool     ready;
@@ -284,21 +297,36 @@ public:
 private:
 	IOLock      *fLock;
 	IOLock      *fPmLock;
+	IOSimpleLock *fIrqLock;
+	IOService   *fProvider;
 	IOService   *fPmProvider;
 
 	uint64_t     fBasePa;
 	uint64_t     fRegSize;
 	vm_offset_t  fBase;
 
-	IOBufferMemoryDescriptor *fDmaDesc;
-	vm_offset_t  fDmaVa;
-	uint64_t     fDmaPa;
+	/* Separate WCOMB descriptor memory (UTRL + UCD) and cached bounce buffer. */
+	IOBufferMemoryDescriptor *fDescMem;
+	vm_offset_t  fDescVa;
+	uint64_t     fDescPa;
+	bool         fDescWcomb;
+
+	IOBufferMemoryDescriptor *fBounceMem;
+	vm_offset_t  fBounceVa;
+	uint64_t     fBouncePa;
 
 	uint8_t      fTag;
 	bool         fStorageActive;
 	bool         fCacheOpt;
 	bool         fWaitSleep;
 	bool         fSsdAttrs;
+
+	/* U2: GIC SPI 265 (INTID 297) direct primary IRQ completion state. */
+	bool         fIrqRegistered;
+	bool         fIrqEnabled;
+	bool         fSlotDone;
+	uint32_t     fIrqWaitChan;
+	uint32_t     fIrqAccumIs;
 
 	sweet_ufs_part_info_t fPartitions[kIOQcomUfsMaxPartitions];
 	uint32_t     fPartitionCount;
@@ -331,8 +359,15 @@ private:
 	void     write32(uint32_t off, uint32_t val) const;
 	void     writeAhitLocked(uint32_t val);
 
-	void     dmaSync(uint32_t off, uint32_t len) const;
-	void     dmaClean(uint32_t off, uint32_t len) const;
+	void     descSync(uint32_t off, uint32_t len) const;
+	void     descClean(uint32_t off, uint32_t len) const;
+	void     bounceSync(uint32_t off, uint32_t len) const;
+	void     bounceClean(uint32_t off, uint32_t len) const;
+
+	static void interruptHandler(OSObject *target, void *refCon, IOService *nub, int source);
+	void     handlePrimaryInterrupt(void);
+	void     setupInterrupts(bool wantIrq);
+	void     teardownInterrupts(void);
 
 	IOReturn takeOverHostLocked(void);
 	IOReturn dmeGetLocked(uint16_t attr, uint32_t *valOut);

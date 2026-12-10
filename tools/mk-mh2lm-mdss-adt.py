@@ -476,14 +476,19 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
                               ('sweet,dwc3-abi', 0, struct.pack('<I', 1))]
             arm.children.append(usb_node)
         if not any(n.name == 'ufshci' for n in arm.children):
-            # L2-4a: Lightweight read-only UFSHCI 2.1 controller shell sharing
-            # the 0x01d84000/0x3000 window with /sweet-ufs without disturbing
-            # sweet_ufs.c rootfs mount.
+            # U1/U2: Unified IOQcomUFS controller on 0x01d84000/0x3000 with
+            # SM8150 UFSHCI GIC SPI 265 (INTID 297, level-high).
             ufs_node = adt.Node()
             ufs_node.props = [('name', 0, b'ufshci\0'),
                               ('compatible', 0, b'qcom,sm8150-ufshci\0'),
                               ('reg', 0, encode(((0x01d84000, 0x3000),))),
                               ('sweet,ufshci-abi', 0, struct.pack('<I', 1))]
+            ph = gic_phandle()
+            if ph:
+                ufs_node.props.extend([
+                    ('interrupt-parent', 0, struct.pack('<I', ph)),
+                    ('interrupts', 0, struct.pack('<III', 297, 0, 4)),
+                ])
             arm.children.append(ufs_node)
         if not any(n.name == 'pm8150-rtc' for n in arm.children):
             # RTC-1 (0228): Standard IOKit PM8150 SPMI RTC (USID 0, 0x6000,

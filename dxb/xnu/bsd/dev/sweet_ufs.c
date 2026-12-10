@@ -455,6 +455,9 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
 				    st.sync_cmds, st.sync_us / 1000ull, st.log_sync_cmds, st.log_sync_us / 1000ull,
 				    st.lock_waits, st.lock_wait_us / 1000ull,
 				    st.lat_hist[0], st.lat_hist[1], st.lat_hist[2], st.lat_hist[3], st.lat_hist[4]);
+				printf("SWEET UFS: planID=U2 phase=irq-stats seq=%llu irq-cmds=%llu poll-cmds=%llu irqs=%llu spur=%llu err=%llu wcomb=%u irq-act=%u\n",
+				    seq, st.irq_cmds, st.poll_cmds, st.irq_hits, st.irq_spurious,
+				    st.irq_errors, st.desc_wcomb, st.irq_active);
 			}
 		}
 		flushed = total;

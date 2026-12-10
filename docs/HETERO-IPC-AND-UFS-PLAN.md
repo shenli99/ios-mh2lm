@@ -1,7 +1,7 @@
 # MH2LM 异核通信栈（SCM / SMEM / GLINK / SMP2P / PIL / QRTR / QMI）与 UFS 存储优化总计划
 
-> **状态**：🚀 **活跃推进中（`U0` 已于 `0239` 实机闭环，下一步 `U1`）**
-> **制定日期**：2026-12-09（2026-12-10 评审确认并启动执行，`U0` 已实机收口）
+> **状态**：🚀 **活跃推进中（`U0`/`U1` 已于 `0239`/`0240` 实机闭环，下一步 `U2`）**
+> **制定日期**：2026-12-09（2026-12-10 评审确认并启动执行，`U0`/`U1` 已实机收口）
 > **适用基线**：LG G8X ThinQ（`mh2lm` / Qualcomm SM8150），基于 `0238`（`1540962` / `effd89b`，`D1–D4` 100% 零拷贝显示 + `4.75 GiB` RAM + `PSCI-2b` 96% C4 深睡全部实机闭环）。
 > **参考来源**：`ref/hackios-raphael`（同平台 SM8150 异核实机验证经验）、`android_kernel_lge_sm8150`（LG G8X 设备树与保留内存真值）、`COM7_PartitionsList.xml`（LG G8X UFS 多 LUN 分区表）、Linux `ufshcd` / `qcom_scm` / `qcom_glink_smem` / `qcom_q6v5_pas`。
 
@@ -187,8 +187,8 @@ flowchart LR
 | 卡片 | 轨道 | 状态 | 实机基线 / 备注 |
 |---|---|---|---|
 | `U0` | Track U | ✅ 已闭环（`0239`） | `4c6488a` / `sweetlog-0239-0.bin`（`7,998` 行，0 真错）：`cap=0x1587031f`（`ah8=1 cs=1`）、`MNTK_SSD=1`（`max-segs=64`）、实锤 **ABL 仅开 `lanes=1/1`（`avail=2/2`, HS-G3B）** 与 **首启 10 s 读 `734.6 MiB` 大锁争用高达 `81.21` 线程·秒（`13,563` 次阻塞，均等 `6.0 ms` vs 实际读 `277 us`）** |
-| `U1` | Track U | 🔄 进行中（`0240`） | 统一 `IOQcomUFS`（`IOService` / `IOBlockStorageDevice` 风格接口）+ 多 LUN GPT + `boot-arg` 默认只读/白名单写保护 |
-| `U2` | Track U | ⬜ 待启动 | `IOQcomUFS` 接入 GIC SPI 265 中断 + WCOMB 描述符 + 日志解耦 |
+| `U1` | Track U | ✅ 已闭环（`0240`） | `47ecc9a` / `sweetlog-0240-0.bin`（`6,437` 行，0 真错）：统一 `IOQcomUFS` 独占 `/arm-io/ufshci`（0 写启动）、`sweet_ufs.c` 彻底零 MMIO 瘦身、实机扫出 **`parts=100(l0=31,l4=64,l5=5)`**、`rw=1` 仅 `userdata` 可写（99/100 只读）、**LUN 4 `modem_a=1(fat=1)`** 校验通过、**LUN 5 `efs=4`**（`modemst1/2`/`fsg`/`fsc`）全定位 |
+| `U2` | Track U | 🔄 进行中（`0241`） | `IOQcomUFS` 接入 GIC SPI 265 中断 + WCOMB 描述符 + 日志解耦 |
 | `U3` | Track U | ⬜ 待启动 | `IOQcomUFS` `QD=32` 并发 UTRL + 直连 SG-PRDT |
 | `U4` | Track U | ⬜ 已确认实施 | UniPro `lanes=1/1 → 2/2`（HS-G3B 双通道带宽翻倍 `5.8 → 11.6 Gbps`） |
 | `H0` | Track H | ⬜ 待启动 | `IOQcomSCM` SMC64 + PAS 只读探测 |

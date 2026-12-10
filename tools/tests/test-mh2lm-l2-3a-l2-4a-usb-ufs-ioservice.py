@@ -225,6 +225,7 @@ static inline void absolutetime_to_nanoseconds(uint64_t abs, uint64_t *ns) { *ns
 #pragma once
 #include <stdint.h>
 typedef void *event_t;
+typedef int wait_result_t;
 typedef void (*thread_continue_t)(void *, int);
 #define THREAD_UNINT 0
 #define THREAD_WAITING 0
@@ -232,6 +233,7 @@ typedef void (*thread_continue_t)(void *, int);
 #define TIMEOUT_URGENCY_SYS_CRITICAL 0
 static inline int assert_wait_deadline_with_leeway(event_t, int, int, uint64_t, uint64_t) { return 0; }
 static inline void thread_block(thread_continue_t) {}
+static inline void thread_wakeup(event_t) {}
 ''',
     'sys/errno.h': '#pragma once\n#include <errno.h>\n',
     'IOKit/IOBufferMemoryDescriptor.h': r'''
@@ -248,6 +250,7 @@ enum {
     kIODirectionInOut = 0x3,
     kIOMemoryPhysicallyContiguous = 0x10,
     kIOMemoryMapperNone = 0x20,
+    kIOMapWriteCombineCache = 0x400,
 };
 class IOBufferMemoryDescriptor : public OSObject {
 public:
@@ -281,6 +284,9 @@ public:
 #include <string>
 #include <vector>
 #include <map>
+class IOService;
+class OSObject;
+typedef void (*IOInterruptAction)(OSObject *, void *, IOService *, int);
 
 #define APPLE_KEXT_OVERRIDE override
 #define OSDeclareDefaultStructors(cls) \
@@ -403,6 +409,12 @@ public:
     virtual bool willTerminate(IOService *p, IOOptionBits o) { (void)p; (void)o; return true; }
     virtual void stop(IOService *p) { (void)p; }
     virtual void registerService(IOOptionBits o = 0) { (void)o; }
+    bool propertyExists(const char *k) const { return getProperty(k) != nullptr; }
+    typedef void (*IOInterruptAction)(OSObject *, void *, IOService *, int);
+    virtual IOReturn registerInterrupt(int, OSObject *, IOInterruptAction, void *) { return kIOReturnSuccess; }
+    virtual IOReturn unregisterInterrupt(int) { return kIOReturnSuccess; }
+    virtual IOReturn enableInterrupt(int) { return kIOReturnSuccess; }
+    virtual IOReturn disableInterrupt(int) { return kIOReturnSuccess; }
     virtual IOReturn setPowerState(unsigned long, IOService *) { return kIOPMAckImplied; }
     virtual IOReturn powerStateWillChangeTo(IOPMPowerFlags, unsigned long, IOService *) { return kIOPMAckImplied; }
     virtual IOReturn powerStateDidChangeTo(IOPMPowerFlags, unsigned long, IOService *) { return kIOPMAckImplied; }
