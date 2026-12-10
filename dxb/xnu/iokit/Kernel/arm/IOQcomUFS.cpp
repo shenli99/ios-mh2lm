@@ -35,6 +35,7 @@ extern "C" void ml_io_unmap(vm_offset_t, vm_size_t);
 extern "C" void delay(int usec);
 extern "C" void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
 extern "C" void CleanPoC_DcacheRegion(vm_offset_t va, size_t length);
+extern "C" ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern "C" int get_preemption_level(void);
 
 namespace {
