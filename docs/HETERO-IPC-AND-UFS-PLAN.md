@@ -194,8 +194,8 @@ flowchart LR
 | `H0` | Track H | ✅ 已闭环（`0244`） | `ea1514c` / `sweetlog-0244-0.bin`（`5,780` 行，0 真 `[ERR]`）：`smc64=1`、**`avail=0x3f`**（全部 6 个 PIL/MP 调用均受 LG G8X TZ 支持）、`dma=0xc446c000 writes=0`；实锤 SM8150 TZ 特性：`PAS_IS_SUPPORTED (0x0207)` 对 7 个 ID 均返回 `0`（与 LG 官方 `subsys-pil-tz.c` 不调用 `0x0207` 及 `hackios-raphael` 实测一致），Track P 不以此为前置拦截 |
 | `H1` | Track H | ✅ 已闭环（`0244`） | `ea1514c` / `sweetlog-0244-0.bin`：`IOQcomTcsrMutex` `0x1f40000/0x20000 locks=32 owner3=0 writes=0`；`IOQcomSMEM` `0x86000000/2048KB ver=0xc0000(v12) toc=17 items=625 gprt=1(712KB/679KB) pmask=0x12e(5: MPSS/ADSP/SLPI/CDSP/TZ) soc137=1(252B) writes=0`（WCOMB 映射） |
 | `H2` | Track H | ✅ 已闭环（`0245`） | `edef6d7` / `sweetlog-0245-0.bin` & `0245-1.bin`（2/2 次不同匹配顺序全绿，0 真 `[ERR]`）：`IOQcomAPCS`（`0x17c00000 +0x0c` 0 写启动）+ `IOQcomQMP`（`0x0c300000 magic=0x4d41494c ver=1 ubox=0xc0/104 mbox=0x128/728`）在 APCS 先/后两种时序下均完成 **`handshake result=0 state=open intid=421 irq-en=1 tx-rings=3 rx-irqs=4 wakes=2 polls=0`**（纯 SPI 389 真中断零轮询）；同步实锤 `PAS=1` `0x0207` STD/FAST 均返回 `(0, 0)` |
-| `H3` | Track H | 🔄 构建验证中（`0246`） | `IOQcomSMP2P`（4 条边 MPSS/ADSP/SLPI/CDSP GIC SPI `483/190/204/608` + SMEM 本地出向初始化 + 强制 `DSP_STOP → STOP_ACK` 关机/重载栅栏）+ `IOQcomQMP` 异步 `thread_call` 握手加固 |
-| `H4` | Track H | ⬜ 待启动 | `IOQcomGLINK`（真中断 + `dsb ld` + 完整状态机） |
+| `H3` | Track H | ✅ 已闭环（`0246`） | `ae372bd` / `sweetlog-0246-0.bin`（`4,649` 行，0 真 `[ERR]`，0 杂散中断）：`IOQcomQMP` 异步 `thread_call` 握手一次通过（`handshake result=0 state=open intid=421 tx-rings=3 rx-irqs=4 wakes=2 polls=0`）；**`IOQcomSMP2P`** 首次真机验通 `IOQcomTcsrMutex #3` + `IOQcomSMEM::allocItem()` 写穿全部 4 个私有分区（`428/429/430/432`）并接入 4 条 GIC 边沿 SPI（`483/190/204/608`）：**`planID=H3 phase=ready result=0 mode=2 edges=4 irq=0xf out=0xf existed=0 in=0 rings=0`** |
+| `H4` | Track H | 🔄 构建验证中（`0247`） | `IOQcomGLINK`（4 条 GLINK-SMEM 边 MPSS/ADSP/SLPI/CDSP GIC SPI `481/188/202/606` + SMEM `478`/`479`/`480` + ARM64 `dsb ld` + 完整 GLINK v1 协议状态机与分片/回绕/背压） |
 | `H5` | Track H | ⬜ 待启动 | `IOQcomQRTR`（含 `node 0`）+ `IOQcomQMI` |
 | `P0` | Track P | ⬜ 待启动 | `IOQcomPIL` + LUN 4 FAT/ELF 干跑校验 |
 | `P1` | Track P | ⬜ 待启动 | **ADSP（PAS 1）全栈实机点亮** |

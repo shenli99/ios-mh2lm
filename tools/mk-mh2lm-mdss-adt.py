@@ -572,6 +572,27 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
                                                   608, 0, 1)),
                 ])
             arm.children.append(smp2p_node)
+        if not any(n.name == 'glink' for n in arm.children):
+            # H4 (0247): SM8150 4-edge GLINK-SMEM (MPSS/ADSP/SLPI/CDSP) with edge-rising GIC SPIs:
+            #   source 0: MPSS SPI 449 -> INTID 481
+            #   source 1: ADSP SPI 156 -> INTID 188
+            #   source 2: SLPI SPI 170 -> INTID 202
+            #   source 3: CDSP SPI 574 -> INTID 606
+            glink_node = adt.Node()
+            glink_node.props = [('name', 0, b'glink\0'),
+                                ('compatible', 0, b'qcom,sm8150-glink\0'),
+                                ('sweet,glink-abi', 0, struct.pack('<I', 1))]
+            ph = gic_phandle()
+            if ph:
+                glink_node.props.extend([
+                    ('interrupt-parent', 0, struct.pack('<I', ph)),
+                    ('interrupts', 0, struct.pack('<12I',
+                                                  481, 0, 1,
+                                                  188, 0, 1,
+                                                  202, 0, 1,
+                                                  606, 0, 1)),
+                ])
+            arm.children.append(glink_node)
     if qupv3_2 and not any(n.name == 'qupv3-2' for n in arm.children):
         # Q2/Q3/G3: ADT-driven QUPv3_2 wrapper (0x00cc0000) with child generic
         # GENI SE17 I2C controller (0x00c80000, 400 kHz, gpio55/56 func=1,
