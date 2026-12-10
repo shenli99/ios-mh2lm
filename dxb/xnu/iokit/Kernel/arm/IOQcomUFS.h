@@ -45,8 +45,12 @@ typedef struct sweet_ufs_stats {
 	uint64_t lock_waits, lock_wait_us, lock_wait_max_us;
 	uint64_t write_refusals;
 	uint64_t irq_cmds, poll_cmds, irq_hits, irq_spurious, irq_errors;
+	uint64_t sg_cmds, bounce_cmds, sg_bytes, slot_waits;
+	uint32_t max_inflight;
+	uint32_t queue_depth;
 	uint32_t desc_wcomb;
 	uint32_t irq_active;
+	uint32_t direct_sg;
 	uint64_t lat_hist[5];   /* <100us, <500us, <2ms, <10ms, >=10ms */
 } sweet_ufs_stats_t;
 
@@ -86,12 +90,14 @@ enum : uint32_t {
 	kIOQcomUfsBlockSize      = 4096u,
 	kIOQcomUfsBounceSize     = (1u << 20),
 	kIOQcomUfsPrdtChunk      = (256u << 10),
-	kIOQcomUfsPrdtMax        = (kIOQcomUfsBounceSize / kIOQcomUfsPrdtChunk),
+	kIOQcomUfsPrdtMax        = 128u,        /* 128 PRDT entries/slot => up to 2 MiB of 16 KiB pages */
+	kIOQcomUfsMaxSlots       = 32u,
+	kIOQcomUfsUcdStride      = 3072u,       /* 512 cmd + 512 resp + 128*16 prdt = 3072 B (1024 B aligned) */
 	kIOQcomUfsDescUtrlOff    = 0x0000u,     /* 32 x 32 B = 1 KiB (1 KiB aligned) */
-	kIOQcomUfsDescUcdOff     = 0x1000u,     /* 32 x 1536 B = 48 KiB (pre-sized for U3 QD=32) */
-	kIOQcomUfsDescTotalSize  = 0x10000u,    /* 64 KiB WCOMB descriptor ring */
+	kIOQcomUfsDescUcdOff     = 0x1000u,     /* 32 x 3072 B = 96 KiB -> ends at 0x19000 */
+	kIOQcomUfsDescTotalSize  = 0x20000u,    /* 128 KiB WCOMB descriptor ring (8 x 16 KiB pages) */
 	kIOQcomUfsMaxPartitions  = 160u,
-	kIOQcomUfsCommandPool    = 1u,          /* U1/U2 QD=1; scales to 32 in U3 */
+	kIOQcomUfsCommandPool    = 32u,         /* U3: full 32-slot parallel UTRL */
 	kIOQcomUfsIntId          = 297u,        /* GIC SPI 265 */
 
 	/* UFSHCI 2.1/3.0 registers. */
@@ -217,6 +223,9 @@ struct IOQcomUfsSnapshot {
 	bool     storageActive;
 	bool     descWcomb;
 	bool     irqEnabled;
+	bool     directSgEnabled;
+	uint32_t queueDepth;
+	uint32_t maxInFlight;
 	uint32_t partitionCount;
 	uint32_t writablePartitionCount;
 	bool     ready;
@@ -295,9 +304,10 @@ public:
 	IOReturn requestPowerPlaneTransition(unsigned long targetState, IOQcomUfsPowerPlaneState *out);
 
 private:
-	IOLock      *fLock;
+	IOLock      *fLock;        /* Control-plane only (activate/AH8/shutdown) */
+	IOLock      *fBounceLock;  /* Fallback bounce/RMW I/O only (bypassed by direct SG-PRDT) */
 	IOLock      *fPmLock;
-	IOSimpleLock *fIrqLock;
+	IOSimpleLock *fSlotLock;   /* <1 us fast-path lock for 32-slot bitmap + doorbell + IRQ wakeup */
 	IOService   *fProvider;
 	IOService   *fPmProvider;
 
@@ -305,11 +315,12 @@ private:
 	uint64_t     fRegSize;
 	vm_offset_t  fBase;
 
-	/* Separate WCOMB descriptor memory (UTRL + UCD) and cached bounce buffer. */
+	/* Separate 128 KiB WCOMB descriptor pool (32 UTRDs + 32 UCDs) and 1 MiB bounce buffer. */
 	IOBufferMemoryDescriptor *fDescMem;
 	vm_offset_t  fDescVa;
 	uint64_t     fDescPa;
 	bool         fDescWcomb;
+	bool         fCap64As;
 
 	IOBufferMemoryDescriptor *fBounceMem;
 	vm_offset_t  fBounceVa;
@@ -320,13 +331,20 @@ private:
 	bool         fCacheOpt;
 	bool         fWaitSleep;
 	bool         fSsdAttrs;
+	bool         fDirectSgEnabled;
+	uint32_t     fQueueDepth;
+	uint32_t     fSlotLimitMask;
 
-	/* U2: GIC SPI 265 (INTID 297) direct primary IRQ completion state. */
+	/* U2/U3: GIC SPI 265 (INTID 297) direct primary IRQ + 32-slot parallel UTRL state. */
 	bool         fIrqRegistered;
 	bool         fIrqEnabled;
-	bool         fSlotDone;
-	uint32_t     fIrqWaitChan;
-	uint32_t     fIrqAccumIs;
+	uint32_t     fSlotAllocMask;
+	uint32_t     fInFlightMask;
+	uint32_t     fSlotDoneMask;
+	uint32_t     fSlotWaiters;
+	uint32_t     fMaxInFlight;
+	uint32_t     fSlotWaitChan[kIOQcomUfsMaxSlots];
+	uint32_t     fSlotFreeWaitChan;
 
 	sweet_ufs_part_info_t fPartitions[kIOQcomUfsMaxPartitions];
 	uint32_t     fPartitionCount;
@@ -372,15 +390,25 @@ private:
 	IOReturn takeOverHostLocked(void);
 	IOReturn dmeGetLocked(uint16_t attr, uint32_t *valOut);
 	void     probeUniProLinkLocked(void);
-	bool     authorizeWriteRangeLocked(uint8_t lun, uint64_t lba, uint32_t count) const;
-	IOReturn issueScsiLocked(uint8_t lun, const uint8_t *cdb, unsigned cdbLen,
-	    uint32_t len, bool write, bool authorizedWrite);
-	IOReturn issueReadBlocksLocked(uint8_t lun, uint64_t lba, uint32_t count);
-	IOReturn issueWriteBlocksLocked(uint8_t lun, uint64_t lba, uint32_t count);
-	IOReturn issueSyncCacheLocked(uint8_t lun, bool fromLogThread);
+	bool     authorizeWriteRange(uint8_t lun, uint64_t lba, uint32_t count) const;
+
+	/* U3: lock-free / fine-grained 32-slot UTRL + direct Scatter-Gather PRDT engine. */
+	struct SgEntry { uint64_t pa; uint32_t len; };
+	bool     buildDirectSg(const void *vaddr, uint32_t byteLen,
+	    SgEntry *outEntries, uint32_t maxEntries, uint32_t *countOut) const;
+	IOReturn allocSlot(uint32_t *slotOut, uint8_t *tagOut);
+	void     freeSlot(uint32_t slot);
+	IOReturn executeScsiSlot(uint8_t lun, const uint8_t *cdb, unsigned cdbLen,
+	    uint32_t len, bool write, bool authorizedWrite,
+	    const SgEntry *sg, uint32_t sgCount, void *cacheVa, bool isBounce);
+	IOReturn issueReadBlocksBounceLocked(uint8_t lun, uint64_t lba, uint32_t count);
+	IOReturn issueWriteBlocksBounceLocked(uint8_t lun, uint64_t lba, uint32_t count);
+	IOReturn issueReadBlocksDirect(uint8_t lun, uint64_t lba, uint32_t count, void *buf);
+	IOReturn issueWriteBlocksDirect(uint8_t lun, uint64_t lba, uint32_t count, const void *buf);
+	IOReturn issueSyncCache(uint8_t lun, bool fromLogThread);
 	IOReturn scanLunGptLocked(uint8_t lun, const char *rootName, bool rootRw,
 	    const char *rwPartsCsv, uint32_t *addedOut);
-	void     recordLockWaitLocked(uint64_t waitStartTicks);
+	void     recordLockWait(uint64_t waitStartTicks);
 
 	void     fillSnapshotLocked(IOQcomUfsSnapshot *out) const;
 	void     shutdown(void);

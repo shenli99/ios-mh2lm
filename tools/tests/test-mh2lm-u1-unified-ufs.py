@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Host ASan/UBSan + 12/12 mutation test for Card U1 + U2 (Unified IOQcomUFS):
+"""Host ASan/UBSan + 15/15 mutation test for Card U1 + U2 + U3 (Unified IOQcomUFS):
   - ADT /arm-io/ufshci carries GIC SPI 265 (INTID 297, level-high) on qupv3_2 while
     keeping ADT_DISPCC byte-identical
   - Multi-LUN GPT scanner across LUN 0/4/5, default-RO, ufsrw=1, ufsrwparts=<csv>,
     hard-RO blacklist, last-gate UTRL doorbell write-authorization
   - U2: GIC SPI 265 (INTID 297) direct primary IRQ completion (W1C before EOI,
-    zero UHES/UHXS in REG_IE to preserve C4 deep sleep, ufsuic/ufsirq=0 fallback,
+    zero UHES/UHXS in REG_IE to preserve C4 deep sleep, ufsirq=0 fallback,
     timeout auto-fallback)
-  - U2: Separate 64 KiB WCOMB (kIOMapWriteCombineCache) UTRL/UCD descriptors with
+  - U2: Separate 128 KiB WCOMB (kIOMapWriteCombineCache) UTRL/UCD descriptors with
     ZERO cache flushes on descriptor VA (and ufswcomb=0 A/B fallback)
+  - U3: 32-slot parallel UTRL (QD=32) with concurrent multi-thread out-of-order
+    completion, fine-grained fSlotLock, zero-copy multi-page Scatter-Gather PRDT,
+    64B alignment check + bounce fallback, and ufsqd=/ufssg= A/B boot-args
   - IOBlockStorageDevice-style sync/async/RMW-byte I/O + UniPro DME_GET + telemetry
 """
 import importlib.util
@@ -82,17 +85,18 @@ enum {
     'IOKit/IOLocks.h': r'''
 #pragma once
 #include <stdlib.h>
+#include <mutex>
 typedef int IOInterruptState;
-struct IOLock { int dummy; };
-struct IOSimpleLock { int dummy; };
-inline IOLock *IOLockAlloc(void) { return (IOLock *)calloc(1, sizeof(IOLock)); }
-inline void IOLockFree(IOLock *l) { free(l); }
-inline void IOLockLock(IOLock *) {}
-inline void IOLockUnlock(IOLock *) {}
-inline IOSimpleLock *IOSimpleLockAlloc(void) { return (IOSimpleLock *)calloc(1, sizeof(IOSimpleLock)); }
-inline void IOSimpleLockFree(IOSimpleLock *l) { free(l); }
-inline IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *) { return 0; }
-inline void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *, IOInterruptState) {}
+struct IOLock { std::mutex m; };
+struct IOSimpleLock { std::mutex m; };
+inline IOLock *IOLockAlloc(void) { return new IOLock(); }
+inline void IOLockFree(IOLock *l) { delete l; }
+inline void IOLockLock(IOLock *l) { l->m.lock(); }
+inline void IOLockUnlock(IOLock *l) { l->m.unlock(); }
+inline IOSimpleLock *IOSimpleLockAlloc(void) { return new IOSimpleLock(); }
+inline void IOSimpleLockFree(IOSimpleLock *l) { delete l; }
+inline IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *l) { l->m.lock(); return 0; }
+inline void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *l, IOInterruptState) { l->m.unlock(); }
 ''',
     'IOKit/pwr_mgt/IOPM.h': r'''
 #pragma once
@@ -125,6 +129,15 @@ typedef size_t vm_size_t;
 #define round_page(x) (((x) + PAGE_MASK) & ~(vm_offset_t)PAGE_MASK)
 ''',
     'vm/memory_types.h': '#pragma once\n#define VM_WIMG_IO 0u\n',
+    'vm/pmap.h': r'''
+#pragma once
+#include <stdint.h>
+typedef void *pmap_t;
+typedef uint32_t ppnum_t;
+typedef uint64_t addr64_t;
+extern const pmap_t kernel_pmap;
+ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+''',
     'machine/machine_routines.h': '#pragma once\ntypedef int boolean_t;\nstatic inline boolean_t ml_get_interrupts_enabled(void){return 1;}\nstatic inline boolean_t ml_at_interrupt_context(void){return 0;}\n',
     'kern/clock.h': r'''
 #pragma once
@@ -307,7 +320,7 @@ public:
         if (posix_memalign(&d->fBuf, 4096, (size_t)cap) != 0) { delete d; return nullptr; }
         memset(d->fBuf, 0, (size_t)cap);
         d->fLen = (size_t)cap;
-        if (cap == 0x10000u) {
+        if (cap == 0x20000u) {
             d->fPa = 0xc5000000ULL;
             gDescVa = d->fBuf; gDescPa = d->fPa; gDescOpts = opts;
         } else {
@@ -329,17 +342,25 @@ public:
 }
 
 HARNESS = r'''
+#include <atomic>
 #include <cassert>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <cstdarg>
 #include <map>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "IOQcomUFS.h"
 #include <kern/sched_prim.h>
+extern "C" {
+#include <vm/pmap.h>
+}
 
 static IORegistryPlane gPowerPlaneObj;
 const IORegistryPlane *gIOPowerPlane = &gPowerPlaneObj;
@@ -347,6 +368,7 @@ static OSBoolean gBoolTrue(true), gBoolFalse(false);
 OSBoolean *kOSBooleanTrue = &gBoolTrue;
 OSBoolean *kOSBooleanFalse = &gBoolFalse;
 IOService *IOService::gPmRoot = nullptr;
+extern "C" const pmap_t kernel_pmap = nullptr;
 void *gDescVa = nullptr;
 uint64_t gDescPa = 0;
 IOOptionBits gDescOpts = 0;
@@ -371,27 +393,100 @@ int testParseBootArg(const char *k, void *v, size_t sz) {
     return 0;
 }
 
-static uint64_t gNowNs = 1000000ULL;
-static uint64_t gCmdLatNs = 200000ULL;
-static uint32_t gDescCacheOps = 0;
-static uint32_t gBounceCacheOps = 0;
-static uint32_t gWakeups = 0;
+static std::atomic<uint64_t> gNowNs{1000000ULL};
+static std::atomic<uint64_t> gCmdLatNs{200000ULL};
+static std::atomic<uint32_t> gDescCacheOps{0};
+static std::atomic<uint32_t> gBounceCacheOps{0};
+static std::atomic<uint32_t> gSgCacheOps{0};
+static std::atomic<uint32_t> gWakeups{0};
 static IOService *gActiveProv = nullptr;
-static bool gForceTimeout = false;
+static std::atomic<bool> gForceTimeout{false};
+static std::atomic<bool> gDeferSlots{false};
 
-uint64_t mach_absolute_time(void) { return gNowNs; }
-extern "C" void delay(int us) { gNowNs += (uint64_t)us * 1000ULL; }
+/* Simulated kernel pmap for direct Scatter-Gather PRDT VA <-> PA translation. */
+struct SgPageMap { uintptr_t vaPage; uint64_t paPage; };
+static std::mutex gSgMu;
+static std::vector<SgPageMap> gSgPages;
+static uint64_t gNextSgPa = 0xd0000000ULL;
+
+static void clearSgPages() {
+    std::lock_guard<std::mutex> lk(gSgMu);
+    gSgPages.clear();
+    gNextSgPa = 0xd0000000ULL;
+}
+
+static void registerSgBuffer(void *va, size_t len, bool nonContig) {
+    std::lock_guard<std::mutex> lk(gSgMu);
+    uintptr_t start = trunc_page((uintptr_t)va);
+    uintptr_t end   = round_page((uintptr_t)va + len);
+    for (uintptr_t p = start; p < end; p += PAGE_SIZE) {
+        bool exists = false;
+        for (const auto &e : gSgPages) {
+            if (e.vaPage == p) { exists = true; break; }
+        }
+        if (!exists) {
+            uint64_t pa = gNextSgPa;
+            gNextSgPa += nonContig ? (3ULL * PAGE_SIZE) : (uint64_t)PAGE_SIZE;
+            gSgPages.push_back({ p, pa });
+        }
+    }
+}
+
+extern "C" ppnum_t pmap_find_phys(pmap_t, addr64_t va) {
+    std::lock_guard<std::mutex> lk(gSgMu);
+    uintptr_t pg = trunc_page((uintptr_t)va);
+    for (const auto &e : gSgPages) {
+        if (e.vaPage == pg) return (ppnum_t)(e.paPage / PAGE_SIZE);
+    }
+    return 0u;
+}
+
+static uint8_t *resolveDmaPa(uint64_t pa, size_t len) {
+    if (gBounceVa && pa >= gBouncePa && pa + len <= gBouncePa + kIOQcomUfsBounceSize) {
+        return (uint8_t *)gBounceVa + (pa - gBouncePa);
+    }
+    std::lock_guard<std::mutex> lk(gSgMu);
+    for (const auto &e : gSgPages) {
+        if (pa >= e.paPage && pa + len <= e.paPage + PAGE_SIZE) {
+            return (uint8_t *)(e.vaPage + (pa - e.paPage));
+        }
+        /* Also allow coalesced contiguous SG pages. */
+        if (pa >= e.paPage && pa < e.paPage + PAGE_SIZE) {
+            uint64_t curPa = e.paPage;
+            uintptr_t curVa = e.vaPage;
+            size_t cover = (size_t)((e.paPage + PAGE_SIZE) - pa);
+            while (cover < len) {
+                curPa += PAGE_SIZE;
+                curVa += PAGE_SIZE;
+                bool matched = false;
+                for (const auto &e2 : gSgPages) {
+                    if (e2.paPage == curPa && e2.vaPage == curVa) { matched = true; break; }
+                }
+                if (!matched) return nullptr;
+                cover += PAGE_SIZE;
+            }
+            return (uint8_t *)(e.vaPage + (pa - e.paPage));
+        }
+    }
+    return nullptr;
+}
+
+uint64_t mach_absolute_time(void) { return gNowNs.load(); }
+extern "C" void delay(int us) { gNowNs.fetch_add((uint64_t)us * 1000ULL); }
 extern "C" int get_preemption_level(void) { return 0; }
 
 extern "C" void FlushPoC_DcacheRegion(vm_offset_t va, size_t) {
     if (gDescVa && va >= (vm_offset_t)gDescVa && va < (vm_offset_t)gDescVa + kIOQcomUfsDescTotalSize) gDescCacheOps++;
     else if (gBounceVa && va >= (vm_offset_t)gBounceVa && va < (vm_offset_t)gBounceVa + kIOQcomUfsBounceSize) gBounceCacheOps++;
+    else gSgCacheOps++;
 }
 extern "C" void CleanPoC_DcacheRegion(vm_offset_t va, size_t) {
     if (gDescVa && va >= (vm_offset_t)gDescVa && va < (vm_offset_t)gDescVa + kIOQcomUfsDescTotalSize) gDescCacheOps++;
     else if (gBounceVa && va >= (vm_offset_t)gBounceVa && va < (vm_offset_t)gBounceVa + kIOQcomUfsBounceSize) gBounceCacheOps++;
+    else gSgCacheOps++;
 }
 
+static std::mutex gLogMu;
 static std::vector<std::string> gLogs;
 extern "C" void IOLog(const char *fmt, ...) {
     char buf[1024];
@@ -400,18 +495,22 @@ extern "C" void IOLog(const char *fmt, ...) {
     int n = vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     assert(n > 0 && n <= 254);
+    std::lock_guard<std::mutex> lk(gLogMu);
     gLogs.emplace_back(buf);
 }
 
 struct FakeUfsDevice {
-    static constexpr uint32_t kBlksPerLun = 64u;
+    static constexpr uint32_t kBlksPerLun = 128u;
+    std::mutex hwMu;
     std::map<uint8_t, std::vector<uint8_t>> luns;
     uint32_t regs[0x100 / 4];
     uint32_t totalWritesIssued = 0;
     uint32_t totalUicGets = 0;
-    bool pendingSlot0 = false;
+    uint32_t totalPrdtSegsMax = 0;
+    uint32_t pendingMask = 0;
 
     void init() {
+        std::lock_guard<std::mutex> lk(hwMu);
         memset(regs, 0, sizeof(regs));
         regs[kIOQcomUfsRegCap / 4] = 0x1587031fu;
         regs[kIOQcomUfsRegVer / 4] = 0x00000300u;
@@ -419,12 +518,13 @@ struct FakeUfsDevice {
         regs[kIOQcomUfsRegHce / 4] = 0x00000001u;
         totalWritesIssued = 0;
         totalUicGets = 0;
-        pendingSlot0 = false;
+        totalPrdtSegsMax = 0;
+        pendingMask = 0;
         luns.clear();
         for (uint8_t lun : { (uint8_t)0, (uint8_t)4, (uint8_t)5 }) {
             luns[lun].assign(kBlksPerLun * kIOQcomUfsBlockSize, 0u);
         }
-        buildGpt(0, { { "boot_a", 10, 14 }, { "userdata", 20, 49 } });
+        buildGpt(0, { { "boot_a", 10, 14 }, { "userdata", 20, 119 } });
         buildGpt(4, { { "xbl_a", 10, 12 }, { "abl_a", 13, 15 }, { "modem_a", 20, 35 }, { "dsp_a", 36, 45 } });
         buildGpt(5, { { "modemst1", 10, 14 }, { "modemst2", 15, 19 }, { "fsg", 20, 24 }, { "fsc", 25, 26 } });
         uint8_t *ma = &luns[4][20 * kIOQcomUfsBlockSize];
@@ -466,93 +566,177 @@ struct FakeUfsDevice {
     }
 
     uint32_t mmioRead(uint32_t off) {
+        std::lock_guard<std::mutex> lk(hwMu);
         assert(off < sizeof(regs));
         return regs[off / 4];
     }
 
-    void completeSlot0AndFireIrq() {
-        if (!pendingSlot0) return;
-        pendingSlot0 = false;
-        gNowNs += gCmdLatNs;
-        uint8_t *desc = (uint8_t *)gDescVa;
-        uint8_t *bounce = (uint8_t *)gBounceVa;
-        assert(desc && bounce);
-        uint32_t *utrd = (uint32_t *)(desc + kIOQcomUfsDescUtrlOff);
-        uint8_t *ucd   = desc + kIOQcomUfsDescUcdOff;
-        uint8_t lun = ucd[2];
-        uint8_t *cdb = ucd + 16;
-        uint8_t op = cdb[0];
-        uint8_t *resp = ucd + 512;
-        memset(resp, 0, 512);
-        resp[0] = 0x21u;
-        utrd[2] = 0u;
+    uint32_t getPendingMask() {
+        std::lock_guard<std::mutex> lk(hwMu);
+        return pendingMask;
+    }
 
-        auto it = luns.find(lun);
-        if (it == luns.end()) {
-            resp[7] = 0x02u;
-        } else if (op == 0x00u || op == 0x35u) {
-        } else if (op == 0x28u || op == 0x2au) {
-            uint32_t lba = ((uint32_t)cdb[2] << 24) | ((uint32_t)cdb[3] << 16) |
-                           ((uint32_t)cdb[4] << 8) | cdb[5];
-            uint32_t cnt = ((uint32_t)cdb[7] << 8) | cdb[8];
-            assert(lba + cnt <= kBlksPerLun);
-            size_t off = (size_t)lba * kIOQcomUfsBlockSize;
-            size_t bytes = (size_t)cnt * kIOQcomUfsBlockSize;
-            if (op == 0x28u) {
-                memcpy(bounce, it->second.data() + off, bytes);
+    void completeSlotAndFireIrq(uint32_t slot) {
+        bool fireIrq = false;
+        {
+            std::lock_guard<std::mutex> lk(hwMu);
+            uint32_t bit = (1u << slot);
+            if (!(pendingMask & bit)) return;
+            pendingMask &= ~bit;
+            gNowNs.fetch_add(gCmdLatNs.load());
+            uint8_t *desc = (uint8_t *)gDescVa;
+            assert(desc != nullptr);
+            uint32_t *utrd = (uint32_t *)(desc + kIOQcomUfsDescUtrlOff + slot * 32u);
+            uint8_t *ucd   = desc + kIOQcomUfsDescUcdOff + slot * kIOQcomUfsUcdStride;
+            uint64_t expectedUcdPa = gDescPa + kIOQcomUfsDescUcdOff + (uint64_t)slot * kIOQcomUfsUcdStride;
+            uint64_t gotUcdPa = (uint64_t)utrd[4] | ((uint64_t)utrd[5] << 32);
+            assert(gotUcdPa == expectedUcdPa);
+
+            uint8_t lun = ucd[2];
+            uint8_t *cdb = ucd + 16;
+            uint8_t op = cdb[0];
+            uint8_t *resp = ucd + 512;
+            memset(resp, 0, 512);
+            resp[0] = 0x21u;
+            utrd[2] = 0u;
+
+            auto it = luns.find(lun);
+            if (it == luns.end()) {
+                resp[7] = 0x02u;
+            } else if (op == 0x00u || op == 0x35u) {
+            } else if (op == 0x28u || op == 0x2au) {
+                uint32_t lba = ((uint32_t)cdb[2] << 24) | ((uint32_t)cdb[3] << 16) |
+                               ((uint32_t)cdb[4] << 8) | cdb[5];
+                uint32_t cnt = ((uint32_t)cdb[7] << 8) | cdb[8];
+                assert(lba + cnt <= kBlksPerLun);
+                size_t off = (size_t)lba * kIOQcomUfsBlockSize;
+                size_t bytes = (size_t)cnt * kIOQcomUfsBlockSize;
+                uint32_t prdtCnt = utrd[7] & 0xffffu;
+                assert(prdtCnt > 0u && prdtCnt <= kIOQcomUfsPrdtMax);
+                if (prdtCnt > totalPrdtSegsMax) totalPrdtSegsMax = prdtCnt;
+                const uint32_t *prdt = (const uint32_t *)(ucd + 1024);
+                size_t xferDone = 0;
+                if (op == 0x2au) totalWritesIssued++;
+                for (uint32_t n = 0; n < prdtCnt; ++n) {
+                    uint64_t segPa = (uint64_t)prdt[n * 4 + 0] | ((uint64_t)prdt[n * 4 + 1] << 32);
+                    size_t segLen = (size_t)prdt[n * 4 + 3] + 1u;
+                    assert((segPa & 3ULL) == 0ULL);
+                    uint8_t *hostPtr = resolveDmaPa(segPa, segLen);
+                    assert(hostPtr != nullptr);
+                    assert(xferDone + segLen <= bytes);
+                    if (op == 0x28u) {
+                        memcpy(hostPtr, it->second.data() + off + xferDone, segLen);
+                    } else {
+                        memcpy(it->second.data() + off + xferDone, hostPtr, segLen);
+                    }
+                    xferDone += segLen;
+                }
+                assert(xferDone == bytes);
             } else {
-                totalWritesIssued++;
-                memcpy(it->second.data() + off, bounce, bytes);
+                resp[7] = 0x02u;
             }
-        } else {
-            resp[7] = 0x02u;
+            regs[kIOQcomUfsRegUtrldbr / 4] &= ~bit;
+            regs[kIOQcomUfsRegIs / 4] |= kIOQcomUfsIsUtrcsBit;
+            fireIrq = ((regs[kIOQcomUfsRegIe / 4] & kIOQcomUfsIsUtrcsBit) != 0u);
         }
-        regs[kIOQcomUfsRegUtrldbr / 4] &= ~1u;
-        regs[kIOQcomUfsRegIs / 4] |= kIOQcomUfsIsUtrcsBit;
 
-        /* Fire simulated GIC SPI 265 if enabled in both REG_IE and GIC! */
-        if ((regs[kIOQcomUfsRegIe / 4] & kIOQcomUfsIsUtrcsBit) &&
-            gActiveProv && gActiveProv->fIrqLineEnabled && gActiveProv->fRegAction) {
+        if (fireIrq && gActiveProv && gActiveProv->fIrqLineEnabled && gActiveProv->fRegAction) {
             gActiveProv->fRegAction(gActiveProv->fRegTarget, gActiveProv->fRegRefCon, gActiveProv, 0);
             /* Level-high GIC SPI 265 MUST have been cleared (W1C) by handler before EOI! */
+            std::lock_guard<std::mutex> lk(hwMu);
             assert((regs[kIOQcomUfsRegIs / 4] & kIOQcomUfsIsUtrcsBit) == 0u);
         }
     }
 
+    void completeAllPending() {
+        for (;;) {
+            uint32_t m = getPendingMask();
+            if (m == 0u) break;
+            uint32_t s = (uint32_t)__builtin_ctz(m);
+            completeSlotAndFireIrq(s);
+        }
+    }
+
     void mmioWrite(uint32_t off, uint32_t val) {
-        assert(off < sizeof(regs));
-        if (off == kIOQcomUfsRegIs) { regs[off / 4] &= ~val; return; }
-        if (off == kIOQcomUfsRegUtrlclr) { regs[kIOQcomUfsRegUtrldbr / 4] &= val; pendingSlot0 = false; return; }
-        regs[off / 4] = val;
-        if (off == kIOQcomUfsRegUicCmd && val == kIOQcomUfsUicDmeGet) {
-            totalUicGets++;
-            uint16_t attr = (uint16_t)(regs[kIOQcomUfsRegUicArg1 / 4] >> 16);
-            uint32_t v = lookupPa(attr);
-            regs[kIOQcomUfsRegUicArg2 / 4] = (v == 0xdeadbeefu) ? 1u : 0u;
-            regs[kIOQcomUfsRegUicArg3 / 4] = (v == 0xdeadbeefu) ? 0u : v;
-            regs[kIOQcomUfsRegIs / 4] |= kIOQcomUfsIsUccsBit;
-        } else if (off == kIOQcomUfsRegUtrldbr && (val & 1u)) {
-            pendingSlot0 = true;
-            if (!gForceTimeout && !(regs[kIOQcomUfsRegIe / 4] & kIOQcomUfsIsUtrcsBit)) {
-                /* Polled mode completes immediately. */
-                completeSlot0AndFireIrq();
+        uint32_t pollCompleteMask = 0u;
+        {
+            std::lock_guard<std::mutex> lk(hwMu);
+            assert(off < sizeof(regs));
+            if (off == kIOQcomUfsRegIs) { regs[off / 4] &= ~val; return; }
+            if (off == kIOQcomUfsRegUtrlclr) {
+                regs[kIOQcomUfsRegUtrldbr / 4] &= val;
+                pendingMask &= val;
+                return;
             }
-            /* IRQ mode stays in-flight until thread_block() simulates async hardware IRQ! */
+            if (off == kIOQcomUfsRegUtrldbr) {
+                /* UFSHCI UTRLDBR is Write-1-to-Set (W1S)! */
+                regs[off / 4] |= val;
+                pendingMask |= val;
+                if (!gForceTimeout.load() && !gDeferSlots.load() &&
+                    !(regs[kIOQcomUfsRegIe / 4] & kIOQcomUfsIsUtrcsBit)) {
+                    pollCompleteMask = val;
+                }
+            } else {
+                regs[off / 4] = val;
+                if (off == kIOQcomUfsRegUicCmd && val == kIOQcomUfsUicDmeGet) {
+                    totalUicGets++;
+                    uint16_t attr = (uint16_t)(regs[kIOQcomUfsRegUicArg1 / 4] >> 16);
+                    uint32_t v = lookupPa(attr);
+                    regs[kIOQcomUfsRegUicArg2 / 4] = (v == 0xdeadbeefu) ? 1u : 0u;
+                    regs[kIOQcomUfsRegUicArg3 / 4] = (v == 0xdeadbeefu) ? 0u : v;
+                    regs[kIOQcomUfsRegIs / 4] |= kIOQcomUfsIsUccsBit;
+                }
+            }
+        }
+        while (pollCompleteMask != 0u) {
+            uint32_t s = (uint32_t)__builtin_ctz(pollCompleteMask);
+            pollCompleteMask &= ~(1u << s);
+            completeSlotAndFireIrq(s);
         }
     }
 };
 
 static FakeUfsDevice gDev;
 
-wait_result_t test_assert_wait(event_t, int, int, uint64_t, uint64_t) { return THREAD_WAITING; }
+static std::mutex gWaitMu;
+static std::condition_variable gWaitCv;
+static std::map<event_t, uint64_t> gWakeSeq;
+static thread_local event_t tlsWaitEvent = nullptr;
+static thread_local uint64_t tlsWaitSeq = 0ULL;
+
+wait_result_t test_assert_wait(event_t ev, int, int, uint64_t, uint64_t) {
+    std::lock_guard<std::mutex> lk(gWaitMu);
+    tlsWaitEvent = ev;
+    tlsWaitSeq = gWakeSeq[ev];
+    return THREAD_WAITING;
+}
+
 void test_thread_block(thread_continue_t) {
-    if (gForceTimeout) {
-        gNowNs += 6000000000ULL; /* advance past 5 s timeout */
-    } else {
-        gDev.completeSlot0AndFireIrq();
+    if (gForceTimeout.load()) {
+        gNowNs.fetch_add(6000000000ULL);
+        return;
+    }
+    if (!gDeferSlots.load()) {
+        gDev.completeAllPending();
+        return;
+    }
+    std::unique_lock<std::mutex> lk(gWaitMu);
+    event_t ev = tlsWaitEvent;
+    uint64_t seq = tlsWaitSeq;
+    bool woke = gWaitCv.wait_for(lk, std::chrono::milliseconds(300), [&] {
+        return gWakeSeq[ev] != seq;
+    });
+    if (!woke) {
+        gNowNs.fetch_add(6000000000ULL);
     }
 }
-void test_thread_wakeup(event_t) { gWakeups++; }
+
+void test_thread_wakeup(event_t ev) {
+    gWakeups++;
+    std::lock_guard<std::mutex> lk(gWaitMu);
+    gWakeSeq[ev]++;
+    gWaitCv.notify_all();
+}
 
 extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int) { return (vm_offset_t)gDev.regs; }
 extern "C" void ml_io_unmap(vm_offset_t, vm_size_t) {}
@@ -575,6 +759,7 @@ static IOService *makeProvider(bool withIrq = true) {
 }
 
 static bool hasLog(const char *needle) {
+    std::lock_guard<std::mutex> lk(gLogMu);
     for (const auto &s : gLogs) if (s.find(needle) != std::string::npos) return true;
     return false;
 }
@@ -585,9 +770,10 @@ int main() {
     pmRoot->fInPowerPlane = true;
     IOService::gPmRoot = pmRoot;
 
-    // ---- T1: Default-RO + U2 SPI 265 IRQ + WCOMB (ZERO descriptor cache flushes!) ----
-    gDev.init(); gIntArgs.clear(); gStrArgs.clear(); gLogs.clear();
-    gDescCacheOps = 0; gBounceCacheOps = 0; gWakeups = 0; gForceTimeout = false;
+    // ---- T1: Default-RO + U2 SPI 265 IRQ + 128 KiB WCOMB (ZERO descriptor cache flushes!) ----
+    gDev.init(); gIntArgs.clear(); gStrArgs.clear(); gLogs.clear(); clearSgPages();
+    gDescCacheOps = 0; gBounceCacheOps = 0; gSgCacheOps = 0; gWakeups = 0;
+    gForceTimeout = false; gDeferSlots = false;
     IOService *prov = makeProvider(true);
     gActiveProv = prov;
     IOQcomUFS *ufs = new IOQcomUFS();
@@ -605,8 +791,10 @@ int main() {
     assert(prov->fIrqLineEnabled && gDev.regs[kIOQcomUfsRegIe / 4] == kIOQcomUfsIeEnableMask);
     // CRITICAL C4 deep-sleep invariant: UHES / UHXS must NEVER be unmasked in REG_IE!
     assert((gDev.regs[kIOQcomUfsRegIe / 4] & (kIOQcomUfsIsUhesBit | kIOQcomUfsIsUhxsBit)) == 0u);
+    uint32_t poolSize = 0u;
+    assert(ufs->reportCommandPoolSize(&poolSize) == kIOReturnSuccess && poolSize == 32u);
     assert(hasLog("planID=U1 phase=gpt-scan result=0 parts=10(l0=2,l4=4,l5=4) rw=0 root=userdata(l0,rw=0) modem_a=1(fat=1) efs=4"));
-    assert(hasLog("planID=U2 phase=irq-wcomb result=0 intid=297 irq-en=1 wcomb=1"));
+    assert(hasLog("planID=U2 phase=irq-wcomb result=0 intid=297 irq-en=1 wcomb=1 qd=32 sg=1"));
 
     // Read modem_a & modemst1 via true SPI 265 IRQ completion!
     char fwBuf[32] = {0}, nvBuf[32] = {0}; uint32_t actual = 0;
@@ -614,14 +802,15 @@ int main() {
     assert(actual == 19u && memcmp(fwBuf, "LG_MH2LM_MODEM_A_FW", 19) == 0);
     assert(ufs->readPartitionBytes("modemst1", 0, nvBuf, 15, &actual) == kIOReturnSuccess);
     assert(actual == 15u && memcmp(nvBuf, "EFS_MODEMST1_NV", 15) == 0);
-    assert(gDescCacheOps == 0u); // STILL zero descriptor flushes!
+    assert(gDescCacheOps == 0u);
     assert(gBounceCacheOps > 0u);
     sweet_ufs_stats_t st;
     assert(ufs->copyStats(&st) == kIOReturnSuccess);
-    assert(st.irq_cmds == 2ULL && st.irq_hits == 2ULL && st.irq_active == 1u && st.desc_wcomb == 1u && gWakeups == 2u);
+    assert(st.irq_cmds == 2ULL && st.irq_hits == 2ULL && st.irq_active == 1u &&
+           st.desc_wcomb == 1u && st.queue_depth == 32u && st.direct_sg == 1u && gWakeups == 2u);
 
     // Default-RO blocks all writes at doorbell gate
-    uint8_t blk[2 * kIOQcomUfsBlockSize];
+    alignas(64) uint8_t blk[2 * kIOQcomUfsBlockSize];
     memset(blk, 0x5Au, sizeof(blk));
     assert(ufs->doSyncReadWrite(0, 20, 1, blk, true) == kIOReturnNotWritable);
     assert(ufs->doSyncReadWrite(4, 20, 1, blk, true) == kIOReturnNotWritable);
@@ -634,9 +823,10 @@ int main() {
     assert(gDev.regs[kIOQcomUfsRegIe / 4] == 0u && !prov->fIrqLineEnabled && prov->fUnregCount == 1u);
     ufs->release();
 
-    // ---- T2: ufsrw=1 + ufsirq=0 + ufswcomb=0 A/B fallback ----
-    gDev.init(); gIntArgs.clear(); gStrArgs.clear(); gLogs.clear();
+    // ---- T2: ufsrw=1 + ufsirq=0 + ufswcomb=0 + ufssg=0 + ufsqd=2 A/B fallback ----
+    gDev.init(); gIntArgs.clear(); gStrArgs.clear(); gLogs.clear(); clearSgPages();
     gIntArgs["ufsrw"] = 1u; gIntArgs["ufsirq"] = 0u; gIntArgs["ufswcomb"] = 0u;
+    gIntArgs["ufssg"] = 0u; gIntArgs["ufsqd"] = 2u;
     gDescCacheOps = 0; gWakeups = 0;
     ufs = new IOQcomUFS();
     assert(ufs->init() && ufs->start(prov));
@@ -644,17 +834,20 @@ int main() {
     assert(rootInfo.writable == 1u && (gDescOpts & kIOMapWriteCombineCache) == 0u);
     assert(gDescCacheOps > 0u); // cached fallback flushes descriptors
     assert(!prov->fIrqLineEnabled && gDev.regs[kIOQcomUfsRegIe / 4] == 0u);
+    assert(ufs->reportCommandPoolSize(&poolSize) == kIOReturnSuccess && poolSize == 2u);
     assert(ufs->doSyncReadWrite(0, 20, 1, blk, true) == kIOReturnSuccess);
     assert(ufs->doSyncReadWrite(0, 19, 1, blk, true) == kIOReturnNotWritable);
-    assert(ufs->doSyncReadWrite(0, 50, 1, blk, true) == kIOReturnNotWritable);
-    assert(ufs->doSyncReadWrite(0, 49, 2, blk, true) == kIOReturnNotWritable);
+    assert(ufs->doSyncReadWrite(0, 120, 1, blk, true) == kIOReturnNotWritable);
+    assert(ufs->doSyncReadWrite(0, 119, 2, blk, true) == kIOReturnNotWritable);
     assert(ufs->doSyncReadWrite(0, 10, 1, blk, true) == kIOReturnNotWritable);
     assert(gDev.totalWritesIssued == 1u);
-    assert(ufs->copyStats(&st) == kIOReturnSuccess && st.irq_cmds == 0ULL && st.poll_cmds > 0ULL && st.desc_wcomb == 0u && st.irq_active == 0u);
+    assert(ufs->copyStats(&st) == kIOReturnSuccess && st.irq_cmds == 0ULL && st.poll_cmds > 0ULL &&
+           st.desc_wcomb == 0u && st.irq_active == 0u && st.direct_sg == 0u &&
+           st.queue_depth == 2u && st.sg_cmds == 0ULL && st.bounce_cmds > 0ULL);
     ufs->stop(prov); ufs->release();
 
     // ---- T3: ufsrwparts= + hard-RO blacklist + IRQ-driven async & 512B RMW + timeout fallback ----
-    gDev.init(); gIntArgs.clear(); gStrArgs.clear(); gLogs.clear();
+    gDev.init(); gIntArgs.clear(); gStrArgs.clear(); gLogs.clear(); clearSgPages();
     gStrArgs["ufsrwparts"] = "userdata,modemst1,abl_a,fsg,xbl_a";
     gDescCacheOps = 0; gWakeups = 0;
     ufs = new IOQcomUFS();
@@ -676,10 +869,10 @@ int main() {
 
     uint8_t pat[512]; memset(pat, 0xA5u, sizeof(pat));
     gCmdLatNs = 1500000ULL;
-    assert(ufs->doReadWritePartitionBytes(0, 20, 30, 512, pat, 512, true) == kIOReturnSuccess);
+    assert(ufs->doReadWritePartitionBytes(0, 20, 100, 512, pat, 512, true) == kIOReturnSuccess);
     uint8_t verify[1024] = {0};
     gCmdLatNs = 12000000ULL;
-    assert(ufs->doReadWritePartitionBytes(0, 20, 30, 0, verify, 1024, false) == kIOReturnSuccess);
+    assert(ufs->doReadWritePartitionBytes(0, 20, 100, 0, verify, 1024, false) == kIOReturnSuccess);
     for (int i = 0; i < 512; ++i) assert(verify[i] == 0u);
     for (int i = 512; i < 1024; ++i) assert(verify[i] == 0xA5u);
 
@@ -693,9 +886,7 @@ int main() {
     assert(gDev.regs[kIOQcomUfsRegIe / 4] == 0u);
     assert(hasLog("planID=U2 phase=irq-fallback reason=timeout"));
     assert(ufs->copyStats(&st) == kIOReturnSuccess && st.irq_active == 0u);
-    // Subsequent polled read succeeds cleanly!
     assert(ufs->doSyncReadWrite(0, 20, 1, blk, false) == kIOReturnSuccess);
-
     ufs->stop(prov); ufs->release();
 
     // ---- T4: CAP.AUTOH8 bit 23 vs CS bit 28 ----
@@ -704,8 +895,157 @@ int main() {
     ufs = new IOQcomUFS();
     assert(ufs->init() && ufs->start(prov));
     assert(ufs->copySnapshot(&snap) == kIOReturnSuccess && !snap.capAh8 && snap.capCrypto);
+    ufs->stop(prov); ufs->release();
+
+    // ---- T5: U3 True Multi-Slot Concurrent QD=32 + Out-of-Order IRQ + Direct SG-PRDT + Bounce Fallback ----
+    gDev.init(); gIntArgs.clear(); gStrArgs.clear(); gLogs.clear(); clearSgPages();
+    gIntArgs["ufsrw"] = 1u;
+    gDescCacheOps = 0; gBounceCacheOps = 0; gSgCacheOps = 0; gWakeups = 0;
+    gForceTimeout = false; gDeferSlots = false;
+    ufs = new IOQcomUFS();
+    assert(ufs->init() && ufs->start(prov));
+    assert(ufs->activateStorage(&rootInfo, &ssd) == kIOReturnSuccess);
+    assert(ufs->copyStats(&st) == kIOReturnSuccess);
+    uint64_t bounceBefore = st.bounce_cmds;
+
+    // Allocate 6 page-aligned buffers (each 32 KiB = 2 x 16 KiB pages = 8 x 4 KiB blocks),
+    // mapped as NON-CONTIGUOUS physical pages so PRDT MUST build 2 scatter-gather entries per I/O!
+    constexpr int kNThreads = 6;
+    constexpr uint32_t kBlksPerIo = 8u; // 32 KiB
+    constexpr size_t kBytesPerIo = kBlksPerIo * kIOQcomUfsBlockSize;
+    std::vector<uint8_t *> wrBufs(kNThreads, nullptr), rdBufs(kNThreads, nullptr);
+    for (int i = 0; i < kNThreads; ++i) {
+        assert(posix_memalign((void **)&wrBufs[i], PAGE_SIZE, kBytesPerIo) == 0);
+        assert(posix_memalign((void **)&rdBufs[i], PAGE_SIZE, kBytesPerIo) == 0);
+        memset(wrBufs[i], (uint8_t)(0x30 + i), kBytesPerIo);
+        wrBufs[i][0] = (uint8_t)(0xA0 + i);
+        wrBufs[i][kBytesPerIo - 1] = (uint8_t)(0xB0 + i);
+        memset(rdBufs[i], 0, kBytesPerIo);
+        registerSgBuffer(wrBufs[i], kBytesPerIo, true /* non-contiguous PA pages */);
+        registerSgBuffer(rdBufs[i], kBytesPerIo, true /* non-contiguous PA pages */);
+    }
+
+    // Hold all 6 writes simultaneously in-flight in UTRLDBR, then complete OUT-OF-ORDER!
+    gDeferSlots = true;
+    std::vector<IOReturn> wrRcs(kNThreads, kIOReturnError);
+    std::vector<std::thread> threads;
+    for (int i = 0; i < kNThreads; ++i) {
+        threads.emplace_back([&, i]() {
+            uint64_t lba = 24ULL + (uint64_t)i * kBlksPerIo;
+            wrRcs[i] = ufs->doReadWritePartitionBytes(0, 20, 100,
+                (lba - 20ULL) * kIOQcomUfsBlockSize, wrBufs[i], (uint32_t)kBytesPerIo, true);
+        });
+    }
+    // Wait until all 6 slots are simultaneously active in hardware UTRLDBR!
+    auto waitStart = std::chrono::steady_clock::now();
+    while (__builtin_popcount(gDev.getPendingMask()) < kNThreads) {
+        if (std::chrono::steady_clock::now() - waitStart > std::chrono::milliseconds(500)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    uint32_t activeMask = gDev.getPendingMask();
+    assert(__builtin_popcount(activeMask) == kNThreads);
+    // Complete OUT-OF-ORDER: 4 -> 1 -> 5 -> 0 -> 3 -> 2!
+    const uint32_t oooOrder[kNThreads] = { 4, 1, 5, 0, 3, 2 };
+    for (uint32_t s : oooOrder) {
+        gDev.completeSlotAndFireIrq(s);
+    }
+    for (auto &t : threads) t.join();
+    threads.clear();
+    for (int i = 0; i < kNThreads; ++i) assert(wrRcs[i] == kIOReturnSuccess);
+
+    // Concurrent out-of-order direct SG reads back!
+    std::vector<IOReturn> rdRcs(kNThreads, kIOReturnError);
+    for (int i = 0; i < kNThreads; ++i) {
+        threads.emplace_back([&, i]() {
+            uint64_t lba = 24ULL + (uint64_t)i * kBlksPerIo;
+            rdRcs[i] = ufs->doSyncReadWrite(0, lba, kBlksPerIo, rdBufs[i], false);
+        });
+    }
+    waitStart = std::chrono::steady_clock::now();
+    while (__builtin_popcount(gDev.getPendingMask()) < kNThreads) {
+        if (std::chrono::steady_clock::now() - waitStart > std::chrono::milliseconds(500)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    assert(__builtin_popcount(gDev.getPendingMask()) == kNThreads);
+    for (int idx = kNThreads - 1; idx >= 0; --idx) {
+        gDev.completeSlotAndFireIrq((uint32_t)idx);
+    }
+    for (auto &t : threads) t.join();
+    threads.clear();
+    gDeferSlots = false;
+
+    for (int i = 0; i < kNThreads; ++i) {
+        assert(rdRcs[i] == kIOReturnSuccess);
+        assert(memcmp(rdBufs[i], wrBufs[i], kBytesPerIo) == 0);
+    }
+    assert(gDescCacheOps == 0u);          // STILL ZERO descriptor cache flushes!
+    assert(gSgCacheOps >= 12u);           // Direct SG cleaned/flushed caller pages
+    assert(gDev.totalPrdtSegsMax >= 2u);  // Non-contiguous 2-page PRDT verified!
+    assert(ufs->copyStats(&st) == kIOReturnSuccess);
+    assert(st.max_inflight == (uint32_t)kNThreads);
+    assert(st.sg_cmds == (uint64_t)(2 * kNThreads));
+    assert(st.sg_bytes == (uint64_t)(2 * kNThreads) * kBytesPerIo);
+    assert(st.bounce_cmds == bounceBefore); // ZERO bounce cmds during aligned SG I/O!
+
+    // Unaligned VA (+7 bytes, violating 64B cacheline rule) MUST fall back to bounce buffer!
+    uint8_t *unalignedBase = nullptr;
+    assert(posix_memalign((void **)&unalignedBase, PAGE_SIZE, PAGE_SIZE) == 0);
+    registerSgBuffer(unalignedBase, PAGE_SIZE, false);
+    uint8_t *unalignedPtr = unalignedBase + 7;
+    memset(unalignedPtr, 0, kIOQcomUfsBlockSize);
+    assert(ufs->doSyncReadWrite(0, 24, 1, unalignedPtr, false) == kIOReturnSuccess);
+    assert(memcmp(unalignedPtr, wrBufs[0], kIOQcomUfsBlockSize) == 0);
+    assert(ufs->copyStats(&st) == kIOReturnSuccess);
+    assert(st.bounce_cmds == bounceBefore + 1ULL); // Forced bounce fallback!
+    assert(st.sg_cmds == (uint64_t)(2 * kNThreads)); // NOT counted as SG!
+
+    free(unalignedBase);
+    for (int i = 0; i < kNThreads; ++i) { free(wrBufs[i]); free(rdBufs[i]); }
+    ufs->stop(prov); ufs->release();
+
+    // ---- T6: Slot-Wait Backpressure Test (ufsqd=2 with 3 concurrent threads!) ----
+    gDev.init(); gIntArgs.clear(); gStrArgs.clear(); gLogs.clear(); clearSgPages();
+    gIntArgs["ufsqd"] = 2u;
+    ufs = new IOQcomUFS();
+    assert(ufs->init() && ufs->start(prov));
+    assert(ufs->activateStorage(&rootInfo, &ssd) == kIOReturnSuccess);
+    uint8_t *qBufs[3];
+    for (int i = 0; i < 3; ++i) {
+        assert(posix_memalign((void **)&qBufs[i], PAGE_SIZE, kIOQcomUfsBlockSize) == 0);
+        registerSgBuffer(qBufs[i], kIOQcomUfsBlockSize, false);
+    }
+    gDeferSlots = true;
+    std::vector<IOReturn> qRcs(3, kIOReturnError);
+    for (int i = 0; i < 3; ++i) {
+        threads.emplace_back([&, i]() {
+            qRcs[i] = ufs->doSyncReadWrite(0, 20 + i, 1, qBufs[i], false);
+        });
+    }
+    waitStart = std::chrono::steady_clock::now();
+    while (__builtin_popcount(gDev.getPendingMask()) < 2) {
+        if (std::chrono::steady_clock::now() - waitStart > std::chrono::milliseconds(500)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    // Give 3rd thread a moment to hit slot_waits!
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    assert(gDev.getPendingMask() == 0x3u); // strictly capped at 2 slots!
+    gDev.completeSlotAndFireIrq(1u);       // frees slot 1 -> wakes 3rd thread!
+    waitStart = std::chrono::steady_clock::now();
+    while (!(gDev.getPendingMask() & 0x2u)) {
+        if (std::chrono::steady_clock::now() - waitStart > std::chrono::milliseconds(500)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    gDev.completeSlotAndFireIrq(0u);
+    gDev.completeSlotAndFireIrq(1u);
+    for (auto &t : threads) t.join();
+    threads.clear();
+    gDeferSlots = false;
+    for (int i = 0; i < 3; ++i) { assert(qRcs[i] == kIOReturnSuccess); free(qBufs[i]); }
+    assert(ufs->copyStats(&st) == kIOReturnSuccess);
+    assert(st.max_inflight == 2u && st.slot_waits >= 1ULL);
+
     ufs->stop(prov); ufs->release(); prov->release(); pmRoot->release();
-    std::printf("PASS: U1+U2 unified IOQcomUFS SPI-265 IRQ + WCOMB (0 desc flushes) + multi-LUN GPT + write-gate T1..T4\n");
+    std::printf("PASS: U1+U2+U3 unified IOQcomUFS QD=32 concurrent OOO + direct SG-PRDT + SPI-265 IRQ + WCOMB T1..T6\n");
     return 0;
 }
 '''
@@ -766,7 +1106,7 @@ def run_harness(cpp_src, h_src):
         (td / 'main.cpp').write_text(HARNESS)
         exe = td / 'u2-bin'
         cmd = [
-            os.environ.get('CXX', 'c++'), '-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
+            os.environ.get('CXX', 'c++'), '-std=c++17', '-O1', '-g', '-pthread', '-Wall', '-Wextra', '-Werror',
             '-fsanitize=address,undefined', '-DARM64_BOARD_CONFIG_MH2LM=1',
             f'-I{td / "inc"}', f'-I{arm}',
             str(arm / 'IOQcomUFS.cpp'), str(td / 'main.cpp'), '-o', str(exe),
@@ -781,7 +1121,7 @@ rc, out = run_harness(ufs_cpp, ufs_h)
 assert rc == 0, f'baseline failed ({rc}):\n{out}'
 print(out.strip())
 
-# ---- 12/12 Mutations Killed ----
+# ---- 15/15 Mutations Killed ----
 mutations = [
     ('M1-bypass-doorbell-write-gate',
      ufs_cpp.replace('if (p.lun != lun || !p.writable || p.hard_ro) continue;', '(void)lun; (void)p; return true;'), ufs_h),
@@ -808,6 +1148,12 @@ mutations = [
                             'kIOQcomUfsIeEnableMask   = (kIOQcomUfsIsUtrcsBit | kIOQcomUfsIsUhesBit | kIOQcomUfsIsErrMask),')),
     ('M12-flush-wcomb-descriptors',
      ufs_cpp.replace('if (fDescWcomb || !fDescVa || len == 0u) return;', 'if (!fDescVa || len == 0u) return;').replace('if (!fDescWcomb) {', 'if (true) {'), ufs_h),
+    ('M13-skip-64b-align-check-in-sg',
+     ufs_cpp.replace('if (((uintptr_t)vaddr & 63u) != 0u) {', 'if (false) {'), ufs_h),
+    ('M14-hardcode-slot0-doorbell',
+     ufs_cpp.replace('write32(kIOQcomUfsRegUtrldbr, bit);', 'write32(kIOQcomUfsRegUtrldbr, 1u);'), ufs_h),
+    ('M15-skip-multislot-irq-wakeup',
+     ufs_cpp.replace('uint32_t completed = fInFlightMask & ~activeHw;', 'uint32_t completed = (fInFlightMask & ~activeHw) & 1u;'), ufs_h),
 ]
 for name, mc, mh in mutations:
     assert (mc, mh) != (ufs_cpp, ufs_h), f'mutation {name} had no effect'

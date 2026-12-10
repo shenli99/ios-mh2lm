@@ -208,6 +208,15 @@ typedef size_t vm_size_t;
 #define round_page(x) (((x) + PAGE_MASK) & ~(vm_offset_t)PAGE_MASK)
 ''',
     'vm/memory_types.h': '#pragma once\n#define VM_WIMG_IO 0u\n',
+    'vm/pmap.h': r'''
+#pragma once
+#include <stdint.h>
+typedef void *pmap_t;
+typedef uint32_t ppnum_t;
+typedef uint64_t addr64_t;
+extern const pmap_t kernel_pmap;
+ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+''',
     'machine/machine_routines.h': r'''
 #pragma once
 typedef int boolean_t;
@@ -443,10 +452,15 @@ HARNESS = r'''
 
 #include "IOQcomDWC3.h"
 #include "IOQcomUFS.h"
+extern "C" {
+#include <vm/pmap.h>
+}
 
 extern "C" void FlushPoC_DcacheRegion(vm_offset_t, size_t) {}
 extern "C" void CleanPoC_DcacheRegion(vm_offset_t, size_t) {}
 extern "C" int get_preemption_level(void) { return 0; }
+extern "C" const pmap_t kernel_pmap = nullptr;
+extern "C" ppnum_t pmap_find_phys(pmap_t, addr64_t) { return 0u; }
 
 static IORegistryPlane gPowerPlaneObj;
 const IORegistryPlane *gIOPowerPlane = &gPowerPlaneObj;

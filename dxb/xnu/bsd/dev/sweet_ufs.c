@@ -322,8 +322,8 @@ sweet_ufs_init(void)
 #define SWEET_LOG_BLOCKS        (1 + SWEET_LOG_SIZE / UFS_BLOCK)
 #define SWEET_LOG_SECS          10u
 
-static char sweet_log_ring[SWEET_LOG_SIZE];
-static uint8_t sweet_log_scratch_blk[UFS_BLOCK];
+static char sweet_log_ring[SWEET_LOG_SIZE] __attribute__((aligned(4096)));
+static uint8_t sweet_log_scratch_blk[UFS_BLOCK] __attribute__((aligned(4096)));
 static uint64_t _Atomic sweet_log_total;
 static int sweet_log_chan;
 static uint32_t sweet_log_secs = SWEET_LOG_SECS;
@@ -458,6 +458,9 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
 				printf("SWEET UFS: planID=U2 phase=irq-stats seq=%llu irq-cmds=%llu poll-cmds=%llu irqs=%llu spur=%llu err=%llu wcomb=%u irq-act=%u\n",
 				    seq, st.irq_cmds, st.poll_cmds, st.irq_hits, st.irq_spurious,
 				    st.irq_errors, st.desc_wcomb, st.irq_active);
+				printf("SWEET UFS: planID=U3 phase=qd-sg-stats seq=%llu qd=%u max-inflight=%u sg=%llu/%lluKB bounce=%llu slot-waits=%llu\n",
+				    seq, st.queue_depth, st.max_inflight, st.sg_cmds, st.sg_bytes >> 10,
+				    st.bounce_cmds, st.slot_waits);
 			}
 		}
 		flushed = total;

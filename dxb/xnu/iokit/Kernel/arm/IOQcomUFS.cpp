@@ -20,6 +20,9 @@
 #include <machine/machine_routines.h>
 #include <mach/vm_param.h>
 #include <vm/memory_types.h>
+extern "C" {
+#include <vm/pmap.h>
+}
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <sys/errno.h>
@@ -56,6 +59,16 @@ struct UfsUcd {
 		uint32_t addrLo, addrHi, rsvd, dbc;
 	} prdt[kIOQcomUfsPrdtMax];
 };
+static_assert(sizeof(UfsUcd) == kIOQcomUfsUcdStride, "UfsUcd stride mismatch");
+
+static inline void
+atomicMaxU64(uint64_t *slot, uint64_t val)
+{
+	uint64_t cur = __atomic_load_n(slot, __ATOMIC_RELAXED);
+	while (val > cur && !__atomic_compare_exchange_n(slot, &cur, val, true,
+	    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+	}
+}
 
 static inline uint32_t
 uicArgMib(uint16_t attr)
@@ -333,8 +346,9 @@ IOQcomUFS::init(OSDictionary *dictionary)
 {
 	if (!IOService::init(dictionary)) return false;
 	fLock = NULL;
+	fBounceLock = NULL;
 	fPmLock = NULL;
-	fIrqLock = NULL;
+	fSlotLock = NULL;
 	fProvider = NULL;
 	fPmProvider = NULL;
 	fBasePa = 0ULL;
@@ -344,6 +358,7 @@ IOQcomUFS::init(OSDictionary *dictionary)
 	fDescVa = 0;
 	fDescPa = 0ULL;
 	fDescWcomb = false;
+	fCap64As = false;
 	fBounceMem = NULL;
 	fBounceVa = 0;
 	fBouncePa = 0ULL;
@@ -352,11 +367,18 @@ IOQcomUFS::init(OSDictionary *dictionary)
 	fCacheOpt = true;
 	fWaitSleep = false;
 	fSsdAttrs = true;
+	fDirectSgEnabled = true;
+	fQueueDepth = kIOQcomUfsCommandPool;
+	fSlotLimitMask = 0xffffffffu;
 	fIrqRegistered = false;
 	fIrqEnabled = false;
-	fSlotDone = false;
-	fIrqWaitChan = 0u;
-	fIrqAccumIs = 0u;
+	fSlotAllocMask = 0u;
+	fInFlightMask = 0u;
+	fSlotDoneMask = 0u;
+	fSlotWaiters = 0u;
+	fMaxInFlight = 0u;
+	memset(fSlotWaitChan, 0, sizeof(fSlotWaitChan));
+	fSlotFreeWaitChan = 0u;
 	memset(fPartitions, 0, sizeof(fPartitions));
 	fPartitionCount = 0u;
 	fRootPartIndex = -1;
@@ -393,10 +415,13 @@ IOQcomUFS::fillSnapshotLocked(IOQcomUfsSnapshot *out) const
 	out->hibern8Enters  = __atomic_load_n(&fHibern8Enters, __ATOMIC_ACQUIRE);
 	out->hibern8Exits   = __atomic_load_n(&fHibern8Exits, __ATOMIC_ACQUIRE);
 	out->ahitWriteCount = fAhitWriteCount;
-	out->storageActive  = fStorageActive;
-	out->descWcomb      = fDescWcomb;
-	out->irqEnabled     = __atomic_load_n(&fIrqEnabled, __ATOMIC_ACQUIRE);
-	out->partitionCount = fPartitionCount;
+	out->storageActive   = fStorageActive;
+	out->descWcomb       = fDescWcomb;
+	out->irqEnabled      = __atomic_load_n(&fIrqEnabled, __ATOMIC_ACQUIRE);
+	out->directSgEnabled = fDirectSgEnabled;
+	out->queueDepth      = fQueueDepth;
+	out->maxInFlight     = __atomic_load_n(&fMaxInFlight, __ATOMIC_ACQUIRE);
+	out->partitionCount  = fPartitionCount;
 	uint32_t rwCnt = 0u;
 	for (uint32_t i = 0u; i < fPartitionCount; ++i) {
 		if (fPartitions[i].writable) rwCnt++;
@@ -456,8 +481,9 @@ IOQcomUFS::start(IOService *provider)
 	}
 
 	fLock = IOLockAlloc();
-	fIrqLock = IOSimpleLockAlloc();
-	if (!fLock || !fIrqLock) {
+	fBounceLock = IOLockAlloc();
+	fSlotLock = IOSimpleLockAlloc();
+	if (!fLock || !fBounceLock || !fSlotLock) {
 		releaseResources();
 		IOService::stop(provider);
 		fSuperStarted = false;
@@ -637,13 +663,14 @@ IOQcomUFS::probeUniProLinkLocked(void)
 }
 
 bool
-IOQcomUFS::authorizeWriteRangeLocked(uint8_t lun, uint64_t lba, uint32_t count) const
+IOQcomUFS::authorizeWriteRange(uint8_t lun, uint64_t lba, uint32_t count) const
 {
 	if (count == 0u || count > kUfsMaxBounceBlks || lba > UINT32_MAX ||
 	    (uint64_t)lba + (uint64_t)count - 1ULL > UINT32_MAX) {
 		return false;
 	}
-	for (uint32_t i = 0u; i < fPartitionCount; ++i) {
+	uint32_t nParts = __atomic_load_n(&fPartitionCount, __ATOMIC_ACQUIRE);
+	for (uint32_t i = 0u; i < nParts; ++i) {
 		const sweet_ufs_part_info_t &p = fPartitions[i];
 		if (p.lun != lun || !p.writable || p.hard_ro) continue;
 		if (lba >= p.first_block &&
@@ -655,7 +682,7 @@ IOQcomUFS::authorizeWriteRangeLocked(uint8_t lun, uint64_t lba, uint32_t count) 
 	return false;
 }
 
-/* ---- U2: GIC SPI 265 (INTID 297) Direct Primary Interrupt Handler ---- */
+/* ---- U2/U3: GIC SPI 265 (INTID 297) Direct Primary Interrupt Handler ---- */
 
 void
 IOQcomUFS::interruptHandler(OSObject *target, void *refCon, IOService *nub, int source)
@@ -685,30 +712,42 @@ IOQcomUFS::handlePrimaryInterrupt(void)
 		__atomic_add_fetch(&fStats.irq_errors, 1ULL, __ATOMIC_RELAXED);
 	}
 
-	if (((isVal & (kIOQcomUfsIsUtrcsBit | kIOQcomUfsIsErrMask)) != 0u) ||
-	    ((read32(kIOQcomUfsRegUtrldbr) & 1u) == 0u)) {
-		if (fIrqLock) {
-			IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fIrqLock);
-			fIrqAccumIs |= isVal;
-			fSlotDone = true;
-			thread_wakeup((event_t)&fIrqWaitChan);
-			IOSimpleLockUnlockEnableInterrupt(fIrqLock, saved);
+	if (!fSlotLock) return;
+	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fSlotLock);
+	uint32_t activeHw = read32(kIOQcomUfsRegUtrldbr);
+	uint32_t completed = fInFlightMask & ~activeHw;
+	if (completed != 0u) {
+		fInFlightMask &= ~completed;
+		fSlotDoneMask |= completed;
+		while (completed != 0u) {
+			uint32_t s = (uint32_t)__builtin_ctz(completed);
+			completed &= ~(1u << s);
+			thread_wakeup((event_t)&fSlotWaitChan[s]);
+		}
+	} else if ((isVal & kIOQcomUfsIsErrMask) != 0u && fInFlightMask != 0u) {
+		/* Wake all in-flight waiters immediately on host/UTP error. */
+		uint32_t wakeMask = fInFlightMask;
+		while (wakeMask != 0u) {
+			uint32_t s = (uint32_t)__builtin_ctz(wakeMask);
+			wakeMask &= ~(1u << s);
+			thread_wakeup((event_t)&fSlotWaitChan[s]);
 		}
 	}
+	IOSimpleLockUnlockEnableInterrupt(fSlotLock, saved);
 }
 
 void
 IOQcomUFS::setupInterrupts(bool wantIrq)
 {
 	if (!wantIrq) {
-		SWEET_LOG_INFO("SWEET UFS: planID=U2 phase=irq-wcomb result=0 intid=%u irq-en=0 wcomb=%u desc-pa=%#llx bounce-pa=%#llx ie=0x0 detail=boot-arg-polled\n",
-		    kIOQcomUfsIntId, fDescWcomb ? 1u : 0u,
+		SWEET_LOG_INFO("SWEET UFS: planID=U2 phase=irq-wcomb result=0 intid=%u irq-en=0 wcomb=%u qd=%u sg=%u desc-pa=%#llx bounce-pa=%#llx ie=0x0 detail=boot-arg-polled\n",
+		    kIOQcomUfsIntId, fDescWcomb ? 1u : 0u, fQueueDepth, fDirectSgEnabled ? 1u : 0u,
 		    (unsigned long long)fDescPa, (unsigned long long)fBouncePa);
 		return;
 	}
 	if (!fProvider || !fProvider->propertyExists("IOInterruptSpecifiers")) {
-		SWEET_LOG_WARN("SWEET UFS: planID=U2 phase=irq-wcomb result=0 intid=%u irq-en=0 wcomb=%u desc-pa=%#llx bounce-pa=%#llx ie=0x0 detail=no-adt-irq\n",
-		    kIOQcomUfsIntId, fDescWcomb ? 1u : 0u,
+		SWEET_LOG_WARN("SWEET UFS: planID=U2 phase=irq-wcomb result=0 intid=%u irq-en=0 wcomb=%u qd=%u sg=%u desc-pa=%#llx bounce-pa=%#llx ie=0x0 detail=no-adt-irq\n",
+		    kIOQcomUfsIntId, fDescWcomb ? 1u : 0u, fQueueDepth, fDirectSgEnabled ? 1u : 0u,
 		    (unsigned long long)fDescPa, (unsigned long long)fBouncePa);
 		return;
 	}
@@ -741,8 +780,8 @@ IOQcomUFS::setupInterrupts(bool wantIrq)
 	}
 
 	__atomic_store_n(&fIrqEnabled, true, __ATOMIC_RELEASE);
-	SWEET_LOG_INFO("SWEET UFS: planID=U2 phase=irq-wcomb result=0 intid=%u irq-en=1 wcomb=%u desc-pa=%#llx bounce-pa=%#llx ie=%#x\n",
-	    kIOQcomUfsIntId, fDescWcomb ? 1u : 0u,
+	SWEET_LOG_INFO("SWEET UFS: planID=U2 phase=irq-wcomb result=0 intid=%u irq-en=1 wcomb=%u qd=%u sg=%u desc-pa=%#llx bounce-pa=%#llx ie=%#x\n",
+	    kIOQcomUfsIntId, fDescWcomb ? 1u : 0u, fQueueDepth, fDirectSgEnabled ? 1u : 0u,
 	    (unsigned long long)fDescPa, (unsigned long long)fBouncePa,
 	    kIOQcomUfsIeEnableMask);
 }
@@ -762,35 +801,168 @@ IOQcomUFS::teardownInterrupts(void)
 	}
 }
 
+/* ---- U3: Direct Scatter-Gather PRDT & 32-Slot Parallel UTRL Engine ---- */
+
+bool
+IOQcomUFS::buildDirectSg(const void *vaddr, uint32_t byteLen,
+    SgEntry *outEntries, uint32_t maxEntries, uint32_t *countOut) const
+{
+	if (!fDirectSgEnabled || !vaddr || !outEntries || !countOut || maxEntries == 0u) {
+		return false;
+	}
+	if (byteLen == 0u || (byteLen % kIOQcomUfsBlockSize) != 0u || byteLen > kIOQcomUfsBounceSize) {
+		return false;
+	}
+	/* Require 64-byte ARM64 cacheline alignment (also satisfies UFSHCI 4-byte PRDT DBA). */
+	if (((uintptr_t)vaddr & 63u) != 0u) {
+		return false;
+	}
+
+	uintptr_t curVa = (uintptr_t)vaddr;
+	uint32_t rem = byteLen;
+	uint32_t n = 0u;
+	while (rem > 0u) {
+		uintptr_t pageOff = curVa & (uintptr_t)PAGE_MASK;
+		uint32_t availInPage = (uint32_t)(PAGE_SIZE - pageOff);
+		uint32_t chunk = (rem < availInPage) ? rem : availInPage;
+
+		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)curVa);
+		if (pn == 0u) {
+			return false;
+		}
+		uint64_t pa = ((uint64_t)pn * (uint64_t)PAGE_SIZE) + (uint64_t)pageOff;
+		if (!fCap64As && (((pa + (uint64_t)chunk - 1ULL) >> 32) != 0ULL)) {
+			return false;
+		}
+		if (n > 0u &&
+		    outEntries[n - 1u].pa + outEntries[n - 1u].len == pa &&
+		    outEntries[n - 1u].len + chunk <= kIOQcomUfsPrdtChunk) {
+			outEntries[n - 1u].len += chunk;
+		} else {
+			if (n >= maxEntries) {
+				return false;
+			}
+			outEntries[n].pa = pa;
+			outEntries[n].len = chunk;
+			n++;
+		}
+		curVa += chunk;
+		rem -= chunk;
+	}
+	*countOut = n;
+	return (n > 0u);
+}
+
 IOReturn
-IOQcomUFS::issueScsiLocked(uint8_t lun, const uint8_t *cdb, unsigned cdbLen,
-    uint32_t len, bool write, bool authorizedWrite)
+IOQcomUFS::allocSlot(uint32_t *slotOut, uint8_t *tagOut)
+{
+	if (!fSlotLock || !slotOut || !tagOut) return kIOReturnNotReady;
+	bool canSleep = ml_get_interrupts_enabled() && !ml_at_interrupt_context() &&
+	    get_preemption_level() == 0;
+	uint64_t deadline = 0ULL;
+	nanoseconds_to_absolutetime(kUfsCmdTimeoutNs, &deadline);
+	deadline += mach_absolute_time();
+
+	for (;;) {
+		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fSlotLock);
+		if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+			IOSimpleLockUnlockEnableInterrupt(fSlotLock, saved);
+			return kIOReturnNotReady;
+		}
+		uint32_t freeMask = (~fSlotAllocMask) & fSlotLimitMask;
+		if (freeMask != 0u) {
+			uint32_t slot = (uint32_t)__builtin_ctz(freeMask);
+			uint32_t bit = (1u << slot);
+			fSlotAllocMask |= bit;
+			fSlotDoneMask &= ~bit;
+			uint8_t tag = ++fTag;
+			IOSimpleLockUnlockEnableInterrupt(fSlotLock, saved);
+			*slotOut = slot;
+			*tagOut = tag;
+			return kIOReturnSuccess;
+		}
+		__atomic_add_fetch(&fStats.slot_waits, 1ULL, __ATOMIC_RELAXED);
+		uint64_t now = mach_absolute_time();
+		if (now > deadline) {
+			IOSimpleLockUnlockEnableInterrupt(fSlotLock, saved);
+			return kIOReturnTimeout;
+		}
+		if (canSleep) {
+			fSlotWaiters++;
+			wait_result_t wr = assert_wait_deadline_with_leeway(
+			    (event_t)&fSlotFreeWaitChan, THREAD_UNINT,
+			    TIMEOUT_URGENCY_SYS_CRITICAL, deadline, 0);
+			IOSimpleLockUnlockEnableInterrupt(fSlotLock, saved);
+			if (wr == THREAD_WAITING) {
+				thread_block(THREAD_CONTINUE_NULL);
+			}
+			saved = IOSimpleLockLockDisableInterrupt(fSlotLock);
+			if (fSlotWaiters > 0u) fSlotWaiters--;
+			IOSimpleLockUnlockEnableInterrupt(fSlotLock, saved);
+		} else {
+			IOSimpleLockUnlockEnableInterrupt(fSlotLock, saved);
+			delay(1);
+		}
+	}
+}
+
+void
+IOQcomUFS::freeSlot(uint32_t slot)
+{
+	if (!fSlotLock || slot >= kIOQcomUfsMaxSlots) return;
+	uint32_t bit = (1u << slot);
+	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fSlotLock);
+	fInFlightMask &= ~bit;
+	fSlotDoneMask &= ~bit;
+	fSlotAllocMask &= ~bit;
+	if (fSlotWaiters > 0u) {
+		thread_wakeup((event_t)&fSlotFreeWaitChan);
+	}
+	IOSimpleLockUnlockEnableInterrupt(fSlotLock, saved);
+}
+
+IOReturn
+IOQcomUFS::executeScsiSlot(uint8_t lun, const uint8_t *cdb, unsigned cdbLen,
+    uint32_t len, bool write, bool authorizedWrite,
+    const SgEntry *sg, uint32_t sgCount, void *cacheVa, bool isBounce)
 {
 	if (!cdb || cdbLen == 0u || cdbLen > 16u || len > kIOQcomUfsBounceSize) {
+		return kIOReturnBadArgument;
+	}
+	if (len > 0u && (!sg || sgCount == 0u || sgCount > kIOQcomUfsPrdtMax)) {
 		return kIOReturnBadArgument;
 	}
 	/* Defense-in-depth gate: never allow write/destructive opcodes without explicit authorization. */
 	const uint8_t op = cdb[0];
 	const bool isDestructiveOp = (write || op == 0x2au || op == 0x8au || op == 0x42u || op == 0x04u);
 	if (isDestructiveOp && !authorizedWrite) {
-		fStats.write_refusals++;
+		__atomic_add_fetch(&fStats.write_refusals, 1ULL, __ATOMIC_RELAXED);
 		SWEET_LOG_WARN("SWEET UFS: planID=U1 phase=write-refuse lun=%u op=%#x reason=unauth-gate\n",
 		    lun, op);
 		return kIOReturnNotWritable;
 	}
 
-	UfsUtrd *utrd = (UfsUtrd *)(fDescVa + kIOQcomUfsDescUtrlOff);
-	UfsUcd *ucd   = (UfsUcd *)(fDescVa + kIOQcomUfsDescUcdOff);
-	uint64_t ucdPa    = fDescPa + kIOQcomUfsDescUcdOff;
-	uint64_t bouncePa = fBouncePa;
+	uint32_t slot = 0u;
+	uint8_t tag = 0u;
+	IOReturn allocRc = allocSlot(&slot, &tag);
+	if (allocRc != kIOReturnSuccess) {
+		return allocRc;
+	}
+
+	const uint32_t bit = (1u << slot);
+	const uint32_t utrdOff = kIOQcomUfsDescUtrlOff + slot * (uint32_t)sizeof(UfsUtrd);
+	const uint32_t ucdOff  = kIOQcomUfsDescUcdOff + slot * kIOQcomUfsUcdStride;
+	UfsUtrd *utrd = (UfsUtrd *)(fDescVa + utrdOff);
+	UfsUcd *ucd   = (UfsUcd *)(fDescVa + ucdOff);
+	uint64_t ucdPa = fDescPa + ucdOff;
 
 	memset(utrd, 0, sizeof(*utrd));
-	memset(ucd, 0, sizeof(*ucd));
+	memset(ucd, 0, offsetof(UfsUcd, prdt));
 
 	ucd->cmd[0]  = 0x01u;
 	ucd->cmd[1]  = len ? (write ? 0x20u : 0x40u) : 0x00u;
 	ucd->cmd[2]  = lun;
-	ucd->cmd[3]  = ++fTag;
+	ucd->cmd[3]  = tag;
 	ucd->cmd[12] = (uint8_t)(len >> 24);
 	ucd->cmd[13] = (uint8_t)(len >> 16);
 	ucd->cmd[14] = (uint8_t)(len >> 8);
@@ -803,54 +975,56 @@ IOQcomUFS::issueScsiLocked(uint8_t lun, const uint8_t *cdb, unsigned cdbLen,
 	utrd->ucdbau = (uint32_t)(ucdPa >> 32);
 	utrd->resp   = ((512u / 4u) << 16) | (512u / 4u);
 	if (len) {
-		uint32_t n = 0u;
-		for (uint32_t done = 0u; done < len; done += kIOQcomUfsPrdtChunk, n++) {
-			uint32_t chunk = (len - done < kIOQcomUfsPrdtChunk) ? (len - done) : kIOQcomUfsPrdtChunk;
-			ucd->prdt[n].addrLo = (uint32_t)(bouncePa + done);
-			ucd->prdt[n].addrHi = (uint32_t)((bouncePa + done) >> 32);
-			ucd->prdt[n].dbc    = chunk - 1u;
+		for (uint32_t n = 0u; n < sgCount; ++n) {
+			ucd->prdt[n].addrLo = (uint32_t)sg[n].pa;
+			ucd->prdt[n].addrHi = (uint32_t)(sg[n].pa >> 32);
+			ucd->prdt[n].rsvd   = 0u;
+			ucd->prdt[n].dbc    = sg[n].len - 1u;
 		}
-		utrd->prdt = ((1024u / 4u) << 16) | n;
+		utrd->prdt = ((1024u / 4u) << 16) | sgCount;
 	}
 
 	/* Zero descriptor cache flushes when fDescWcomb == true! */
 	if (!fDescWcomb) {
 		if (fCacheOpt) {
-			descClean(kIOQcomUfsDescUtrlOff, sizeof(*utrd));
-			descClean(kIOQcomUfsDescUcdOff, 16u + cdbLen);
-			descSync(kIOQcomUfsDescUcdOff + (uint32_t)offsetof(UfsUcd, resp), sizeof(ucd->resp));
+			descClean(utrdOff, sizeof(*utrd));
+			descClean(ucdOff, 16u + cdbLen);
+			descSync(ucdOff + (uint32_t)offsetof(UfsUcd, resp), sizeof(ucd->resp));
 			if (len) {
-				descClean(kIOQcomUfsDescUcdOff + (uint32_t)offsetof(UfsUcd, prdt),
-				    (utrd->prdt & 0xffffu) * (uint32_t)sizeof(ucd->prdt[0]));
+				descClean(ucdOff + (uint32_t)offsetof(UfsUcd, prdt),
+				    sgCount * (uint32_t)sizeof(ucd->prdt[0]));
 			}
 		} else {
-			descSync(kIOQcomUfsDescUtrlOff, sizeof(*utrd));
-			descSync(kIOQcomUfsDescUcdOff, sizeof(*ucd));
+			descSync(utrdOff, sizeof(*utrd));
+			descSync(ucdOff, sizeof(*ucd));
 		}
 	}
-	if (len) {
+	if (len && cacheVa) {
 		if (fCacheOpt && write) {
-			bounceClean(0u, len);
+			CleanPoC_DcacheRegion((vm_offset_t)cacheVa, (size_t)len);
 		} else {
-			bounceSync(0u, len);
+			FlushPoC_DcacheRegion((vm_offset_t)cacheVa, (size_t)len);
 		}
 	}
 	ufsMemoryBarrier();
 
 	bool canSleep = ml_get_interrupts_enabled() && !ml_at_interrupt_context() &&
 	    get_preemption_level() == 0;
-	bool useIrq = __atomic_load_n(&fIrqEnabled, __ATOMIC_ACQUIRE) &&
-	    fIrqLock != NULL && canSleep;
-
-	if (useIrq) {
-		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fIrqLock);
-		fSlotDone = false;
-		fIrqAccumIs = 0u;
-		IOSimpleLockUnlockEnableInterrupt(fIrqLock, saved);
-	}
+	bool irqActive = __atomic_load_n(&fIrqEnabled, __ATOMIC_ACQUIRE);
+	bool useIrq = irqActive && canSleep;
 
 	uint64_t cmdT0 = mach_absolute_time();
-	write32(kIOQcomUfsRegUtrldbr, 1u);
+	{
+		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fSlotLock);
+		fSlotDoneMask &= ~bit;
+		fInFlightMask |= bit;
+		uint32_t inFlight = (uint32_t)__builtin_popcount(fInFlightMask);
+		if (inFlight > fMaxInFlight) {
+			fMaxInFlight = inFlight;
+		}
+		write32(kIOQcomUfsRegUtrldbr, bit);
+		IOSimpleLockUnlockEnableInterrupt(fSlotLock, saved);
+	}
 
 	uint64_t deadline = 0ULL;
 	nanoseconds_to_absolutetime(kUfsCmdTimeoutNs, &deadline);
@@ -864,84 +1038,107 @@ IOQcomUFS::issueScsiLocked(uint8_t lun, const uint8_t *cdb, unsigned cdbLen,
 		nanoseconds_to_absolutetime(kUfsCmdSleepNs, &sleepInterval);
 	}
 
-	while (read32(kIOQcomUfsRegUtrldbr) & 1u) {
-		uint64_t now = mach_absolute_time();
-		if (now > deadline) {
-			write32(kIOQcomUfsRegUtrlclr, ~1u);
-			if (fAh8Configured) {
-				writeAhitLocked(0u);
-				fAh8Configured = false;
-				fAh8IdleMs = 0u;
-				fAh8AhitValue = 0u;
-			}
-			if (useIrq) {
-				__atomic_store_n(&fIrqEnabled, false, __ATOMIC_RELEASE);
-				write32(kIOQcomUfsRegIe, 0u);
-				SWEET_LOG_WARN("SWEET UFS: planID=U2 phase=irq-fallback reason=timeout op=%#x\n", op);
-			}
-			SWEET_LOG_ERROR("SWEET UFS: command %#x lun=%u timed out\n", op, lun);
-			return kIOReturnTimeout;
+	for (;;) {
+		if (useIrq && !__atomic_load_n(&fIrqEnabled, __ATOMIC_ACQUIRE)) {
+			useIrq = false;
 		}
 		if (useIrq) {
-			IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fIrqLock);
-			if (!fSlotDone && (read32(kIOQcomUfsRegUtrldbr) & 1u) != 0u) {
-				wait_result_t wr = assert_wait_deadline_with_leeway(
-				    (event_t)&fIrqWaitChan, THREAD_UNINT,
-				    TIMEOUT_URGENCY_SYS_CRITICAL, deadline, 0);
-				IOSimpleLockUnlockEnableInterrupt(fIrqLock, saved);
-				if (wr == THREAD_WAITING) {
-					thread_block(THREAD_CONTINUE_NULL);
-				}
-			} else {
-				IOSimpleLockUnlockEnableInterrupt(fIrqLock, saved);
-				if ((read32(kIOQcomUfsRegUtrldbr) & 1u) != 0u) {
-					delay(1);
-				}
+			IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fSlotLock);
+			bool done = ((fSlotDoneMask & bit) != 0u) ||
+			    ((read32(kIOQcomUfsRegUtrldbr) & bit) == 0u);
+			if (done) {
+				fInFlightMask &= ~bit;
+				fSlotDoneMask |= bit;
+				IOSimpleLockUnlockEnableInterrupt(fSlotLock, saved);
+				break;
 			}
-		} else if (sleepable && now >= spinUntil) {
-			uint64_t rem = deadline - now;
-			uint64_t wake = now + ((sleepInterval < rem) ? sleepInterval : rem);
-			if (assert_wait_deadline_with_leeway((event_t)&fWaitSleep, THREAD_UNINT,
-			    TIMEOUT_URGENCY_SYS_CRITICAL, wake, 0) == THREAD_WAITING) {
+			uint64_t now = mach_absolute_time();
+			if (now > deadline) {
+				fInFlightMask &= ~bit;
+				uint32_t peerWake = fInFlightMask;
+				__atomic_store_n(&fIrqEnabled, false, __ATOMIC_RELEASE);
+				write32(kIOQcomUfsRegIe, 0u);
+				write32(kIOQcomUfsRegUtrlclr, ~bit);
+				while (peerWake != 0u) {
+					uint32_t ps = (uint32_t)__builtin_ctz(peerWake);
+					peerWake &= ~(1u << ps);
+					thread_wakeup((event_t)&fSlotWaitChan[ps]);
+				}
+				IOSimpleLockUnlockEnableInterrupt(fSlotLock, saved);
+				freeSlot(slot);
+				(void)disableAutoHibernate("scsi-timeout");
+				SWEET_LOG_WARN("SWEET UFS: planID=U2 phase=irq-fallback reason=timeout op=%#x slot=%u\n", op, slot);
+				SWEET_LOG_ERROR("SWEET UFS: command %#x lun=%u slot=%u timed out\n", op, lun, slot);
+				return kIOReturnTimeout;
+			}
+			wait_result_t wr = assert_wait_deadline_with_leeway(
+			    (event_t)&fSlotWaitChan[slot], THREAD_UNINT,
+			    TIMEOUT_URGENCY_SYS_CRITICAL, deadline, 0);
+			IOSimpleLockUnlockEnableInterrupt(fSlotLock, saved);
+			if (wr == THREAD_WAITING) {
 				thread_block(THREAD_CONTINUE_NULL);
 			}
 		} else {
-			delay(1);
+			if ((read32(kIOQcomUfsRegUtrldbr) & bit) == 0u) {
+				break;
+			}
+			uint64_t now = mach_absolute_time();
+			if (now > deadline) {
+				write32(kIOQcomUfsRegUtrlclr, ~bit);
+				freeSlot(slot);
+				(void)disableAutoHibernate("scsi-timeout");
+				SWEET_LOG_ERROR("SWEET UFS: command %#x lun=%u slot=%u timed out\n", op, lun, slot);
+				return kIOReturnTimeout;
+			}
+			if (sleepable && now >= spinUntil) {
+				uint64_t rem = deadline - now;
+				uint64_t wake = now + ((sleepInterval < rem) ? sleepInterval : rem);
+				if (assert_wait_deadline_with_leeway((event_t)&fSlotWaitChan[slot], THREAD_UNINT,
+				    TIMEOUT_URGENCY_SYS_CRITICAL, wake, 0) == THREAD_WAITING) {
+					thread_block(THREAD_CONTINUE_NULL);
+				}
+			} else {
+				delay(1);
+			}
 		}
 	}
 	ufsReadBarrier();
 
 	if (useIrq) {
-		fStats.irq_cmds++;
+		__atomic_add_fetch(&fStats.irq_cmds, 1ULL, __ATOMIC_RELAXED);
 	} else {
-		fStats.poll_cmds++;
-		uint32_t isVal = read32(kIOQcomUfsRegIs);
-		if (isVal != 0u) {
-			write32(kIOQcomUfsRegIs, isVal);
-			if (isVal & (kIOQcomUfsIsUhesBit | kIOQcomUfsIsUhxsBit)) {
-				observeInterruptStatus(isVal);
+		__atomic_add_fetch(&fStats.poll_cmds, 1ULL, __ATOMIC_RELAXED);
+		if (!irqActive) {
+			uint32_t isVal = read32(kIOQcomUfsRegIs);
+			if (isVal != 0u) {
+				write32(kIOQcomUfsRegIs, isVal);
+				if (isVal & (kIOQcomUfsIsUhesBit | kIOQcomUfsIsUhxsBit)) {
+					observeInterruptStatus(isVal);
+				}
 			}
 		}
 	}
 
 	if (!fDescWcomb) {
-		descSync(kIOQcomUfsDescUtrlOff, sizeof(*utrd));
+		descSync(utrdOff, sizeof(*utrd));
 		if (fCacheOpt) {
-			descSync(kIOQcomUfsDescUcdOff + (uint32_t)offsetof(UfsUcd, resp), sizeof(ucd->resp));
+			descSync(ucdOff + (uint32_t)offsetof(UfsUcd, resp), sizeof(ucd->resp));
 		} else {
-			descSync(kIOQcomUfsDescUcdOff, sizeof(*ucd));
+			descSync(ucdOff, sizeof(*ucd));
 		}
 	}
-	if (len && !(fCacheOpt && write)) {
-		bounceSync(0u, len);
+	if (len && cacheVa && !(fCacheOpt && write)) {
+		FlushPoC_DcacheRegion((vm_offset_t)cacheVa, (size_t)len);
 	}
 
 	uint32_t ocs = utrd->dw2 & 0xffu;
-	if (ocs != 0u || ucd->resp[0] != 0x21u || ucd->resp[6] != 0u || ucd->resp[7] != 0u) {
-		/* Suppress noisy log on expected initial TUR unit-attention (0x00, status 0x02). */
-		if (!(op == 0x00u && ocs == 0u && ucd->resp[0] == 0x21u && ucd->resp[7] == 0x02u)) {
-			SWEET_LOG_WARN("SWEET UFS: cmd %#x lun=%u failed ocs=%#x upiu=%#x rsp=%#x st=%#x\n",
-			    op, lun, ocs, ucd->resp[0], ucd->resp[6], ucd->resp[7]);
+	uint8_t rsp0 = ucd->resp[0], rsp6 = ucd->resp[6], rsp7 = ucd->resp[7];
+	freeSlot(slot);
+
+	if (ocs != 0u || rsp0 != 0x21u || rsp6 != 0u || rsp7 != 0u) {
+		if (!(op == 0x00u && ocs == 0u && rsp0 == 0x21u && rsp7 == 0x02u)) {
+			SWEET_LOG_WARN("SWEET UFS: cmd %#x lun=%u slot=%u failed ocs=%#x upiu=%#x rsp=%#x st=%#x\n",
+			    op, lun, slot, ocs, rsp0, rsp6, rsp7);
 		}
 		return kIOReturnIOError;
 	}
@@ -955,69 +1152,136 @@ IOQcomUFS::issueScsiLocked(uint8_t lun, const uint8_t *cdb, unsigned cdbLen,
 		else if (cmdUs < 500ULL) bucket = 1u;
 		else if (cmdUs < 2000ULL) bucket = 2u;
 		else if (cmdUs < 10000ULL) bucket = 3u;
-		fStats.lat_hist[bucket]++;
-		if (op == 0x28u) {
-			fStats.rd_cmds++;
-			fStats.rd_bytes += len;
-			fStats.rd_us += cmdUs;
-			if (cmdUs > fStats.rd_max_us) fStats.rd_max_us = cmdUs;
+		__atomic_add_fetch(&fStats.lat_hist[bucket], 1ULL, __ATOMIC_RELAXED);
+		if (isBounce) {
+			__atomic_add_fetch(&fStats.bounce_cmds, 1ULL, __ATOMIC_RELAXED);
 		} else {
-			fStats.wr_cmds++;
-			fStats.wr_bytes += len;
-			fStats.wr_us += cmdUs;
-			if (cmdUs > fStats.wr_max_us) fStats.wr_max_us = cmdUs;
+			__atomic_add_fetch(&fStats.sg_cmds, 1ULL, __ATOMIC_RELAXED);
+			__atomic_add_fetch(&fStats.sg_bytes, (uint64_t)len, __ATOMIC_RELAXED);
+		}
+		if (op == 0x28u) {
+			__atomic_add_fetch(&fStats.rd_cmds, 1ULL, __ATOMIC_RELAXED);
+			__atomic_add_fetch(&fStats.rd_bytes, (uint64_t)len, __ATOMIC_RELAXED);
+			__atomic_add_fetch(&fStats.rd_us, cmdUs, __ATOMIC_RELAXED);
+			atomicMaxU64(&fStats.rd_max_us, cmdUs);
+		} else {
+			__atomic_add_fetch(&fStats.wr_cmds, 1ULL, __ATOMIC_RELAXED);
+			__atomic_add_fetch(&fStats.wr_bytes, (uint64_t)len, __ATOMIC_RELAXED);
+			__atomic_add_fetch(&fStats.wr_us, cmdUs, __ATOMIC_RELAXED);
+			atomicMaxU64(&fStats.wr_max_us, cmdUs);
 		}
 	} else if (op == 0x35u) {
-		fStats.sync_cmds++;
-		fStats.sync_us += cmdUs;
-		if (cmdUs > fStats.sync_max_us) fStats.sync_max_us = cmdUs;
+		__atomic_add_fetch(&fStats.sync_cmds, 1ULL, __ATOMIC_RELAXED);
+		__atomic_add_fetch(&fStats.sync_us, cmdUs, __ATOMIC_RELAXED);
+		atomicMaxU64(&fStats.sync_max_us, cmdUs);
 	}
 	return kIOReturnSuccess;
 }
 
 IOReturn
-IOQcomUFS::issueReadBlocksLocked(uint8_t lun, uint64_t lba, uint32_t count)
+IOQcomUFS::issueReadBlocksBounceLocked(uint8_t lun, uint64_t lba, uint32_t count)
 {
 	if (count == 0u || count > kUfsMaxBounceBlks || lba > UINT32_MAX ||
 	    lba + (uint64_t)count - 1ULL > UINT32_MAX) {
 		return kIOReturnBadArgument;
+	}
+	uint32_t len = count * kIOQcomUfsBlockSize;
+	SgEntry sg[kIOQcomUfsBounceSize / kIOQcomUfsPrdtChunk];
+	uint32_t n = 0u;
+	for (uint32_t done = 0u; done < len; done += kIOQcomUfsPrdtChunk, ++n) {
+		uint32_t chunk = (len - done < kIOQcomUfsPrdtChunk) ? (len - done) : kIOQcomUfsPrdtChunk;
+		sg[n].pa = fBouncePa + done;
+		sg[n].len = chunk;
 	}
 	uint8_t cdb[10] = {
 		0x28u, 0u,
 		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
 		0u, (uint8_t)(count >> 8), (uint8_t)count, 0u
 	};
-	return issueScsiLocked(lun, cdb, sizeof(cdb), count * kIOQcomUfsBlockSize, false, false);
+	return executeScsiSlot(lun, cdb, sizeof(cdb), len, false, false, sg, n, (void *)fBounceVa, true);
 }
 
 IOReturn
-IOQcomUFS::issueWriteBlocksLocked(uint8_t lun, uint64_t lba, uint32_t count)
+IOQcomUFS::issueWriteBlocksBounceLocked(uint8_t lun, uint64_t lba, uint32_t count)
 {
-	if (!authorizeWriteRangeLocked(lun, lba, count)) {
-		fStats.write_refusals++;
+	if (!authorizeWriteRange(lun, lba, count)) {
+		__atomic_add_fetch(&fStats.write_refusals, 1ULL, __ATOMIC_RELAXED);
 		SWEET_LOG_WARN("SWEET UFS: planID=U1 phase=write-refuse lun=%u lba=%#llx cnt=%u reason=policy\n",
 		    lun, (unsigned long long)lba, count);
 		return kIOReturnNotWritable;
+	}
+	uint32_t len = count * kIOQcomUfsBlockSize;
+	SgEntry sg[kIOQcomUfsBounceSize / kIOQcomUfsPrdtChunk];
+	uint32_t n = 0u;
+	for (uint32_t done = 0u; done < len; done += kIOQcomUfsPrdtChunk, ++n) {
+		uint32_t chunk = (len - done < kIOQcomUfsPrdtChunk) ? (len - done) : kIOQcomUfsPrdtChunk;
+		sg[n].pa = fBouncePa + done;
+		sg[n].len = chunk;
 	}
 	uint8_t cdb[10] = {
 		0x2au, 0u,
 		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
 		0u, (uint8_t)(count >> 8), (uint8_t)count, 0u
 	};
-	return issueScsiLocked(lun, cdb, sizeof(cdb), count * kIOQcomUfsBlockSize, true, true);
+	return executeScsiSlot(lun, cdb, sizeof(cdb), len, true, true, sg, n, (void *)fBounceVa, true);
 }
 
 IOReturn
-IOQcomUFS::issueSyncCacheLocked(uint8_t lun, bool fromLogThread)
+IOQcomUFS::issueReadBlocksDirect(uint8_t lun, uint64_t lba, uint32_t count, void *buf)
+{
+	if (count == 0u || count > kUfsMaxBounceBlks || lba > UINT32_MAX ||
+	    lba + (uint64_t)count - 1ULL > UINT32_MAX || !buf) {
+		return kIOReturnBadArgument;
+	}
+	uint32_t len = count * kIOQcomUfsBlockSize;
+	SgEntry sg[kIOQcomUfsPrdtMax];
+	uint32_t sgCount = 0u;
+	if (!buildDirectSg(buf, len, sg, kIOQcomUfsPrdtMax, &sgCount)) {
+		return kIOReturnUnsupported;
+	}
+	uint8_t cdb[10] = {
+		0x28u, 0u,
+		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
+		0u, (uint8_t)(count >> 8), (uint8_t)count, 0u
+	};
+	return executeScsiSlot(lun, cdb, sizeof(cdb), len, false, false, sg, sgCount, buf, false);
+}
+
+IOReturn
+IOQcomUFS::issueWriteBlocksDirect(uint8_t lun, uint64_t lba, uint32_t count, const void *buf)
+{
+	if (!authorizeWriteRange(lun, lba, count)) {
+		__atomic_add_fetch(&fStats.write_refusals, 1ULL, __ATOMIC_RELAXED);
+		SWEET_LOG_WARN("SWEET UFS: planID=U1 phase=write-refuse lun=%u lba=%#llx cnt=%u reason=policy\n",
+		    lun, (unsigned long long)lba, count);
+		return kIOReturnNotWritable;
+	}
+	if (!buf) return kIOReturnBadArgument;
+	uint32_t len = count * kIOQcomUfsBlockSize;
+	SgEntry sg[kIOQcomUfsPrdtMax];
+	uint32_t sgCount = 0u;
+	if (!buildDirectSg(buf, len, sg, kIOQcomUfsPrdtMax, &sgCount)) {
+		return kIOReturnUnsupported;
+	}
+	uint8_t cdb[10] = {
+		0x2au, 0u,
+		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
+		0u, (uint8_t)(count >> 8), (uint8_t)count, 0u
+	};
+	return executeScsiSlot(lun, cdb, sizeof(cdb), len, true, true, sg, sgCount, const_cast<void *>(buf), false);
+}
+
+IOReturn
+IOQcomUFS::issueSyncCache(uint8_t lun, bool fromLogThread)
 {
 	static const uint8_t cdb[10] = { 0x35u };
 	uint64_t t0 = fromLogThread ? mach_absolute_time() : 0ULL;
-	IOReturn rc = issueScsiLocked(lun, cdb, sizeof(cdb), 0u, false, false);
+	IOReturn rc = executeScsiSlot(lun, cdb, sizeof(cdb), 0u, false, false, NULL, 0u, NULL, true);
 	if (fromLogThread && rc == kIOReturnSuccess) {
 		uint64_t ns = 0ULL;
 		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
-		fStats.log_sync_cmds++;
-		fStats.log_sync_us += ns / 1000ULL;
+		__atomic_add_fetch(&fStats.log_sync_cmds, 1ULL, __ATOMIC_RELAXED);
+		__atomic_add_fetch(&fStats.log_sync_us, ns / 1000ULL, __ATOMIC_RELAXED);
 	}
 	return rc;
 }
@@ -1030,14 +1294,14 @@ IOQcomUFS::scanLunGptLocked(uint8_t lun, const char *rootName, bool rootRw,
 	static const uint8_t tur[6] = { 0x00u };
 	IOReturn rc = kIOReturnIOError;
 	for (int i = 0; i < 3; ++i) {
-		rc = issueScsiLocked(lun, tur, sizeof(tur), 0u, false, false);
+		rc = executeScsiSlot(lun, tur, sizeof(tur), 0u, false, false, NULL, 0u, NULL, true);
 		if (rc == kIOReturnSuccess) break;
 	}
 	if (rc != kIOReturnSuccess) {
 		return rc;
 	}
 
-	rc = issueReadBlocksLocked(lun, 1ULL, 1u);
+	rc = issueReadBlocksBounceLocked(lun, 1ULL, 1u);
 	if (rc != kIOReturnSuccess) return rc;
 
 	const uint8_t *b = (const uint8_t *)fBounceVa;
@@ -1056,7 +1320,7 @@ IOQcomUFS::scanLunGptLocked(uint8_t lun, const char *rootName, bool rootRw,
 
 	uint32_t entryBlocks = (uint32_t)(((uint64_t)nent * (uint64_t)esz + kIOQcomUfsBlockSize - 1ULL) /
 	    kIOQcomUfsBlockSize);
-	rc = issueReadBlocksLocked(lun, entryLba, entryBlocks);
+	rc = issueReadBlocksBounceLocked(lun, entryLba, entryBlocks);
 	if (rc != kIOReturnSuccess) return rc;
 
 	uint32_t added = 0u;
@@ -1123,17 +1387,15 @@ IOQcomUFS::scanLunGptLocked(uint8_t lun, const char *rootName, bool rootRw,
 }
 
 void
-IOQcomUFS::recordLockWaitLocked(uint64_t waitStartTicks)
+IOQcomUFS::recordLockWait(uint64_t waitStartTicks)
 {
 	uint64_t ns = 0ULL;
 	absolutetime_to_nanoseconds(mach_absolute_time() - waitStartTicks, &ns);
 	uint64_t us = ns / 1000ULL;
 	if (us >= 10ULL) {
-		fStats.lock_waits++;
-		fStats.lock_wait_us += us;
-		if (us > fStats.lock_wait_max_us) {
-			fStats.lock_wait_max_us = us;
-		}
+		__atomic_add_fetch(&fStats.lock_waits, 1ULL, __ATOMIC_RELAXED);
+		__atomic_add_fetch(&fStats.lock_wait_us, us, __ATOMIC_RELAXED);
+		atomicMaxU64(&fStats.lock_wait_max_us, us);
 	}
 }
 
@@ -1149,13 +1411,15 @@ IOQcomUFS::activateStorage(sweet_ufs_part_info_t *rootOut, bool *ssdAttrsOut)
 	(void)PE_parse_boot_argn("ufsroot", rootName, sizeof(rootName));
 
 	uint32_t rwFlag = 0u, cacheFlag = 1u, waitFlag = 0u, ssdFlag = 1u;
-	uint32_t irqFlag = 1u, wcombFlag = 1u;
+	uint32_t irqFlag = 1u, wcombFlag = 1u, sgFlag = 1u, qdArg = kIOQcomUfsCommandPool;
 	(void)PE_parse_boot_argn("ufsrw", &rwFlag, sizeof(rwFlag));
 	(void)PE_parse_boot_argn("ufscache", &cacheFlag, sizeof(cacheFlag));
 	(void)PE_parse_boot_argn("ufswait", &waitFlag, sizeof(waitFlag));
 	(void)PE_parse_boot_argn("ufsssd", &ssdFlag, sizeof(ssdFlag));
 	(void)PE_parse_boot_argn("ufsirq", &irqFlag, sizeof(irqFlag));
 	(void)PE_parse_boot_argn("ufswcomb", &wcombFlag, sizeof(wcombFlag));
+	(void)PE_parse_boot_argn("ufssg", &sgFlag, sizeof(sgFlag));
+	(void)PE_parse_boot_argn("ufsqd", &qdArg, sizeof(qdArg));
 
 	char rwPartsCsv[128];
 	rwPartsCsv[0] = '\0';
@@ -1173,13 +1437,21 @@ IOQcomUFS::activateStorage(sweet_ufs_part_info_t *rootOut, bool *ssdAttrsOut)
 		return kIOReturnSuccess;
 	}
 
-	fCacheOpt  = (cacheFlag != 0u);
-	fWaitSleep = (waitFlag == 1u);
-	fSsdAttrs  = (ssdFlag != 0u);
-	bool wantWcomb = (wcombFlag != 0u);
-
 	uint32_t cap = read32(kIOQcomUfsRegCap);
-	bool cap64 = ((cap & kIOQcomUfsCap64AsBit) != 0u);
+	uint32_t hwSlots = (cap & kIOQcomUfsCapNutrsMask) + 1u;
+	if (hwSlots == 0u || hwSlots > kIOQcomUfsMaxSlots) hwSlots = kIOQcomUfsMaxSlots;
+	if (qdArg == 0u) qdArg = 1u;
+	if (qdArg > hwSlots) qdArg = hwSlots;
+
+	fCacheOpt        = (cacheFlag != 0u);
+	fWaitSleep       = (waitFlag == 1u);
+	fSsdAttrs        = (ssdFlag != 0u);
+	fDirectSgEnabled = (sgFlag != 0u);
+	fQueueDepth      = qdArg;
+	fSlotLimitMask   = (qdArg >= 32u) ? 0xffffffffu : ((1u << qdArg) - 1u);
+	bool wantWcomb   = (wcombFlag != 0u);
+	bool cap64       = ((cap & kIOQcomUfsCap64AsBit) != 0u);
+	fCap64As         = cap64;
 	mach_vm_address_t physMask = cap64 ? 0ULL : 0xffffffffULL;
 
 	IOOptionBits descOpts = kIODirectionInOut | kIOMemoryPhysicallyContiguous |
@@ -1279,7 +1551,7 @@ IOQcomUFS::activateStorage(sweet_ufs_part_info_t *rootOut, bool *ssdAttrsOut)
 		if (p.writable) rwCount++;
 		if (p.lun == 4u && strcmp(p.name, "modem_a") == 0) {
 			hasModemA = true;
-			if (issueReadBlocksLocked(4u, p.first_block, 1u) == kIOReturnSuccess) {
+			if (issueReadBlocksBounceLocked(4u, p.first_block, 1u) == kIOReturnSuccess) {
 				const uint8_t *sec0 = (const uint8_t *)fBounceVa;
 				modemAFatOk = (sec0[510] == 0x55u && sec0[511] == 0xAAu);
 			}
@@ -1290,7 +1562,8 @@ IOQcomUFS::activateStorage(sweet_ufs_part_info_t *rootOut, bool *ssdAttrsOut)
 		}
 	}
 
-	fStorageActive = true;
+	__atomic_store_n(&fPartitionCount, fPartitionCount, __ATOMIC_RELEASE);
+	__atomic_store_n(&fStorageActive, true, __ATOMIC_RELEASE);
 	sweet_ufs_part_info_t rootCopy = fPartitions[fRootPartIndex];
 	uint32_t totalParts = fPartitionCount;
 	uint64_t dmaPaCopy = fDescPa;
@@ -1351,7 +1624,7 @@ IOReturn
 IOQcomUFS::reportCommandPoolSize(uint32_t *depthOut) const
 {
 	if (!depthOut) return kIOReturnBadArgument;
-	*depthOut = kIOQcomUfsCommandPool;
+	*depthOut = fQueueDepth ? fQueueDepth : kIOQcomUfsCommandPool;
 	return kIOReturnSuccess;
 }
 
@@ -1360,45 +1633,52 @@ IOQcomUFS::doSyncReadWrite(uint8_t lun, uint64_t blockStart, uint32_t blockCount
     void *buffer, bool isWrite)
 {
 	if (!buffer || blockCount == 0u) return kIOReturnBadArgument;
-	if (!fLock) return kIOReturnNotReady;
-
-	uint64_t lkT0 = mach_absolute_time();
-	IOLockLock(fLock);
-	recordLockWaitLocked(lkT0);
-
-	if (!fReady || fStopping || !fStorageActive) {
-		IOLockUnlock(fLock);
+	if (!__atomic_load_n(&fStorageActive, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
 		return kIOReturnNotReady;
 	}
 
 	uint8_t *p = (uint8_t *)buffer;
-	void *bounce = (void *)fBounceVa;
 	IOReturn rc = kIOReturnSuccess;
 	uint32_t done = 0u;
 	while (done < blockCount) {
 		uint32_t chunk = blockCount - done;
 		if (chunk > kUfsMaxBounceBlks) chunk = kUfsMaxBounceBlks;
-		uint32_t bytes = chunk * kIOQcomUfsBlockSize;
-		if (isWrite) {
-			if (!authorizeWriteRangeLocked(lun, blockStart + done, chunk)) {
-				fStats.write_refusals++;
-				SWEET_LOG_WARN("SWEET UFS: planID=U1 phase=write-refuse lun=%u lba=%#llx cnt=%u reason=policy\n",
-				    lun, (unsigned long long)(blockStart + done), chunk);
-				rc = kIOReturnNotWritable;
-				break;
+		uint64_t lba = blockStart + done;
+		uint8_t *chunkPtr = p + (size_t)done * kIOQcomUfsBlockSize;
+
+		if (isWrite && !authorizeWriteRange(lun, lba, chunk)) {
+			__atomic_add_fetch(&fStats.write_refusals, 1ULL, __ATOMIC_RELAXED);
+			SWEET_LOG_WARN("SWEET UFS: planID=U1 phase=write-refuse lun=%u lba=%#llx cnt=%u reason=policy\n",
+			    lun, (unsigned long long)lba, chunk);
+			rc = kIOReturnNotWritable;
+			break;
+		}
+
+		/* U3 fast path: zero-copy direct Scatter-Gather PRDT, ZERO bounce lock! */
+		rc = isWrite ? issueWriteBlocksDirect(lun, lba, chunk, chunkPtr)
+		             : issueReadBlocksDirect(lun, lba, chunk, chunkPtr);
+		if (rc == kIOReturnUnsupported) {
+			/* Fallback path: bounce buffer (only for unaligned/non-kernel VAs or ufssg=0). */
+			uint64_t lkT0 = mach_absolute_time();
+			IOLockLock(fBounceLock);
+			recordLockWait(lkT0);
+			uint32_t bytes = chunk * kIOQcomUfsBlockSize;
+			void *bounce = (void *)fBounceVa;
+			if (isWrite) {
+				memcpy(bounce, chunkPtr, bytes);
+				rc = issueWriteBlocksBounceLocked(lun, lba, chunk);
+			} else {
+				rc = issueReadBlocksBounceLocked(lun, lba, chunk);
+				if (rc == kIOReturnSuccess) {
+					memcpy(chunkPtr, bounce, bytes);
+				}
 			}
-			memcpy(bounce, p + (size_t)done * kIOQcomUfsBlockSize, bytes);
-			rc = issueWriteBlocksLocked(lun, blockStart + done, chunk);
-		} else {
-			rc = issueReadBlocksLocked(lun, blockStart + done, chunk);
-			if (rc == kIOReturnSuccess) {
-				memcpy(p + (size_t)done * kIOQcomUfsBlockSize, bounce, bytes);
-			}
+			IOLockUnlock(fBounceLock);
 		}
 		if (rc != kIOReturnSuccess) break;
 		done += chunk;
 	}
-	IOLockUnlock(fLock);
 	return rc;
 }
 
@@ -1418,17 +1698,11 @@ IOQcomUFS::doAsyncReadWrite(uint8_t lun, uint64_t blockStart, uint32_t blockCoun
 IOReturn
 IOQcomUFS::doSynchronizeCache(uint8_t lun, bool fromLogThread)
 {
-	if (!fLock) return kIOReturnNotReady;
-	uint64_t lkT0 = mach_absolute_time();
-	IOLockLock(fLock);
-	recordLockWaitLocked(lkT0);
-	if (!fReady || fStopping || !fStorageActive) {
-		IOLockUnlock(fLock);
+	if (!__atomic_load_n(&fStorageActive, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
 		return kIOReturnNotReady;
 	}
-	IOReturn rc = issueSyncCacheLocked(lun, fromLogThread);
-	IOLockUnlock(fLock);
-	return rc;
+	return issueSyncCache(lun, fromLogThread);
 }
 
 IOReturn
@@ -1436,21 +1710,27 @@ IOQcomUFS::doReadWritePartitionBytes(uint8_t lun, uint64_t partFirstBlock,
     uint64_t partBlockCount, uint64_t byteOffset, void *buffer, uint32_t byteLen, bool isWrite)
 {
 	if (byteLen == 0u) return kIOReturnSuccess;
-	if (!buffer || !fLock) return kIOReturnBadArgument;
+	if (!buffer || !fBounceLock) return kIOReturnBadArgument;
 
 	uint64_t partBytes = partBlockCount * (uint64_t)kIOQcomUfsBlockSize;
 	if (byteOffset > partBytes || (uint64_t)byteLen > partBytes - byteOffset) {
 		return kIOReturnBadArgument;
 	}
-
-	uint64_t lkT0 = mach_absolute_time();
-	IOLockLock(fLock);
-	recordLockWaitLocked(lkT0);
-
-	if (!fReady || fStopping || !fStorageActive) {
-		IOLockUnlock(fLock);
+	if (!__atomic_load_n(&fStorageActive, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
 		return kIOReturnNotReady;
 	}
+
+	/* U3 fast path: 4 KiB block-aligned I/O bypasses bounce lock & RMW completely! */
+	if ((byteOffset % kIOQcomUfsBlockSize) == 0u && (byteLen % kIOQcomUfsBlockSize) == 0u) {
+		return doSyncReadWrite(lun, partFirstBlock + (byteOffset / kIOQcomUfsBlockSize),
+		    byteLen / kIOQcomUfsBlockSize, buffer, isWrite);
+	}
+
+	/* Fallback path for unaligned 512-byte offset/length edges (serialized RMW on fBounceLock). */
+	uint64_t lkT0 = mach_absolute_time();
+	IOLockLock(fBounceLock);
+	recordLockWait(lkT0);
 
 	uint8_t *vaddr = (uint8_t *)buffer;
 	uint8_t *bounce = (uint8_t *)fBounceVa;
@@ -1467,31 +1747,30 @@ IOQcomUFS::doReadWritePartitionBytes(uint8_t lun, uint64_t partFirstBlock,
 		uint64_t absLba = partFirstBlock + relLba;
 
 		if (!isWrite) {
-			rc = issueReadBlocksLocked(lun, absLba, blocks);
+			rc = issueReadBlocksBounceLocked(lun, absLba, blocks);
 			if (rc == kIOReturnSuccess) {
 				memcpy(vaddr + done, bounce + skip, want);
 			}
 		} else {
-			/* Pre-check policy before even performing RMW read on an unauthorized range. */
-			if (!authorizeWriteRangeLocked(lun, absLba, blocks)) {
-				fStats.write_refusals++;
+			if (!authorizeWriteRange(lun, absLba, blocks)) {
+				__atomic_add_fetch(&fStats.write_refusals, 1ULL, __ATOMIC_RELAXED);
 				SWEET_LOG_WARN("SWEET UFS: planID=U1 phase=write-refuse lun=%u lba=%#llx cnt=%u reason=policy\n",
 				    lun, (unsigned long long)absLba, blocks);
 				rc = kIOReturnNotWritable;
 				break;
 			}
 			if (skip != 0u || (want % kIOQcomUfsBlockSize) != 0u) {
-				rc = issueReadBlocksLocked(lun, absLba, blocks);
+				rc = issueReadBlocksBounceLocked(lun, absLba, blocks);
 			}
 			if (rc == kIOReturnSuccess) {
 				memcpy(bounce + skip, vaddr + done, want);
-				rc = issueWriteBlocksLocked(lun, absLba, blocks);
+				rc = issueWriteBlocksBounceLocked(lun, absLba, blocks);
 			}
 		}
 		if (rc != kIOReturnSuccess) break;
 		done += want;
 	}
-	IOLockUnlock(fLock);
+	IOLockUnlock(fBounceLock);
 	return rc;
 }
 
@@ -1700,12 +1979,40 @@ IOQcomUFS::copyStats(sweet_ufs_stats_t *out)
 	memset(out, 0, sizeof(*out));
 	if (!fLock) return kIOReturnNotReady;
 	IOLockLock(fLock);
-	*out = fStats;
-	out->irq_hits     = __atomic_load_n(&fStats.irq_hits, __ATOMIC_ACQUIRE);
-	out->irq_spurious = __atomic_load_n(&fStats.irq_spurious, __ATOMIC_ACQUIRE);
-	out->irq_errors   = __atomic_load_n(&fStats.irq_errors, __ATOMIC_ACQUIRE);
-	out->desc_wcomb   = fDescWcomb ? 1u : 0u;
-	out->irq_active   = __atomic_load_n(&fIrqEnabled, __ATOMIC_ACQUIRE) ? 1u : 0u;
+	out->rd_cmds         = __atomic_load_n(&fStats.rd_cmds, __ATOMIC_ACQUIRE);
+	out->rd_bytes        = __atomic_load_n(&fStats.rd_bytes, __ATOMIC_ACQUIRE);
+	out->rd_us           = __atomic_load_n(&fStats.rd_us, __ATOMIC_ACQUIRE);
+	out->rd_max_us       = __atomic_load_n(&fStats.rd_max_us, __ATOMIC_ACQUIRE);
+	out->wr_cmds         = __atomic_load_n(&fStats.wr_cmds, __ATOMIC_ACQUIRE);
+	out->wr_bytes        = __atomic_load_n(&fStats.wr_bytes, __ATOMIC_ACQUIRE);
+	out->wr_us           = __atomic_load_n(&fStats.wr_us, __ATOMIC_ACQUIRE);
+	out->wr_max_us       = __atomic_load_n(&fStats.wr_max_us, __ATOMIC_ACQUIRE);
+	out->sync_cmds       = __atomic_load_n(&fStats.sync_cmds, __ATOMIC_ACQUIRE);
+	out->sync_us         = __atomic_load_n(&fStats.sync_us, __ATOMIC_ACQUIRE);
+	out->sync_max_us     = __atomic_load_n(&fStats.sync_max_us, __ATOMIC_ACQUIRE);
+	out->log_sync_cmds   = __atomic_load_n(&fStats.log_sync_cmds, __ATOMIC_ACQUIRE);
+	out->log_sync_us     = __atomic_load_n(&fStats.log_sync_us, __ATOMIC_ACQUIRE);
+	out->lock_waits      = __atomic_load_n(&fStats.lock_waits, __ATOMIC_ACQUIRE);
+	out->lock_wait_us    = __atomic_load_n(&fStats.lock_wait_us, __ATOMIC_ACQUIRE);
+	out->lock_wait_max_us= __atomic_load_n(&fStats.lock_wait_max_us, __ATOMIC_ACQUIRE);
+	out->write_refusals  = __atomic_load_n(&fStats.write_refusals, __ATOMIC_ACQUIRE);
+	out->irq_cmds        = __atomic_load_n(&fStats.irq_cmds, __ATOMIC_ACQUIRE);
+	out->poll_cmds       = __atomic_load_n(&fStats.poll_cmds, __ATOMIC_ACQUIRE);
+	out->irq_hits        = __atomic_load_n(&fStats.irq_hits, __ATOMIC_ACQUIRE);
+	out->irq_spurious    = __atomic_load_n(&fStats.irq_spurious, __ATOMIC_ACQUIRE);
+	out->irq_errors      = __atomic_load_n(&fStats.irq_errors, __ATOMIC_ACQUIRE);
+	out->sg_cmds         = __atomic_load_n(&fStats.sg_cmds, __ATOMIC_ACQUIRE);
+	out->bounce_cmds     = __atomic_load_n(&fStats.bounce_cmds, __ATOMIC_ACQUIRE);
+	out->sg_bytes        = __atomic_load_n(&fStats.sg_bytes, __ATOMIC_ACQUIRE);
+	out->slot_waits      = __atomic_load_n(&fStats.slot_waits, __ATOMIC_ACQUIRE);
+	out->max_inflight    = __atomic_load_n(&fMaxInFlight, __ATOMIC_ACQUIRE);
+	out->queue_depth     = fQueueDepth;
+	out->desc_wcomb      = fDescWcomb ? 1u : 0u;
+	out->irq_active      = __atomic_load_n(&fIrqEnabled, __ATOMIC_ACQUIRE) ? 1u : 0u;
+	out->direct_sg       = fDirectSgEnabled ? 1u : 0u;
+	for (unsigned i = 0u; i < 5u; ++i) {
+		out->lat_hist[i] = __atomic_load_n(&fStats.lat_hist[i], __ATOMIC_ACQUIRE);
+	}
 	IOLockUnlock(fLock);
 	return kIOReturnSuccess;
 }
@@ -1961,9 +2268,13 @@ IOQcomUFS::releaseResources(void)
 		ufsUnmapMMIO(fBase, fRegSize);
 		fBase = 0;
 	}
-	if (fIrqLock) {
-		IOSimpleLockFree(fIrqLock);
-		fIrqLock = NULL;
+	if (fSlotLock) {
+		IOSimpleLockFree(fSlotLock);
+		fSlotLock = NULL;
+	}
+	if (fBounceLock) {
+		IOLockFree(fBounceLock);
+		fBounceLock = NULL;
 	}
 	if (fLock) {
 		IOLockFree(fLock);
@@ -2115,7 +2426,12 @@ sweet_ufs_ctrl_block_size(void)
 extern "C" uint32_t
 sweet_ufs_ctrl_command_pool_size(void)
 {
-	return kIOQcomUfsCommandPool;
+	IOQcomUFS *ctrl = IOQcomUFS::copyController();
+	if (!ctrl) return kIOQcomUfsCommandPool;
+	uint32_t qd = kIOQcomUfsCommandPool;
+	(void)ctrl->reportCommandPoolSize(&qd);
+	ctrl->release();
+	return qd;
 }
 
 extern "C" int

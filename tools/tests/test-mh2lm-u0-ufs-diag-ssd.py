@@ -226,7 +226,7 @@ int sweet_ufs_ctrl_sync_cache(uint8_t l, int f) { (void)l; (void)f; return 0; }
 int sweet_ufs_ctrl_get_stats(sweet_ufs_stats_t *o) { memset(o, 0, sizeof(*o)); return 0; }
 uint32_t sweet_ufs_ctrl_max_transfer_bytes(void) { return 1u << 20; }
 uint32_t sweet_ufs_ctrl_block_size(void) { return 4096u; }
-uint32_t sweet_ufs_ctrl_command_pool_size(void) { return 1u; }
+uint32_t sweet_ufs_ctrl_command_pool_size(void) { return 32u; }
 
 static bool has_log(const char *needle) {
     for (unsigned i = 0; i < g_nlogs; i++) if (strstr(g_logs[i], needle)) return true;
@@ -255,8 +255,8 @@ int main(void) {
     assert(sweet_ufs_ioctl(dev, DKIOCGETMAXSEGMENTBYTECOUNTREAD, (caddr_t)&u64, 0, NULL, 0) == 0 && u64 == (1u << 20));
     assert(sweet_ufs_ioctl(dev, DKIOCGETMAXSEGMENTBYTECOUNTWRITE, (caddr_t)&u64, 0, NULL, 0) == 0 && u64 == (1u << 20));
     assert(sweet_ufs_ioctl(dev, DKIOCGETMINSEGMENTALIGNMENTBYTECOUNT, (caddr_t)&u64, 0, NULL, 0) == 0 && u64 == 512ull);
-    assert(sweet_ufs_ioctl(dev, DKIOCGETCOMMANDPOOLSIZE, (caddr_t)&u32, 0, NULL, 0) == 0 && u32 == 1u);
-    assert(has_log("planID=U0 phase=vfs-attrs result=0 ssd=1 features=0x0 max-bytes=1048576 max-segs=64 align=512 qd=1"));
+    assert(sweet_ufs_ioctl(dev, DKIOCGETCOMMANDPOOLSIZE, (caddr_t)&u32, 0, NULL, 0) == 0 && u32 == 32u);
+    assert(has_log("planID=U0 phase=vfs-attrs result=0 ssd=1 features=0x0 max-bytes=1048576 max-segs=64 align=512 qd=32"));
 
     /* Read-only root blocks strategy writes & reports 0 write caps */
     su.root.writable = 0;
