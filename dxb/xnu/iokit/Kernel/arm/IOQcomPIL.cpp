@@ -887,10 +887,10 @@ IOQcomPIL::setProxyCxFloor(uint32_t subsysIdx, uint32_t minRawLevel)
 	}
 
 	/* Submit single-writer CX-only ARC floor vote through SweetRPMh / IOQcomRSCChannel.
-	 * Retry briefly if SweetRPMh is still adopting IOQcomRSCChannel or draining a prior request. */
+	 * Retry up to 5 s if SweetRPMh is still adopting IOQcomRSCChannel or draining a prior request. */
 	uint64_t token = 0ULL;
 	IOReturn rc = kIOReturnNotReady;
-	for (unsigned attempt = 0u; attempt < 40u; ++attempt) {
+	for (unsigned attempt = 0u; attempt < 100u; ++attempt) {
 		if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
 			rc = kIOReturnAborted;
 			break;
@@ -983,10 +983,11 @@ IOQcomPIL::waitForBootDeps(uint32_t subsysIdx)
 	bool qrtrOk = (cfg.glinkEdge != kIOQcomPilNoEdge) ? pilWaitForServiceClass("IOQcomQRTR", kDepTimeoutNs) : true;
 	bool rpmhOk = true;
 	if (cfg.proxyCxLevel > 0u) {
+		/* IOQcomRPMhCC registers via IOQcomClock (not IOService::registerService()),
+		 * so match the actual registered IOService providers IOQcomRSCChannel + SweetRPMh. */
 		bool r1 = pilWaitForServiceClass("IOQcomRSCChannel", kDepTimeoutNs);
 		bool r2 = pilWaitForServiceClass("SweetRPMh", kDepTimeoutNs);
-		bool r3 = pilWaitForServiceClass("IOQcomRPMhCC", kDepTimeoutNs);
-		rpmhOk = r1 && r2 && r3;
+		rpmhOk = r1 && r2;
 	}
 	SWEET_LOG_INFO(
 	    "SWEET PIL: planID=P1 phase=deps-ready subsys=%s scm=%u qmp=%u smp2p=%u glink=%u qrtr=%u rpmh=%u\n",
