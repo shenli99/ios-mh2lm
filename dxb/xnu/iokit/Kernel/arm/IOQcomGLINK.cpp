@@ -100,6 +100,7 @@ static IOQcomGLINK *gGlinkController = NULL;
 } /* namespace */
 
 OSDefineMetaClassAndStructors(IOQcomGLINK, IOService);
+static_assert(sizeof(IOQcomGLINK) <= (16u * 1024u), "IOQcomGLINK exceeds XNU 16 KiB OSObject limit");
 
 IOQcomGLINK *
 IOQcomGLINK::copyController(void)
@@ -391,6 +392,7 @@ IOQcomGLINK::findChannelByNameLocked(uint32_t edgeIdx, const char *name)
 {
 	if (!name) return NULL;
 	EdgeState &e = fEdges[edgeIdx];
+	if (!e.channels) return NULL;
 	for (uint32_t i = 0u; i < kIOQcomGlinkMaxChannels; ++i) {
 		if (e.channels[i].used && strcmp(e.channels[i].name, name) == 0) {
 			return &e.channels[i];
@@ -404,6 +406,7 @@ IOQcomGLINK::findChannelByLcidLocked(uint32_t edgeIdx, uint16_t lcid)
 {
 	if (lcid == 0u) return NULL;
 	EdgeState &e = fEdges[edgeIdx];
+	if (!e.channels) return NULL;
 	for (uint32_t i = 0u; i < kIOQcomGlinkMaxChannels; ++i) {
 		if (e.channels[i].used && e.channels[i].lcid == lcid) {
 			return &e.channels[i];
@@ -417,6 +420,7 @@ IOQcomGLINK::findChannelByRcidLocked(uint32_t edgeIdx, uint16_t rcid)
 {
 	if (rcid == 0u) return NULL;
 	EdgeState &e = fEdges[edgeIdx];
+	if (!e.channels) return NULL;
 	for (uint32_t i = 0u; i < kIOQcomGlinkMaxChannels; ++i) {
 		if (e.channels[i].used && e.channels[i].rcid == rcid) {
 			return &e.channels[i];
@@ -429,10 +433,11 @@ IOQcomGLINK::ChannelState *
 IOQcomGLINK::allocChannelLocked(uint32_t edgeIdx, const char *name)
 {
 	if (!name || name[0] == '\0' || strlen(name) >= kIOQcomGlinkMaxNameLen) return NULL;
+	EdgeState &e = fEdges[edgeIdx];
+	if (!e.channels) return NULL;
 	ChannelState *existing = findChannelByNameLocked(edgeIdx, name);
 	if (existing) return existing;
 
-	EdgeState &e = fEdges[edgeIdx];
 	for (uint32_t i = 0u; i < kIOQcomGlinkMaxChannels; ++i) {
 		if (!e.channels[i].used) {
 			ChannelState &ch = e.channels[i];
@@ -1047,7 +1052,7 @@ IOQcomGLINK::resetEdge(uint32_t edgeIdx)
 	e.versionAgreed = false;
 	e.rxFifo = NULL;
 	e.rxFifoLen = 0u;
-	for (uint32_t i = 0u; i < kIOQcomGlinkMaxChannels; ++i) {
+	for (uint32_t i = 0u; e.channels && i < kIOQcomGlinkMaxChannels; ++i) {
 		if (e.channels[i].used) {
 			e.channels[i].localOpen = false;
 			e.channels[i].localOpenAcked = false;
@@ -1496,7 +1501,8 @@ IOQcomGLINK::start(IOService *provider)
 		fEdges[i].irqLock = IOSimpleLockAlloc();
 		fEdges[i].rxCall = thread_call_allocate(&IOQcomGLINK::rxWorkTrampoline,
 		    (thread_call_param_t)this);
-		if (!fEdges[i].lock || !fEdges[i].irqLock || !fEdges[i].rxCall) {
+		fEdges[i].channels = IONewZero(ChannelState, kIOQcomGlinkMaxChannels);
+		if (!fEdges[i].lock || !fEdges[i].irqLock || !fEdges[i].rxCall || !fEdges[i].channels) {
 			releaseResources();
 			IOService::stop(provider);
 			fSuperStarted = false;
@@ -1595,7 +1601,7 @@ IOQcomGLINK::copyEdgeSnapshot(uint32_t edgeIdx, IOQcomGlinkEdgeSnapshot *out)
 	out->txFragments        = e.txFragments;
 	out->rxErrors           = e.rxErrors;
 	uint32_t openCh = 0u;
-	for (uint32_t i = 0u; i < kIOQcomGlinkMaxChannels; ++i) {
+	for (uint32_t i = 0u; e.channels && i < kIOQcomGlinkMaxChannels; ++i) {
 		if (e.channels[i].used && e.channels[i].localOpenAcked && e.channels[i].remoteOpen) {
 			openCh++;
 		}
@@ -1650,14 +1656,19 @@ IOQcomGLINK::releaseResources(void)
 		}
 		if (fEdges[i].lock) {
 			IOLockLock(fEdges[i].lock);
-			for (uint32_t c = 0u; c < kIOQcomGlinkMaxChannels; ++c) {
-				if (fEdges[i].channels[c].used) {
-					freeChannelIntentsLocked(&fEdges[i].channels[c]);
+			if (fEdges[i].channels) {
+				for (uint32_t c = 0u; c < kIOQcomGlinkMaxChannels; ++c) {
+					if (fEdges[i].channels[c].used) {
+						freeChannelIntentsLocked(&fEdges[i].channels[c]);
+					}
 				}
+				IODelete(fEdges[i].channels, ChannelState, kIOQcomGlinkMaxChannels);
 			}
 			IOLockUnlock(fEdges[i].lock);
 			IOLockFree(fEdges[i].lock);
 			fEdges[i].lock = NULL;
+		} else if (fEdges[i].channels) {
+			IODelete(fEdges[i].channels, ChannelState, kIOQcomGlinkMaxChannels);
 		}
 		if (fEdges[i].irqLock) {
 			IOSimpleLockFree(fEdges[i].irqLock);

@@ -112,6 +112,8 @@ extern "C" void IOLog(const char *fmt, ...);
 extern "C" void IOSleep(unsigned ms);
 inline void *IOMallocData(size_t sz) { return malloc(sz ? sz : 1u); }
 inline void IOFreeData(void *p, size_t) { free(p); }
+#define IONewZero(T, N) ((T *)::calloc((size_t)(N), sizeof(T)))
+#define IODelete(P, T, N) do { ::free(P); (P) = nullptr; } while (0)
 ''',
     'IOKit/IOLocks.h': r'''
 #pragma once

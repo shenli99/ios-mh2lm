@@ -268,7 +268,7 @@ protected:
 		uint64_t             rxFragments;
 		uint64_t             txFragments;
 		uint64_t             rxErrors;
-		ChannelState         channels[kIOQcomGlinkMaxChannels];
+		ChannelState        *channels;
 	};
 
 	static void interruptHandler(OSObject *target, void *refCon,
