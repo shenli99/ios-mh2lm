@@ -23,6 +23,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <kern/thread_call.h>
 #include "IOQcomAPCS.h"
 
 enum : uint32_t {
@@ -130,11 +131,12 @@ protected:
 	    IOService *nub, int source);
 	static bool apcsMatchedHandler(void *target, void *refCon,
 	    IOService *newService, IONotifier *notifier);
+	static void handshakeTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 
 	bool     validateHeaderLocked(void);
 	void     setupInterrupts(bool wantIrq);
 	void     teardownInterrupts(void);
-	void     attachApcsAndCompleteHandshake(IOQcomAPCS *apcs);
+	void     attachApcsAndScheduleHandshake(IOQcomAPCS *apcs);
 	void     shutdown(void);
 	void     releaseResources(void);
 
@@ -144,6 +146,7 @@ protected:
 	IOMemoryMap    *fMap;
 	IOQcomAPCS     *fApcs;
 	IONotifier     *fApcsNotifier;
+	thread_call_t   fHandshakeCall;
 
 	uint64_t        fBasePa;
 	uint64_t        fRegSize;

@@ -786,7 +786,14 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomQMP.cpp 'IOQcomQMP::sendPacket('
             require_marker xnu/iokit/Kernel/arm/IOQcomQMP.cpp 'SWEET QMP: planID=H2 phase=probe result=0'
             require_marker xnu/iokit/Kernel/arm/IOQcomQMP.cpp 'SWEET QMP: planID=H2 phase=handshake result=0'
-            require_marker xnu/iokit/Kernel/arm/IOQcomSCM.cpp 'p1=s(%lld,%#llx)/f(%lld,%#llx)'
+            require_marker xnu/iokit/Kernel/arm/IOQcomQMP.cpp 'IOQcomQMP::handshakeTrampoline('
+            # 0246: H3 IOQcomSMP2P (4-edge GIC SPIs 483/190/204/608 + DSP_STOP -> STOP_ACK reload fence).
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomSMP2P.cpp'
+            require_marker xnu/iokit/KernelConfigTables.cpp "'IONameMatch'     = 'qcom,sm8150-smp2p';"
+            require_marker xnu/iokit/Kernel/arm/IOQcomSMP2P.cpp 'IOQcomSMP2P::requestStop('
+            require_marker xnu/iokit/Kernel/arm/IOQcomSMP2P.cpp 'IOQcomSMP2P::checkReloadSafe('
+            require_marker xnu/iokit/Kernel/arm/IOQcomSMP2P.cpp 'SWEET SMP2P: planID=H3 phase=ready result=0'
+            require_marker xnu/iokit/Kernel/arm/IOQcomSMP2P.cpp 'SWEET SMP2P: planID=H3 phase=reload-fence edge=%s'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=executor result=0 channel=display drv=%u owner=%s intid=%u epoch=%u windows=%u ranges=%u stores=0 writes-at-start=0 workloop=own'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=line result=0 channel=display drv=%u intid=%u epoch=%u owner=channel; ACTIVE completion on own workloop, no status polling'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=install result=0 channel=display drv=%u epoch=%u detail=completion-client'

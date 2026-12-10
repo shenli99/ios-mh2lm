@@ -145,6 +145,21 @@ extern "C" wait_result_t assert_wait_deadline_with_leeway(event_t ev, int inter,
 extern "C" wait_result_t thread_block(void (*cont)(void *, wait_result_t));
 extern "C" void thread_wakeup(event_t ev);
 ''',
+    'kern/thread_call.h': r'''
+#pragma once
+#include <stdint.h>
+typedef void *thread_call_param_t;
+typedef void (*thread_call_func_t)(thread_call_param_t, thread_call_param_t);
+struct thread_call { thread_call_func_t fn; thread_call_param_t p0; };
+typedef struct thread_call *thread_call_t;
+inline thread_call_t thread_call_allocate(thread_call_func_t fn, thread_call_param_t p0) {
+    return new thread_call{fn, p0};
+}
+inline int thread_call_enter(thread_call_t c) { if (c && c->fn) c->fn(c->p0, nullptr); return 0; }
+inline int thread_call_enter1(thread_call_t c, thread_call_param_t p1) { if (c && c->fn) c->fn(c->p0, p1); return 0; }
+inline int thread_call_cancel_wait(thread_call_t) { return 0; }
+inline int thread_call_free(thread_call_t c) { delete c; return 1; }
+''',
     'IOKit/IOMemoryDescriptor.h': r'''
 #pragma once
 #include <stdint.h>

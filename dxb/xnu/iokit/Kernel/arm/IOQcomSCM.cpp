@@ -338,36 +338,15 @@ IOQcomSCM::runReadOnlyBootProbe(void)
 		}
 	}
 
-	/* Record raw STD vs FAST return tuple for PAS=1 (ADSP) to document SM8150 TZ 0x0207 quirk. */
-	IOQcomScmDesc p1Desc;
-	memset(&p1Desc, 0, sizeof(p1Desc));
-	p1Desc.arginfo = IOQcomScmMakeArgInfo(1u, kIOQcomScmArgVal);
-	p1Desc.args[0] = (uint64_t)kIOQcomPasAdsp;
-	IOQcomScmRes p1Std, p1Fast;
-	memset(&p1Std, 0, sizeof(p1Std));
-	memset(&p1Fast, 0, sizeof(p1Fast));
-	(void)call(kIOQcomScmSvcPil, kIOQcomScmCmdPasIsSupported, &p1Desc, &p1Std);
-	{
-		uint64_t fastCmd = (uint64_t)(kIOQcomScmSmc64FastPrefix |
-		    scmFnId(kIOQcomScmSvcPil, kIOQcomScmCmdPasIsSupported));
-		uint64_t a6 = 0ULL;
-		IOLockLock(fLock);
-		rawSmc(fastCmd, (uint64_t)p1Desc.arginfo, p1Desc.args[0], 0ULL, 0ULL, 0ULL, 0ULL, &p1Fast, &a6);
-		fCallCount++;
-		IOLockUnlock(fLock);
-	}
-
 	IOLockLock(fLock);
 	fAvailMask = availMask;
 	fPasMask   = pasMask;
 	IOLockUnlock(fLock);
 
 	SWEET_LOG_INFO(
-	    "SWEET SCM: planID=H0 phase=probe result=0 smc64=%u avail=%#x pas=%#x(a=%u m=%u v=%u s=%u z=%u i=%u c=%u) p1=s(%lld,%#llx)/f(%lld,%#llx) dma=%#llx writes=0\n",
+	    "SWEET SCM: planID=H0 phase=probe result=0 smc64=%u avail=%#x pas=%#x(a=%u m=%u v=%u s=%u z=%u i=%u c=%u) dma=%#llx writes=0\n",
 	    fSmc64 ? 1u : 0u, availMask, pasMask,
 	    pasOk[0], pasOk[1], pasOk[2], pasOk[3], pasOk[4], pasOk[5], pasOk[6],
-	    (long long)(int64_t)p1Std.a0, (unsigned long long)p1Std.a1,
-	    (long long)(int64_t)p1Fast.a0, (unsigned long long)p1Fast.a1,
 	    (unsigned long long)fDmaPa);
 }
 

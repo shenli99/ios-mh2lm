@@ -551,6 +551,27 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
                     ('interrupts', 0, struct.pack('<III', 421, 0, 1)),
                 ])
             arm.children.append(qmp_node)
+        if not any(n.name == 'smp2p' for n in arm.children):
+            # H3 (0246): SM8150 4-edge SMP2P (MPSS/ADSP/SLPI/CDSP) with edge-rising GIC SPIs:
+            #   source 0: MPSS SPI 451 -> INTID 483
+            #   source 1: ADSP SPI 158 -> INTID 190
+            #   source 2: SLPI SPI 172 -> INTID 204
+            #   source 3: CDSP SPI 576 -> INTID 608
+            smp2p_node = adt.Node()
+            smp2p_node.props = [('name', 0, b'smp2p\0'),
+                                ('compatible', 0, b'qcom,sm8150-smp2p\0'),
+                                ('sweet,smp2p-abi', 0, struct.pack('<I', 1))]
+            ph = gic_phandle()
+            if ph:
+                smp2p_node.props.extend([
+                    ('interrupt-parent', 0, struct.pack('<I', ph)),
+                    ('interrupts', 0, struct.pack('<12I',
+                                                  483, 0, 1,
+                                                  190, 0, 1,
+                                                  204, 0, 1,
+                                                  608, 0, 1)),
+                ])
+            arm.children.append(smp2p_node)
     if qupv3_2 and not any(n.name == 'qupv3-2' for n in arm.children):
         # Q2/Q3/G3: ADT-driven QUPv3_2 wrapper (0x00cc0000) with child generic
         # GENI SE17 I2C controller (0x00c80000, 400 kHz, gpio55/56 func=1,

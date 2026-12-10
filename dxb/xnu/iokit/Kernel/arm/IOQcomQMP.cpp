@@ -203,6 +203,7 @@ IOQcomQMP::init(OSDictionary *dictionary)
 	fMap = NULL;
 	fApcs = NULL;
 	fApcsNotifier = NULL;
+	fHandshakeCall = NULL;
 	fBasePa = 0ULL;
 	fRegSize = 0ULL;
 	fBase = 0;
@@ -304,6 +305,16 @@ IOQcomQMP::teardownInterrupts(void)
 	}
 }
 
+void
+IOQcomQMP::handshakeTrampoline(thread_call_param_t p0, thread_call_param_t p1)
+{
+	(void)p1;
+	IOQcomQMP *self = (IOQcomQMP *)p0;
+	if (self && !__atomic_load_n(&self->fStopping, __ATOMIC_ACQUIRE)) {
+		(void)self->openChannel(kIOQcomQmpDefaultTimeoutMs);
+	}
+}
+
 bool
 IOQcomQMP::apcsMatchedHandler(void *target, void *refCon,
     IOService *newService, IONotifier *notifier)
@@ -312,25 +323,26 @@ IOQcomQMP::apcsMatchedHandler(void *target, void *refCon,
 	IOQcomQMP *self = (IOQcomQMP *)target;
 	IOQcomAPCS *apcs = OSDynamicCast(IOQcomAPCS, newService);
 	if (!self || !apcs) return true;
-	self->attachApcsAndCompleteHandshake(apcs);
+	self->attachApcsAndScheduleHandshake(apcs);
 	return false; /* one-shot match */
 }
 
 void
-IOQcomQMP::attachApcsAndCompleteHandshake(IOQcomAPCS *apcs)
+IOQcomQMP::attachApcsAndScheduleHandshake(IOQcomAPCS *apcs)
 {
 	if (!apcs || !fLock) return;
-	bool shouldOpen = false;
+	bool shouldSchedule = false;
 	IOLockLock(fLock);
 	if (!fStopping && !fApcs) {
 		apcs->retain();
 		fApcs = apcs;
-		shouldOpen = (fMode >= 2u && fState != kIOQcomQmpChannelConnected);
+		shouldSchedule = (fMode >= 2u && fState != kIOQcomQmpChannelConnected && fHandshakeCall != NULL);
 	}
 	IOLockUnlock(fLock);
 
-	if (shouldOpen) {
-		(void)openChannel(kIOQcomQmpDefaultTimeoutMs);
+	if (shouldSchedule) {
+		/* Defer blocking LIAM v1 handshake off shared IOKit matching thread. */
+		thread_call_enter(fHandshakeCall);
 	}
 }
 
@@ -381,7 +393,9 @@ IOQcomQMP::start(IOService *provider)
 
 	fLock = IOLockAlloc();
 	fIrqLock = IOSimpleLockAlloc();
-	if (!fLock || !fIrqLock) {
+	fHandshakeCall = thread_call_allocate(&IOQcomQMP::handshakeTrampoline,
+	    (thread_call_param_t)this);
+	if (!fLock || !fIrqLock || !fHandshakeCall) {
 		releaseResources();
 		IOService::stop(provider);
 		fSuperStarted = false;
@@ -471,7 +485,7 @@ IOQcomQMP::start(IOService *provider)
 	if (fMode >= 2u) {
 		IOQcomAPCS *apcs = IOQcomAPCS::copyController();
 		if (apcs) {
-			attachApcsAndCompleteHandshake(apcs);
+			attachApcsAndScheduleHandshake(apcs);
 			apcs->release();
 		} else {
 			OSDictionary *matching = IOService::serviceMatching("IOQcomAPCS");
@@ -755,6 +769,9 @@ IOQcomQMP::shutdown(void)
 		fApcsNotifier->remove();
 		fApcsNotifier = NULL;
 	}
+	if (fHandshakeCall) {
+		thread_call_cancel_wait(fHandshakeCall);
+	}
 	IOSimpleLock *glock = qmpGlobalLock();
 	if (glock) {
 		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
@@ -770,6 +787,11 @@ IOQcomQMP::releaseResources(void)
 	if (fApcsNotifier) {
 		fApcsNotifier->remove();
 		fApcsNotifier = NULL;
+	}
+	if (fHandshakeCall) {
+		thread_call_cancel_wait(fHandshakeCall);
+		thread_call_free(fHandshakeCall);
+		fHandshakeCall = NULL;
 	}
 	if (fApcs) {
 		fApcs->release();

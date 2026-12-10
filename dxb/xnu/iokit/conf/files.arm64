@@ -79,3 +79,4 @@ iokit/Kernel/arm/IOQcomTcsrMutex.cpp                              optional iokit
 iokit/Kernel/arm/IOQcomSMEM.cpp                                   optional iokitcpp
 iokit/Kernel/arm/IOQcomAPCS.cpp                                   optional iokitcpp
 iokit/Kernel/arm/IOQcomQMP.cpp                                    optional iokitcpp
+iokit/Kernel/arm/IOQcomSMP2P.cpp                                  optional iokitcpp
