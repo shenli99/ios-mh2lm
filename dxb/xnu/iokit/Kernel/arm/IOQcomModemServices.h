@@ -200,16 +200,36 @@ protected:
 	static void tftpSessionTrampoline(void *ctx, uint32_t srcNode, uint32_t srcPort,
 	    const void *data, uint32_t len);
 
+	struct TftpDetachedSession {
+		uint32_t port;
+		uint8_t *buf;
+		uint32_t cap;
+	};
+
+	struct TftpStagedWindow {
+		uint32_t localPort;
+		uint32_t peerNode;
+		uint32_t peerPort;
+		uint32_t blkSz;
+		uint32_t baseBlock;
+		uint32_t pktCount;
+		uint8_t *slice;
+		uint32_t sliceCap;
+		uint32_t pktLens[kIOQcomTftpMaxWindow];
+	};
+
 	bool     addPdEntry(const char *service, const char *domain, uint32_t instanceId,
 	    uint8_t svcDataValid, uint32_t svcData);
 	void     populateStaticPdEntries(void);
 	IOReturn startPdMapper(void);
 	IOReturn startRmtfs(void);
 	IOReturn startTftp(void);
-	void     closeTftpSessionLocked(uint32_t slotIdx);
-	void     expireTftpSessionsLocked(uint64_t now);
+	void     detachTftpSessionLocked(uint32_t slotIdx, TftpDetachedSession *out);
+	void     finishDetachedSession(const TftpDetachedSession &d);
+	void     expireTftpSessionsLocked(uint64_t now, TftpDetachedSession *out, uint32_t *outCount);
 	void     sendTftpError(uint32_t fromPort, uint32_t node, uint32_t port, uint8_t code);
-	void     sendTftpWindowLocked(TftpSession *s);
+	void     stageTftpWindowLocked(TftpSession *s, TftpStagedWindow *winOut);
+	void     sendStagedTftpWindow(TftpStagedWindow *win);
 
 	IOLock            *fLock;
 	IOQcomPIL         *fPil;

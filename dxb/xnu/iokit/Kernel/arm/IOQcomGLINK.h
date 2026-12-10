@@ -83,6 +83,7 @@ enum : uint32_t {
 	kIOQcomGlinkDefaultRxIntentSz  = 4096u,
 	kIOQcomGlinkMaxIntentSize      = 65536u,
 	kIOQcomGlinkDefaultTimeoutMs   = 2000u,
+	kIOQcomGlinkMaxDeliverQueue    = 128u,
 };
 
 struct IOQcomGlinkWireDesc {
@@ -248,10 +249,22 @@ protected:
 		RemoteIntent             riids[kIOQcomGlinkMaxIntentsPerCh];
 	};
 
+	struct DeliverItem {
+		bool                      isState;
+		bool                      open;
+		IOQcomGlinkRxCallback     onRx;
+		IOQcomGlinkStateCallback  onState;
+		void                     *ctx;
+		char                      name[kIOQcomGlinkMaxNameLen];
+		uint8_t                  *data;
+		uint32_t                  len;
+	};
+
 	struct EdgeState {
 		IOLock              *lock;
 		IOSimpleLock        *irqLock;
 		thread_call_t        rxCall;
+		thread_call_t        deliverCall;
 		IOQcomGlinkWireDesc *desc;
 		uint8_t             *txFifo;
 		uint32_t             txFifoLen;
@@ -264,6 +277,8 @@ protected:
 		bool                 versionAgreed;
 		bool                 inReset;
 		bool                 sentReadNotif;
+		bool                 deliverRunning;
+		bool                 deliverBackpressure;
 		uint32_t             features;
 		uint16_t             nextLcid;
 		uint32_t             irqWaitChan;
@@ -276,6 +291,10 @@ protected:
 		uint64_t             txFragments;
 		uint64_t             rxErrors;
 		ChannelState        *channels;
+		DeliverItem         *deliverQ;
+		uint32_t             deliverHead;
+		uint32_t             deliverTail;
+		uint32_t             deliverCount;
 	};
 
 	static void interruptHandler(OSObject *target, void *refCon,
@@ -284,6 +303,11 @@ protected:
 	    IOService *newService, IONotifier *notifier);
 	static void initWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 	static void rxWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
+	static void deliverWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
+
+	void     deliverEdgeWork(uint32_t edgeIdx);
+	bool     enqueueDeliverLocked(uint32_t edgeIdx, const DeliverItem &item);
+	void     clearDeliverQueueLocked(uint32_t edgeIdx);
 
 	void     setupInterrupts(bool wantIrq);
 	void     teardownInterrupts(void);

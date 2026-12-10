@@ -1018,12 +1018,60 @@ int main() {
         mpss.sendCmd(kIOQcomGlinkCmdOpen, mpss.myRcid, sizeof(nm), nm, sizeof(nm), true);
         assert(mpss.appsAdvertisedIntents.size() == beforeResetIntents + 4u);
 
+        /* ---- T5: Re-entrant send() inside onRx MUST NOT recursively invoke onRx! ---- */
+        {
+            struct ReentrantState {
+                TestGlink *gl;
+                FakeRemoteDsp *mpss;
+                int depth = 0;
+                int maxDepth = 0;
+                std::vector<std::vector<uint8_t>> got;
+            } rs{gl, &mpss, 0, 0, {}};
+
+            IOQcomGlinkClientOps rops;
+            rops.ctx = &rs;
+            rops.onState = nullptr;
+            rops.onRx = [](void *ctx, uint32_t edgeIdx, const char *chName, const void *d, uint32_t n) {
+                auto *st = (ReentrantState *)ctx;
+                st->depth++;
+                if (st->depth > st->maxDepth) st->maxDepth = st->depth;
+                st->got.emplace_back((const uint8_t *)d, (const uint8_t *)d + n);
+                if (st->got.size() == 1u) {
+                    /* Queue a second RX packet ahead of the remote intent grant before calling send()! */
+                    std::vector<uint8_t> reply(64, 0xCCu);
+                    uint32_t liid2 = st->mpss->appsAdvertisedIntents.back().first;
+                    std::vector<uint8_t> secondPkt(32, 0xBBu);
+                    IOQcomGlinkWireDataHdr dh2;
+                    dh2.msg = {(uint16_t)kIOQcomGlinkCmdTxData, st->mpss->myRcid, liid2};
+                    dh2.chunkSize = (uint32_t)secondPkt.size();
+                    dh2.leftSize = 0u;
+                    /* Write 2nd TX_DATA without ringing IRQ yet; send() will pump RX while waiting for intent! */
+                    st->mpss->sendToAppsRaw(&dh2, sizeof(dh2), secondPkt.data(), (uint32_t)secondPkt.size(), false);
+                    /* Now send a packet larger than existing intents -> forces RX_INTENT_REQ + processEdgeRx() inside send()! */
+                    std::vector<uint8_t> bigReply(5000, 0xDDu);
+                    assert(st->gl->send(edgeIdx, chName, bigReply.data(), (uint32_t)bigReply.size()) == kIOReturnSuccess);
+                }
+                st->depth--;
+            };
+            assert(gl->registerChannelClient(kIOQcomGlinkEdgeMpss, "IPCRTR", &rops, 4u, 4096u) == kIOReturnSuccess);
+            std::vector<uint8_t> firstPkt(32, 0xAAu);
+            IOQcomGlinkWireDataHdr dh1;
+            dh1.msg = {(uint16_t)kIOQcomGlinkCmdTxData, mpss.myRcid, mpss.appsAdvertisedIntents[mpss.appsAdvertisedIntents.size() - 2].first};
+            dh1.chunkSize = (uint32_t)firstPkt.size();
+            dh1.leftSize = 0u;
+            mpss.sendToAppsRaw(&dh1, sizeof(dh1), firstPkt.data(), (uint32_t)firstPkt.size(), true);
+            assert(rs.got.size() == 2u);
+            assert(rs.got[0] == firstPkt);
+            assert(rs.got[1] == std::vector<uint8_t>(32, 0xBBu));
+            assert(rs.maxDepth == 1); /* Zero synchronous re-entry into onRx! */
+        }
+
         gl->stop(prov); gl->free(); delete gl;
         apcs->stop(apcsProv); apcs->free(); delete apcs;
         smem->stop(nullptr); smem->free(); delete smem;
         prov->release(); apcsProv->release();
     }
-    printf("PASS T4: 16 KiB ring wrap-around + TX backpressure READ_NOTIF + resetEdge cleanup\n");
+    printf("PASS T4+T5: 16 KiB ring wrap-around + TX backpressure + resetEdge + non-reentrant deliverQ\n");
     resetEnv();
     return 0;
 }
@@ -1104,6 +1152,9 @@ MUTATIONS = [
     ('M10_leak_on_reset',
      'freeChannelIntentsLocked(&e.channels[i]);',
      '/* mutated: skip freeChannelIntentsLocked */'),
+    ('M11_break_deliver_reentrancy_guard',
+     'if (e.deliverRunning || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {',
+     'if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {'),
 ]
 
 for name, old, new in MUTATIONS:

@@ -76,17 +76,36 @@ typedef uint64_t mach_vm_size_t;
     "IOKit/IOLocks.h": r"""
 #pragma once
 #include <stdint.h>
-struct IOLock { int x; };
-struct IOSimpleLock { int x; };
+#include <stdio.h>
+#include <stdlib.h>
+struct IOLock { bool locked; };
+struct IOSimpleLock { bool locked; };
 typedef uint32_t IOInterruptState;
-static inline IOLock *IOLockAlloc(void) { return new IOLock{0}; }
-static inline void IOLockFree(IOLock *l) { delete l; }
-static inline void IOLockLock(IOLock *) {}
-static inline void IOLockUnlock(IOLock *) {}
-static inline IOSimpleLock *IOSimpleLockAlloc(void) { return new IOSimpleLock{0}; }
+static inline IOLock *IOLockAlloc(void) { return new IOLock{false}; }
+static inline void IOLockFree(IOLock *l) {
+    if (l && l->locked) { fprintf(stderr, "FATAL: IOLockFree while locked\n"); abort(); }
+    delete l;
+}
+static inline void IOLockLock(IOLock *l) {
+    if (!l) { fprintf(stderr, "FATAL: IOLockLock(NULL)\n"); abort(); }
+    if (l->locked) { fprintf(stderr, "FATAL: recursive IOLockLock (XNU lock_mtx.c:175)\n"); abort(); }
+    l->locked = true;
+}
+static inline void IOLockUnlock(IOLock *l) {
+    if (!l || !l->locked) { fprintf(stderr, "FATAL: unbalanced IOLockUnlock\n"); abort(); }
+    l->locked = false;
+}
+static inline IOSimpleLock *IOSimpleLockAlloc(void) { return new IOSimpleLock{false}; }
 static inline void IOSimpleLockFree(IOSimpleLock *l) { delete l; }
-static inline IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *) { return 0; }
-static inline void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *, IOInterruptState) {}
+static inline IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *l) {
+    if (!l || l->locked) { fprintf(stderr, "FATAL: recursive IOSimpleLock\n"); abort(); }
+    l->locked = true;
+    return 0;
+}
+static inline void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *l, IOInterruptState) {
+    if (!l || !l->locked) { fprintf(stderr, "FATAL: unbalanced IOSimpleLockUnlock\n"); abort(); }
+    l->locked = false;
+}
 """,
     "IOKit/IOLib.h": r"""
 #pragma once
@@ -316,6 +335,7 @@ HARNESS = r"""
 #include <vector>
 #include <map>
 #include <string>
+#include <functional>
 
 bool gQuietLogs = true;
 uint32_t gLongestSweetLog = 0;
@@ -337,6 +357,7 @@ struct WirePkt {
 class TestQRTR : public IOQcomQRTR {
 public:
     std::vector<WirePkt> sent;
+    std::function<void()> onSendRaw;
 
     void initForTest(void) {
         assert(init(nullptr));
@@ -356,6 +377,11 @@ public:
         const uint8_t *p = (const uint8_t *)data + sizeof(IOQcomQrtrHdrV1);
         pkt.payload.assign(p, p + pkt.hdr.size);
         sent.push_back(pkt);
+        if (onSendRaw) {
+            auto hook = onSendRaw;
+            onSendRaw = nullptr;
+            hook();
+        }
         return kIOReturnSuccess;
     }
 
@@ -873,6 +899,38 @@ static void testJsnAndAllServices(void) {
         ms->fakeNowUs += 31000000ULL;
         qrtr->feedFromMpss(kIOQcomQrtrTypeData, 122, kIOQcomQrtrLocalNode, snap.tftpPort, staleReq.data(), (uint32_t)staleReq.size());
         qrtr->sent.clear();
+
+        /* 0255 real-silicon regression: re-entrant MPSS RX packet arriving inside
+         * fQrtr->send() during TFTP OACK and DATA window MUST NOT recursively lock fLock! */
+        uint32_t reentrantFired = 0u;
+        auto rrqRe = buildTftpReq(1, "/readonly/firmware/image/wlanmdsp.mbn", { {"blksize", "16"}, {"wsize", "2"} });
+        qrtr->onSendRaw = [&]() {
+            reentrantFired++;
+            uint8_t tlv[64];
+            IOQcomQmiTlvWriter tw(tlv, sizeof(tlv));
+            tw.putString(0x01u, "tms/servreg");
+            auto req = buildQmiReq(77u, kIOQcomPdMsgGetDomainList, tw.data(), tw.length());
+            qrtr->feedFromMpss(kIOQcomQrtrTypeData, 150, kIOQcomQrtrLocalNode, snap.pdPort, req.data(), (uint32_t)req.size());
+        };
+        qrtr->feedFromMpss(kIOQcomQrtrTypeData, 125, kIOQcomQrtrLocalNode, snap.tftpPort, rrqRe.data(), (uint32_t)rrqRe.size());
+        assert(reentrantFired == 1u);
+        assert(qrtr->sent.size() == 2u); /* OACK + nested PD-Mapper reply */
+        uint32_t reXferPort = qrtr->sent[0].hdr.srcPort;
+        qrtr->sent.clear();
+
+        /* Re-enter during multi-block TFTP DATA window send (after ACK 0). */
+        qrtr->onSendRaw = [&]() {
+            reentrantFired++;
+            auto nestedErr = buildTftpReq(1, "/readonly/firmware/image/../nope.bin");
+            qrtr->feedFromMpss(kIOQcomQrtrTypeData, 151, kIOQcomQrtrLocalNode, snap.tftpPort, nestedErr.data(), (uint32_t)nestedErr.size());
+        };
+        qrtr->feedFromMpss(kIOQcomQrtrTypeData, 125, kIOQcomQrtrLocalNode, reXferPort, ack0, 4);
+        assert(reentrantFired == 2u);
+        assert(qrtr->sent.size() == 3u); /* 2 DATA blocks + nested ERROR */
+        qrtr->sent.clear();
+        /* Finish session cleanly. */
+        uint8_t errStop[4] = { 0, 5, 0, 0 };
+        qrtr->feedFromMpss(kIOQcomQrtrTypeData, 125, kIOQcomQrtrLocalNode, reXferPort, errStop, 4);
     }
 
     /* Clean stop must revoke SCM assignMem and free all buffers cleanly (LSan verified!). */
@@ -988,12 +1046,16 @@ with tempfile.TemporaryDirectory(prefix="p3-modem-svc-") as tmp:
          ms_cpp.replace("if (atSegStart && c == '.') {", "if (false && atSegStart && c == '.') {")),
         ("M5_allow_tftp_ro_write",
          ms_h,
-         ms_cpp.replace("if (writing) {\n\t\t\tIOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);",
-                        "if (false && writing) {\n\t\t\tIOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);")),
+         ms_cpp.replace("if (writing) {\n\t\t\tIOFreeData(fieldsBuf, kMaxFields * kFieldCap);\n\t\t\tIOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);",
+                        "if (false && writing) {\n\t\t\tIOFreeData(fieldsBuf, kMaxFields * kFieldCap);\n\t\t\tIOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);")),
         ("M6_skip_rmtfs_revoke_on_stop",
          ms_h,
          ms_cpp.replace("IOReturn rrc = scmAssignRmtfs(fRmtfsPhys, fRmtfsDmaSize, false);",
                         "IOReturn rrc = kIOReturnSuccess;")),
+        ("M7_hold_lock_across_tftp_window_send",
+         ms_h,
+         ms_cpp.replace("\ts.acked = ackNum;\n\tstageTftpWindowLocked(&s, &win);\n\tIOLockUnlock(fLock);\n\n\tsendStagedTftpWindow(&win);",
+                        "\ts.acked = ackNum;\n\tstageTftpWindowLocked(&s, &win);\n\tsendStagedTftpWindow(&win);\n\tIOLockUnlock(fLock);")),
     ]
     for name, mh, mc in mutations:
         assert mh != ms_h or mc != ms_cpp, f"Mutation {name} did not apply!"
@@ -1001,4 +1063,4 @@ with tempfile.TemporaryDirectory(prefix="p3-modem-svc-") as tmp:
         assert mrc != 0, f"SURVIVED mutation: {name}"
         print(f"KILLED mutation: {name} (rc={mrc})")
 
-print("ALL P3 IOQcomModemServices tests + 6/6 mutations PASSED!")
+print("ALL P3 IOQcomModemServices tests + 7/7 mutations PASSED!")

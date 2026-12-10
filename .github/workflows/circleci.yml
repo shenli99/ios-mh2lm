@@ -943,6 +943,11 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomPIL.cpp 'SWEET PIL: planID=P4 phase=qmi-dms result=%d'
             require_marker xnu/iokit/Kernel/arm/IOQcomPIL.cpp 'SWEET PIL: planID=P4 phase=ready subsys=modem result=%d mode=%u'
             require_marker xnu/iokit/Kernel/arm/IOQcomModemServices.cpp 'IOQcomModemServices::forEachModemDirFile('
+            # 0256: Fix P4 recursive IOLock panic (TFTP unlock before QRTR send + decoupled GLINK deliverQ) & isolate mss.lvl from xo.lvl.
+            require_marker xnu/iokit/Kernel/arm/IOQcomModemServices.cpp 'IOQcomModemServices::stageTftpWindowLocked('
+            require_marker xnu/iokit/Kernel/arm/IOQcomModemServices.cpp 'IOQcomModemServices::sendStagedTftpWindow('
+            require_marker xnu/iokit/Kernel/arm/IOQcomGLINK.cpp 'IOQcomGLINK::deliverEdgeWork('
+            require_marker xnu/iokit/Kernel/arm/SweetRPMh.cpp 'SweetRPMh::launchArcNamedFloor('
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

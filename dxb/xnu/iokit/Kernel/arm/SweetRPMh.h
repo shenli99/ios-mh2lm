@@ -219,7 +219,9 @@ enum SweetAppsRequestKind : unsigned { SweetAppsRequestNone,
   * compatibility kind unchanged. */
  SweetAppsRequestRailProgram,
  /* Single-writer CX-only ARC proxy floor (used by IOQcomPIL for DSP boot). */
- SweetAppsRequestCxFloor };
+ SweetAppsRequestCxFloor,
+ /* Single-writer named ARC floor (e.g. mss.lvl) independent of xo.lvl clock-held state. */
+ SweetAppsRequestArcNamedFloor };
 
 class SweetRPMh : public IOService {
  friend bool sweet_rpmh_irq(unsigned int);
@@ -382,6 +384,7 @@ class SweetRPMh : public IOService {
  IOReturn launchRail(const SweetAppsRequest &);
  IOReturn launchDisplayPower(const SweetAppsRequest &);
  IOReturn launchCxFloor(const SweetAppsRequest &);
+ IOReturn launchArcNamedFloor(const SweetAppsRequest &);
  IOReturn launchRegisterBandwidth(const SweetAppsRequest &);
  unsigned fSelfStores;
  uint32_t fIdentityId, fIdentitySolver, fIdentityConfig;
@@ -483,6 +486,7 @@ class SweetRPMh : public IOService {
   * descriptor's own off rung instead of its on rung, so the two markers must be
   * mutually exclusive and the completion rows can say which one landed. */
  bool fClockWithdraw;
+ bool fNamedArcRequest;
  /* C4-05: the last state a clock command of this page carried and the array
   * acknowledged, as a transport fact rather than a demand. The key is four
   * words - this channel's own DRV identity, the command address, the context
@@ -552,6 +556,7 @@ class SweetRPMh : public IOService {
  bool loadDisplayPower(void);
  IOReturn beginDisplayPower(unsigned,SweetDisplayCorner);
  IOReturn beginCxFloor(unsigned,unsigned);
+ IOReturn beginArcNamedFloor(unsigned,uint32_t,unsigned);
  IOReturn selectArcTCS(unsigned *);
  IOReturn queueArcStage(void);
  void completeTransaction(void);

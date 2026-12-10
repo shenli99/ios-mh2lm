@@ -18,6 +18,7 @@
 #include "IOQcomSMEM.h"
 #include "SweetRPMh.h"
 #if !defined(SWEET_PIL_HOST_TEST)
+extern "C" void sweet_log_flush_now(void);
 #include "IOQcomQMI.h"
 #include "IOQcomModemServices.h"
 #endif
@@ -1826,6 +1827,12 @@ IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs)
 
 	/* Step 7: Authenticate and release subsystem from reset via TrustZone! */
 	if (rc == kIOReturnSuccess) {
+#if !defined(SWEET_PIL_HOST_TEST)
+		if (subsysIdx == kIOQcomPilSubsysModem) {
+			/* Persist P3/P4 pre-boot evidence to sweetlog before MPSS leaves reset. */
+			sweet_log_flush_now();
+		}
+#endif
 		rc = scm->pasAuthAndReset(cfg.pasId);
 		if (rc == kIOReturnSuccess) {
 			pasAuthDone = true;
@@ -2088,6 +2095,7 @@ IOQcomPIL::runDryRunWork(void)
 						IOLockLock(fLock);
 						fModemServices = ms;
 						IOLockUnlock(fLock);
+						sweet_log_flush_now();
 					} else {
 						ms->stopServices();
 						ms->release();
@@ -2118,6 +2126,9 @@ IOQcomPIL::runDryRunWork(void)
 					SWEET_LOG_INFO(
 					    "SWEET PIL: planID=P4 phase=ready subsys=modem result=%d mode=%u\n",
 					    mrc, fMode);
+#if !defined(SWEET_PIL_HOST_TEST)
+					sweet_log_flush_now();
+#endif
 				} else {
 					SWEET_LOG_ERROR(
 					    "SWEET PIL: planID=P4 phase=ready subsys=modem result=%d detail=%s\n",

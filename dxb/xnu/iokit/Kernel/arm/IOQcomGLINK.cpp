@@ -173,6 +173,109 @@ IOQcomGLINK::rxWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1)
 }
 
 void
+IOQcomGLINK::deliverWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1)
+{
+	IOQcomGLINK *self = (IOQcomGLINK *)p0;
+	uint32_t edgeIdx = (uint32_t)(uintptr_t)p1;
+	if (self) self->deliverEdgeWork(edgeIdx);
+}
+
+bool
+IOQcomGLINK::enqueueDeliverLocked(uint32_t edgeIdx, const DeliverItem &item)
+{
+	EdgeState &e = fEdges[edgeIdx];
+	if (!e.deliverQ || e.deliverCount >= kIOQcomGlinkMaxDeliverQueue) {
+		return false;
+	}
+	e.deliverQ[e.deliverTail] = item;
+	e.deliverTail = (e.deliverTail + 1u) % kIOQcomGlinkMaxDeliverQueue;
+	e.deliverCount++;
+	return true;
+}
+
+void
+IOQcomGLINK::clearDeliverQueueLocked(uint32_t edgeIdx)
+{
+	EdgeState &e = fEdges[edgeIdx];
+	while (e.deliverQ && e.deliverCount > 0u) {
+		DeliverItem &it = e.deliverQ[e.deliverHead];
+		if (it.data) {
+			IOFreeData(it.data, it.len > 0u ? it.len : 1u);
+			it.data = NULL;
+		}
+		e.deliverHead = (e.deliverHead + 1u) % kIOQcomGlinkMaxDeliverQueue;
+		e.deliverCount--;
+	}
+	e.deliverHead = 0u;
+	e.deliverTail = 0u;
+	e.deliverCount = 0u;
+	e.deliverBackpressure = false;
+}
+
+void
+IOQcomGLINK::deliverEdgeWork(uint32_t edgeIdx)
+{
+	if (edgeIdx >= kIOQcomGlinkEdgeCount) return;
+	EdgeState &e = fEdges[edgeIdx];
+	if (!e.lock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+
+	IOLockLock(e.lock);
+	if (e.deliverRunning || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		IOLockUnlock(e.lock);
+		return;
+	}
+	e.deliverRunning = true;
+
+	for (;;) {
+		if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) || e.inReset ||
+		    !e.deliverQ || e.deliverCount == 0u) {
+			break;
+		}
+		DeliverItem item = e.deliverQ[e.deliverHead];
+		memset(&e.deliverQ[e.deliverHead], 0, sizeof(DeliverItem));
+		e.deliverHead = (e.deliverHead + 1u) % kIOQcomGlinkMaxDeliverQueue;
+		e.deliverCount--;
+
+		bool wakeRx = false;
+		if (e.deliverBackpressure && e.deliverCount < (kIOQcomGlinkMaxDeliverQueue / 2u)) {
+			e.deliverBackpressure = false;
+			wakeRx = true;
+		}
+		IOLockUnlock(e.lock);
+
+		if (wakeRx && e.rxCall && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+			thread_call_enter1(e.rxCall, (thread_call_param_t)(uintptr_t)edgeIdx);
+		}
+		if (item.isState) {
+			if (item.onState) {
+				item.onState(item.ctx, edgeIdx, item.name, item.open);
+			}
+		} else {
+			if (item.onRx && item.data) {
+				item.onRx(item.ctx, edgeIdx, item.name, item.data, item.len);
+			}
+			if (item.data) {
+				IOFreeData(item.data, item.len > 0u ? item.len : 1u);
+			}
+		}
+
+		IOLockLock(e.lock);
+	}
+
+	e.deliverRunning = false;
+	bool kickRx = false;
+	if (e.deliverBackpressure && e.deliverCount < kIOQcomGlinkMaxDeliverQueue) {
+		e.deliverBackpressure = false;
+		kickRx = true;
+	}
+	IOLockUnlock(e.lock);
+
+	if (kickRx && e.rxCall && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		thread_call_enter1(e.rxCall, (thread_call_param_t)(uintptr_t)edgeIdx);
+	}
+}
+
+void
 IOQcomGLINK::wakeEdgeWaiters(uint32_t edgeIdx)
 {
 	if (edgeIdx >= kIOQcomGlinkEdgeCount) return;
@@ -556,27 +659,12 @@ IOQcomGLINK::processEdgeRx(uint32_t edgeIdx)
 	EdgeState &e = fEdges[edgeIdx];
 	if (!e.lock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
 
-	struct DeliveredPkt {
-		IOQcomGlinkRxCallback cb;
-		void                 *ctx;
-		char                  name[kIOQcomGlinkMaxNameLen];
-		uint8_t              *data;
-		uint32_t              len;
-	};
-	struct StateEvent {
-		IOQcomGlinkStateCallback cb;
-		void                    *ctx;
-		char                     name[kIOQcomGlinkMaxNameLen];
-		bool                     open;
-	};
+	bool anyDeliverQueued = false;
 
 	for (uint32_t guard = 0u; guard < 128u; ++guard) {
 		bool needRing = false;
 		bool gotAny = false;
-		DeliveredPkt pkt;
-		memset(&pkt, 0, sizeof(pkt));
-		StateEvent stEv;
-		memset(&stEv, 0, sizeof(stEv));
+		bool backpressured = false;
 
 		IOLockLock(e.lock);
 		if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) || e.inReset || !e.smemReady) {
@@ -640,7 +728,7 @@ IOQcomGLINK::processEdgeRx(uint32_t edgeIdx)
 			uint32_t totalNeed = glinkAlign8((uint32_t)sizeof(msg) + nameLen);
 			if (avail < totalNeed) {
 				IOLockUnlock(e.lock);
-				return;
+				goto out_deliver;
 			}
 			char nameBuf[kIOQcomGlinkMaxNameLen + 1];
 			memset(nameBuf, 0, sizeof(nameBuf));
@@ -672,10 +760,16 @@ IOQcomGLINK::processEdgeRx(uint32_t edgeIdx)
 					(void)txSendCmdLocked(edgeIdx, &req, sizeof(req), ch->name, nlen, &needRing);
 				} else if (ch->localOpenAcked && ch->hasClient && ch->ops.onState) {
 					(void)advertiseIntentsLocked(edgeIdx, ch, &needRing);
-					stEv.cb = ch->ops.onState;
-					stEv.ctx = ch->ops.ctx;
-					strlcpy(stEv.name, ch->name, sizeof(stEv.name));
-					stEv.open = true;
+					DeliverItem ev;
+					memset(&ev, 0, sizeof(ev));
+					ev.isState = true;
+					ev.open    = true;
+					ev.onState = ch->ops.onState;
+					ev.ctx     = ch->ops.ctx;
+					strlcpy(ev.name, ch->name, sizeof(ev.name));
+					if (enqueueDeliverLocked(edgeIdx, ev)) {
+						anyDeliverQueued = true;
+					}
 				}
 			}
 			break;
@@ -686,10 +780,16 @@ IOQcomGLINK::processEdgeRx(uint32_t edgeIdx)
 				ch->localOpenAcked = true;
 				(void)advertiseIntentsLocked(edgeIdx, ch, &needRing);
 				if (ch->remoteOpen && ch->hasClient && ch->ops.onState) {
-					stEv.cb = ch->ops.onState;
-					stEv.ctx = ch->ops.ctx;
-					strlcpy(stEv.name, ch->name, sizeof(stEv.name));
-					stEv.open = true;
+					DeliverItem ev;
+					memset(&ev, 0, sizeof(ev));
+					ev.isState = true;
+					ev.open    = true;
+					ev.onState = ch->ops.onState;
+					ev.ctx     = ch->ops.ctx;
+					strlcpy(ev.name, ch->name, sizeof(ev.name));
+					if (enqueueDeliverLocked(edgeIdx, ev)) {
+						anyDeliverQueued = true;
+					}
 				}
 			}
 			rxAdvanceLocked(edgeIdx, glinkAlign8(sizeof(msg)));
@@ -707,7 +807,7 @@ IOQcomGLINK::processEdgeRx(uint32_t edgeIdx)
 			uint32_t totalNeed = glinkAlign8(msglen);
 			if (avail < totalNeed) {
 				IOLockUnlock(e.lock);
-				return;
+				goto out_deliver;
 			}
 			ChannelState *ch = findChannelByRcidLocked(edgeIdx, param1);
 			for (uint32_t i = 0u; i < count; ++i) {
@@ -794,7 +894,7 @@ IOQcomGLINK::processEdgeRx(uint32_t edgeIdx)
 		case kIOQcomGlinkCmdTxDataCont: {
 			if (avail < sizeof(IOQcomGlinkWireDataHdr)) {
 				IOLockUnlock(e.lock);
-				return;
+				goto out_deliver;
 			}
 			IOQcomGlinkWireDataHdr dhdr;
 			rxPeekLocked(edgeIdx, &dhdr, 0u, sizeof(dhdr));
@@ -808,7 +908,17 @@ IOQcomGLINK::processEdgeRx(uint32_t edgeIdx)
 					break;
 				}
 				IOLockUnlock(e.lock);
-				return;
+				goto out_deliver;
+			}
+
+			/* If the decoupled delivery queue is full, apply lossless backpressure
+			 * by leaving this final fragment in the SMEM RX FIFO until deliverEdgeWork
+			 * drains space and re-arms rxCall. */
+			if (leftSize == 0u && e.deliverCount >= kIOQcomGlinkMaxDeliverQueue) {
+				e.deliverBackpressure = true;
+				anyDeliverQueued = true;
+				backpressured = true;
+				break;
 			}
 
 			ChannelState *ch = findChannelByRcidLocked(edgeIdx, param1);
@@ -833,11 +943,19 @@ IOQcomGLINK::processEdgeRx(uint32_t edgeIdx)
 						uint8_t *copy = (uint8_t *)IOMallocData(li->offset > 0u ? li->offset : 1u);
 						if (copy) {
 							if (li->offset > 0u) memcpy(copy, li->buf, li->offset);
-							pkt.cb = ch->ops.onRx;
-							pkt.ctx = ch->ops.ctx;
+							DeliverItem pkt;
+							memset(&pkt, 0, sizeof(pkt));
+							pkt.isState = false;
+							pkt.onRx    = ch->ops.onRx;
+							pkt.ctx     = ch->ops.ctx;
 							strlcpy(pkt.name, ch->name, sizeof(pkt.name));
-							pkt.data = copy;
-							pkt.len = li->offset;
+							pkt.data    = copy;
+							pkt.len     = li->offset;
+							if (enqueueDeliverLocked(edgeIdx, pkt)) {
+								anyDeliverQueued = true;
+							} else {
+								IOFreeData(copy, li->offset > 0u ? li->offset : 1u);
+							}
 						}
 					}
 					bool reuse = li->reuse && ((e.features & kIOQcomGlinkFeatIntentReuse) != 0u);
@@ -881,10 +999,16 @@ IOQcomGLINK::processEdgeRx(uint32_t edgeIdx)
 				ack.param2 = 0u;
 				(void)txSendCmdLocked(edgeIdx, &ack, sizeof(ack), NULL, 0u, &needRing);
 				if (ch->hasClient && ch->ops.onState) {
-					stEv.cb = ch->ops.onState;
-					stEv.ctx = ch->ops.ctx;
-					strlcpy(stEv.name, ch->name, sizeof(stEv.name));
-					stEv.open = false;
+					DeliverItem ev;
+					memset(&ev, 0, sizeof(ev));
+					ev.isState = true;
+					ev.open    = false;
+					ev.onState = ch->ops.onState;
+					ev.ctx     = ch->ops.ctx;
+					strlcpy(ev.name, ch->name, sizeof(ev.name));
+					if (enqueueDeliverLocked(edgeIdx, ev)) {
+						anyDeliverQueued = true;
+					}
 				}
 			}
 			rxAdvanceLocked(edgeIdx, glinkAlign8(sizeof(msg)));
@@ -925,14 +1049,12 @@ IOQcomGLINK::processEdgeRx(uint32_t edgeIdx)
 		if (gotAny) {
 			wakeEdgeWaiters(edgeIdx);
 		}
-		if (stEv.cb) {
-			stEv.cb(stEv.ctx, edgeIdx, stEv.name, stEv.open);
-		}
-		if (pkt.cb && pkt.data) {
-			pkt.cb(pkt.ctx, edgeIdx, pkt.name, pkt.data, pkt.len);
-			IOFreeData(pkt.data, pkt.len > 0u ? pkt.len : 1u);
-		}
-		if (!gotAny) break;
+		if (backpressured || !gotAny) break;
+	}
+
+out_deliver:
+	if (anyDeliverQueued && e.deliverCall && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		thread_call_enter1(e.deliverCall, (thread_call_param_t)(uintptr_t)edgeIdx);
 	}
 }
 
@@ -1135,6 +1257,7 @@ IOQcomGLINK::resetEdge(uint32_t edgeIdx)
 			}
 		}
 	}
+	clearDeliverQueueLocked(edgeIdx);
 	if (e.desc) {
 		*(volatile uint32_t *)&e.desc->txHead = 0u;
 		*(volatile uint32_t *)&e.desc->rxTail = 0u;
@@ -1571,8 +1694,12 @@ IOQcomGLINK::start(IOService *provider)
 		fEdges[i].irqLock = IOSimpleLockAlloc();
 		fEdges[i].rxCall = thread_call_allocate(&IOQcomGLINK::rxWorkTrampoline,
 		    (thread_call_param_t)this);
+		fEdges[i].deliverCall = thread_call_allocate(&IOQcomGLINK::deliverWorkTrampoline,
+		    (thread_call_param_t)this);
 		fEdges[i].channels = IONewZero(ChannelState, kIOQcomGlinkMaxChannels);
-		if (!fEdges[i].lock || !fEdges[i].irqLock || !fEdges[i].rxCall || !fEdges[i].channels) {
+		fEdges[i].deliverQ = IONewZero(DeliverItem, kIOQcomGlinkMaxDeliverQueue);
+		if (!fEdges[i].lock || !fEdges[i].irqLock || !fEdges[i].rxCall ||
+		    !fEdges[i].deliverCall || !fEdges[i].channels || !fEdges[i].deliverQ) {
 			releaseResources();
 			IOService::stop(provider);
 			fSuperStarted = false;
@@ -1696,6 +1823,7 @@ IOQcomGLINK::shutdown(void)
 	for (uint32_t i = 0u; i < kIOQcomGlinkEdgeCount; ++i) {
 		wakeEdgeWaiters(i);
 		if (fEdges[i].rxCall) thread_call_cancel_wait(fEdges[i].rxCall);
+		if (fEdges[i].deliverCall) thread_call_cancel_wait(fEdges[i].deliverCall);
 	}
 	if (fInitCall) thread_call_cancel_wait(fInitCall);
 
@@ -1724,8 +1852,17 @@ IOQcomGLINK::releaseResources(void)
 			thread_call_free(fEdges[i].rxCall);
 			fEdges[i].rxCall = NULL;
 		}
+		if (fEdges[i].deliverCall) {
+			thread_call_cancel_wait(fEdges[i].deliverCall);
+			thread_call_free(fEdges[i].deliverCall);
+			fEdges[i].deliverCall = NULL;
+		}
 		if (fEdges[i].lock) {
 			IOLockLock(fEdges[i].lock);
+			clearDeliverQueueLocked(i);
+			if (fEdges[i].deliverQ) {
+				IODelete(fEdges[i].deliverQ, DeliverItem, kIOQcomGlinkMaxDeliverQueue);
+			}
 			if (fEdges[i].channels) {
 				for (uint32_t c = 0u; c < kIOQcomGlinkMaxChannels; ++c) {
 					if (fEdges[i].channels[c].used) {
@@ -1737,8 +1874,13 @@ IOQcomGLINK::releaseResources(void)
 			IOLockUnlock(fEdges[i].lock);
 			IOLockFree(fEdges[i].lock);
 			fEdges[i].lock = NULL;
-		} else if (fEdges[i].channels) {
-			IODelete(fEdges[i].channels, ChannelState, kIOQcomGlinkMaxChannels);
+		} else {
+			if (fEdges[i].deliverQ) {
+				IODelete(fEdges[i].deliverQ, DeliverItem, kIOQcomGlinkMaxDeliverQueue);
+			}
+			if (fEdges[i].channels) {
+				IODelete(fEdges[i].channels, ChannelState, kIOQcomGlinkMaxChannels);
+			}
 		}
 		if (fEdges[i].irqLock) {
 			IOSimpleLockFree(fEdges[i].irqLock);

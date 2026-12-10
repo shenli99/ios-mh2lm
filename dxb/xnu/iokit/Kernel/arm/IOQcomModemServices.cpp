@@ -1207,77 +1207,138 @@ IOQcomModemServices::sendTftpError(uint32_t fromPort, uint32_t node, uint32_t po
 }
 
 void
-IOQcomModemServices::closeTftpSessionLocked(uint32_t slotIdx)
+IOQcomModemServices::detachTftpSessionLocked(uint32_t slotIdx, TftpDetachedSession *out)
 {
+	if (out) memset(out, 0, sizeof(*out));
 	if (slotIdx >= kIOQcomTftpMaxSessions) return;
 	TftpSession &s = fTftpSessions[slotIdx];
 	if (!s.active) return;
 
-	uint32_t portToClose = s.localPort;
-	uint8_t *bufToFree   = s.buf;
-	uint32_t capToFree   = s.bufCap;
+	if (out) {
+		out->port = s.localPort;
+		out->buf  = s.buf;
+		out->cap  = s.bufCap;
+	}
 	if (s.writing && s.scratch) {
 		s.scratch->writing = false;
 	}
 	memset(&s, 0, sizeof(s));
+}
 
-	if (bufToFree && capToFree > 0u) {
-		IOFreeData(bufToFree, capToFree);
+void
+IOQcomModemServices::finishDetachedSession(const TftpDetachedSession &d)
+{
+	if (d.port != 0u && fQrtr) {
+		(void)fQrtr->closePort(d.port);
 	}
-	/* Unlock around closePort so QRTR's lock ordering stays clean (QRTR -> fLock never inverted). */
-	if (portToClose != 0u && fQrtr) {
-		IOLockUnlock(fLock);
-		(void)fQrtr->closePort(portToClose);
-		IOLockLock(fLock);
+	if (d.buf && d.cap > 0u) {
+		IOFreeData(d.buf, d.cap);
 	}
 }
 
 void
-IOQcomModemServices::expireTftpSessionsLocked(uint64_t now)
+IOQcomModemServices::expireTftpSessionsLocked(uint64_t now, TftpDetachedSession *out, uint32_t *outCount)
 {
 	for (uint32_t i = 0u; i < kIOQcomTftpMaxSessions; ++i) {
 		if (fTftpSessions[i].active && now >= fTftpSessions[i].deadlineUs) {
-			closeTftpSessionLocked(i);
+			TftpDetachedSession d;
+			detachTftpSessionLocked(i, &d);
+			if (out && outCount && *outCount < kIOQcomTftpMaxSessions) {
+				out[(*outCount)++] = d;
+			}
 		}
 	}
 }
 
 void
-IOQcomModemServices::sendTftpWindowLocked(TftpSession *s)
+IOQcomModemServices::stageTftpWindowLocked(TftpSession *s, TftpStagedWindow *winOut)
 {
-	if (!s || !s->active || s->writing || !s->buf || !fQrtr) return;
+	if (winOut) memset(winOut, 0, sizeof(*winOut));
+	if (!s || !winOut || !s->active || s->writing || !s->buf || !fQrtr) return;
 
-	uint32_t pktCap = s->blockSize + 4u;
-	uint8_t *pkt = (uint8_t *)IOMallocData(pktCap);
-	if (!pkt) return;
+	uint32_t window = s->window;
+	if (window > kIOQcomTftpMaxWindow) window = kIOQcomTftpMaxWindow;
+	uint32_t blkSz   = s->blockSize;
+	uint32_t baseAck = s->acked;
 
-	uint32_t localPort = s->localPort;
-	uint32_t peerNode  = s->peerNode;
-	uint32_t peerPort  = s->peerPort;
-	uint32_t window    = s->window;
-	uint32_t blkSz     = s->blockSize;
-	uint32_t baseAck   = s->acked;
+	uint32_t pktCount = 0u;
+	uint32_t totalBytes = 0u;
+	uint32_t lastBlock = s->sent;
+	bool lastSent = s->lastSent;
 
 	for (uint32_t n = 0u; n < window; ++n) {
 		uint32_t block = baseAck + n + 1u;
 		uint64_t at    = (uint64_t)(block - 1u) * (uint64_t)blkSz;
 		if (block > 65535u || at > s->size) break;
 		uint32_t take = (uint32_t)(((s->size - at) < (uint64_t)blkSz) ? (s->size - at) : (uint64_t)blkSz);
-		pkt[0] = 0u;
-		pkt[1] = 3u; /* DATA */
-		pkt[2] = (uint8_t)(block >> 8);
-		pkt[3] = (uint8_t)(block & 0xffu);
-		if (take > 0u) {
-			memcpy(pkt + 4u, s->buf + s->offset + at, take);
-		}
-		IOReturn rc = fQrtr->send(localPort, peerNode, peerPort, pkt, take + 4u);
-		if (rc != kIOReturnSuccess) break;
-		s->sent = block;
-		s->lastSent = (take < blkSz);
-		if (s->lastSent) break;
+		winOut->pktLens[pktCount++] = take;
+		totalBytes += take;
+		lastBlock = block;
+		lastSent = (take < blkSz);
+		if (lastSent) break;
+	}
+	if (pktCount == 0u) return;
+
+	uint8_t *slice = NULL;
+	if (totalBytes > 0u) {
+		slice = (uint8_t *)IOMallocData(totalBytes);
+		if (!slice) return;
+		uint64_t firstAt = (uint64_t)baseAck * (uint64_t)blkSz;
+		memcpy(slice, s->buf + s->offset + firstAt, totalBytes);
 	}
 
-	IOFreeData(pkt, pktCap);
+	winOut->localPort = s->localPort;
+	winOut->peerNode  = s->peerNode;
+	winOut->peerPort  = s->peerPort;
+	winOut->blkSz     = blkSz;
+	winOut->baseBlock = baseAck + 1u;
+	winOut->pktCount  = pktCount;
+	winOut->slice     = slice;
+	winOut->sliceCap  = totalBytes;
+
+	s->sent     = lastBlock;
+	s->lastSent = lastSent;
+}
+
+void
+IOQcomModemServices::sendStagedTftpWindow(TftpStagedWindow *win)
+{
+	if (!win || win->pktCount == 0u || !fQrtr) {
+		if (win && win->slice && win->sliceCap > 0u) {
+			IOFreeData(win->slice, win->sliceCap);
+			win->slice = NULL;
+			win->sliceCap = 0u;
+		}
+		return;
+	}
+
+	uint32_t pktCap = win->blkSz + 4u;
+	uint8_t *pkt = (uint8_t *)IOMallocData(pktCap);
+	if (pkt) {
+		uint32_t off = 0u;
+		for (uint32_t n = 0u; n < win->pktCount; ++n) {
+			uint32_t block = win->baseBlock + n;
+			uint32_t take  = win->pktLens[n];
+			pkt[0] = 0u;
+			pkt[1] = 3u; /* DATA */
+			pkt[2] = (uint8_t)(block >> 8);
+			pkt[3] = (uint8_t)(block & 0xffu);
+			if (take > 0u && win->slice) {
+				memcpy(pkt + 4u, win->slice + off, take);
+				off += take;
+			}
+			if (fQrtr->send(win->localPort, win->peerNode, win->peerPort,
+			    pkt, take + 4u) != kIOReturnSuccess) {
+				break;
+			}
+		}
+		IOFreeData(pkt, pktCap);
+	}
+	if (win->slice && win->sliceCap > 0u) {
+		IOFreeData(win->slice, win->sliceCap);
+		win->slice = NULL;
+		win->sliceCap = 0u;
+	}
 }
 
 void
@@ -1287,6 +1348,17 @@ IOQcomModemServices::handleTftpSessionPacket(uint32_t slotIdx, uint32_t srcNode,
 	if (slotIdx >= kIOQcomTftpMaxSessions || !data || len < 4u || !fLock) return;
 	const uint8_t *bytes = (const uint8_t *)data;
 	if (bytes[0] != 0u) return;
+
+	TftpDetachedSession detached;
+	memset(&detached, 0, sizeof(detached));
+	TftpStagedWindow win;
+	memset(&win, 0, sizeof(win));
+	bool sendErr = false;
+	uint8_t errCode = 0u;
+	uint32_t errPort = 0u;
+	bool sendAck = false;
+	uint32_t ackPort = 0u;
+	uint8_t ack[4] = { 0u, 4u, 0u, 0u };
 
 	IOLockLock(fLock);
 	TftpSession &s = fTftpSessions[slotIdx];
@@ -1298,8 +1370,9 @@ IOQcomModemServices::handleTftpSessionPacket(uint32_t slotIdx, uint32_t srcNode,
 
 	/* Peer ERROR (opcode 5) terminates session cleanly. */
 	if (bytes[1] == 5u) {
-		closeTftpSessionLocked(slotIdx);
+		detachTftpSessionLocked(slotIdx, &detached);
 		IOLockUnlock(fLock);
+		finishDetachedSession(detached);
 		return;
 	}
 
@@ -1317,10 +1390,13 @@ IOQcomModemServices::handleTftpSessionPacket(uint32_t slotIdx, uint32_t srcNode,
 			    chunk > kIOQcomTftpScratchCapacity - s.offset - at ||
 			    at + chunk > s.bufCap) {
 				fTftpErrors++;
-				uint32_t lport = s.localPort;
-				sendTftpError(lport, srcNode, srcPort, 3u); /* Disk full */
-				closeTftpSessionLocked(slotIdx);
+				sendErr = true;
+				errCode = 3u; /* Disk full */
+				errPort = s.localPort;
+				detachTftpSessionLocked(slotIdx, &detached);
 				IOLockUnlock(fLock);
+				sendTftpError(errPort, srcNode, srcPort, errCode);
+				finishDetachedSession(detached);
 				return;
 			}
 			if (chunk > 0u) {
@@ -1334,8 +1410,10 @@ IOQcomModemServices::handleTftpSessionPacket(uint32_t slotIdx, uint32_t srcNode,
 			return;
 		}
 
-		uint8_t ack[4] = { 0u, 4u, (uint8_t)(s.sent >> 8), (uint8_t)(s.sent & 0xffu) };
-		(void)fQrtr->send(s.localPort, srcNode, srcPort, ack, 4u);
+		sendAck = true;
+		ackPort = s.localPort;
+		ack[2] = (uint8_t)(s.sent >> 8);
+		ack[3] = (uint8_t)(s.sent & 0xffu);
 
 		if (s.lastSent && s.scratch && s.scratch->data) {
 			if (s.size > 0u) {
@@ -1348,9 +1426,14 @@ IOQcomModemServices::handleTftpSessionPacket(uint32_t slotIdx, uint32_t srcNode,
 			SWEET_LOG_INFO(
 			    "SWEET P3: planID=P3 phase=tftp-wrq-done node=%u path=%s bytes=%u ram-only=1\n",
 			    srcNode, s.scratch->path, s.scratch->size);
-			closeTftpSessionLocked(slotIdx);
+			detachTftpSessionLocked(slotIdx, &detached);
 		}
 		IOLockUnlock(fLock);
+
+		if (sendAck && ackPort != 0u && fQrtr) {
+			(void)fQrtr->send(ackPort, srcNode, srcPort, ack, 4u);
+		}
+		finishDetachedSession(detached);
 		return;
 	}
 
@@ -1359,20 +1442,23 @@ IOQcomModemServices::handleTftpSessionPacket(uint32_t slotIdx, uint32_t srcNode,
 		IOLockUnlock(fLock);
 		return;
 	}
-	uint32_t ack = ((uint32_t)bytes[2] << 8) | (uint32_t)bytes[3];
-	if (ack < s.acked || ack > s.sent) {
+	uint32_t ackNum = ((uint32_t)bytes[2] << 8) | (uint32_t)bytes[3];
+	if (ackNum < s.acked || ackNum > s.sent) {
 		IOLockUnlock(fLock);
 		return;
 	}
-	if (s.lastSent && ack == s.sent) {
+	if (s.lastSent && ackNum == s.sent) {
 		fTftpReads++;
-		closeTftpSessionLocked(slotIdx);
+		detachTftpSessionLocked(slotIdx, &detached);
 		IOLockUnlock(fLock);
+		finishDetachedSession(detached);
 		return;
 	}
-	s.acked = ack;
-	sendTftpWindowLocked(&s);
+	s.acked = ackNum;
+	stageTftpWindowLocked(&s, &win);
 	IOLockUnlock(fLock);
+
+	sendStagedTftpWindow(&win);
 }
 
 void
@@ -1392,29 +1478,41 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 		return;
 	}
 
+	/* Heap-allocate field table so we keep kernel stack usage tiny (< 1 KiB). */
+	constexpr uint32_t kMaxFields = 14u;
+	constexpr uint32_t kFieldCap  = 160u;
+	char *fieldsBuf = (char *)IOMallocData(kMaxFields * kFieldCap);
+	if (!fieldsBuf) {
+		IOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);
+		sendTftpError(fTftpListenPort, srcNode, srcPort, 0u);
+		return;
+	}
+	auto fieldAt = [&](uint32_t idx) -> char * { return fieldsBuf + idx * kFieldCap; };
+
 	/* Parse NUL-terminated strings: filename, mode, and optional key/value pairs. */
-	char fields[14][160];
 	uint32_t count = 0u;
 	uint32_t at = 2u;
 	while (at < len) {
 		uint32_t rem = len - at;
 		size_t slen = strnlen((const char *)(bytes + at), rem);
-		if (slen == rem || slen >= sizeof(fields[0]) || count >= 14u) {
+		if (slen == rem || slen >= kFieldCap || count >= kMaxFields) {
+			IOFreeData(fieldsBuf, kMaxFields * kFieldCap);
 			IOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);
 			sendTftpError(fTftpListenPort, srcNode, srcPort, 8u);
 			return;
 		}
-		memcpy(fields[count], bytes + at, slen + 1u);
+		memcpy(fieldAt(count), bytes + at, slen + 1u);
 		count++;
 		at += (uint32_t)slen + 1u;
 	}
-	if (count < 2u || (count % 2u) != 0u || strcmp(fields[1], "octet") != 0) {
+	if (count < 2u || (count % 2u) != 0u || strcmp(fieldAt(1), "octet") != 0) {
+		IOFreeData(fieldsBuf, kMaxFields * kFieldCap);
 		IOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);
 		sendTftpError(fTftpListenPort, srcNode, srcPort, 8u);
 		return;
 	}
 
-	const char *normPath = fields[0] + ((fields[0][0] == '/') ? 1u : 0u);
+	const char *normPath = fieldAt(0) + ((fieldAt(0)[0] == '/') ? 1u : 0u);
 	TftpScratchFile *scratch = NULL;
 	for (uint32_t i = 0u; i < kIOQcomTftpScratchCount; ++i) {
 		if (strcmp(normPath, fTftpScratch[i].path) == 0) {
@@ -1433,6 +1531,7 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 		if (!writing && !scratch->exists) {
 			fTftpErrors++;
 			IOLockUnlock(fLock);
+			IOFreeData(fieldsBuf, kMaxFields * kFieldCap);
 			sendTftpError(fTftpListenPort, srcNode, srcPort, 1u); /* Not found */
 			return;
 		}
@@ -1440,11 +1539,13 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 		IOLockUnlock(fLock);
 	} else {
 		if (writing) {
+			IOFreeData(fieldsBuf, kMaxFields * kFieldCap);
 			IOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);
 			sendTftpError(fTftpListenPort, srcNode, srcPort, 2u); /* Access violation */
 			return;
 		}
-		if (!p3SanitizeModemImagePath(fields[0], fatPath, sizeof(fatPath))) {
+		if (!p3SanitizeModemImagePath(fieldAt(0), fatPath, sizeof(fatPath))) {
+			IOFreeData(fieldsBuf, kMaxFields * kFieldCap);
 			IOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);
 			sendTftpError(fTftpListenPort, srcNode, srcPort, 1u);
 			return;
@@ -1452,6 +1553,7 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 		uint32_t sz = 0u;
 		if (statModemFile(fatPath, &sz) != kIOReturnSuccess ||
 		    sz == 0u || sz > kIOQcomTftpMaxReadFileBytes) {
+			IOFreeData(fieldsBuf, kMaxFields * kFieldCap);
 			IOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);
 			sendTftpError(fTftpListenPort, srcNode, srcPort, 1u);
 			return;
@@ -1474,14 +1576,16 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 
 	for (uint32_t i = 2u; i < count; i += 2u) {
 		uint64_t val = 0ULL;
-		if (!p3ParseDecimalU64(fields[i + 1u], &val)) {
+		if (!p3ParseDecimalU64(fieldAt(i + 1u), &val)) {
+			IOFreeData(fieldsBuf, kMaxFields * kFieldCap);
 			IOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);
 			sendTftpError(fTftpListenPort, srcNode, srcPort, 8u);
 			return;
 		}
 		uint32_t opt = 0u;
-		while (opt < 6u && strcmp(fields[i], kOptNames[opt]) != 0) ++opt;
+		while (opt < 6u && strcmp(fieldAt(i), kOptNames[opt]) != 0) ++opt;
 		if (opt >= 6u || (optMask & (1u << opt)) != 0u) {
+			IOFreeData(fieldsBuf, kMaxFields * kFieldCap);
 			IOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);
 			sendTftpError(fTftpListenPort, srcNode, srcPort, 8u);
 			return;
@@ -1515,11 +1619,13 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 			break;
 		}
 		if (badOpt) {
+			IOFreeData(fieldsBuf, kMaxFields * kFieldCap);
 			IOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);
 			sendTftpError(fTftpListenPort, srcNode, srcPort, 8u);
 			return;
 		}
 	}
+	IOFreeData(fieldsBuf, kMaxFields * kFieldCap);
 
 	uint64_t xferSize = rsize ? rsize : (fileSize - seek);
 	if ((rsize && rsize > fileSize - seek) ||
@@ -1560,8 +1666,11 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 	}
 
 	uint64_t now = nowUs();
+	TftpDetachedSession detached[kIOQcomTftpMaxSessions];
+	uint32_t detachedCount = 0u;
+
 	IOLockLock(fLock);
-	expireTftpSessionsLocked(now);
+	expireTftpSessionsLocked(now, detached, &detachedCount);
 
 	/* Close any prior transfer from the same (peerNode, peerPort) and pick a free slot. */
 	uint32_t slotIdx = kIOQcomTftpMaxSessions;
@@ -1569,7 +1678,9 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 		if (fTftpSessions[i].active &&
 		    fTftpSessions[i].peerNode == srcNode &&
 		    fTftpSessions[i].peerPort == srcPort) {
-			closeTftpSessionLocked(i);
+			TftpDetachedSession d;
+			detachTftpSessionLocked(i, &d);
+			if (detachedCount < kIOQcomTftpMaxSessions) detached[detachedCount++] = d;
 		}
 		if (!fTftpSessions[i].active && slotIdx == kIOQcomTftpMaxSessions) {
 			slotIdx = i;
@@ -1578,6 +1689,7 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 	if (slotIdx >= kIOQcomTftpMaxSessions || (writing && scratch && scratch->writing)) {
 		fTftpErrors++;
 		IOLockUnlock(fLock);
+		for (uint32_t i = 0u; i < detachedCount; ++i) finishDetachedSession(detached[i]);
 		IOFreeData(loadedFile, loadedCap);
 		sendTftpError(fTftpListenPort, srcNode, srcPort, 0u);
 		return;
@@ -1608,18 +1720,34 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 	s.scratch    = scratch;
 	IOLockUnlock(fLock);
 
+	for (uint32_t i = 0u; i < detachedCount; ++i) {
+		finishDetachedSession(detached[i]);
+	}
+
 	uint32_t xferPort = 0u;
 	IOReturn orc = fQrtr->openPort(&IOQcomModemServices::tftpSessionTrampoline,
 	    &fTftpTags[slotIdx], &xferPort);
+
+	TftpDetachedSession failedDetached;
+	memset(&failedDetached, 0, sizeof(failedDetached));
+	TftpStagedWindow initWin;
+	memset(&initWin, 0, sizeof(initWin));
+
 	IOLockLock(fLock);
 	if (orc != kIOReturnSuccess || !s.active) {
-		if (s.active) closeTftpSessionLocked(slotIdx);
+		if (s.active) detachTftpSessionLocked(slotIdx, &failedDetached);
 		IOLockUnlock(fLock);
+		finishDetachedSession(failedDetached);
 		if (orc == kIOReturnSuccess) (void)fQrtr->closePort(xferPort);
 		return;
 	}
 	s.localPort = xferPort;
+	if (optMask == 0u && !writing) {
+		stageTftpWindowLocked(&s, &initWin);
+	}
+	IOLockUnlock(fLock);
 
+	/* All QRTR sends happen strictly OUTSIDE fLock so GLINK TX/RX never re-enters fLock! */
 	if (optMask != 0u) {
 		uint8_t oack[256];
 		oack[0] = 0u;
@@ -1640,18 +1768,27 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 			if (n2 < 0 || (size_t)n2 >= sizeof(oack) - used) { oackOk = false; break; }
 			used += (size_t)n2 + 1u;
 		}
-		if (!oackOk || fQrtr->send(s.localPort, srcNode, srcPort, oack, (uint32_t)used) != kIOReturnSuccess) {
-			closeTftpSessionLocked(slotIdx);
+		if (!oackOk || fQrtr->send(xferPort, srcNode, srcPort, oack, (uint32_t)used) != kIOReturnSuccess) {
+			IOLockLock(fLock);
+			if (fTftpSessions[slotIdx].active && fTftpSessions[slotIdx].localPort == xferPort) {
+				detachTftpSessionLocked(slotIdx, &failedDetached);
+			}
+			IOLockUnlock(fLock);
+			finishDetachedSession(failedDetached);
 		}
 	} else if (writing) {
 		const uint8_t ack0[4] = { 0u, 4u, 0u, 0u };
-		if (fQrtr->send(s.localPort, srcNode, srcPort, ack0, 4u) != kIOReturnSuccess) {
-			closeTftpSessionLocked(slotIdx);
+		if (fQrtr->send(xferPort, srcNode, srcPort, ack0, 4u) != kIOReturnSuccess) {
+			IOLockLock(fLock);
+			if (fTftpSessions[slotIdx].active && fTftpSessions[slotIdx].localPort == xferPort) {
+				detachTftpSessionLocked(slotIdx, &failedDetached);
+			}
+			IOLockUnlock(fLock);
+			finishDetachedSession(failedDetached);
 		}
 	} else {
-		sendTftpWindowLocked(&s);
+		sendStagedTftpWindow(&initWin);
 	}
-	IOLockUnlock(fLock);
 }
 
 /* ---- Lifecycle ---- */
@@ -1711,11 +1848,18 @@ IOQcomModemServices::stopServices(void)
 		fTftpUp = false;
 	}
 	if (fLock) {
+		TftpDetachedSession detached[kIOQcomTftpMaxSessions];
+		uint32_t detachedCount = 0u;
 		IOLockLock(fLock);
 		for (uint32_t i = 0u; i < kIOQcomTftpMaxSessions; ++i) {
-			closeTftpSessionLocked(i);
+			if (fTftpSessions[i].active) {
+				detachTftpSessionLocked(i, &detached[detachedCount++]);
+			}
 		}
 		IOLockUnlock(fLock);
+		for (uint32_t i = 0u; i < detachedCount; ++i) {
+			finishDetachedSession(detached[i]);
+		}
 	}
 	for (uint32_t i = 0u; i < kIOQcomTftpScratchCount; ++i) {
 		if (fTftpScratch[i].data) {

@@ -539,6 +539,7 @@ static const char *sweetRequestName(unsigned kind)
  case SweetAppsRequestClockWithdraw: return "clock-withdraw";
  case SweetAppsRequestRailProgram: return "vrm-rail";
  case SweetAppsRequestCxFloor: return "cx-floor";
+ case SweetAppsRequestArcNamedFloor: return "arc-named";
  default: return "unknown";
  }
 }
@@ -1321,6 +1322,12 @@ SweetRPMh::validate(const SweetAppsRequest &request)
    return kIOReturnNotPermitted;
   if (fClockHeldAddress!=address) return kIOReturnBadArgument;
   return kIOReturnSuccess; }
+ case SweetAppsRequestArcNamedFloor: {
+  uint32_t address=(uint32_t)request.param[0];
+  unsigned level=(unsigned)request.param[1];
+  if (!address || (address>>16)!=3u) return kIOReturnBadArgument;
+  if (level>=16u) return kIOReturnBadArgument;
+  return kIOReturnSuccess; }
  default: return kIOReturnBadArgument;
  }
 }
@@ -1352,7 +1359,8 @@ SweetRPMh::admit(SweetAppsRequest &request)
      request.kind!=SweetAppsRequestClockVote &&
      request.kind!=SweetAppsRequestClockWithdraw &&
      request.kind!=SweetAppsRequestRailProgram &&
-     request.kind!=SweetAppsRequestCxFloor) return kIOReturnBadArgument;
+     request.kind!=SweetAppsRequestCxFloor &&
+     request.kind!=SweetAppsRequestArcNamedFloor) return kIOReturnBadArgument;
  /* A request that cannot run is refused before it costs a token, so the
   * caller's previous completion stays readable and its sequence number does
   * not advance - the contract the single-flight path already had. */
@@ -1420,6 +1428,7 @@ SweetRPMh::launch(const SweetAppsRequest &request)
  case SweetAppsRequestRegisterBandwidth: result=launchRegisterBandwidth(request); break;
  case SweetAppsRequestClockVote: result=launchClockVote(request); break;
  case SweetAppsRequestClockWithdraw: result=launchClockWithdraw(request); break;
+ case SweetAppsRequestArcNamedFloor: result=launchArcNamedFloor(request); break;
  case SweetAppsRequestRailProgram: result=launchRailProgram(request); break;
  default: result=kIOReturnUnsupported; break;
  }
@@ -1650,7 +1659,8 @@ SweetRPMh::markPending(const SweetAppsRequest &request)
   SweetRegisterBandwidthStatus &status=fClients[request.client].registerStatus;
   status={}; status.token=request.token; status.state=SweetRPMhPending;
   status.result=kIOReturnSuccess; status.bytesPerSecond=request.param[0]; break; }
- case SweetAppsRequestClockVote: {
+ case SweetAppsRequestClockVote:
+ case SweetAppsRequestArcNamedFloor: {
   /* A waiting vote is readable before it runs, and it is only ever Pending: the
    * encoding it will carry is already decided, so the caller can compare what it
    * asked for with what was queued instead of being told nothing exists. The
@@ -1702,7 +1712,8 @@ SweetRPMh::markFailure(const SweetAppsRequest &request,IOReturn result)
   SweetRegisterBandwidthStatus &status=fClients[request.client].registerStatus;
   status.token=request.token; status.bytesPerSecond=request.param[0];
   status.state=SweetRPMhFailed; status.result=result; status.uncertain=false; break; }
- case SweetAppsRequestClockVote: {
+ case SweetAppsRequestClockVote:
+ case SweetAppsRequestArcNamedFloor: {
   /* Refused before the array was touched: the caller's own token answers with
    * the reason, and the encoding it asked for is echoed so the refusal can be
    * read against it. Nothing was triggered, so nothing is uncertain. */
@@ -1867,7 +1878,7 @@ IOReturn SweetRPMh::launchClockVote(const SweetAppsRequest &request)
  if (irq==~0u || !emptyTCS(chosen)) return kIOReturnBusy;
  fTCSIndex=chosen; fSavedIRQ=irq;
  fArcRequest=false; fRegisterRequest=false; fClockRequest=true;
- fClockWithdraw=false;
+ fClockWithdraw=false; fNamedArcRequest=false;
  fClockAddress=address; fClockValue=level; fClientIndex=client;
  armFlight(request.token);
  /* C4-06: the era this command was admitted in travels with it, so a completion
@@ -1912,7 +1923,7 @@ IOReturn SweetRPMh::launchClockWithdraw(const SweetAppsRequest &request)
  if (irq==~0u || !emptyTCS(chosen)) return kIOReturnBusy;
  fTCSIndex=chosen; fSavedIRQ=irq;
  fArcRequest=false; fRegisterRequest=false; fClockRequest=true;
- fClockWithdraw=true;
+ fClockWithdraw=true; fNamedArcRequest=false;
  fClockAddress=address; fClockValue=level; fClientIndex=client;
  armFlight(request.token);
  /* C4-06: the era this command was admitted in travels with it, so a completion
@@ -1964,6 +1975,49 @@ IOReturn SweetRPMh::beginClockWithdraw(unsigned client,uint32_t resource,
  request.rail=resource;
  request.param[0]=address; request.param[1]=level;
  return admit(request);
+}
+
+IOReturn SweetRPMh::beginArcNamedFloor(unsigned client,uint32_t address,unsigned level)
+{
+ SweetAppsRequest request={};
+ request.kind=SweetAppsRequestArcNamedFloor; request.client=client;
+ request.rail=address;
+ request.param[0]=address; request.param[1]=level;
+ return admit(request);
+}
+
+IOReturn SweetRPMh::launchArcNamedFloor(const SweetAppsRequest &request)
+{
+ unsigned client=request.client;
+ uint32_t address=(uint32_t)request.param[0];
+ unsigned level=(unsigned)request.param[1];
+ if (client>=8 || !fClients[client].id) return kIOReturnNotPermitted;
+ if (fMode!=2) return kIOReturnNotPermitted;
+ if (fPoisoned) return kIOReturnNotReady;
+ if (!ensureExecutor()) return kIOReturnNotReady;
+ unsigned chosen=0;
+ IOReturn result=selectClockTCS(address,&chosen);
+ if (result!=kIOReturnSuccess) return result;
+ uint32_t irq=tcsRead(IRQEnable);
+ if (irq==~0u || !emptyTCS(chosen)) return kIOReturnBusy;
+ fTCSIndex=chosen; fSavedIRQ=irq;
+ fArcRequest=false; fRegisterRequest=false; fClockRequest=true;
+ fClockWithdraw=false; fNamedArcRequest=true;
+ fClockAddress=address; fClockValue=level; fClientIndex=client;
+ armFlight(request.token);
+ fClients[client].clockStatus={}; fClients[client].clockStatus.token=request.token;
+ fClients[client].clockStatus.state=SweetRPMhPending;
+ fBusy=true; fExecuting=false; fIRQObserved=false; fOperation=fOperationCount=0; fWriteIssued=false;
+ fCommandCount=1; fCommandMask=1;
+ uint32_t b=chosen*Stride, bit=1u<<chosen;
+ addOperation(IRQEnable,irq&~bit); addOperation(IRQClear,bit,true);
+ addOperation(b+Message,WriteACK);
+ addOperation(b+Address,address);
+ addOperation(b+Data,level);
+ addOperation(b+Wait,1); addOperation(b+Enable,1);
+ addOperation(b+Control,0); addOperation(b+Control,AMC); addOperation(IRQEnable,0);
+ fDeadline=nowNS()+100000000ULL;
+ fTimer->setTimeoutUS(1); return kIOReturnSuccess;
 }
 
 /* C4-05: can this request be answered from what this page already confirmed?
@@ -2891,6 +2945,20 @@ void SweetRPMh::finish(IOReturn result,bool uncertain)
   s.result=result; s.uncertain=uncertain;
   s.state=result==kIOReturnSuccess ? SweetRPMhComplete : SweetRPMhFailed;
   s.applied=(result==kIOReturnSuccess);
+  if (fNamedArcRequest) {
+   if (result==kIOReturnSuccess) {
+    s.address=fClockAddress; s.level=fClockValue; s.generation=fFlightGeneration;
+    SWEET_LOG_INFO("SWEET RPMH: token=%llu arc-named ACTIVE ACK address=%#x level=%u generation=%llu; physical state unverified\n",
+        s.token,s.address,s.level,s.generation);
+   } else {
+    fPoisoned|=uncertain;
+    SWEET_LOG_ERROR("SWEET RPMH: token=%llu arc-named failed rc=%#x address=%#x level=%u uncertain=%u; no retry/reset\n",
+        s.token,(unsigned)result,fClockAddress,fClockValue,uncertain);
+   }
+   fNamedArcRequest=false;
+   settle(s.token,SweetAppsRequestArcNamedFloor,fClientIndex,result,uncertain);
+   retireFlight(); return;
+  }
   if (fClockWithdraw) {
    if (result==kIOReturnSuccess) {
     s.address=fClockAddress; s.level=fClockValue; s.generation=fFlightGeneration;
@@ -3037,7 +3105,7 @@ void SweetRPMh::finish(IOReturn result,bool uncertain)
 void SweetRPMh::retireFlight(void)
 {
  fBusy=false; fCurrentValid=false;
- fClockWithdraw=false;
+ fClockWithdraw=false; fNamedArcRequest=false;
  /* Nothing is in flight from here on, so the attempt's identity moves to the
   * retired slot: a completion that still arrives can be named as that
   * attempt's instead of being mistaken for whatever runs next. */
@@ -3338,24 +3406,15 @@ IOReturn SweetRPMh::action(OSObject *owner,void *arg,void *,void *,void *)
    unsigned targetLevel=0;
    if (r.clockValue==0) {
     if (desc.levels[0]!=0) return kIOReturnUnsupported;
-    IOReturn hit=self->offerClockHit(i,SweetAppsRequestClockWithdraw,
-        desc.address,0,r.idOut,r.cachedOut);
-    if (hit==kIOReturnSuccess) return hit;
-    if (hit!=kIOReturnNotFound) return hit;
-    IOReturn result=self->beginClockWithdraw(i,0,desc,desc.address,0);
-    if (result==kIOReturnSuccess) *r.idOut=self->fClients[i].clockStatus.token;
-    return result;
+    targetLevel=0;
+   } else {
+    bool found=false;
+    for (unsigned idx=1;idx<desc.count;++idx) {
+     if (desc.levels[idx]>=r.clockValue) { targetLevel=idx; found=true; break; }
+    }
+    if (!found) return kIOReturnUnsupported;
    }
-   bool found=false;
-   for (unsigned idx=1;idx<desc.count;++idx) {
-    if (desc.levels[idx]>=r.clockValue) { targetLevel=idx; found=true; break; }
-   }
-   if (!found) return kIOReturnUnsupported;
-   IOReturn hit=self->offerClockHit(i,SweetAppsRequestClockVote,
-       desc.address,targetLevel,r.idOut,r.cachedOut);
-   if (hit==kIOReturnSuccess) return hit;
-   if (hit!=kIOReturnNotFound) return hit;
-   IOReturn result=self->beginClockVote(i,0,desc.address,targetLevel);
+   IOReturn result=self->beginArcNamedFloor(i,desc.address,targetLevel);
    if (result==kIOReturnSuccess) *r.idOut=self->fClients[i].clockStatus.token;
    return result;
   }
