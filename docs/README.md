@@ -1,12 +1,13 @@
 # MH2LM 文档入口
 
-更新：2026-12-09。目标设备是 LG G8X（`mh2lm` / SM8150）；`sweet` 与 `guacamole` 仅为继承来源，不能直接套用其机型参数或刷写命令。
+更新：2026-12-10。目标设备是 LG G8X（`mh2lm` / SM8150）；`sweet` 与 `guacamole` 仅为继承来源，不能直接套用其机型参数或刷写命令。
 
 ## 核心入口与计划状态总览
 
 | 文档 | 状态 | 说明 |
 |---|---|---|
 | [当前状态](STATUS.md) · [有效交接](../NOTES.md) | **活跃（最新 `0238`）** | 当前实机闭环基线（`D1–D4` 全完结 + `4.75 GiB` RAM 验证）、最新真环证据与待办 |
+| [异核通信栈与 UFS 优化总计划](HETERO-IPC-AND-UFS-PLAN.md) | **🚀 活跃推进（当前 `U0`）** | 统一 `IOQcomUFS` 驱动重构/提速/多 LUN 写保护（`U0–U4`）、`IOQcomSCM` + 异核 IPC 栈 `SMEM→QMP→SMP2P→GLINK→QRTR→QMI`（`H0–H5`）与 `IOQcomPIL` / ADSP / MPSS 点亮（`P0–P4`） |
 | [显示重构与零拷贝计划](FRAMEBUFFER-PANEL-PLAN.md) | **✅ 已完结（`0238` 100% 闭环）** | `F0–F3`/`PD0–PD5` 及 **D1（A/B 硬件翻页/60 Hz/`PP0_TX_DONE`）→ D2/D2b（100% 零拷贝直扫）→ D3（按帧 Kickoff）→ D4（Panic 恢复与收口）** 全部实机完结 |
 | [平台低功耗与核心子系统计划](PLATFORM-POWER-AND-SUBSYSTEM-PLAN.md) | **✅ 已完结（`0234` 100% 闭环）** | Track L2（触控/电池/USB/UFS）、Track P（`IOQcomPDC`）、Track S（`IOQcomSMMU` 含 `gpu-smmu`）、Track Q（`QUPv3`/`GeniI2C`/`SweetSynapticsTCM`）、Track G（`IOQcomGPIDMA`）与 Layer-3 `PSCI-0/1/1b/2a/2b` 全部实机闭环 |
 | [时钟与 RPMh 总计划](CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md) · [C9-05 交付](clock-plan/C9-05-DELIVERY.md) | **✅ 已完结（`0203` 闭环）** | `C0`–`C6`/`C8`/`C9` 与第一层真实息屏（MDSS Core GDSC 真塌缩/冷重建）全部实机收口 |

@@ -211,6 +211,7 @@ IOQcomUFSHCI::fillSnapshotLocked(IOQcomUfshciSnapshot *out) const
 	out->nutmrs         = ((out->cap >> kIOQcomUfshciCapNutmrsSh) & kIOQcomUfshciCapNutmrsMsk) + 1u;
 	out->cap64As        = ((out->cap & kIOQcomUfshciCap64AsBit) != 0u);
 	out->capAh8         = ((out->cap & kIOQcomUfshciCapAh8Bit) != 0u);
+	out->capCrypto      = ((out->cap & kIOQcomUfshciCapCryptoBit) != 0u);
 	out->ahitTimerVal   = out->ahit & kIOQcomUfshciAhitValMask;
 	out->ahitTimerScale = (out->ahit >> kIOQcomUfshciAhitScaleSh) & kIOQcomUfshciAhitScaleMsk;
 	out->ahitEnabled    = (out->ahitTimerVal != 0u);
@@ -306,9 +307,9 @@ IOQcomUFSHCI::start(IOService *provider)
 
 	/* Strictly 0 MMIO writes in L2-4a. */
 	SWEET_LOG_INFO(
-	    "SWEET UFSHCI: planID=L2-4a phase=start result=0 base=%#llx ver=%#x cap=%#x ah8=%u a64=%u slots=%u/%u ahit=%#x hce=%#x hcs=%#x dp=%u ucrdy=%u upmcrs=%u reg-conn=%u writes=0\n",
+	    "SWEET UFSHCI: planID=L2-4a phase=start result=0 base=%#llx ver=%#x cap=%#x ah8=%u cs=%u a64=%u slots=%u/%u ahit=%#x hce=%#x hcs=%#x dp=%u ucrdy=%u upmcrs=%u reg-conn=%u writes=0\n",
 	    (unsigned long long)fBasePa, snap.ver, snap.cap,
-	    snap.capAh8 ? 1u : 0u, snap.cap64As ? 1u : 0u,
+	    snap.capAh8 ? 1u : 0u, snap.capCrypto ? 1u : 0u, snap.cap64As ? 1u : 0u,
 	    snap.nutrs, snap.nutmrs, snap.ahit, snap.hce, snap.hcs,
 	    snap.devicePresent ? 1u : 0u, snap.uicCmdReady ? 1u : 0u,
 	    snap.upmcrs, pmState.registryConnected ? 1u : 0u);

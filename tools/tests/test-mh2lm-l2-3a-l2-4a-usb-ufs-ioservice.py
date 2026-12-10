@@ -572,7 +572,7 @@ int main() {
 
     // ---- T4: L2-4a + L2-4b IOQcomUFSHCI (exact SM8150 0221 real-silicon values!) ----
     gBootArgs.clear();
-    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegCap,      0x1587031fu); // real 0221 CAP (AH8=1, 64AS=1, 32/8)
+    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegCap,      0x1587031fu); // real 0221 CAP (CS=bit28=1, AUTOH8=bit23=1, 64AS=1, 32/8)
     gHw.wr32(gHw.ufshci, kIOQcomUfshciRegVer,      0x00000300u); // real 0221 UFSHCI 3.0
     gHw.wr32(gHw.ufshci, kIOQcomUfshciRegAhit,     0x00000000u); // real 0221 AHIT=0
     gHw.wr32(gHw.ufshci, kIOQcomUfshciRegHcs,      0x0000010fu); // real 0221 HCS=0x10f
@@ -586,7 +586,7 @@ int main() {
     // Strictly 0 writes at start()
     IOQcomUfshciSnapshot fsnap;
     assert(ufs1->copySnapshot(&fsnap) == kIOReturnSuccess);
-    assert(fsnap.ver == 0x300u && fsnap.capAh8 && fsnap.cap64As && fsnap.nutrs == 32u && fsnap.nutmrs == 8u);
+    assert(fsnap.ver == 0x300u && fsnap.capAh8 && fsnap.capCrypto && fsnap.cap64As && fsnap.nutrs == 32u && fsnap.nutmrs == 8u);
     assert(!fsnap.ah8Configured && fsnap.writeCount == 0u && gHw.rd32(gHw.ufshci, kIOQcomUfshciRegAhit) == 0u);
 
     // Boot-arg sweetufsah8=0 opt-out -> 0 writes
@@ -642,10 +642,11 @@ int main() {
     assert(gHw.rd32(gHw.ufshci, kIOQcomUfshciRegAhit) == 0u);
     ufs1->release();
 
-    // ---- T5: IOQcomUFSHCI refuses AH8 when CAP.AH8 == 0 ----
-    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegCap, 0x0587031fu); // bit 28 = 0
+    // ---- T5: IOQcomUFSHCI refuses AH8 when CAP.AUTOH8 (bit 23) == 0 even if CS (bit 28) == 1 ----
+    gHw.wr32(gHw.ufshci, kIOQcomUfshciRegCap, 0x1507031fu); // bit 23 = 0 (AUTOH8=0), bit 28 = 1 (CS=1)
     IOQcomUFSHCI *ufs2 = new IOQcomUFSHCI();
     assert(ufs2->init() && ufs2->start(ufsProv));
+    assert(ufs2->copySnapshot(&fsnap) == kIOReturnSuccess && !fsnap.capAh8 && fsnap.capCrypto);
     assert(ufs2->enableAutoHibernate(150u) == kIOReturnUnsupported);
     assert(gHw.rd32(gHw.ufshci, kIOQcomUfshciRegAhit) == 0u);
     ufs2->stop(ufsProv); ufs2->release(); ufsProv->release();
@@ -765,6 +766,10 @@ mutations = [
      dwc3_cpp,
      ufs_cpp.replace('if (fBase && fAh8Configured) {', 'if (false) {'),
      ufs_h),
+    ('M9-ufs-wrong-cap-ah8-bit28',
+     dwc3_cpp,
+     ufs_cpp,
+     ufs_h.replace('kIOQcomUfshciCapAh8Bit    = (1u << 23),', 'kIOQcomUfshciCapAh8Bit    = (1u << 28),')),
 ]
 for name, md, mu, mh in mutations:
     assert (md, mu, mh) != (dwc3_cpp, ufs_cpp, ufs_h), f'mutation {name} had no effect'

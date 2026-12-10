@@ -66,10 +66,30 @@ static void sweet_log_start(void);
 #define REG_UTRLDBR     0x58
 #define REG_UTRLCLR     0x5c
 #define REG_UTRLRSR     0x60
+#define REG_UIC_CMD     0x90
+#define REG_UIC_ARG1    0x94
+#define REG_UIC_ARG2    0x98
+#define REG_UIC_ARG3    0x9c
 
 #define HCS_DP          (1u << 0)
 #define HCS_UTRLRDY     (1u << 1)
+#define HCS_UCRDY       (1u << 3)
+#define IS_UCCS         (1u << 10)
 #define CAP_64AS        (1u << 24)              /* 64-bit DMA addressing */
+
+#define UIC_CMD_DME_GET 0x01u
+#define UIC_ARG_MIB(a)  (((uint32_t)(a) & 0xffffu) << 16)
+#define UIC_TIMEOUT_NS  (50ull * NSEC_PER_MSEC)
+
+#define UNIPRO_PA_AVAILTXDATALANES  0x1520u
+#define UNIPRO_PA_AVAILRXDATALANES  0x1540u
+#define UNIPRO_PA_ACTIVETXDATALANES 0x1560u
+#define UNIPRO_PA_TXGEAR            0x1568u
+#define UNIPRO_PA_HSSERIES          0x156au
+#define UNIPRO_PA_PWRMODE           0x1571u
+#define UNIPRO_PA_ACTIVERXDATALANES 0x1580u
+#define UNIPRO_PA_RXGEAR            0x1583u
+#define UNIPRO_PA_MAXRXHSGEAR       0x1587u
 
 #define UFS_BLOCK       4096u
 #define BOUNCE_SIZE     (1u << 20)
@@ -111,9 +131,19 @@ static struct {
 	bool writable;                          /* boot-arg ufsrw=1 */
 	bool cache;                             /* boot-arg ufscache=1 */
 	bool wait;                              /* boot-arg ufswait=1 */
+	bool ssd_attrs;                         /* boot-arg ufsssd=1 (default 1): MNTK_SSD + VFS ioctl attrs */
+	bool vfs_attrs_logged;
 	int bmajor, cmajor;
 	dev_t bdev;
 	bool ready;
+	struct {
+		uint64_t rd_cmds, rd_bytes, rd_us, rd_max_us;
+		uint64_t wr_cmds, wr_bytes, wr_us, wr_max_us;
+		uint64_t sync_cmds, sync_us, sync_max_us;
+		uint64_t log_sync_cmds, log_sync_us;
+		uint64_t lock_waits, lock_wait_us, lock_wait_max_us;
+		uint64_t lat_hist[5]; /* <100us, <500us, <2ms, <10ms, >=10ms */
+	} stats;
 } su;
 
 static LCK_GRP_DECLARE(sweet_ufs_grp, "sweet_ufs");
@@ -206,10 +236,11 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
 	}
 	__builtin_arm_dsb(0xf);
 
+	uint64_t cmd_t0 = mach_absolute_time();
 	ufs_wr(REG_UTRLDBR, 1);
 	uint64_t deadline;
 	nanoseconds_to_absolutetime(CMD_TIMEOUT_NS, &deadline);
-	deadline += mach_absolute_time();
+	deadline += cmd_t0;
 	bool sleepable = su.wait && su.ready && ml_get_interrupts_enabled() &&
 	    !ml_at_interrupt_context() && get_preemption_level() == 0;
 	uint64_t spin_until = 0, sleep_interval = 0;
@@ -263,6 +294,32 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
 		printf("SWEET UFS: command 0x%02x failed: ocs 0x%x upiu 0x%x response 0x%x status 0x%x\n",
 		    cdb[0], ocs, ucd->resp[0], ucd->resp[6], ucd->resp[7]);
 		return EIO;
+	}
+	uint64_t cmd_ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - cmd_t0, &cmd_ns);
+	uint64_t cmd_us = cmd_ns / 1000ull;
+	if (cdb[0] == 0x28 || cdb[0] == 0x2a) {
+		unsigned bucket = 4;
+		if (cmd_us < 100ull) bucket = 0;
+		else if (cmd_us < 500ull) bucket = 1;
+		else if (cmd_us < 2000ull) bucket = 2;
+		else if (cmd_us < 10000ull) bucket = 3;
+		su.stats.lat_hist[bucket]++;
+		if (cdb[0] == 0x28) {
+			su.stats.rd_cmds++;
+			su.stats.rd_bytes += len;
+			su.stats.rd_us += cmd_us;
+			if (cmd_us > su.stats.rd_max_us) su.stats.rd_max_us = cmd_us;
+		} else {
+			su.stats.wr_cmds++;
+			su.stats.wr_bytes += len;
+			su.stats.wr_us += cmd_us;
+			if (cmd_us > su.stats.wr_max_us) su.stats.wr_max_us = cmd_us;
+		}
+	} else if (cdb[0] == 0x35) {
+		su.stats.sync_cmds++;
+		su.stats.sync_us += cmd_us;
+		if (cmd_us > su.stats.sync_max_us) su.stats.sync_max_us = cmd_us;
 	}
 	return 0;
 }
@@ -364,6 +421,73 @@ ufs_find_partition(const char *want)
 	return ENOENT;
 }
 
+/*
+ * U0 read-only local UniPro DME_GET probe (no peer access, no mode change).
+ * Must be called under sweet_ufs_lock with UTRLDBR == 0 and AH8 disabled.
+ */
+static int
+ufs_dme_get(uint16_t attr, uint32_t *val_out)
+{
+	if (!val_out) {
+		return EINVAL;
+	}
+	*val_out = 0;
+	if (!(ufs_rd(REG_HCS) & HCS_UCRDY) || ufs_rd(REG_UTRLDBR) != 0) {
+		return EBUSY;
+	}
+	ufs_wr(REG_IS, IS_UCCS);
+	ufs_wr(REG_UIC_ARG1, UIC_ARG_MIB(attr));
+	ufs_wr(REG_UIC_ARG2, 0);
+	ufs_wr(REG_UIC_ARG3, 0);
+	ufs_wr(REG_UIC_CMD, UIC_CMD_DME_GET);
+	__builtin_arm_dsb(0xf);
+
+	uint64_t deadline;
+	nanoseconds_to_absolutetime(UIC_TIMEOUT_NS, &deadline);
+	deadline += mach_absolute_time();
+	while (!(ufs_rd(REG_IS) & IS_UCCS)) {
+		if (mach_absolute_time() > deadline) {
+			return ETIMEDOUT;
+		}
+		delay(1);
+	}
+	__builtin_arm_dsb(0xf);
+	ufs_wr(REG_IS, IS_UCCS);
+	uint32_t res = ufs_rd(REG_UIC_ARG2) & 0xffu;
+	if (res != 0) {
+		return EIO;
+	}
+	*val_out = ufs_rd(REG_UIC_ARG3);
+	return 0;
+}
+
+static void
+ufs_probe_unipro_link(void)
+{
+	uint32_t enabled = 1;
+	PE_parse_boot_argn("ufsuicprobe", &enabled, sizeof(enabled));
+	if (!enabled) {
+		printf("SWEET UFS: planID=U0 phase=unipro-probe result=0 detail=skipped\n");
+		return;
+	}
+	uint32_t tx_gear = 0, rx_gear = 0, max_hs = 0, series = 0;
+	uint32_t act_tx = 0, act_rx = 0, avail_tx = 0, avail_rx = 0, pwrmode = 0;
+	int first_err = 0, err;
+
+	if ((err = ufs_dme_get(UNIPRO_PA_TXGEAR, &tx_gear)) && !first_err) first_err = err;
+	if ((err = ufs_dme_get(UNIPRO_PA_RXGEAR, &rx_gear)) && !first_err) first_err = err;
+	if ((err = ufs_dme_get(UNIPRO_PA_MAXRXHSGEAR, &max_hs)) && !first_err) first_err = err;
+	if ((err = ufs_dme_get(UNIPRO_PA_HSSERIES, &series)) && !first_err) first_err = err;
+	if ((err = ufs_dme_get(UNIPRO_PA_ACTIVETXDATALANES, &act_tx)) && !first_err) first_err = err;
+	if ((err = ufs_dme_get(UNIPRO_PA_ACTIVERXDATALANES, &act_rx)) && !first_err) first_err = err;
+	if ((err = ufs_dme_get(UNIPRO_PA_AVAILTXDATALANES, &avail_tx)) && !first_err) first_err = err;
+	if ((err = ufs_dme_get(UNIPRO_PA_AVAILRXDATALANES, &avail_rx)) && !first_err) first_err = err;
+	if ((err = ufs_dme_get(UNIPRO_PA_PWRMODE, &pwrmode)) && !first_err) first_err = err;
+
+	printf("SWEET UFS: planID=U0 phase=unipro-probe result=%d tx-g=%u rx-g=%u max-hs=%u ser=%u lanes=%u/%u avail=%u/%u pwr=0x%x hcs=0x%x\n",
+	    first_err, tx_gear, rx_gear, max_hs, series, act_tx, act_rx, avail_tx, avail_rx, pwrmode, ufs_rd(REG_HCS));
+}
+
 static int
 ufs_take_over_host(void)
 {
@@ -441,7 +565,18 @@ sweet_ufs_strategy(buf_t bp)
 		goto done;
 	}
 
+	uint64_t lk_t0 = mach_absolute_time();
 	lck_mtx_lock(&sweet_ufs_lock);
+	uint64_t lk_ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - lk_t0, &lk_ns);
+	uint64_t lk_us = lk_ns / 1000ull;
+	if (lk_us >= 10ull) {
+		su.stats.lock_waits++;
+		su.stats.lock_wait_us += lk_us;
+		if (lk_us > su.stats.lock_wait_max_us) {
+			su.stats.lock_wait_max_us = lk_us;
+		}
+	}
 	for (uint32_t done = 0; done < count;) {
 		uint64_t pos = off + done;
 		uint64_t lba = pos / UFS_BLOCK;
@@ -519,15 +654,82 @@ sweet_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
 		lck_mtx_unlock(&sweet_ufs_lock);
 		return error;
 	}
+	case DKIOCGETTHROTTLEMASK:
+		if (!su.ssd_attrs) {
+			return ENOTTY;
+		}
+		*o = 1ull;
+		return 0;
+	case DKIOCISVIRTUAL:
+		if (!su.ssd_attrs) {
+			return ENOTTY;
+		}
+		*f = 0u;
+		return 0;
+	case DKIOCISSOLIDSTATE:
+		if (!su.ssd_attrs) {
+			return ENOTTY;
+		}
+		*f = 1u;
+		return 0;
+	case DKIOCGETFEATURES:
+		if (!su.ssd_attrs) {
+			return ENOTTY;
+		}
+		*f = 0u;
+		return 0;
 	case DKIOCGETMAXBLOCKCOUNTREAD:
 		*o = BOUNCE_SIZE / su.secsize;
 		return 0;
 	case DKIOCGETMAXBLOCKCOUNTWRITE:
 		*o = su.writable ? BOUNCE_SIZE / su.secsize : 0;
 		return 0;
+	case DKIOCGETMAXBYTECOUNTREAD:
+		if (!su.ssd_attrs) {
+			return ENOTTY;
+		}
+		*o = BOUNCE_SIZE;
+		return 0;
+	case DKIOCGETMAXBYTECOUNTWRITE:
+		if (!su.ssd_attrs) {
+			return ENOTTY;
+		}
+		*o = su.writable ? BOUNCE_SIZE : 0;
+		return 0;
 	case DKIOCGETMAXSEGMENTCOUNTREAD:
+		*o = su.ssd_attrs ? (BOUNCE_SIZE / PAGE_SIZE) : 1;
+		return 0;
 	case DKIOCGETMAXSEGMENTCOUNTWRITE:
-		*o = 1;
+		*o = su.ssd_attrs ? (su.writable ? (BOUNCE_SIZE / PAGE_SIZE) : 0) : 1;
+		return 0;
+	case DKIOCGETMAXSEGMENTBYTECOUNTREAD:
+		if (!su.ssd_attrs) {
+			return ENOTTY;
+		}
+		*o = BOUNCE_SIZE;
+		return 0;
+	case DKIOCGETMAXSEGMENTBYTECOUNTWRITE:
+		if (!su.ssd_attrs) {
+			return ENOTTY;
+		}
+		*o = su.writable ? BOUNCE_SIZE : 0;
+		return 0;
+	case DKIOCGETMINSEGMENTALIGNMENTBYTECOUNT:
+		if (!su.ssd_attrs) {
+			return ENOTTY;
+		}
+		*o = su.secsize;
+		return 0;
+	case DKIOCGETCOMMANDPOOLSIZE:
+		if (!su.ssd_attrs) {
+			return ENOTTY;
+		}
+		*f = 1u;
+		if (!su.vfs_attrs_logged) {
+			su.vfs_attrs_logged = true;
+			printf("SWEET UFS: planID=U0 phase=vfs-attrs result=0 ssd=1 features=0x0 max-bytes=%u max-segs=%u align=%u qd=1\n",
+			    BOUNCE_SIZE, (unsigned)(BOUNCE_SIZE / PAGE_SIZE), su.secsize);
+		}
 		return 0;
 	default:
 		return ENOTTY;
@@ -612,11 +814,14 @@ sweet_ufs_init(void)
 	PE_parse_boot_argn("ufsroot", want, sizeof(want));
 	uint32_t rw = 0;
 	PE_parse_boot_argn("ufsrw", &rw, sizeof(rw));
-	uint32_t cache = 0, wait = 0;
+	uint32_t cache = 0, wait = 0, ssd = 1;
 	PE_parse_boot_argn("ufscache", &cache, sizeof(cache));
 	PE_parse_boot_argn("ufswait", &wait, sizeof(wait));
+	PE_parse_boot_argn("ufsssd", &ssd, sizeof(ssd));
 	su.cache = (cache == 1);
 	su.wait = (wait == 1);
+	su.ssd_attrs = (ssd != 0);
+	su.vfs_attrs_logged = false;
 
 	su.regs = ml_io_map(reg[0], reg[1]);
 	if (kmem_alloc_contig(kernel_map, &su.dma, DMA_SIZE, PAGE_MASK, 0, 0,
@@ -635,6 +840,7 @@ sweet_ufs_init(void)
 	lck_mtx_lock(&sweet_ufs_lock);
 	error = ufs_take_over_host();
 	if (!error) {
+		ufs_probe_unipro_link();
 		static const uint8_t tur[6] = { 0x00 };
 		/* The first command after the bootloader may report a unit attention. */
 		for (int i = 0; i < 3 && (error = ufs_scsi(tur, sizeof(tur), 0, false)); i++) {
@@ -816,12 +1022,50 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
 			error = ufs_write_blocks(base, 1);
 		}
 		if (!error) {
+			uint64_t ls_t0 = mach_absolute_time();
 			error = ufs_sync_cache();
+			if (!error) {
+				uint64_t ls_ns = 0;
+				absolutetime_to_nanoseconds(mach_absolute_time() - ls_t0, &ls_ns);
+				su.stats.log_sync_cmds++;
+				su.stats.log_sync_us += ls_ns / 1000ull;
+			}
+		}
+		bool emit_perf = (!error && (seq == 1 || seq == 3 || seq == 6 || seq == 12));
+		uint64_t p_rd_c = 0, p_rd_kb = 0, p_rd_ms = 0, p_rd_max = 0;
+		uint64_t p_wr_c = 0, p_wr_kb = 0, p_wr_ms = 0, p_wr_max = 0;
+		uint64_t p_sy_c = 0, p_sy_ms = 0, p_ls_c = 0, p_ls_ms = 0;
+		uint64_t p_lk_c = 0, p_lk_ms = 0, p_h[5] = { 0 };
+		if (emit_perf) {
+			p_rd_c = su.stats.rd_cmds;
+			p_rd_kb = su.stats.rd_bytes >> 10;
+			p_rd_ms = su.stats.rd_us / 1000ull;
+			p_rd_max = su.stats.rd_max_us;
+			p_wr_c = su.stats.wr_cmds;
+			p_wr_kb = su.stats.wr_bytes >> 10;
+			p_wr_ms = su.stats.wr_us / 1000ull;
+			p_wr_max = su.stats.wr_max_us;
+			p_sy_c = su.stats.sync_cmds;
+			p_sy_ms = su.stats.sync_us / 1000ull;
+			p_ls_c = su.stats.log_sync_cmds;
+			p_ls_ms = su.stats.log_sync_us / 1000ull;
+			p_lk_c = su.stats.lock_waits;
+			p_lk_ms = su.stats.lock_wait_us / 1000ull;
+			for (unsigned i = 0; i < 5; i++) {
+				p_h[i] = su.stats.lat_hist[i];
+			}
 		}
 		lck_mtx_unlock(&sweet_ufs_lock);
 		if (error) {
 			printf("SWEET LOG: write failed (%d), stopping\n", error);
 			return;
+		}
+		if (emit_perf) {
+			printf("SWEET UFS: planID=U0 phase=perf-baseline seq=%llu rd=%llu/%lluKB/%llums(max=%lluus) wr=%llu/%lluKB/%llums(max=%lluus) sy=%llu/%llums(log=%llu/%llums) lk=%llu/%llums h=%llu,%llu,%llu,%llu,%llu\n",
+			    seq, p_rd_c, p_rd_kb, p_rd_ms, p_rd_max,
+			    p_wr_c, p_wr_kb, p_wr_ms, p_wr_max,
+			    p_sy_c, p_sy_ms, p_ls_c, p_ls_ms,
+			    p_lk_c, p_lk_ms, p_h[0], p_h[1], p_h[2], p_h[3], p_h[4]);
 		}
 		flushed = total;
 	}

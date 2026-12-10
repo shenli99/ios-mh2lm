@@ -25,6 +25,10 @@
   - **D2 / D2b（`0236`/`0237`）**：早启动双槽 `<4 GiB` 连续池 + `IOSurface` 零拷贝直扫（`953/953` = `100%` 零拷贝、`0 B` CPU 拷贝、`512 us` `CleanPoC`、L1-3 冷唤醒直指 `id=2/3`）；
   - **D3（`0237`）**：Command-Mode 按帧 Kickoff（关闭 `INTF1 autorefresh`，`951/951` `CTL_START`、`fallbacks=0`、静止 2 分钟+ 零 DRAM/DSI 扫描流量且 `59.95 Hz` RD_PTR 稳定、L1-3 唤醒自动重入）；
   - **D4（`0238`）**：无锁 Panic 屏幕恢复钩子（亮屏 panic 自动切回 ABL `0x9d200000` + `autorefresh=0x80000001`，息屏 GDSC 掉电时零 MMIO 写）+ 默认 60 Hz 清理，并同步实机验证 **`4.75 GiB`（`0x130000000`，`311,296` × 16 KiB 页）** RAM 扩容零错误通过。
+- **当前活跃新总计划 — 统一 `IOQcomUFS` 与异核通信栈 / PIL 点亮**（详见 [异核通信栈与 UFS 优化总计划](docs/HETERO-IPC-AND-UFS-PLAN.md)，已启动 **`U0`**）：
+  - **Track U（`U0–U4`）**：合并 `IOQcomUFSHCI` 与 `sweet_ufs.c` 为统一 ADT `IOService` **`IOQcomUFS`**（按 `IOBlockStorageDevice` 语义设计接口），修 `CAP.AUTOH8` 与 `MNTK_SSD`、探测 UniPro 链路、建立多 LUN GPT（LUN 4 `modem_a`/`dsp_a`、LUN 5 `modemst1/2`/`fsg`/`fsc`）与默认只读/`boot-arg` 白名单写保护（`ufsrwparts=`），接入 GIC SPI 265 真中断 + WCOMB 描述符并升级 `QD=32` + 直连 SG-PRDT。
+  - **Track H（`H0–H5`）**：标准模块化 ADT `IOService` 异核底座——`IOQcomSCM`（SMC64）→ `IOQcomTcsrMutex` + `IOQcomSMEM` → `IOQcomAPCS` + `IOQcomQMP`（`SPI 389`）→ 真中断 `IOQcomSMP2P`（强制 `DSP_STOP → STOP_ACK` 关机栅栏）→ 真中断 `IOQcomGLINK` → `IOQcomQRTR` + `IOQcomQMI`。
+  - **Track P（`P0–P4`）**：`IOQcomPIL`（严格按 LG G8X `+18 MiB` 保留内存表，直接从 UFS LUN 4 只读加载签名固件）→ 首批点亮 **ADSP（PAS 1）** → **RMTFS / TFTP / PD-Mapper** → **MPSS（PAS 4）** 与 QMI `DMS` 实机闭环。
 - **尚未覆盖**：GPU（Adreno 640 / GMU）渲染、Wi-Fi、蓝牙、蜂窝、音频、相机等驱动尚未实现。Setup/激活和安全策略仍是移植环境配置，AppleKeyStore/AMFI 等兼容存根不提供原机数据保护。已知问题见 [BUGS](docs/BUGS.md)。
 
 ## 构建与测试

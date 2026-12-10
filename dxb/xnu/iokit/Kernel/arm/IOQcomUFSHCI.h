@@ -61,14 +61,15 @@ enum : uint32_t {
 	kIOQcomUfshciAh8MaxMs     = 1000u,
 	kIOQcomUfshciMinAh8Ver    = 0x210u,
 
-	/* CAP bitfields (UFSHCI 2.1 spec). */
+	/* CAP bitfields (UFSHCI 2.1/3.0 spec). */
 	kIOQcomUfshciCapNutrsMask = 0x1fu,
 	kIOQcomUfshciCapNutmrsSh  = 16u,
 	kIOQcomUfshciCapNutmrsMsk = 0x7u,
+	kIOQcomUfshciCapAh8Bit    = (1u << 23),  /* AUTOH8: Auto-Hibernate8 Support */
 	kIOQcomUfshciCap64AsBit   = (1u << 24),
 	kIOQcomUfshciCapOodBit    = (1u << 25),
 	kIOQcomUfshciCapUicDmeBit = (1u << 26),
-	kIOQcomUfshciCapAh8Bit    = (1u << 28),
+	kIOQcomUfshciCapCryptoBit = (1u << 28),  /* CS: Crypto Support */
 
 	/* AHIT bitfields (Auto-Hibernate Idle Timer). */
 	kIOQcomUfshciAhitValMask  = 0x3ffu,
@@ -114,6 +115,7 @@ struct IOQcomUfshciSnapshot {
 	uint32_t upmcrs;
 	bool     cap64As;
 	bool     capAh8;
+	bool     capCrypto;
 	bool     ahitEnabled;
 	bool     hceEnabled;
 	bool     devicePresent;
