@@ -40,7 +40,13 @@
 #include <pexpert/arm64/tlmm_gpio.h>
 #include <kern/thread_call.h>
 
+class IONotifier;
 class TLMMGPIOController;
+
+/* Unified async ready callback for TLMMGPIOController::watchController().
+ * Fired synchronously if TLMM is already registered, or asynchronously when
+ * TLMMGPIOController::registerService() runs. Return false to stop watching. */
+typedef bool (*TLMMReadyCallback)(void *ctx, TLMMGPIOController *ctrl);
 
 /*
  * One exclusive pad. Only TLMMGPIOController::acquirePin() can initialise an
@@ -51,6 +57,11 @@ class TLMMGPIOController;
 class AGPIO : public OSObject {
 	OSDeclareDefaultStructors(AGPIO);
 	friend class TLMMGPIOController;
+
+/* Unified async ready callback for TLMMGPIOController::watchController().
+ * Fired synchronously if TLMM is already registered, or asynchronously when
+ * TLMMGPIOController::registerService() runs. Return false to stop watching. */
+typedef bool (*TLMMReadyCallback)(void *ctx, TLMMGPIOController *ctrl);
 
 public:
 	void free(void) APPLE_KEXT_OVERRIDE;
@@ -219,6 +230,18 @@ public:
 
 	static TLMMGPIOController *getController(void);
 
+	/* Thread-safe retained singleton accessor (caller must call release()). */
+	static TLMMGPIOController *copyController(void);
+
+	/* Unified event-driven async subscription (safe from IOService::start(),
+	 * zero polling). Caller owns the returned IONotifier and must call
+	 * notifier->remove() during stop()/free(). */
+	static IONotifier *watchController(TLMMReadyCallback cb, void *ctx);
+
+	/* Unified thread-context blocking wait (worker threads only, never start()).
+	 * Returns a retained TLMMGPIOController* or NULL on timeout. */
+	static TLMMGPIOController *waitForController(uint64_t timeoutNs = 5000000000ULL);
+
 	/*
 	 * Pad interrupt registration. The controller owns the single GIC
 	 * summary line once the first pad asks for an interrupt; the caller
@@ -260,6 +283,8 @@ public:
 	void dispatchSummary(void);
 
 private:
+	static bool watchTrampoline(void *target, void *refCon,
+	    IOService *newService, IONotifier *notifier);
 	IOReturn requestPinIRQLocked(AGPIO *, unsigned int, tlmm_gpio_irq_handler, void *);
 	IOReturn freePinIRQLocked(unsigned int pin);
 	bool mapTiles(IOService *provider);

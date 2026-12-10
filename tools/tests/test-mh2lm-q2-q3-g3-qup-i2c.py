@@ -39,7 +39,7 @@ for sym in ('IODTCompareNubName(', 'publishAdtChildren(', 'kIOQcomGeniGsiEventAl
     assert sym in qup_cpp, f'missing {sym} in IOQcomQUPv3.cpp'
 for sym in ('class IOQcomGeniI2C', 'sweet_geni_i2c_probe_s3618(', 'probeS3618Touch(', 'openSession(', 'closeSession('):
     assert sym in i2c_h, f'missing {sym} in IOQcomGeniI2C.h'
-for sym in ('lookupClockTiming(', 'TLMMGPIOController::getController()', 'openChannel(', 'planID=Q3 phase=start', 'planID=Q3G3 phase=probe'):
+for sym in ('lookupClockTiming(', 'TLMMGPIOController::copyController()', 'openChannel(', 'planID=Q3 phase=start', 'planID=Q3G3 phase=probe'):
     assert sym in i2c_cpp, f'missing {sym} in IOQcomGeniI2C.cpp'
 for sym in ('kIOQcomGpi2DataIova', 'writeDataBuffer(', 'prepareRxDataBuffer(', 'readDataBuffer(', 'resetChannels('):
     assert sym in gpi_h, f'missing {sym} in IOQcomGPIDMA.h'
@@ -725,6 +725,11 @@ static TLMMGPIOController *gTlmmObj = nullptr;
 TLMMGPIOController *TLMMGPIOController::getController(void) {
     if (!gTlmmObj) gTlmmObj = new TLMMGPIOController();
     return gTlmmObj;
+}
+TLMMGPIOController *TLMMGPIOController::copyController(void) {
+    TLMMGPIOController *c = getController();
+    if (c) c->retain();
+    return c;
 }
 AGPIO *TLMMGPIOController::acquirePin(unsigned int pin, const char *owner) {
     if (gHw.failTlmmAcquire || !owner) return nullptr;

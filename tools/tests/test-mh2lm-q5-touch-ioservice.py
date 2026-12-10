@@ -667,12 +667,21 @@ IOReturn IOQcomSMMU::queryGlobalFault(IOQcomSmmuFaultStatus *out) { if (out) mem
 IOReturn IOQcomSMMU::queryContextFault(uint32_t, IOQcomSmmuCbFaultStatus *out) { if (out) memset(out, 0, sizeof(*out)); return kIOReturnSuccess; }
 
 static TLMMGPIOController gTlmmCtrl;
+static tlmm_gpio_irq_handler gOwnedIrqHandler = nullptr;
+static void *gOwnedIrqRefcon = nullptr;
+static unsigned int gOwnedIrqPinNum = 0u;
 OSDefineMetaClassAndStructors(AGPIO, OSObject);
 OSDefineMetaClassAndStructors(TLMMGPIOController, IOService);
 bool TLMMGPIOController::start(IOService *) { return true; }
 void TLMMGPIOController::stop(IOService *) {}
 void TLMMGPIOController::free(void) { IOService::free(); }
 TLMMGPIOController *TLMMGPIOController::getController(void) { return &gTlmmCtrl; }
+TLMMGPIOController *TLMMGPIOController::copyController(void) { gTlmmCtrl.retain(); return &gTlmmCtrl; }
+TLMMGPIOController *TLMMGPIOController::waitForController(uint64_t) { return copyController(); }
+IONotifier *TLMMGPIOController::watchController(TLMMReadyCallback cb, void *ctx) {
+    if (cb) (void)cb(ctx, &gTlmmCtrl);
+    return nullptr;
+}
 AGPIO *TLMMGPIOController::acquirePin(unsigned int pin, const char *owner) {
     if (gHw.pinHeld[pin]) return nullptr;
     gHw.pinHeld[pin] = true;
@@ -686,11 +695,13 @@ AGPIO *TLMMGPIOController::acquirePin(unsigned int pin, const char *owner) {
 IOReturn AGPIO::getConfig(struct tlmm_pin_config *c) {
     if (!fValid || !c) return kIOReturnNotOpen;
     *c = gHw.pinCfg[fPin];
+    if (fPin == gOwnedIrqPinNum) c->intr_cfg = gPanelIntrCfg;
     return kIOReturnSuccess;
 }
 IOReturn AGPIO::configure(unsigned int func, unsigned int pull, unsigned int drive, bool output, bool high) {
     if (!fValid) return kIOReturnNotOpen;
     gHw.pinCfg[fPin] = { func, pull, drive, output ? 1 : 0, high ? 1 : 0, 0, 0, gHw.pinCfg[fPin].intr_cfg };
+    if (fPin == gOwnedIrqPinNum && !output) gPanelCfgInputs++;
     gHw.gpioEvents.push_back({ fPin, high ? 1u : 0u });
     return kIOReturnSuccess;
 }
@@ -700,14 +711,58 @@ IOReturn AGPIO::setValue(bool high) {
     gHw.gpioEvents.push_back({ fPin, high ? 2u : 0u });
     return kIOReturnSuccess;
 }
-bool AGPIO::getValue(void) const { return fValid && gHw.pinCfg[fPin].high != 0u; }
-bool AGPIO::isInterruptPending(void) const { return false; }
-IOReturn AGPIO::setInterrupt(unsigned int, tlmm_gpio_irq_handler, void *) { return kIOReturnUnsupported; }
-IOReturn AGPIO::disableInterrupt(void) { return kIOReturnSuccess; }
-IOReturn AGPIO::prepareInterrupt(void) { return kIOReturnUnsupported; }
-IOReturn AGPIO::maskInterrupt(void) { return kIOReturnSuccess; }
-IOReturn AGPIO::resumeInterrupt(void) { return kIOReturnSuccess; }
-IOReturn AGPIO::ackInterrupt(void) { return kIOReturnSuccess; }
+bool AGPIO::getValue(void) const {
+    if (!fValid) return false;
+    if (fPin == gOwnedIrqPinNum) return gPanelAttnLevel;
+    return gHw.pinCfg[fPin].high != 0u;
+}
+bool AGPIO::isInterruptPending(void) const {
+    return fValid && fPin == gOwnedIrqPinNum && gPanelIntrPending;
+}
+IOReturn AGPIO::setInterrupt(unsigned int, tlmm_gpio_irq_handler handler, void *refcon) {
+    if (!fValid || !handler) return kIOReturnBadArgument;
+    gOwnedIrqHandler = handler;
+    gOwnedIrqRefcon = refcon;
+    gOwnedIrqPinNum = fPin;
+    return kIOReturnSuccess;
+}
+IOReturn AGPIO::disableInterrupt(void) {
+    if (fPin == gOwnedIrqPinNum) {
+        gOwnedIrqHandler = nullptr;
+        gOwnedIrqRefcon = nullptr;
+        gPanelIntrCfg &= ~1u;
+    }
+    return kIOReturnSuccess;
+}
+IOReturn AGPIO::prepareInterrupt(void) {
+    if (!fValid || fPin != gOwnedIrqPinNum) return kIOReturnNotOpen;
+    gPanelIrqPrepares++;
+    gPanelIntrCfg = 0x70u;
+    gPanelIntrPending = false;
+    return kIOReturnSuccess;
+}
+IOReturn AGPIO::maskInterrupt(void) {
+    if (fValid && fPin == gOwnedIrqPinNum) {
+        gPanelIrqMasks++;
+        gPanelIntrCfg &= ~1u;
+    }
+    return kIOReturnSuccess;
+}
+IOReturn AGPIO::resumeInterrupt(void) {
+    if (fValid && fPin == gOwnedIrqPinNum) {
+        gPanelIrqUnmasks++;
+        gPanelIntrPending = false;
+        gPanelIntrCfg |= 1u;
+    }
+    return kIOReturnSuccess;
+}
+IOReturn AGPIO::ackInterrupt(void) {
+    if (fValid && fPin == gOwnedIrqPinNum) {
+        gPanelIrqAcks++;
+        gPanelIntrPending = false;
+    }
+    return kIOReturnSuccess;
+}
 void AGPIO::put(void) {
     if (fValid) { fValid = false; gHw.pinHeld[fPin] = false; }
     OSObject::release();
@@ -861,7 +916,8 @@ int main() {
         assert(fx.tcm->bringUp() == kIOReturnSuccess);
         assert(gHw.transientClockNotReady == 0u);
         assert(gHw.i2cWrongAddrNacks == 0u);
-        assert(gHw.pinHeld[60] && gHw.pinHeld[61] && gHw.pinHeld[62]);
+        assert(gHw.pinHeld[60] && gHw.pinHeld[61] && gHw.pinHeld[62] && gHw.pinHeld[123]);
+        assert(gOwnedIrqHandler != nullptr && gOwnedIrqPinNum == 123u);
         assert(gHw.pinCfg[60].high == 1u && gHw.pinCfg[61].high == 1u && gHw.pinCfg[62].high == 1u);
         assert(gPanelCfgInputs == 1u);
         assert(gPanelIrqPrepares == 1u && gPanelIrqUnmasks == 1u);
@@ -875,11 +931,11 @@ int main() {
                st.pwrBGpio == 62u && st.irqGpio == 123u);
         assert(st.ready && st.busOpen && st.maxX == 1079u && st.maxY == 2339u);
 
-        /* Live multi-touch IRQ delivery (2 fingers down, ATTN active low) */
+        /* Live multi-touch IRQ delivery directly via owned AGPIO callback (no SweetTouchPanel forwarding!) */
         gHw.queueTouchReport({ { 0, 1, 500, 1000 }, { 1, 1, 800, 1500 } });
         gPanelAttnLevel = false;
         gPanelIntrPending = true;
-        gBoundOps->onIrq(gBoundCtx);
+        gOwnedIrqHandler(123u, gOwnedIrqRefcon);
         assert((gPanelIntrCfg & 1u) == 0u); /* top half MUST mask pad */
         assert(gPanelIrqMasks == 1u);
 
@@ -896,7 +952,7 @@ int main() {
         gHw.queueTouchReport({});
         gPanelAttnLevel = true;
         gPanelIntrPending = true;
-        gBoundOps->onIrq(gBoundCtx);
+        gOwnedIrqHandler(123u, gOwnedIrqRefcon);
         (void)fx.tcm->serviceIrqPass();
         fx.tcm->copyStats(&st);
         assert(st.irqLate == 1u);
@@ -991,24 +1047,20 @@ int main() {
         fx.teardown();
     }
 
-    /* T5b: Mid-claim gpio122 race recovery (SweetTouchPanel holds gpio122 before flipping panelIrqViaTlmm) */
+    /* T5b: Direct owned-agpio default + graceful panel-agpio fallback if legacy panel already holds gpio122 */
     {
         gBootArgs.clear();
-        gBootArgs["sweettouchpanel"] = 3u;
         StackFixture fx;
         fx.setup(0x20u, 54u, 59u, 152u, 122u);
-        gHw.pinHeld[122u] = true; /* Simulate SweetTouchPanel mid-claim on gpio122! */
-        gPanelViaTlmm = false;
-        gPanelIrqChecks = 0u;
-        gPanelRaceFlipAfter = 3u; /* Flips true on 2nd retry inside acquireAndPowerOnGpios()! */
+        gHw.pinHeld[122u] = true; /* Legacy panel already owns gpio122 */
+        gPanelViaTlmm = true;
         assert(fx.tcm->start(fx.i2c->clientAt(0)));
         assert(fx.tcm->bringUp() == kIOReturnSuccess);
-        bool sawAdopted = false;
+        bool sawPanel = false;
         for (const auto &s : gLogs) {
-            if (s.find("detail=adopted-panel-irq") != std::string::npos) sawAdopted = true;
+            if (s.find("irq-via=panel-agpio") != std::string::npos) sawPanel = true;
         }
-        assert(sawAdopted);
-        gPanelRaceFlipAfter = 0u;
+        assert(sawPanel);
         gHw.pinHeld[122u] = false;
         fx.teardown();
     }

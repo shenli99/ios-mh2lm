@@ -10,6 +10,7 @@
 #include <IOKit/IOLocks.h>
 
 class AGPIO;
+class TLMMGPIOController;
 struct tlmm_pin_config;
 
 enum SweetPanelPinState { SweetPinsIdle, SweetPinsPending, SweetPinsActive,
@@ -37,8 +38,9 @@ class SweetPanelPins : public IOService {
  IOCommandGate *fGate;
  IOTimerEventSource *fTimer;
  AGPIO *fPins[2];
+ IONotifier *fTlmmNotifier;
  bool fGateAdded, fTimerAdded, fAccepting, fClaimed, fTouched, fPoisoned, fBusy;
- bool fConfigured, fParked;
+ bool fConfigured, fParked, fSelfTest, fTlmmStopping, fTlmmCompleted, fRegistered;
  unsigned fMode, fOperation, fPhase, fDiagnosticCount;
  void observe(unsigned,uint32_t,uint32_t,uint32_t,uint32_t,bool = false);
  uint64_t fClient, fNextClient, fNextToken, fDeadline, fWait;
@@ -49,6 +51,8 @@ class SweetPanelPins : public IOService {
   FinalHighConfirm, FinalHighHold, Settle, ParkConfirm, ParkHold };
  bool readPin(unsigned,struct tlmm_pin_config *);
  bool selfTest(void);
+ bool bindTlmmPins(TLMMGPIOController *);
+ static bool tlmmMatched(void *,TLMMGPIOController *);
  void releasePins(void);
  static uint64_t nowNS(void);
  static IOReturn action(OSObject *,void *,void *,void *,void *);

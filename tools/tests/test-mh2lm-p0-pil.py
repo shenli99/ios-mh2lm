@@ -292,6 +292,7 @@ struct SweetDisplayPowerStatus {
 };
 class SweetRPMh : public IOService {
 public:
+    bool isExecutorReady(void) const { return true; }
     IOReturn attachConsumer(uint64_t *idOut);
     IOReturn detachConsumer(uint64_t id);
     IOReturn requestCxFloor(uint64_t id, unsigned minRawLevel, uint64_t *tokenOut);

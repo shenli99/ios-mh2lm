@@ -462,9 +462,8 @@ static int panelBackendClose(uint64_t session)
 }
 uint64_t SweetTouchPanel::nowNS(void)
 { uint64_t n=0; absolutetime_to_nanoseconds(mach_absolute_time(),&n); return n; }
-bool SweetTouchPanel::attachTlmmIrq(void)
+bool SweetTouchPanel::attachTlmmIrq(TLMMGPIOController *pinController)
 {
- TLMMGPIOController *pinController = TLMMGPIOController::getController();
  if (!pinController) return false;
  AGPIO *pin = pinController->acquirePin(SWEET_TOUCH_IRQ_PIN, "sweet-touch-attention");
  if (!pin) return false;
@@ -508,24 +507,23 @@ void SweetTouchPanel::finishRegistration(void)
  registerService();
 }
 
-bool SweetTouchPanel::tlmmMatched(void *target, void *, IOService *, IONotifier *)
+bool SweetTouchPanel::tlmmReady(void *ctx, TLMMGPIOController *gpio)
 {
- SweetTouchPanel *self = (SweetTouchPanel *)target;
- if (!self || __atomic_load_n(&self->fTlmmStopping, __ATOMIC_ACQUIRE) || self->isInactive()) {
+ SweetTouchPanel *self = (SweetTouchPanel *)ctx;
+ if (!self || !gpio || __atomic_load_n(&self->fTlmmStopping, __ATOMIC_ACQUIRE) || self->isInactive()) {
   return true;
  }
- if (!TLMMGPIOController::getController()) return true;
  bool expected = false;
  if (!__atomic_compare_exchange_n(&self->fTlmmCompleted, &expected, true,
      false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-  return true;
+  return false;
  }
- if (!self->attachTlmmIrq()) {
+ if (!self->attachTlmmIrq(gpio)) {
   SWEET_LOG_WARN("SWEET TOUCH PANEL: deferred TLMM gpio%u claim failed; publishing without GIC steal\n",
       SWEET_TOUCH_IRQ_PIN);
  }
  self->finishRegistration();
- return true;
+ return false;
 }
 
 bool SweetTouchPanel::start(IOService *p)
@@ -552,28 +550,36 @@ bool SweetTouchPanel::start(IOService *p)
  (void)attachPowerPlane(p);
 
  /*
-  * INTID 240 is the TLMM summary line, not a dedicated touch line. In mode 3
-  * the pin controller owns INTID 240 and this facade requests gpio122 through
-  * AGPIO. If TLMMGPIOController has not matched yet (IOKit boot-order race),
-  * defer both the pad claim and registerService() to a standard IOKit matching
-  * notification instead of falling back and stealing INTID 240 on the nub.
+  * When native SweetSynapticsTCM is active (default: sweettouch!=0 &&
+  * sweettouchlegacy==0), SweetSynapticsTCM owns ATTENTION pad gpio122 directly
+  * via TLMMGPIOController. SweetTouchPanel serves purely as the panel lifecycle
+  * facade (SweetMDSS <-> SweetSynapticsTCM) with zero GPIO/GIC claim.
+  * Only explicit legacy C worker fallback (sweettouchlegacy=1) delegates gpio122
+  * through SweetTouchPanel via TLMMGPIOController::watchController().
   */
  if (fMode==3) {
-  if (TLMMGPIOController::getController()!=NULL) {
-   if (attachTlmmIrq()) {
+  int touchEnabled=1, touchLegacy=0;
+  (void)PE_parse_boot_argn("sweettouch",&touchEnabled,sizeof(touchEnabled));
+  (void)PE_parse_boot_argn("sweettouchlegacy",&touchLegacy,sizeof(touchLegacy));
+  if (touchEnabled!=0 && touchLegacy==0) {
+   SWEET_LOG_INFO("SWEET TOUCH PANEL: native SweetSynapticsTCM owns ATTENTION pad gpio%u directly; lifecycle facade only (no GPIO/GIC claim)\n",
+       SWEET_TOUCH_IRQ_PIN);
+   finishRegistration();
+   return true;
+  }
+  TLMMGPIOController *gpio=TLMMGPIOController::copyController();
+  if (gpio) {
+   bool ok=attachTlmmIrq(gpio);
+   gpio->release();
+   if (ok) {
     finishRegistration();
     return true;
    }
   } else {
-   OSDictionary *matching = IOService::serviceMatching("TLMMGPIOController");
-   if (matching) {
-    fTlmmNotifier = IOService::addMatchingNotification(
-        gIOFirstMatchNotification, matching, tlmmMatched, this);
-    matching->release();
-   }
+   fTlmmNotifier=TLMMGPIOController::watchController(&SweetTouchPanel::tlmmReady,this);
    if (fTlmmNotifier) {
     if (!__atomic_load_n(&fServiceRegistered, __ATOMIC_ACQUIRE)) {
-     SWEET_LOG_INFO("SWEET TOUCH PANEL: TLMMGPIOController not ready yet; deferring ATTENTION pad gpio%u claim and registerService (no GIC steal)\n",
+     SWEET_LOG_INFO("SWEET TOUCH PANEL: TLMMGPIOController not ready yet; deferring ATTENTION pad gpio%u claim and registerService (async match, no GIC steal)\n",
          SWEET_TOUCH_IRQ_PIN);
     }
     return true;

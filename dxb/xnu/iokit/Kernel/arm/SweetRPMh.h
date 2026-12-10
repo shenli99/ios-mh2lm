@@ -602,6 +602,7 @@ public:
   * withdrawal requires stopping DMA/link and collapsing dependent domains.
   * NoC votes and cold clock/GDSC readiness are separate. */
  IOReturn displayPowerInfo(SweetDisplayPowerInfo *);
+ bool isExecutorReady(void) const;
  IOReturn requestDisplayPower(uint64_t,SweetDisplayCorner,uint64_t *);
  IOReturn requestCxFloor(uint64_t,unsigned,uint64_t *);
  IOReturn copyDisplayPowerStatus(uint64_t,uint64_t,SweetDisplayPowerStatus *);

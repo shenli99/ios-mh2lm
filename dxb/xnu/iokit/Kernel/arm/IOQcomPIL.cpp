@@ -886,6 +886,16 @@ IOQcomPIL::setProxyCxFloor(uint32_t subsysIdx, uint32_t minRawLevel)
 		IOLockUnlock(fLock);
 	}
 
+	/* Wait quietly until IOQcomRSCChannel publishes the delegated executor door
+	 * so we never emit spurious SweetRPMh "no executor door" refusal logs. */
+	for (unsigned w = 0u; w < 100u && !rpmh->isExecutorReady(); ++w) {
+		if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+			rpmh->release();
+			return kIOReturnAborted;
+		}
+		IOSleep(50u);
+	}
+
 	/* Submit single-writer CX-only ARC floor vote through SweetRPMh / IOQcomRSCChannel.
 	 * Retry up to 5 s if SweetRPMh is still adopting IOQcomRSCChannel or draining a prior request. */
 	uint64_t token = 0ULL;

@@ -1,6 +1,6 @@
 # MH2LM 异核通信栈（SCM / SMEM / GLINK / SMP2P / PIL / QRTR / QMI）与 UFS 存储优化总计划
 
-> **状态**：🚀 **活跃推进中（Track U `U0–U4`、Track H `H0–H5` 与 `P0` 均已 100% 实机闭环！现正式进入 `P1` ADSP PAS 1 首核实机点亮 `0250` 构建验证中）**
+> **状态**：🚀 **活跃推进中（Track U `U0–U4`、Track H `H0–H5`、`P0` 与 `P1` ADSP PAS 1 首核实机点亮均已 100% 实机闭环！当前执行 `0252` 临时治理：`TLMMGPIOController` 统一异步匹配/等待 API + 消灭 `SweetPanelPins` 轮询盲等 + `SweetSynapticsTCM` 直接独占 `gpio122`，随后推进 `P3 → P4` MPSS）**
 > **制定日期**：2026-12-09（2026-12-10 评审确认并启动执行，`U0`–`U2` 已实机收口）
 > **适用基线**：LG G8X ThinQ（`mh2lm` / Qualcomm SM8150），基于 `0238`（`1540962` / `effd89b`，`D1–D4` 100% 零拷贝显示 + `4.75 GiB` RAM + `PSCI-2b` 96% C4 深睡全部实机闭环）。
 > **参考来源**：`ref/hackios-raphael`（同平台 SM8150 异核实机验证经验）、`android_kernel_lge_sm8150`（LG G8X 设备树与保留内存真值）、`COM7_PartitionsList.xml`（LG G8X UFS 多 LUN 分区表）、Linux `ufshcd` / `qcom_scm` / `qcom_glink_smem` / `qcom_q6v5_pas`。
@@ -198,7 +198,7 @@ flowchart LR
 | `H4` | Track H | ✅ 已闭环（`0247`） | `3e1c4c3` / `sweetlog-0247-0.bin`（`4,633` 行，0 真 `[ERR]`，0 杂散中断）：**`IOQcomGLINK`** 4 边 SMEM `478`/`479`（MPSS/ADSP/SLPI/CDSP 共 64 KiB TX FIFO）与 `IOQcomSMP2P` 零冲突并发通过 `IOQcomTcsrMutex #3`，接入全部 4 条 GIC 边沿 SPI（`481/188/202/606`，全机 9/9 条异核 SPI 全注册零杂散）：**`planID=H4 phase=ready result=0 mode=2 edges=4 irq=0xf smem=0xf rx=0 tx-sz=16384 rings=0`** |
 | `H5` | Track H | ✅ 已闭环（`0248`） | `97f04a8` / `sweetlog-0248-0.bin`（`4,629` 行，0 `[ERR]`，0 `SError`，0 杂散中断）：**`IOQcomQRTR`** 零轮询绑定全部 4 条 GLINK `"IPCRTR"` 边（`planID=H5 phase=ready result=0 local-node=1 edges=4 bound=0xf chan=IPCRTR rings=0`），`IOQcomQMI` 客户端/服务端/TLV 引擎全栈宿主机验通含 MPSS `node 0` 路由；**Track H（`H0–H5`）100% 收官！** |
 | `P0` | Track P | ✅ 已闭环（`0249`） | `41689a3` / `sweetlog-0249-0.bin`（`5,037` 行）：LUN 4 `modem_a` 只读挂载 `fat=16 clus=16384 image-files=442 writes=0`；**4/4 颗 LG G8X 真机子系统固件 100% 匹配 LG `+18 MiB` 保留内存表**：`adsp`（`PAS 1`, `0x8be00000/0x2200000`, `segs=14(13)`）、`modem`（`PAS 4`, `0x8e000000/0xa000000`, `segs=31(28)`）、`slpi`（`PAS 12`, `0x98500000/0x1400000`, `segs=19(18)`）、`cdsp`（`PAS 18`, `0x99b00000/0x1400000`, `segs=10(7)`），`ok-mask=0xf writes=0`！ |
-| `P1` | Track P | 🔄 构建验证中（`0250`） | **ADSP（PAS 1）全栈实机点亮 + 彻底根治 `SweetSynapticsTCM` ↔ `SweetTouchPanel` `gpio122` 竞态**：单写者 `SweetRPMh`/`IOQcomRPMhARC` `cx.lvl=384` 代理投票（不碰 `mmcx.lvl`）+ `QMP load_state=on` + `SCM pasInitImage/pasMemSetup/pasAuthAndReset` + `SMP2P READY/HANDOVER/FATAL(SMEM 423)` + `HANDOVER` 撤票 + `GLINK/QRTR` 服务发现 + PSCI 重启前 `sweet_pil_shutdown_all()` 洁净关机（默认 `sweetpil=2`，保留 `sweetpil=1` 干跑回退） |
+| `P1` | Track P | ✅ 已闭环（`0251`） | `6f8ad6b` / `sweetlog-0251-0.bin`（`43,743` 行，ADSP 点亮后 0 错 0 杂散）：**LG G8X 首颗异核 DSP（ADSP `PAS 1`）一次全链路实机点亮！** `cx.lvl=384` 单写者代理投票（`mx/mmcx untouched`）→ `QMP load_state=on` → `SCM pasInitImage/pasMemSetup(0x8be00000/0x2200000)/pasAuthAndReset(1)` → `SMP2P SPI 158` `ready=1 handover=1 fatal=0 bits=0x6` → `cx.lvl=0` 撤票 → `GLINK SPI 156` + `QRTR node=5` 发现 **8 个在线 QMI 服务**（`SSCTL=43`、`SERVREG/PDR=66`、`SYSMON=51`、`TMD=24`、`769`、`1058`、`15×2`）；ADSP 在线期间全 8 核保持 **`1,496,478` 次真实 C4 掉电（`1,707.3` 核·秒）与 `4,331` 次整簇 `D1+C4`（`73.7 s`）**！ |
 | `P2` | Track P | ⬜ 待启动 | CDSP / SLPI 多核验证（可选） |
 | `P3` | Track P | ⬜ 待启动 | RMTFS（LUN 5 只读+overlay）+ TFTP + PD-Mapper |
 | `P4` | Track P | ⬜ 待启动 | **MPSS（PAS 4）实机点亮 + QMI DMS 验证** |

@@ -76,6 +76,50 @@ void SweetPanelPins::releasePins(void)
 }
 uint64_t SweetPanelPins::nowNS(void)
 { uint64_t n=0; absolutetime_to_nanoseconds(mach_absolute_time(),&n); return n; }
+bool SweetPanelPins::bindTlmmPins(TLMMGPIOController *gpio)
+{
+ if (!gpio) return false;
+ bool expected=false;
+ if (!__atomic_compare_exchange_n(&fTlmmCompleted,&expected,true,
+     false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+  return true;
+ }
+ for (unsigned n=0;n<2;++n) {
+  fPins[n]=gpio->acquirePin(panelPinNumber[n],"panel-pins");
+  if (!fPins[n]) {
+   SWEET_LOG_ERROR("SWEET PANEL PINS: gpio%u is not available from the TLMM controller\n",
+       panelPinNumber[n]);
+   releasePins();
+   return false;
+  }
+ }
+ if (fSelfTest && !selfTest()) {
+  SWEET_LOG_ERROR("SWEET PANEL PINS: handle write self-test failed; provider withdrawn\n");
+  releasePins();
+  return false;
+ }
+ fAccepting=true;
+ bool regExpected=false;
+ if (__atomic_compare_exchange_n(&fRegistered,&regExpected,true,
+     false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+  SWEET_LOG_INFO("SWEET PANEL PINS: GPIO6/SOUTH reset, GPIO8/NORTH TE; mode=%u, owned through the TLMM controller, no automatic pin access\n",fMode);
+  registerService();
+ }
+ return true;
+}
+
+bool SweetPanelPins::tlmmMatched(void *ctx,TLMMGPIOController *gpio)
+{
+ SweetPanelPins *self=(SweetPanelPins *)ctx;
+ if (!self || !gpio || __atomic_load_n(&self->fTlmmStopping,__ATOMIC_ACQUIRE) || self->isInactive()) {
+  return true;
+ }
+ if (!self->bindTlmmPins(gpio)) {
+  SWEET_LOG_ERROR("SWEET PANEL PINS: deferred TLMM gpio6/8 bind failed; service not published\n");
+ }
+ return false;
+}
+
 bool SweetPanelPins::start(IOService *provider)
 {
  int mode=0; (void)PE_parse_boot_argn("sweetpanelpins",&mode,sizeof(mode));
@@ -87,46 +131,42 @@ bool SweetPanelPins::start(IOService *provider)
  if ((mode!=1 && !sweetPanelPinsExclusive(mode)) || !IOService::start(provider)) return false;
  OSData *abi=OSDynamicCast(OSData,provider->getProperty("sweet,panel-pins-abi"));
  if (!abi || abi->getLength()!=4 || memcmp(abi->getBytesNoCopy(),"\1\0\0\0",4)) return false;
- /*
-  * The pads come from the TLMM controller. tlmm is published before this node
-  * in the ADT, so it is normally already started; the bounded wait only covers
-  * a different publication order. There is deliberately no second writer to
-  * fall back to.
-  */
- TLMMGPIOController *gpio=NULL;
- for (unsigned n=0;n<20 && !(gpio=TLMMGPIOController::getController());++n) IOSleep(10);
- if (!gpio) {
-  SWEET_LOG_ERROR("SWEET PANEL PINS: TLMM controller unavailable; pins untouched\n"); return false;
- }
  unsigned expected=0;
  if (!__atomic_compare_exchange_n(&panelPinsOwner,&expected,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
   SWEET_LOG_ERROR("SWEET PANEL PINS: owner live/retired; refused\n"); return false;
  }
- fClaimed=true; fMode=(unsigned)mode;
- for (unsigned n=0;n<2;++n) {
-  fPins[n]=gpio->acquirePin(panelPinNumber[n],"panel-pins");
-  if (!fPins[n]) {
-   SWEET_LOG_ERROR("SWEET PANEL PINS: gpio%u is not available from the TLMM controller\n",
-       panelPinNumber[n]);
-   releasePins();
-   return false;
-  }
- }
+ fClaimed=true; fMode=(unsigned)mode; fSelfTest=selftest;
  fLoop=IOWorkLoop::workLoop(); fGate=IOCommandGate::commandGate(this);
  fTimer=IOTimerEventSource::timerEventSource(this,timerAction);
  if (!fLoop || !fGate || !fTimer) return false;
  if (fLoop->addEventSource(fGate)!=kIOReturnSuccess) return false;
  fGateAdded=true;
  if (fLoop->addEventSource(fTimer)!=kIOReturnSuccess) return false;
- fTimerAdded=true; fAccepting=true;
+ fTimerAdded=true;
  setProperty("SweetPanelPinsABI",1ULL,32);
- if (selftest && !selfTest()) {
-  SWEET_LOG_ERROR("SWEET PANEL PINS: handle write self-test failed; provider withdrawn\n");
+ setProperty("SweetPanelPinsWritesEnabled",mode==2);
+
+ /*
+  * Unified zero-polling TLMM acquisition: if TLMMGPIOController is already
+  * live, claim GPIO6/GPIO8 and publish synchronously; otherwise subscribe
+  * asynchronously via TLMMGPIOController::watchController() and defer both
+  * pin acquisition and registerService() until TLMM publishes.
+  */
+ TLMMGPIOController *gpio=TLMMGPIOController::copyController();
+ if (gpio) {
+  bool ok=bindTlmmPins(gpio);
+  gpio->release();
+  return ok;
+ }
+ fTlmmNotifier=TLMMGPIOController::watchController(&SweetPanelPins::tlmmMatched,this);
+ if (!fTlmmNotifier) {
+  SWEET_LOG_ERROR("SWEET PANEL PINS: TLMM controller watch unavailable; pins untouched\n");
   return false;
  }
- setProperty("SweetPanelPinsWritesEnabled",mode==2);
- SWEET_LOG_INFO("SWEET PANEL PINS: GPIO6/SOUTH reset, GPIO8/NORTH TE; mode=%u, owned through the TLMM controller, no automatic pin access\n",fMode);
- registerService(); return true;
+ if (!__atomic_load_n(&fRegistered,__ATOMIC_ACQUIRE)) {
+  SWEET_LOG_INFO("SWEET PANEL PINS: TLMMGPIOController not ready yet; deferring GPIO6/8 claim and registerService (async match, no polling)\n");
+ }
+ return true;
 }
 void SweetPanelPins::observe(unsigned pin,uint32_t offset,uint32_t want,uint32_t got,uint32_t mask,bool always)
 {
@@ -343,9 +383,11 @@ void SweetPanelPins::shutdown(void)
  if (fTimerAdded) { fLoop->removeEventSource(fTimer); fTimerAdded=false; }
 }
 bool SweetPanelPins::willTerminate(IOService *p,IOOptionBits o)
-{ shutdown(); return IOService::willTerminate(p,o); }
+{ __atomic_store_n(&fTlmmStopping,true,__ATOMIC_RELEASE); shutdown(); return IOService::willTerminate(p,o); }
 void SweetPanelPins::stop(IOService *p)
 {
+ __atomic_store_n(&fTlmmStopping,true,__ATOMIC_RELEASE);
+ if (fTlmmNotifier) { fTlmmNotifier->remove(); fTlmmNotifier=NULL; }
  shutdown();
  if (fClient) SWEET_LOG_WARN("SWEET PANEL PINS: consumer %llu still attached at stop; no implicit pin transition\n",fClient);
  /* Release, do not park: the levels stay as commanded, only ownership moves. */
@@ -354,6 +396,8 @@ void SweetPanelPins::stop(IOService *p)
 }
 void SweetPanelPins::free(void)
 {
+ __atomic_store_n(&fTlmmStopping,true,__ATOMIC_RELEASE);
+ if (fTlmmNotifier) { fTlmmNotifier->remove(); fTlmmNotifier=NULL; }
  shutdown();
  if (fGateAdded) { fLoop->removeEventSource(fGate); fGateAdded=false; }
  OSSafeReleaseNULL(fTimer); OSSafeReleaseNULL(fGate); OSSafeReleaseNULL(fLoop);

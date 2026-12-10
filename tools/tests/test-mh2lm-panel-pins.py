@@ -70,11 +70,19 @@ int main(){
  id=attach(s);                                  // the self-test does not consume a token
  assert(s->detachConsumer(id)==0);destroy(s,n);assert(panelPinsOwner==2);
 
+ // Deferred async TLMM match: if TLMM is absent when SweetPanelPins starts,
+ // start() subscribes via TLMMGPIOController::watchController() (zero polling,
+ // not accepting/registered yet) and claims GPIO6/8 + registers once TLMM arrives!
+ fixtures();tlmmAbsent=true;n=nub();s=new SweetPanelPins();
+ assert(s->start(n)&&trace.empty()&&!s->fAccepting&&!s->fRegistered);
+ tlmmAbsent=false;TLMMGPIOController::notifyWatchers();
+ assert(s->fAccepting&&s->fRegistered&&s->fPins[0]&&s->fPins[1]&&trace.empty());
+ id=attach(s);assert(s->detachConsumer(id)==0);destroy(s,n);assert(panelPinsOwner==0);
+
  // Every controller/ABI failure unwinds without MMIO and without leaving a
  // pad claimed; the pads now come from the TLMM controller, not from windows.
- for(unsigned fault=0;fault<7;++fault){fixtures();n=nub();
-  if(fault==0)tlmmAbsent=true;
-  else if(fault==1)tlmmBusyPin=6;
+ for(unsigned fault=1;fault<7;++fault){fixtures();n=nub();
+  if(fault==1)tlmmBusyPin=6;
   else if(fault==2)tlmmBusyPin=8;
   else if(fault==3){n->properties.begin()->second->release();n->properties.clear();}
   else if(fault==4){n->properties.begin()->second->release();uint32_t abi=2;n->properties.begin()->second=OSData::withBytes(&abi,4);}

@@ -48,6 +48,7 @@ static inline bool sweetTouchPanelNative(int mode)
 { return mode==2 || mode==3; }
 
 class AGPIO;
+class TLMMGPIOController;
 
 /*
  * Q5 native TouchComm IOService backend operations. When a native I2C touch
@@ -90,9 +91,9 @@ class SweetTouchPanel : public IOService {
  enum Operation { OpAttach, OpDetach, OpQuery, OpQuiesce, OpResume, OpStop, OpInfo, OpCancel, OpFailed };
  static IOReturn action(OSObject *,void *,void *,void *,void *);
  static void timerAction(OSObject *,IOTimerEventSource *);
- static bool tlmmMatched(void *,void *,IOService *,IONotifier *);
+ static bool tlmmReady(void *,TLMMGPIOController *);
  static uint64_t nowNS(void);
- bool attachTlmmIrq(void);
+ bool attachTlmmIrq(TLMMGPIOController *);
  void installIrqHooks(void);
  void finishRegistration(void);
  void refresh(void);

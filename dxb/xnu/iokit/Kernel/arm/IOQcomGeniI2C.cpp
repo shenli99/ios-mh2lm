@@ -495,14 +495,16 @@ IOQcomGeniI2C::openSession(IOQcomGeniI2cSessionInfo *out)
 		rc = IOQcomQUPv3::selectGsiMode(fSeBase, &info.seWrites);
 		if (rc != kIOReturnSuccess) break;
 
-		/* 4) Acquire SDA/SCL pads via TLMMGPIOController, save prior config, switch to qup mux. */
-		TLMMGPIOController *tlmm = TLMMGPIOController::getController();
+		/* 4) Acquire SDA/SCL pads via retained TLMMGPIOController, save prior config, switch to qup mux. */
+		TLMMGPIOController *tlmm = TLMMGPIOController::copyController();
 		if (!tlmm) { rc = kIOReturnNotReady; break; }
 
 		fSdaPin = tlmm->acquirePin(fSdaGpio, "geni-i2c");
-		if (!fSdaPin) { rc = kIOReturnBusy; break; }
-		fSclPin = tlmm->acquirePin(fSclGpio, "geni-i2c");
-		if (!fSclPin) { rc = kIOReturnBusy; break; }
+		if (fSdaPin) {
+			fSclPin = tlmm->acquirePin(fSclGpio, "geni-i2c");
+		}
+		tlmm->release();
+		if (!fSdaPin || !fSclPin) { rc = kIOReturnBusy; break; }
 
 		rc = fSdaPin->getConfig(&fSavedSda);
 		if (rc != kIOReturnSuccess) break;

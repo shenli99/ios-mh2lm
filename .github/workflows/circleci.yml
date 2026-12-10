@@ -589,7 +589,7 @@ jobs:
             require_marker xnu/iokit/KernelConfigTables.cpp "'IONameMatch'     = 'qcom,sm8150-dwc3';"
             require_marker xnu/iokit/KernelConfigTables.cpp "'IONameMatch'     = 'qcom,sm8150-ufshci';"
             require_marker xnu/iokit/Kernel/arm/SweetSynapticsTCM.cpp 'IOService::waitForMatchingService('
-            require_marker xnu/iokit/Kernel/arm/SweetSynapticsTCM.cpp 'SWEET TCM: planID=Q5 phase=deps-ready mode=wait-matching ok=%u panel-irq=%u delay=%u'
+            require_marker xnu/iokit/Kernel/arm/SweetSynapticsTCM.cpp 'SWEET TCM: planID=Q5 phase=deps-ready mode=wait-matching ok=%u direct-gpio=1 delay=%u'
             require_marker xnu/iokit/Kernel/arm/IOQcomSMMU.cpp 'SWEET SMMU: planID=S3S4 phase=skip result=0 detail=live-qup2-consumer'
             require_marker xnu/iokit/Kernel/arm/IOQcomQupClock.cpp 'SWEET QUPV3 CLK: planID=Q1 phase=q0b-skip result=0 detail=live-consumer'
             require_marker xnu/iokit/Kernel/arm/IOQcomGPIDMA.cpp 'SWEET GPI: planID=G2 phase=skip result=0 detail=live-session-active'
@@ -647,10 +647,10 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomDWC3.cpp 'SWEET DWC3: planID=L2-3d phase=vbus present=%u gadget=%u state=%u max-ma=%u'
             require_marker xnu/bsd/dev/sweet_usb.c 'sweet_dwc3_set_vbus_hook(ud_vbus_session);'
             require_marker xnu/iokit/Kernel/arm/SweetBattery.cpp 'sweet_dwc3_notify_vbus(vbusNow ? 1 : 0);'
-            # 0229: Defer SweetTouchPanel mode 3 TLMM gpio122 claim & registerService via addMatchingNotification (never steal INTID 240); ignore spurious DWC3 suspend from NONE.
-            require_marker xnu/iokit/Kernel/arm/SweetTouchPanel.h 'static bool tlmmMatched(void *,void *,IOService *,IONotifier *);'
-            require_marker xnu/iokit/Kernel/arm/SweetTouchPanel.cpp 'IOService::serviceMatching("TLMMGPIOController")'
-            require_marker xnu/iokit/Kernel/arm/SweetTouchPanel.cpp 'deferring ATTENTION pad gpio%u claim and registerService (no GIC steal)'
+            # 0229/0252: SweetTouchPanel mode 3 native facade vs legacy TLMM watchController (never steal INTID 240); ignore spurious DWC3 suspend from NONE.
+            require_marker xnu/iokit/Kernel/arm/SweetTouchPanel.h 'static bool tlmmReady(void *,TLMMGPIOController *);'
+            require_marker xnu/iokit/Kernel/arm/SweetTouchPanel.cpp 'TLMMGPIOController::watchController(&SweetTouchPanel::tlmmReady,this)'
+            require_marker xnu/iokit/Kernel/arm/SweetTouchPanel.cpp 'deferring ATTENTION pad gpio%u claim and registerService (async match, no GIC steal)'
             require_marker xnu/iokit/Kernel/arm/IOQcomDWC3.cpp 'fUsbCurrentState == (uint32_t)kIOQcomDwc3UsbCurrentUnconfigured ||'
             # 0230: SM8150 DWC3 hot-replug recovery (DEPCMD_ENDTRANSFER + XferRscIdx + EP0 reset/disconnect recovery + DALEPENA teardown).
             require_marker xnu/bsd/dev/sweet_usb.c '#define DEPCMD_ENDTRANSFER      8'
@@ -819,10 +819,17 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomPIL.cpp 'IOQcomPIL::shutdownSubsystem('
             require_marker xnu/iokit/Kernel/arm/IOQcomPIL.cpp 'SWEET PIL: planID=P0 phase=ready result=0'
             require_marker xnu/iokit/Kernel/arm/IOQcomUFS.cpp 'sweet_ufs_ctrl_register_ready_callback('
-            # 0250: Permanent SweetSynapticsTCM <-> SweetTouchPanel boot race fix + P1 Live ADSP (PAS 1) bring-up.
-            require_marker xnu/iokit/Kernel/arm/SweetSynapticsTCM.cpp 'SWEET TCM: planID=Q5 phase=gpio-power detail=adopted-panel-irq retries=%u'
+            # 0250-0252: P1 Live ADSP (PAS 1) + Unified TLMMGPIOController async API + Direct SweetSynapticsTCM gpio122 ownership.
+            require_marker xnu/iokit/Kernel/arm/TLMMGPIOController.cpp 'TLMMGPIOController::copyController(void)'
+            require_marker xnu/iokit/Kernel/arm/TLMMGPIOController.cpp 'TLMMGPIOController::watchController('
+            require_marker xnu/iokit/Kernel/arm/TLMMGPIOController.cpp 'TLMMGPIOController::waitForController('
+            require_marker xnu/iokit/Kernel/arm/SweetPanelPins.cpp 'SweetPanelPins::tlmmMatched('
+            require_marker xnu/iokit/Kernel/arm/SweetTouchPanel.cpp 'native SweetSynapticsTCM owns ATTENTION pad gpio%u directly'
+            require_marker xnu/iokit/Kernel/arm/SweetSynapticsTCM.cpp 'SWEET TCM: planID=Q5 phase=deps-ready mode=wait-matching ok=%u direct-gpio=1'
+            require_marker xnu/iokit/Kernel/arm/IOQcomGeniI2C.cpp 'TLMMGPIOController::copyController()'
             require_marker xnu/iokit/Kernel/arm/IOQcomRPMhARC.cpp 'IOQcomRPMhARC::planCxFloor('
             require_marker xnu/iokit/Kernel/arm/SweetRPMh.cpp 'SweetRPMh::requestCxFloor('
+            require_marker xnu/iokit/Kernel/arm/SweetRPMh.cpp 'SweetRPMh::isExecutorReady(void)'
             require_marker xnu/iokit/Kernel/arm/IOQcomSMP2P.cpp 'IOQcomSMP2P::waitForInboundAnyBits('
             require_marker xnu/iokit/Kernel/arm/IOQcomGLINK.cpp 'IOQcomGLINK::prepareEdge('
             require_marker xnu/iokit/Kernel/arm/IOQcomGLINK.cpp 'IOQcomGLINK::startEdgeIfNeeded('

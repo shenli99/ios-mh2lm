@@ -30,6 +30,7 @@
 #endif
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <libkern/c++/OSDictionary.h>
 #include <kern/sched_prim.h>
 #include <libkern/libkern.h>
 /* Distributor mapping: VM_WIMG_IO comes from this header; the map KPI below
@@ -482,11 +483,83 @@ AGPIO::invalidate(void)
 /* ----------------------------------------------------------- controller */
 
 static TLMMGPIOController *gTLMMController;
+static IOSimpleLock *gTLMMGlobalLock;
+
+static IOSimpleLock *
+tlmmGlobalLock(void)
+{
+	IOSimpleLock *cur = __atomic_load_n(&gTLMMGlobalLock, __ATOMIC_ACQUIRE);
+	if (cur) return cur;
+	IOSimpleLock *fresh = IOSimpleLockAlloc();
+	if (!fresh) return NULL;
+	IOSimpleLock *expected = NULL;
+	if (__atomic_compare_exchange_n(&gTLMMGlobalLock, &expected, fresh, false,
+	    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		return fresh;
+	}
+	IOSimpleLockFree(fresh);
+	return expected;
+}
 
 TLMMGPIOController *
 TLMMGPIOController::getController(void)
 {
-	return gTLMMController;
+	return __atomic_load_n(&gTLMMController, __ATOMIC_ACQUIRE);
+}
+
+TLMMGPIOController *
+TLMMGPIOController::copyController(void)
+{
+	IOSimpleLock *glock = tlmmGlobalLock();
+	if (!glock) return NULL;
+	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
+	TLMMGPIOController *ctrl = gTLMMController;
+	if (ctrl) ctrl->retain();
+	IOSimpleLockUnlockEnableInterrupt(glock, saved);
+	return ctrl;
+}
+
+bool
+TLMMGPIOController::watchTrampoline(void *target, void *refCon,
+    IOService *newService, IONotifier *notifier)
+{
+	(void)notifier;
+	TLMMReadyCallback cb =
+	    reinterpret_cast<TLMMReadyCallback>(reinterpret_cast<uintptr_t>(target));
+	TLMMGPIOController *ctrl = OSDynamicCast(TLMMGPIOController, newService);
+	if (!cb || !ctrl) return true;
+	return cb(refCon, ctrl);
+}
+
+IONotifier *
+TLMMGPIOController::watchController(TLMMReadyCallback cb, void *ctx)
+{
+	if (!cb) return NULL;
+	OSDictionary *matching = IOService::serviceMatching("TLMMGPIOController");
+	if (!matching) return NULL;
+	IONotifier *notifier = IOService::addMatchingNotification(
+	    gIOFirstMatchNotification, matching, &TLMMGPIOController::watchTrampoline,
+	    reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(cb)), ctx);
+	matching->release();
+	return notifier;
+}
+
+TLMMGPIOController *
+TLMMGPIOController::waitForController(uint64_t timeoutNs)
+{
+	TLMMGPIOController *ctrl = copyController();
+	if (ctrl) return ctrl;
+	OSDictionary *matching = IOService::serviceMatching("TLMMGPIOController");
+	if (!matching) return NULL;
+	IOService *svc = IOService::waitForMatchingService(matching, timeoutNs);
+	matching->release();
+	if (!svc) return NULL;
+	ctrl = OSDynamicCast(TLMMGPIOController, svc);
+	if (!ctrl) {
+		svc->release();
+		return NULL;
+	}
+	return ctrl;
 }
 
 /*
@@ -706,7 +779,14 @@ TLMMGPIOController::start(IOService *provider)
 		SWEET_LOG_ERROR("SWEET TLMM: cannot allocate the stray diagnostic call\n");
 		return false;
 	}
-	gTLMMController = this;
+	IOSimpleLock *glock = tlmmGlobalLock();
+	if (glock) {
+		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
+		__atomic_store_n(&gTLMMController, this, __ATOMIC_RELEASE);
+		IOSimpleLockUnlockEnableInterrupt(glock, saved);
+	} else {
+		__atomic_store_n(&gTLMMController, this, __ATOMIC_RELEASE);
+	}
 	SWEET_LOG_INFO(
 	    "SWEET TLMM: %u pads; west=%#llx east=%#llx north=%#llx south=%#llx\n",
 	    fPinCount, fTiles[TLMM_TILE_WEST], fTiles[TLMM_TILE_EAST],
@@ -779,8 +859,15 @@ TLMMGPIOController::stop(IOService *provider)
 		IOLockUnlock(fLock);
 	}
 
-	if (gTLMMController == this) {
-		gTLMMController = NULL;
+	IOSimpleLock *glock = tlmmGlobalLock();
+	if (glock) {
+		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
+		if (gTLMMController == this) {
+			__atomic_store_n(&gTLMMController, (TLMMGPIOController *)NULL, __ATOMIC_RELEASE);
+		}
+		IOSimpleLockUnlockEnableInterrupt(glock, saved);
+	} else if (gTLMMController == this) {
+		__atomic_store_n(&gTLMMController, (TLMMGPIOController *)NULL, __ATOMIC_RELEASE);
 	}
 	IOService::stop(provider);
 }
@@ -790,8 +877,15 @@ TLMMGPIOController::free(void)
 {
 	unsigned int i;
 
-	if (gTLMMController == this) {
-		gTLMMController = NULL;
+	IOSimpleLock *glock = __atomic_load_n(&gTLMMGlobalLock, __ATOMIC_ACQUIRE);
+	if (glock) {
+		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
+		if (gTLMMController == this) {
+			__atomic_store_n(&gTLMMController, (TLMMGPIOController *)NULL, __ATOMIC_RELEASE);
+		}
+		IOSimpleLockUnlockEnableInterrupt(glock, saved);
+	} else if (gTLMMController == this) {
+		__atomic_store_n(&gTLMMController, (TLMMGPIOController *)NULL, __ATOMIC_RELEASE);
 	}
 	if (fStrayCall) {
 		thread_call_cancel_wait(fStrayCall);

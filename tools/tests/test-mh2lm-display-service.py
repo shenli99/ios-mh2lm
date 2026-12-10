@@ -632,10 +632,42 @@ struct AGPIO : OSObject {
  void release(){valid=false;}
  void put(){valid=false;this->OSObject::release();}
 };
+struct TLMMGPIOController;
+typedef bool (*TLMMReadyCallback)(void *, TLMMGPIOController *);
+static std::vector<std::pair<TLMMReadyCallback, void *>> tlmmWatchers;
 struct TLMMGPIOController {
+ void retain() {}
+ void release() {}
  static TLMMGPIOController *getController(){
   if(tlmmAbsent)return nullptr;
   static TLMMGPIOController controller;return &controller;}
+ static TLMMGPIOController *copyController(){ return getController(); }
+ static TLMMGPIOController *waitForController(uint64_t = 0ULL){ return getController(); }
+ static IONotifier *watchController(TLMMReadyCallback cb, void *ctx){
+  if (!cb) return nullptr;
+  auto *n = new IONotifier();
+  subscriptions.push_back(n);
+  tlmmWatchers.push_back({cb, ctx});
+  if (!tlmmAbsent) {
+   if (!cb(ctx, getController())) {
+    for (auto it = tlmmWatchers.begin(); it != tlmmWatchers.end(); ++it) {
+     if (it->first == cb && it->second == ctx) { tlmmWatchers.erase(it); break; }
+    }
+   }
+  }
+  return n;
+ }
+ static void notifyWatchers(){
+  if (tlmmAbsent) return;
+  auto copy = tlmmWatchers;
+  for (auto &w : copy) {
+   if (!w.first(w.second, getController())) {
+    for (auto it = tlmmWatchers.begin(); it != tlmmWatchers.end(); ++it) {
+     if (it->first == w.first && it->second == w.second) { tlmmWatchers.erase(it); break; }
+    }
+   }
+  }
+ }
  AGPIO *acquirePin(unsigned pin,const char*owner){
   const bool padIrq=tlmmIrqOK&&pin==122;
   if(tlmmAbsent||(pin!=6&&pin!=8&&!padIrq)||(tlmmBusyPin&&pin==tlmmBusyPin))return nullptr;

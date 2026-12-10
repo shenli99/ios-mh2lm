@@ -757,6 +757,7 @@ bool TLMMGPIOController::start(IOService *) { return true; }
 void TLMMGPIOController::stop(IOService *) {}
 void TLMMGPIOController::free(void) { IOService::free(); }
 TLMMGPIOController *TLMMGPIOController::getController(void) { return &gTlmmCtrl; }
+TLMMGPIOController *TLMMGPIOController::copyController(void) { gTlmmCtrl.retain(); return &gTlmmCtrl; }
 AGPIO *TLMMGPIOController::acquirePin(unsigned int pin, const char *owner) {
     if (pin >= 160u || gHw.pinHeld[pin]) return nullptr;
     gHw.pinHeld[pin] = true;
