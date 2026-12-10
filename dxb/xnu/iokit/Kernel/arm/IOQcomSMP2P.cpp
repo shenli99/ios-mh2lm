@@ -310,7 +310,7 @@ IOQcomSMP2P::acquireInboundLocked(uint32_t edgeIdx)
 	EdgeState &e = fEdges[edgeIdx];
 	if (e.inItem) return true;
 	if (!fSmem) return false;
-	uint32_t sz = 0u;
+	size_t sz = 0u;
 	void *ptr = NULL;
 	IOReturn rc = fSmem->getItem(kEdgeConfigs[edgeIdx].remotePid,
 	    kEdgeConfigs[edgeIdx].inItem, &ptr, &sz);
@@ -321,7 +321,7 @@ IOQcomSMP2P::acquireInboundLocked(uint32_t edgeIdx)
 	smp2pReadBarrier();
 	if (in->magic != kIOQcomSmp2pMagic) return false;
 	e.inItem = in;
-	e.inItemSize = sz;
+	e.inItemSize = (uint32_t)sz;
 	return true;
 }
 
@@ -382,7 +382,7 @@ IOQcomSMP2P::initEdgeOutboundLocked(uint32_t edgeIdx)
 
 	/* First probe if our outbound item already exists in SMEM (0 writes). */
 	void *ptr = NULL;
-	uint32_t sz = 0u;
+	size_t sz = 0u;
 	IOReturn rc = fSmem->getItem(cfg.remotePid, cfg.outItem, &ptr, &sz);
 	if (rc == kIOReturnSuccess && ptr && sz >= sizeof(IOQcomSmp2pWireItem)) {
 		IOQcomSmp2pWireItem *item = (IOQcomSmp2pWireItem *)ptr;

@@ -350,15 +350,15 @@ public:
         if (gInst) gInst->retain();
         return gInst;
     }
-    IOReturn getItem(uint16_t host, uint16_t item, void **ptrOut, uint32_t *sizeOut) {
-        auto it = items.find({host, item});
+    IOReturn getItem(uint32_t host, uint32_t item, void **ptrOut, size_t *sizeOut, bool = true) {
+        auto it = items.find({(uint16_t)host, (uint16_t)item});
         if (it == items.end()) return kIOReturnNotFound;
         if (ptrOut) *ptrOut = it->second.data();
-        if (sizeOut) *sizeOut = (uint32_t)it->second.size();
+        if (sizeOut) *sizeOut = it->second.size();
         return kIOReturnSuccess;
     }
-    IOReturn allocItem(uint16_t host, uint16_t item, uint32_t size, void **ptrOut) {
-        auto key = std::make_pair(host, item);
+    IOReturn allocItem(uint32_t host, uint32_t item, size_t size, void **ptrOut = nullptr) {
+        auto key = std::make_pair((uint16_t)host, (uint16_t)item);
         auto &v = items[key];
         if (v.empty()) {
             v.assign((size + 7u) & ~7u, 0u);
@@ -459,7 +459,7 @@ struct FakeRemoteDsp {
         /* ADSP edge bit 10: observe DSP_STOP assert -> reply with STOP_ACK + IRQ 1 */
         if ((mask & (1u << kIOQcomApcsBitAdspSmp2p)) && smem) {
             void *outPtr = nullptr, *inPtr = nullptr;
-            uint32_t sz = 0;
+            size_t sz = 0;
             if (smem->getItem(kIOQcomSmemHostAdsp, 429u, &outPtr, &sz) == kIOReturnSuccess &&
                 smem->getItem(kIOQcomSmemHostAdsp, 443u, &inPtr, &sz) == kIOReturnSuccess) {
                 auto *out = (IOQcomSmp2pWireItem *)outPtr;
@@ -573,7 +573,7 @@ static void testT2_T3_T4_FullProtocolAndFence() {
     const uint16_t hosts[4] = { 1, 2, 3, 5 };
     const uint16_t outs[4]  = { 428, 429, 430, 432 };
     for (uint32_t i = 0; i < 4; ++i) {
-        void *p = nullptr; uint32_t sz = 0;
+        void *p = nullptr; size_t sz = 0;
         assert(smem->getItem(hosts[i], outs[i], &p, &sz) == kIOReturnSuccess);
         auto *w = (IOQcomSmp2pWireItem *)p;
         assert(w->magic == kIOQcomSmp2pMagic);
@@ -599,7 +599,7 @@ static void testT2_T3_T4_FullProtocolAndFence() {
     assert(cbRec.lastNew == (kIOQcomSmp2pInReady | kIOQcomSmp2pInHandover));
 
     /* Verify outbound RESTART_ACK bit toggled in item 429 */
-    void *adspOutPtr = nullptr; uint32_t adspOutSz = 0;
+    void *adspOutPtr = nullptr; size_t adspOutSz = 0;
     assert(smem->getItem(kIOQcomSmemHostAdsp, 429u, &adspOutPtr, &adspOutSz) == kIOReturnSuccess);
     auto *adspOut = (IOQcomSmp2pWireItem *)adspOutPtr;
     assert((adspOut->flags & kIOQcomSmp2pFlagRestartAck) != 0u);
@@ -624,7 +624,7 @@ static void testT2_T3_T4_FullProtocolAndFence() {
     assert(smp2p->requestStop(kIOQcomSmp2pEdgeMpss, 50u, &acked) == kIOReturnTimeout);
     assert(!acked);
     /* Verify STOP bit STILL cleared on timeout */
-    void *mpssOutPtr = nullptr; uint32_t mpssOutSz = 0;
+    void *mpssOutPtr = nullptr; size_t mpssOutSz = 0;
     assert(smem->getItem(kIOQcomSmemHostMpss, 428u, &mpssOutPtr, &mpssOutSz) == kIOReturnSuccess);
     assert((((IOQcomSmp2pWireItem *)mpssOutPtr)->entries[0].value & kIOQcomSmp2pOutStop) == 0u);
     /* Reload MUST be refused with kIOReturnNotPermitted */

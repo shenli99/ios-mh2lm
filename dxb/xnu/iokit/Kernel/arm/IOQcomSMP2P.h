@@ -59,19 +59,19 @@ enum : uint32_t {
 	kIOQcomSmp2pInShutdownAck    = (1u << 7),
 };
 
-struct __attribute__((packed)) IOQcomSmp2pWireEntry {
+struct IOQcomSmp2pWireEntry {
 	char     name[kIOQcomSmp2pMaxEntryName];
 	uint32_t value;
 };
 
-struct __attribute__((packed)) IOQcomSmp2pWireItem {
-	uint32_t            magic;
-	uint32_t            verFeat;      /* bits[7:0]=version, bits[31:8]=features */
-	uint16_t            localPid;
-	uint16_t            remotePid;
-	uint16_t            totalEntries;
-	uint16_t            validEntries;
-	uint32_t            flags;
+struct IOQcomSmp2pWireItem {
+	uint32_t             magic;
+	uint32_t             verFeat;      /* bits[7:0]=version, bits[31:8]=features */
+	uint16_t             localPid;
+	uint16_t             remotePid;
+	uint16_t             totalEntries;
+	uint16_t             validEntries;
+	uint32_t             flags;
 	IOQcomSmp2pWireEntry entries[kIOQcomSmp2pMaxEntries];
 };
 static_assert(sizeof(IOQcomSmp2pWireEntry) == 20u, "IOQcomSmp2pWireEntry size mismatch");
