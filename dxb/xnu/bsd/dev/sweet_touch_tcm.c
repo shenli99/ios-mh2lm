@@ -1828,9 +1828,18 @@ sweet_touch_init(void)
 		return;
 	}
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
+	int legacy = 0;
+	(void)PE_parse_boot_argn("sweettouchlegacy", &legacy, sizeof(legacy));
 	if (sweet_synaptics_tcm_is_active()) {
 		SWEET_LOG_INFO("SWEET TOUCH: legacy C worker skipped (native SweetSynapticsTCM active)\n");
 		sweet_synaptics_tcm_kick_startup();
+		return;
+	}
+	/* sweet_board_init() runs concurrently with IOKit matching; if it runs
+	 * before IOQcomGeniI2C publishes SweetSynapticsTCM, do NOT spawn the
+	 * legacy C worker unless sweettouchlegacy=1 was explicitly requested. */
+	if (!legacy) {
+		SWEET_LOG_INFO("SWEET TOUCH: legacy C worker skipped (native SweetSynapticsTCM pending; sweettouchlegacy=0)\n");
 		return;
 	}
 #endif

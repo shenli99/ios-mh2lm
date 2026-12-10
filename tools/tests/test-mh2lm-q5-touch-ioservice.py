@@ -67,7 +67,9 @@ for marker in (
 
 legacy_c = (root / 'bsd/dev/sweet_touch_tcm.c').read_text()
 assert 'sweet_synaptics_tcm_is_active()' in legacy_c
-print('PASS: Q5 static architectural invariants (zero raw MMIO / zero hardcoded pins)')
+assert 'PE_parse_boot_argn("sweettouchlegacy"' in legacy_c
+assert 'native SweetSynapticsTCM pending; sweettouchlegacy=0' in legacy_c
+print('PASS: Q5 static architectural invariants (zero raw MMIO / zero hardcoded pins / legacy opt-in guard)')
 
 # ---- 2) 3-layer ADT derivation verification ----
 sys.path.insert(0, str(repo_root / 'tools'))
