@@ -75,6 +75,8 @@ uint32_t sweet_ufs_ctrl_block_size(void);
 uint32_t sweet_ufs_ctrl_command_pool_size(void);
 int  sweet_ufs_ctrl_enable_ah8(void);
 void sweet_ufs_ctrl_disable_ah8(const char *reason);
+int  sweet_ufs_ctrl_register_ready_callback(void (*cb)(void *ctx), void *ctx);
+void sweet_ufs_ctrl_unregister_ready_callback(void (*cb)(void *ctx), void *ctx);
 
 #ifdef __cplusplus
 }
@@ -456,6 +458,7 @@ private:
 	void     detachPowerPlane(void);
 	bool     probePowerParent(char *nameBuf, unsigned nameSize) const;
 	void     fillPowerPlaneState(IOQcomUfsPowerPlaneState *out) const;
+	static void notifyStorageReadyCallbacks(void);
 };
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

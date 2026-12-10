@@ -1,6 +1,6 @@
 # MH2LM 异核通信栈（SCM / SMEM / GLINK / SMP2P / PIL / QRTR / QMI）与 UFS 存储优化总计划
 
-> **状态**：🚀 **活跃推进中（Track U `U0`–`U4` 已 100% 实机闭环；Track H `H0–H2` `0244–0245` 已实机闭环，`H3` `0246` 构建验证中）**
+> **状态**：🚀 **活跃推进中（Track U `U0–U4` 与 Track H `H0–H5` 均已 100% 实机闭环！现正式进入 Track P `P0` `0249` 构建验证中）**
 > **制定日期**：2026-12-09（2026-12-10 评审确认并启动执行，`U0`–`U2` 已实机收口）
 > **适用基线**：LG G8X ThinQ（`mh2lm` / Qualcomm SM8150），基于 `0238`（`1540962` / `effd89b`，`D1–D4` 100% 零拷贝显示 + `4.75 GiB` RAM + `PSCI-2b` 96% C4 深睡全部实机闭环）。
 > **参考来源**：`ref/hackios-raphael`（同平台 SM8150 异核实机验证经验）、`android_kernel_lge_sm8150`（LG G8X 设备树与保留内存真值）、`COM7_PartitionsList.xml`（LG G8X UFS 多 LUN 分区表）、Linux `ufshcd` / `qcom_scm` / `qcom_glink_smem` / `qcom_q6v5_pas`。
@@ -196,8 +196,8 @@ flowchart LR
 | `H2` | Track H | ✅ 已闭环（`0245`） | `edef6d7` / `sweetlog-0245-0.bin` & `0245-1.bin`（2/2 次不同匹配顺序全绿，0 真 `[ERR]`）：`IOQcomAPCS`（`0x17c00000 +0x0c` 0 写启动）+ `IOQcomQMP`（`0x0c300000 magic=0x4d41494c ver=1 ubox=0xc0/104 mbox=0x128/728`）在 APCS 先/后两种时序下均完成 **`handshake result=0 state=open intid=421 irq-en=1 tx-rings=3 rx-irqs=4 wakes=2 polls=0`**（纯 SPI 389 真中断零轮询）；同步实锤 `PAS=1` `0x0207` STD/FAST 均返回 `(0, 0)` |
 | `H3` | Track H | ✅ 已闭环（`0246`） | `ae372bd` / `sweetlog-0246-0.bin`（`4,649` 行，0 真 `[ERR]`，0 杂散中断）：`IOQcomQMP` 异步 `thread_call` 握手一次通过（`handshake result=0 state=open intid=421 tx-rings=3 rx-irqs=4 wakes=2 polls=0`）；**`IOQcomSMP2P`** 首次真机验通 `IOQcomTcsrMutex #3` + `IOQcomSMEM::allocItem()` 写穿全部 4 个私有分区（`428/429/430/432`）并接入 4 条 GIC 边沿 SPI（`483/190/204/608`）：**`planID=H3 phase=ready result=0 mode=2 edges=4 irq=0xf out=0xf existed=0 in=0 rings=0`** |
 | `H4` | Track H | ✅ 已闭环（`0247`） | `3e1c4c3` / `sweetlog-0247-0.bin`（`4,633` 行，0 真 `[ERR]`，0 杂散中断）：**`IOQcomGLINK`** 4 边 SMEM `478`/`479`（MPSS/ADSP/SLPI/CDSP 共 64 KiB TX FIFO）与 `IOQcomSMP2P` 零冲突并发通过 `IOQcomTcsrMutex #3`，接入全部 4 条 GIC 边沿 SPI（`481/188/202/606`，全机 9/9 条异核 SPI 全注册零杂散）：**`planID=H4 phase=ready result=0 mode=2 edges=4 irq=0xf smem=0xf rx=0 tx-sz=16384 rings=0`** |
-| `H5` | Track H | 🔄 构建验证中（`0248`） | `IOQcomQRTR`（4 边 GLINK `"IPCRTR"` 路由器，显式 `peerKnown` 支持 MPSS `node 0`，v1/v2 解码、`RESUME_TX` 与本地服务发布）+ `IOQcomQMI`（7 B 头部/TLV 编解码、同步客户端与服务端引擎） |
-| `P0` | Track P | ⬜ 待启动 | `IOQcomPIL` + LUN 4 FAT/ELF 干跑校验 |
+| `H5` | Track H | ✅ 已闭环（`0248`） | `97f04a8` / `sweetlog-0248-0.bin`（`4,629` 行，0 `[ERR]`，0 `SError`，0 杂散中断）：**`IOQcomQRTR`** 零轮询绑定全部 4 条 GLINK `"IPCRTR"` 边（`planID=H5 phase=ready result=0 local-node=1 edges=4 bound=0xf chan=IPCRTR rings=0`），`IOQcomQMI` 客户端/服务端/TLV 引擎全栈宿主机验通含 MPSS `node 0` 路由；**Track H（`H0–H5`）100% 收官！** |
+| `P0` | Track P | 🔄 构建验证中（`0249`） | `IOQcomPIL`（严格 LG G8X `+18 MiB` 保留内存表 + UFS LUN 4 `modem_a` 只读 FAT16/32 + ELF32/64 分段 `.mdt`/`.bNN` 干跑校验器 + 完整 PAS 启动/关机栅栏引擎；默认 `sweetpil=1` 纯只读干跑 0 写入） |
 | `P1` | Track P | ⬜ 待启动 | **ADSP（PAS 1）全栈实机点亮** |
 | `P2` | Track P | ⬜ 待启动 | CDSP / SLPI 多核验证（可选） |
 | `P3` | Track P | ⬜ 待启动 | RMTFS（LUN 5 只读+overlay）+ TFTP + PD-Mapper |

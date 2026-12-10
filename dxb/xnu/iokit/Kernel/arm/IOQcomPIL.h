@@ -1,0 +1,239 @@
+/*
+ * Qualcomm SM8150 Peripheral Image Loader (IOQcomPIL) — P0 Core + FAT16/32 + Split-ELF MDT.
+ *
+ * ADT-matched singleton (/arm-io/qcom-pil, "qcom,sm8150-pil"):
+ *   - Strict LG G8X (mh2lm) +18 MiB shifted PIL carve-out table (sm8150-mh2lm_common.dtsi):
+ *       0: adsp    (PAS  1, 0x8BE00000,  34 MiB, image/adsp,    SMP2P/GLINK edge 1)
+ *       1: modem   (PAS  4, 0x8E000000, 160 MiB, image/modem,   SMP2P/GLINK edge 0)
+ *       2: slpi    (PAS 12, 0x98500000,  20 MiB, image/slpi,    SMP2P/GLINK edge 2)
+ *       3: cdsp    (PAS 18, 0x99B00000,  20 MiB, image/cdsp,    SMP2P/GLINK edge 3)
+ *       4: venus   (PAS  9, 0x98000000,   5 MiB, image/venus,   no edge)
+ *       5: ipa_fws (PAS 15, 0x99900000,  64 KiB, image/ipa_fws, no edge)
+ *   - Read-only FAT16/FAT32 parser (8.3 + VFAT LFN) reading directly from UFS LUN 4 `modem_a`
+ *     via IOQcomUFS (zero writes, zero RAM-disk firmware copies).
+ *   - ELF32/ELF64 split-MDT parser & hard carve-out bounds verifier.
+ *   - Full PAS lifecycle state machine (SMP2P reload fence -> QMP load_state -> SCM pasInitImage
+ *     with FlushPoC+dsb sy -> pasMemSetup -> WCOMB segment load -> pasAuthAndReset -> GLINK start
+ *     -> SMP2P READY/HANDOVER wait -> clean DSP_STOP -> STOP_ACK -> pasShutdown).
+ *   - Default P0 boot-arg mode (`sweetpil=1`): 100% read-only dry-run verification on real silicon
+ *     (0 UFS writes, 0 PIL RAM writes, 0 TZ/QMP/APCS mutations).
+ */
+#ifndef IOQCOM_PIL_H
+#define IOQCOM_PIL_H
+
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+
+#include <IOKit/IOService.h>
+#include <IOKit/IOLocks.h>
+#include <kern/thread_call.h>
+#include "IOQcomSCM.h"
+#include "IOQcomQMP.h"
+#include "IOQcomSMP2P.h"
+#include "IOQcomGLINK.h"
+
+enum : uint32_t {
+	kIOQcomPilAbiVersion          = 1u,
+	kIOQcomPilSubsysCount         = 6u,
+	kIOQcomPilNoEdge              = 0xffffffffu,
+
+	/* Subsystem indices. */
+	kIOQcomPilSubsysAdsp          = 0u,
+	kIOQcomPilSubsysModem         = 1u,
+	kIOQcomPilSubsysSlpi          = 2u,
+	kIOQcomPilSubsysCdsp          = 3u,
+	kIOQcomPilSubsysVenus         = 4u,
+	kIOQcomPilSubsysIpaFws        = 5u,
+
+	/* Qualcomm MDT ELF program header flags (include/linux/soc/qcom/mdt_loader.h). */
+	kIOQcomPilElfPtLoad           = 1u,
+	kIOQcomPilMdtTypeMask         = (7u << 24),
+	kIOQcomPilMdtTypeHash         = (2u << 24),
+	kIOQcomPilMdtRelocatable      = (1u << 27),
+
+	/* Parser & loader safety limits. */
+	kIOQcomPilMaxMdtBytes         = (256u * 1024u),
+	kIOQcomPilMaxLoadSegs         = 64u,
+	kIOQcomPilDefaultReadyMs      = 5000u,
+	kIOQcomPilDefaultStopMs       = 3000u,
+};
+
+struct IOQcomPilSubsysConfig {
+	const char *name;
+	const char *fwStem;        /* e.g. "image/adsp" -> "image/adsp.mdt" + ".bNN" */
+	const char *qmpName;       /* AOSS QMP load_state name, or NULL */
+	uint32_t    pasId;
+	uint64_t    carveBase;     /* Strict LG G8X (+18 MiB) physical base */
+	uint64_t    carveSize;     /* Strict LG G8X carve-out size */
+	uint32_t    smp2pEdge;     /* 0..3 or kIOQcomPilNoEdge */
+	uint32_t    glinkEdge;     /* 0..3 or kIOQcomPilNoEdge */
+};
+
+struct IOQcomPilElfSeg {
+	uint16_t phIndex;
+	uint32_t flags;
+	uint64_t paddr;
+	uint64_t offset;
+	uint64_t filesz;
+	uint64_t memsz;
+	uint64_t relOffset;        /* Byte offset inside carve-out region */
+};
+
+struct IOQcomPilElfPlan {
+	uint8_t          elfClass;       /* 32 or 64 */
+	bool             relocatable;
+	bool             isSplit;
+	uint16_t         phnum;
+	uint32_t         loadSegCount;
+	uint64_t         minAddr;
+	uint64_t         maxAddr;
+	uint64_t         memSpan;
+	uint64_t         totalFileBytes;
+	IOQcomPilElfSeg  segs[kIOQcomPilMaxLoadSegs];
+};
+
+struct IOQcomPilDryRunReport {
+	bool     ok;
+	bool     filesOk;
+	uint8_t  elfClass;
+	bool     relocatable;
+	bool     isSplit;
+	uint32_t mdtBytes;
+	uint32_t loadSegCount;
+	uint32_t segFilesChecked;
+	uint64_t minAddr;
+	uint64_t maxAddr;
+	uint64_t memSpan;
+	uint64_t totalFileBytes;
+	IOReturn status;
+};
+
+struct IOQcomPilSubsysState {
+	bool     booted;
+	bool     dryRunDone;
+	bool     dryRunOk;
+	uint32_t bootCount;
+	uint32_t shutdownCount;
+	IOReturn lastError;
+};
+
+/* Read-only byte-range callback for FAT16/32 partition access (no write path!). */
+typedef IOReturn (*IOQcomPilPartReadFn)(void *ctx, uint64_t byteOff, void *buf, uint32_t len);
+
+/* Read-only FAT16/FAT32 volume parser (8.3 + VFAT LFN, case-insensitive). */
+class IOQcomFatVolume
+{
+public:
+	IOQcomFatVolume(void);
+
+	IOReturn mount(IOQcomPilPartReadFn readFn, void *readCtx);
+	bool     isMounted(void) const { return fMounted; }
+	uint8_t  fatBits(void) const { return fFatBits; }
+	uint32_t clusterBytes(void) const { return fClusterBytes; }
+	uint32_t totalClusters(void) const { return fTotalClusters; }
+
+	IOReturn statFile(const char *path, uint32_t *sizeOut,
+	    uint32_t *startClusterOut = NULL, bool *isDirOut = NULL) const;
+	IOReturn readFile(const char *path, void *dst, uint32_t dstCap,
+	    uint32_t *actualOut = NULL) const;
+	IOReturn countDirFiles(const char *dirPath, uint32_t *countOut) const;
+
+private:
+	IOReturn readAt(uint64_t off, void *buf, uint32_t len) const;
+	IOReturn nextCluster(uint32_t cluster, uint32_t *nextOut, bool *isEocOut) const;
+	uint64_t clusterToByteOffset(uint32_t cluster) const;
+	IOReturn lookupInDir(uint32_t dirCluster, bool isFat16Root, const char *component,
+	    uint32_t *sizeOut, uint32_t *clusterOut, bool *isDirOut) const;
+
+	IOQcomPilPartReadFn fReadFn;
+	void               *fReadCtx;
+	bool                fMounted;
+	uint8_t             fFatBits;          /* 16 or 32 */
+	uint16_t            fBytesPerSector;
+	uint8_t             fSectorsPerCluster;
+	uint32_t            fClusterBytes;
+	uint32_t            fReservedSectors;
+	uint8_t             fNumFats;
+	uint32_t            fRootEntryCount;
+	uint32_t            fFatSizeSectors;
+	uint32_t            fRootDirSectors;
+	uint32_t            fFirstDataSector;
+	uint32_t            fRootCluster;      /* FAT32 only */
+	uint32_t            fTotalClusters;
+};
+
+/* Standalone ELF32/ELF64 split-MDT parser & hard LG G8X carve-out verifier. */
+IOReturn ioQcomPilParseAndValidateMdt(const void *mdtData, uint32_t mdtLen,
+    uint64_t carveBase, uint64_t carveSize, IOQcomPilElfPlan *planOut);
+
+class IOQcomPIL : public IOService
+{
+	OSDeclareDefaultStructors(IOQcomPIL)
+
+public:
+	static IOQcomPIL *copyController(void);
+	static const IOQcomPilSubsysConfig *subsysConfig(uint32_t subsysIdx);
+
+	bool init(OSDictionary *dictionary = NULL) override;
+	bool start(IOService *provider) override;
+	bool willTerminate(IOService *provider, IOOptionBits options) override;
+	void stop(IOService *provider) override;
+	void free(void) override;
+
+	/* Read-only dry-run audit of a subsystem's .mdt + all .bNN files in modem_a. */
+	IOReturn dryRunSubsystem(uint32_t subsysIdx, IOQcomPilDryRunReport *reportOut = NULL);
+
+	/* Live PAS boot (requires mode >= 2 or explicit call; enforces SMP2P reload fence). */
+	IOReturn bootSubsystem(uint32_t subsysIdx,
+	    uint32_t readyTimeoutMs = kIOQcomPilDefaultReadyMs);
+
+	/* Clean PAS shutdown (enforces mandatory SMP2P DSP_STOP -> STOP_ACK fence). */
+	IOReturn shutdownSubsystem(uint32_t subsysIdx,
+	    uint32_t stopTimeoutMs = kIOQcomPilDefaultStopMs);
+
+	IOReturn copySubsysState(uint32_t subsysIdx, IOQcomPilSubsysState *out);
+
+	/* Trigger UFS-ready dry-run (called via UFS callback or host tests). */
+	void notifyUfsReady(void);
+
+	/* Virtual hooks for host unit & mutation tests (strictly no ml_io_map). */
+	virtual IOReturn readModemPartition(uint64_t byteOff, void *buf, uint32_t len);
+	virtual void    *mapCarveout(uint64_t physBase, uint64_t size, void **handleOut);
+	virtual void     unmapCarveout(void *va, uint64_t size, void *handle);
+	virtual IOReturn allocMdtDma(uint32_t size, void **vaOut, uint64_t *paOut, void **handleOut);
+	virtual void     freeMdtDma(void *handle);
+	virtual void     flushDmaRange(void *va, uint32_t size);
+
+protected:
+	static void ufsReadyTrampoline(void *ctx);
+	static void dryRunWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
+	static IOReturn fatReadAdapter(void *ctx, uint64_t byteOff, void *buf, uint32_t len);
+
+	IOReturn ensureFatMountedLocked(void);
+	void     runDryRunWork(void);
+	void     shutdown(void);
+	void     releaseResources(void);
+
+	IOLock               *fLock;
+	IOService            *fProvider;
+	thread_call_t         fDryRunCall;
+	IOQcomFatVolume       fFat;
+
+	uint32_t              fMode;          /* 0=disabled, 1=P0 dry-run RO, 2=live PAS */
+	bool                  fReady;
+	bool                  fStopping;
+	bool                  fSuperStarted;
+	bool                  fUfsCbRegistered;
+	bool                  fDryRunScheduled;
+	bool                  fDryRunComplete;
+	IOQcomPilSubsysState  fStates[kIOQcomPilSubsysCount];
+};
+
+#endif /* ARM64_BOARD_CONFIG_MH2LM */
+#endif /* __cplusplus */
+
+#endif /* IOQCOM_PIL_H */

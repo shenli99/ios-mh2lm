@@ -602,6 +602,14 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
                                ('sweet,qrtr-abi', 0, struct.pack('<I', 1)),
                                ('sweet,qrtr-local-node', 0, struct.pack('<I', 1))]
             arm.children.append(qrtr_node)
+        if not any(n.name == 'qcom-pil' for n in arm.children):
+            # P0 (0249): SM8150 Peripheral Image Loader (IOQcomPIL) with LG G8X +18 MiB
+            # carve-out table and LUN 4 modem_a read-only FAT/ELF dry-run verifier.
+            pil_node = adt.Node()
+            pil_node.props = [('name', 0, b'qcom-pil\0'),
+                              ('compatible', 0, b'qcom,sm8150-pil\0'),
+                              ('sweet,pil-abi', 0, struct.pack('<I', 1))]
+            arm.children.append(pil_node)
     if qupv3_2 and not any(n.name == 'qupv3-2' for n in arm.children):
         # Q2/Q3/G3: ADT-driven QUPv3_2 wrapper (0x00cc0000) with child generic
         # GENI SE17 I2C controller (0x00c80000, 400 kHz, gpio55/56 func=1,

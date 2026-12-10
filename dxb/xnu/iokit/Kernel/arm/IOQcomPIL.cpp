@@ -1,0 +1,1403 @@
+/*
+ * Qualcomm SM8150 Peripheral Image Loader (IOQcomPIL) — P0 Core + FAT16/32 + Split-ELF MDT.
+ */
+#include "IOQcomPIL.h"
+
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+
+#include <IOKit/IOLib.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSDictionary.h>
+#include <pexpert/pexpert.h>
+#include <libkern/libkern.h>
+#include <string.h>
+#include "IOQcomUFS.h"
+#define SWEET_LOG_SINK IOLog
+#include "../../../bsd/dev/sweet_log_level.h"
+
+extern "C" void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+
+namespace {
+
+/*
+ * Strict LG G8X (mh2lm) +18 MiB shifted PIL carve-out table.
+ * Cross-verified against android_kernel_lge_sm8150/.../sm8150-mh2lm_common.dtsi:84-118.
+ */
+static const IOQcomPilSubsysConfig kPilSubsysTable[kIOQcomPilSubsysCount] = {
+	/* name,      fwStem,          qmpName,  pasId,            carveBase,       carveSize,       smp2pEdge,                 glinkEdge */
+	{ "adsp",    "image/adsp",    "adsp",   kIOQcomPasAdsp,   0x8be00000ULL,   0x02200000ULL,   kIOQcomSmp2pEdgeAdsp,      kIOQcomGlinkEdgeAdsp },
+	{ "modem",   "image/modem",   "modem",  kIOQcomPasMpss,   0x8e000000ULL,   0x0a000000ULL,   kIOQcomSmp2pEdgeMpss,      kIOQcomGlinkEdgeMpss },
+	{ "slpi",    "image/slpi",    "slpi",   kIOQcomPasSlpi,   0x98500000ULL,   0x01400000ULL,   kIOQcomSmp2pEdgeSlpi,      kIOQcomGlinkEdgeSlpi },
+	{ "cdsp",    "image/cdsp",    "cdsp",   kIOQcomPasCdsp,   0x99b00000ULL,   0x01400000ULL,   kIOQcomSmp2pEdgeCdsp,      kIOQcomGlinkEdgeCdsp },
+	{ "venus",   "image/venus",   NULL,     kIOQcomPasVenus,  0x98000000ULL,   0x00500000ULL,   kIOQcomPilNoEdge,          kIOQcomPilNoEdge     },
+	{ "ipa_fws", "image/ipa_fws", NULL,     kIOQcomPasIpa,    0x99900000ULL,   0x00010000ULL,   kIOQcomPilNoEdge,          kIOQcomPilNoEdge     },
+};
+
+static inline uint16_t
+pilLe16(const uint8_t *p)
+{
+	return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static inline uint32_t
+pilLe32(const uint8_t *p)
+{
+	return (uint32_t)p[0] |
+	    ((uint32_t)p[1] << 8) |
+	    ((uint32_t)p[2] << 16) |
+	    ((uint32_t)p[3] << 24);
+}
+
+static inline uint64_t
+pilLe64(const uint8_t *p)
+{
+	return (uint64_t)pilLe32(p) | ((uint64_t)pilLe32(p + 4) << 32);
+}
+
+static inline uint64_t
+pilAlign4k(uint64_t v)
+{
+	return (v + 0xfffULL) & ~0xfffULL;
+}
+
+static inline char
+pilToUpper(char c)
+{
+	return (c >= 'a' && c <= 'z') ? (char)(c - 'a' + 'A') : c;
+}
+
+static bool
+pilStrCaseEq(const char *a, const char *b)
+{
+	if (!a || !b) return false;
+	while (*a && *b) {
+		if (pilToUpper(*a) != pilToUpper(*b)) return false;
+		++a; ++b;
+	}
+	return (*a == '\0' && *b == '\0');
+}
+
+static bool
+pilIsPow2(uint32_t v)
+{
+	return v != 0u && (v & (v - 1u)) == 0u;
+}
+
+static inline void
+pilMemoryBarrier(void)
+{
+#if defined(__aarch64__)
+	__asm__ volatile("dsb sy" ::: "memory");
+#else
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
+static bool
+pilReadU32Prop(IOService *provider, const char *key, uint32_t *out)
+{
+	if (!provider || !key || !out) return false;
+	OSData *d = OSDynamicCast(OSData, provider->getProperty(key));
+	if (!d || d->getLength() < sizeof(uint32_t) || !d->getBytesNoCopy()) return false;
+	memcpy(out, d->getBytesNoCopy(), sizeof(uint32_t));
+	return true;
+}
+
+static IOSimpleLock *
+pilGlobalLock(void)
+{
+	static IOSimpleLock *gLock = NULL;
+	IOSimpleLock *cur = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
+	if (cur) return cur;
+	IOSimpleLock *fresh = IOSimpleLockAlloc();
+	if (!fresh) return NULL;
+	IOSimpleLock *expected = NULL;
+	if (__atomic_compare_exchange_n(&gLock, &expected, fresh, false,
+	    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		return fresh;
+	}
+	IOSimpleLockFree(fresh);
+	return expected;
+}
+
+static IOQcomPIL *gPilController = NULL;
+
+struct PilCarveMapHandle {
+	IOMemoryDescriptor *desc;
+	IOMemoryMap        *map;
+};
+
+/* Decode an 8.3 FAT directory entry name into dst (cap >= 13). */
+static void
+fatDecodeShortName(const uint8_t *ent, char *dst, uint32_t dstCap)
+{
+	if (!ent || !dst || dstCap < 13u) return;
+	uint32_t pos = 0u;
+	uint32_t baseEnd = 8u;
+	while (baseEnd > 0u && ent[baseEnd - 1u] == ' ') baseEnd--;
+	for (uint32_t i = 0u; i < baseEnd && pos + 1u < dstCap; ++i) {
+		dst[pos++] = (char)ent[i];
+	}
+	uint32_t extEnd = 3u;
+	while (extEnd > 0u && ent[8u + extEnd - 1u] == ' ') extEnd--;
+	if (extEnd > 0u && pos + 1u < dstCap) {
+		dst[pos++] = '.';
+		for (uint32_t i = 0u; i < extEnd && pos + 1u < dstCap; ++i) {
+			dst[pos++] = (char)ent[8u + i];
+		}
+	}
+	dst[pos] = '\0';
+}
+
+/* Extract up to 13 ASCII characters from one VFAT LFN entry into lfnBuf at slot `(seq-1)*13`. */
+static void
+fatExtractLfnChars(const uint8_t *ent, char *lfnBuf, uint32_t lfnCap)
+{
+	uint8_t ord = ent[0] & 0x1fu;
+	if (ord == 0u || ord > 20u) return;
+	uint32_t base = (uint32_t)(ord - 1u) * 13u;
+	static const uint8_t kOffsets[13] = {
+		1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30
+	};
+	for (uint32_t i = 0u; i < 13u; ++i) {
+		uint32_t idx = base + i;
+		if (idx + 1u >= lfnCap) break;
+		uint16_t ch = pilLe16(ent + kOffsets[i]);
+		if (ch == 0x0000u || ch == 0xffffu) {
+			lfnBuf[idx] = '\0';
+			break;
+		}
+		lfnBuf[idx] = (ch < 0x80u) ? (char)ch : '?';
+	}
+}
+
+} /* namespace */
+
+/* ---- Read-Only FAT16 / FAT32 Volume Parser ---- */
+
+IOQcomFatVolume::IOQcomFatVolume(void)
+    : fReadFn(NULL), fReadCtx(NULL), fMounted(false), fFatBits(0u),
+      fBytesPerSector(0u), fSectorsPerCluster(0u), fClusterBytes(0u),
+      fReservedSectors(0u), fNumFats(0u), fRootEntryCount(0u),
+      fFatSizeSectors(0u), fRootDirSectors(0u), fFirstDataSector(0u),
+      fRootCluster(0u), fTotalClusters(0u)
+{
+}
+
+IOReturn
+IOQcomFatVolume::readAt(uint64_t off, void *buf, uint32_t len) const
+{
+	if (!fReadFn || !buf || len == 0u) return kIOReturnBadArgument;
+	return fReadFn(fReadCtx, off, buf, len);
+}
+
+IOReturn
+IOQcomFatVolume::mount(IOQcomPilPartReadFn readFn, void *readCtx)
+{
+	fMounted = false;
+	fReadFn  = readFn;
+	fReadCtx = readCtx;
+	if (!readFn) return kIOReturnBadArgument;
+
+	uint8_t bpb[512];
+	memset(bpb, 0, sizeof(bpb));
+	IOReturn rc = readAt(0ULL, bpb, (uint32_t)sizeof(bpb));
+	if (rc != kIOReturnSuccess) return rc;
+
+	if (bpb[510] != 0x55u || bpb[511] != 0xaau) {
+		return kIOReturnIOError;
+	}
+
+	uint16_t bps    = pilLe16(bpb + 11);
+	uint8_t  spc    = bpb[13];
+	uint16_t rsvd   = pilLe16(bpb + 14);
+	uint8_t  nfats  = bpb[16];
+	uint16_t rcnt   = pilLe16(bpb + 17);
+	uint16_t tot16  = pilLe16(bpb + 19);
+	uint16_t fsz16  = pilLe16(bpb + 22);
+	uint32_t tot32  = pilLe32(bpb + 32);
+	uint32_t fsz32  = pilLe32(bpb + 36);
+	uint32_t rclus  = pilLe32(bpb + 44);
+
+	if (bps < 512u || bps > 4096u || !pilIsPow2(bps)) return kIOReturnIOError;
+	if (spc == 0u || spc > 128u || !pilIsPow2(spc)) return kIOReturnIOError;
+	if (rsvd == 0u || nfats == 0u || nfats > 4u) return kIOReturnIOError;
+
+	uint32_t fatSz   = (fsz16 != 0u) ? (uint32_t)fsz16 : fsz32;
+	uint32_t totSec  = (tot16 != 0u) ? (uint32_t)tot16 : tot32;
+	if (fatSz == 0u || totSec == 0u) return kIOReturnIOError;
+
+	uint32_t rootDirSecs = (((uint32_t)rcnt * 32u) + ((uint32_t)bps - 1u)) / (uint32_t)bps;
+	uint64_t firstData64 = (uint64_t)rsvd + (uint64_t)nfats * (uint64_t)fatSz + (uint64_t)rootDirSecs;
+	if (firstData64 >= (uint64_t)totSec) return kIOReturnIOError;
+
+	uint32_t dataSecs = totSec - (uint32_t)firstData64;
+	uint32_t clusters = dataSecs / (uint32_t)spc;
+	uint8_t  bits = 0u;
+	if (clusters < 4085u) {
+		return kIOReturnUnsupported; /* FAT12 not used on SM8150 modem_a */
+	} else if (clusters < 65525u) {
+		bits = 16u;
+		if (rcnt == 0u) return kIOReturnIOError;
+	} else {
+		bits = 32u;
+		if (rclus < 2u || rclus >= (clusters + 2u)) return kIOReturnIOError;
+	}
+
+	uint32_t clusBytes = (uint32_t)bps * (uint32_t)spc;
+	if (clusBytes == 0u || clusBytes > (128u * 1024u)) return kIOReturnIOError;
+
+	fFatBits           = bits;
+	fBytesPerSector    = bps;
+	fSectorsPerCluster = spc;
+	fClusterBytes      = clusBytes;
+	fReservedSectors   = rsvd;
+	fNumFats           = nfats;
+	fRootEntryCount    = rcnt;
+	fFatSizeSectors    = fatSz;
+	fRootDirSectors    = rootDirSecs;
+	fFirstDataSector   = (uint32_t)firstData64;
+	fRootCluster       = (bits == 32u) ? rclus : 0u;
+	fTotalClusters     = clusters;
+	fMounted           = true;
+	return kIOReturnSuccess;
+}
+
+uint64_t
+IOQcomFatVolume::clusterToByteOffset(uint32_t cluster) const
+{
+	uint64_t sec = (uint64_t)fFirstDataSector + (uint64_t)(cluster - 2u) * (uint64_t)fSectorsPerCluster;
+	return sec * (uint64_t)fBytesPerSector;
+}
+
+IOReturn
+IOQcomFatVolume::nextCluster(uint32_t cluster, uint32_t *nextOut, bool *isEocOut) const
+{
+	if (!fMounted || !nextOut || !isEocOut) return kIOReturnBadArgument;
+	if (cluster < 2u || cluster >= (fTotalClusters + 2u)) return kIOReturnIOError;
+
+	uint64_t fatBase = (uint64_t)fReservedSectors * (uint64_t)fBytesPerSector;
+	if (fFatBits == 16u) {
+		uint8_t raw[2] = { 0, 0 };
+		IOReturn rc = readAt(fatBase + (uint64_t)cluster * 2ULL, raw, 2u);
+		if (rc != kIOReturnSuccess) return rc;
+		uint16_t val = pilLe16(raw);
+		if (val >= 0xfff8u) { *isEocOut = true; *nextOut = 0u; return kIOReturnSuccess; }
+		if (val < 2u || val == 0xfff7u || val >= (fTotalClusters + 2u)) return kIOReturnIOError;
+		*isEocOut = false;
+		*nextOut = (uint32_t)val;
+		return kIOReturnSuccess;
+	}
+
+	uint8_t raw[4] = { 0, 0, 0, 0 };
+	IOReturn rc = readAt(fatBase + (uint64_t)cluster * 4ULL, raw, 4u);
+	if (rc != kIOReturnSuccess) return rc;
+	uint32_t val = pilLe32(raw) & 0x0fffffffu;
+	if (val >= 0x0ffffff8u) { *isEocOut = true; *nextOut = 0u; return kIOReturnSuccess; }
+	if (val < 2u || val == 0x0ffffff7u || val >= (fTotalClusters + 2u)) return kIOReturnIOError;
+	*isEocOut = false;
+	*nextOut = val;
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IOQcomFatVolume::lookupInDir(uint32_t dirCluster, bool isFat16Root, const char *component,
+    uint32_t *sizeOut, uint32_t *clusterOut, bool *isDirOut) const
+{
+	if (!fMounted || !component || component[0] == '\0') return kIOReturnBadArgument;
+
+	uint32_t chunkBytes = isFat16Root ? (fRootDirSectors * (uint32_t)fBytesPerSector) : fClusterBytes;
+	if (chunkBytes == 0u || chunkBytes > (256u * 1024u)) return kIOReturnIOError;
+	uint8_t *buf = (uint8_t *)IOMallocData(chunkBytes);
+	if (!buf) return kIOReturnNoMemory;
+
+	char lfnBuf[264];
+	memset(lfnBuf, 0, sizeof(lfnBuf));
+	bool hasLfn = false;
+
+	uint32_t curCluster = dirCluster;
+	IOReturn result = kIOReturnNotFound;
+
+	for (uint32_t hop = 0u; hop < 4096u; ++hop) {
+		uint64_t off = isFat16Root
+		    ? ((uint64_t)(fReservedSectors + (uint32_t)fNumFats * fFatSizeSectors) * (uint64_t)fBytesPerSector)
+		    : clusterToByteOffset(curCluster);
+		IOReturn rc = readAt(off, buf, chunkBytes);
+		if (rc != kIOReturnSuccess) { result = rc; break; }
+
+		bool hitEnd = false;
+		for (uint32_t pos = 0u; pos + 32u <= chunkBytes; pos += 32u) {
+			const uint8_t *ent = buf + pos;
+			if (ent[0] == 0x00u) { hitEnd = true; break; }
+			if (ent[0] == 0xe5u) { hasLfn = false; memset(lfnBuf, 0, sizeof(lfnBuf)); continue; }
+
+			uint8_t attr = ent[11];
+			if (attr == 0x0fu) {
+				if ((ent[0] & 0x40u) != 0u) {
+					memset(lfnBuf, 0, sizeof(lfnBuf));
+					hasLfn = true;
+				}
+				if (hasLfn) fatExtractLfnChars(ent, lfnBuf, (uint32_t)sizeof(lfnBuf));
+				continue;
+			}
+			if ((attr & 0x08u) != 0u) {
+				/* Volume label: skip. */
+				hasLfn = false;
+				continue;
+			}
+
+			char shortName[16];
+			fatDecodeShortName(ent, shortName, (uint32_t)sizeof(shortName));
+			bool matched = pilStrCaseEq(shortName, component) ||
+			    (hasLfn && lfnBuf[0] != '\0' && pilStrCaseEq(lfnBuf, component));
+
+			hasLfn = false;
+			memset(lfnBuf, 0, sizeof(lfnBuf));
+
+			if (matched) {
+				uint32_t hi = (fFatBits == 32u) ? (uint32_t)pilLe16(ent + 20) : 0u;
+				uint32_t lo = (uint32_t)pilLe16(ent + 26);
+				uint32_t fclus = (hi << 16) | lo;
+				uint32_t fsz   = pilLe32(ent + 28);
+				if (sizeOut)    *sizeOut    = fsz;
+				if (clusterOut) *clusterOut = fclus;
+				if (isDirOut)   *isDirOut   = ((attr & 0x10u) != 0u);
+				result = kIOReturnSuccess;
+				hitEnd = true;
+				break;
+			}
+		}
+
+		if (hitEnd || isFat16Root) break;
+
+		uint32_t nxt = 0u;
+		bool eoc = false;
+		rc = nextCluster(curCluster, &nxt, &eoc);
+		if (rc != kIOReturnSuccess) { result = rc; break; }
+		if (eoc) break;
+		curCluster = nxt;
+	}
+
+	IOFreeData(buf, chunkBytes);
+	return result;
+}
+
+IOReturn
+IOQcomFatVolume::statFile(const char *path, uint32_t *sizeOut,
+    uint32_t *startClusterOut, bool *isDirOut) const
+{
+	if (!fMounted || !path) return kIOReturnNotReady;
+	while (*path == '/') ++path;
+	if (*path == '\0') {
+		if (sizeOut) *sizeOut = 0u;
+		if (startClusterOut) *startClusterOut = fRootCluster;
+		if (isDirOut) *isDirOut = true;
+		return kIOReturnSuccess;
+	}
+
+	uint32_t curCluster = fRootCluster;
+	bool curFat16Root = (fFatBits == 16u);
+	uint32_t curSize = 0u;
+	bool curIsDir = true;
+
+	while (*path != '\0') {
+		if (!curIsDir) return kIOReturnNotFound;
+		const char *slash = path;
+		while (*slash != '\0' && *slash != '/') ++slash;
+		size_t clen = (size_t)(slash - path);
+		if (clen == 0u || clen >= 128u) return kIOReturnBadArgument;
+
+		char comp[128];
+		memcpy(comp, path, clen);
+		comp[clen] = '\0';
+
+		uint32_t nextClus = 0u, nextSz = 0u;
+		bool nextDir = false;
+		IOReturn rc = lookupInDir(curCluster, curFat16Root, comp, &nextSz, &nextClus, &nextDir);
+		if (rc != kIOReturnSuccess) return rc;
+
+		curCluster = nextClus;
+		curSize = nextSz;
+		curIsDir = nextDir;
+		curFat16Root = false;
+
+		path = slash;
+		while (*path == '/') ++path;
+	}
+
+	if (sizeOut)         *sizeOut         = curSize;
+	if (startClusterOut) *startClusterOut = curCluster;
+	if (isDirOut)        *isDirOut        = curIsDir;
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IOQcomFatVolume::readFile(const char *path, void *dst, uint32_t dstCap, uint32_t *actualOut) const
+{
+	if (!fMounted || !path || !dst) return kIOReturnBadArgument;
+	uint32_t fileSize = 0u, startCluster = 0u;
+	bool isDir = false;
+	IOReturn rc = statFile(path, &fileSize, &startCluster, &isDir);
+	if (rc != kIOReturnSuccess) return rc;
+	if (isDir) return kIOReturnBadArgument;
+	if (fileSize > dstCap) return kIOReturnNoSpace;
+	if (fileSize == 0u) {
+		if (actualOut) *actualOut = 0u;
+		return kIOReturnSuccess;
+	}
+
+	uint8_t *out = (uint8_t *)dst;
+	uint32_t remaining = fileSize;
+	uint32_t cur = startCluster;
+	uint32_t maxHops = (fileSize / fClusterBytes) + 4u;
+
+	for (uint32_t hop = 0u; remaining > 0u && hop < maxHops; ++hop) {
+		if (cur < 2u || cur >= (fTotalClusters + 2u)) return kIOReturnIOError;
+		uint32_t take = (remaining < fClusterBytes) ? remaining : fClusterBytes;
+		rc = readAt(clusterToByteOffset(cur), out, take);
+		if (rc != kIOReturnSuccess) return rc;
+		out += take;
+		remaining -= take;
+		if (remaining == 0u) break;
+
+		uint32_t nxt = 0u;
+		bool eoc = false;
+		rc = nextCluster(cur, &nxt, &eoc);
+		if (rc != kIOReturnSuccess) return rc;
+		if (eoc) return kIOReturnIOError; /* Truncated cluster chain */
+		cur = nxt;
+	}
+
+	if (remaining != 0u) return kIOReturnIOError;
+	if (actualOut) *actualOut = fileSize;
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IOQcomFatVolume::countDirFiles(const char *dirPath, uint32_t *countOut) const
+{
+	if (!fMounted || !countOut) return kIOReturnBadArgument;
+	*countOut = 0u;
+	uint32_t dirClus = 0u;
+	bool isDir = false;
+	IOReturn rc = statFile(dirPath, NULL, &dirClus, &isDir);
+	if (rc != kIOReturnSuccess) return rc;
+	if (!isDir) return kIOReturnBadArgument;
+
+	bool isFat16Root = (fFatBits == 16u && (dirPath[0] == '\0' || (dirPath[0] == '/' && dirPath[1] == '\0')));
+	uint32_t chunkBytes = isFat16Root ? (fRootDirSectors * (uint32_t)fBytesPerSector) : fClusterBytes;
+	if (chunkBytes == 0u || chunkBytes > (256u * 1024u)) return kIOReturnIOError;
+	uint8_t *buf = (uint8_t *)IOMallocData(chunkBytes);
+	if (!buf) return kIOReturnNoMemory;
+
+	uint32_t count = 0u;
+	uint32_t cur = dirClus;
+	for (uint32_t hop = 0u; hop < 4096u; ++hop) {
+		uint64_t off = isFat16Root
+		    ? ((uint64_t)(fReservedSectors + (uint32_t)fNumFats * fFatSizeSectors) * (uint64_t)fBytesPerSector)
+		    : clusterToByteOffset(cur);
+		rc = readAt(off, buf, chunkBytes);
+		if (rc != kIOReturnSuccess) break;
+
+		bool hitEnd = false;
+		for (uint32_t pos = 0u; pos + 32u <= chunkBytes; pos += 32u) {
+			const uint8_t *ent = buf + pos;
+			if (ent[0] == 0x00u) { hitEnd = true; break; }
+			if (ent[0] == 0xe5u) continue;
+			uint8_t attr = ent[11];
+			if (attr == 0x0fu || (attr & 0x08u) != 0u || (attr & 0x10u) != 0u) continue;
+			count++;
+		}
+		if (hitEnd || isFat16Root) break;
+
+		uint32_t nxt = 0u;
+		bool eoc = false;
+		rc = nextCluster(cur, &nxt, &eoc);
+		if (rc != kIOReturnSuccess || eoc) break;
+		cur = nxt;
+	}
+
+	IOFreeData(buf, chunkBytes);
+	if (rc == kIOReturnSuccess) *countOut = count;
+	return rc;
+}
+
+/* ---- ELF32 / ELF64 Split-MDT Parser & Strict LG G8X Carve-Out Verifier ---- */
+
+IOReturn
+ioQcomPilParseAndValidateMdt(const void *mdtData, uint32_t mdtLen,
+    uint64_t carveBase, uint64_t carveSize, IOQcomPilElfPlan *planOut)
+{
+	if (!mdtData || !planOut || mdtLen < 52u || carveSize == 0u) {
+		return kIOReturnBadArgument;
+	}
+	memset(planOut, 0, sizeof(*planOut));
+
+	const uint8_t *b = (const uint8_t *)mdtData;
+	if (b[0] != 0x7fu || b[1] != 'E' || b[2] != 'L' || b[3] != 'F') {
+		return kIOReturnBadArgument;
+	}
+	uint8_t eiClass = b[4];
+	uint8_t eiData  = b[5];
+	if (eiData != 1u || (eiClass != 1u && eiClass != 2u)) {
+		return kIOReturnUnsupported;
+	}
+
+	uint64_t phoff = 0ULL;
+	uint16_t phentsize = 0u, phnum = 0u;
+	if (eiClass == 1u) {
+		phoff     = (uint64_t)pilLe32(b + 28);
+		phentsize = pilLe16(b + 42);
+		phnum     = pilLe16(b + 44);
+		if (phentsize < 32u) return kIOReturnBadArgument;
+	} else {
+		if (mdtLen < 64u) return kIOReturnBadArgument;
+		phoff     = pilLe64(b + 32);
+		phentsize = pilLe16(b + 54);
+		phnum     = pilLe16(b + 56);
+		if (phentsize < 56u) return kIOReturnBadArgument;
+	}
+
+	if (phnum == 0u || phoff > (uint64_t)mdtLen) return kIOReturnBadArgument;
+	uint64_t phTableBytes = (uint64_t)phnum * (uint64_t)phentsize;
+	if (phTableBytes > ((uint64_t)mdtLen - phoff)) return kIOReturnBadArgument;
+
+	planOut->elfClass = (eiClass == 1u) ? 32u : 64u;
+	planOut->phnum    = phnum;
+
+	uint64_t minAddr = ~0ULL;
+	uint64_t maxAddr = 0ULL;
+	bool relocate = false;
+	bool anyOutsideMdt = false;
+	uint32_t loadCount = 0u;
+	uint64_t totalFileBytes = 0ULL;
+
+	for (uint16_t i = 0u; i < phnum; ++i) {
+		const uint8_t *ph = b + (size_t)(phoff + (uint64_t)i * (uint64_t)phentsize);
+		uint32_t pType = 0u, pFlags = 0u;
+		uint64_t pOff = 0ULL, pPaddr = 0ULL, pFilesz = 0ULL, pMemsz = 0ULL;
+
+		if (eiClass == 1u) {
+			pType   = pilLe32(ph + 0);
+			pOff    = (uint64_t)pilLe32(ph + 4);
+			pPaddr  = (uint64_t)pilLe32(ph + 12);
+			pFilesz = (uint64_t)pilLe32(ph + 16);
+			pMemsz  = (uint64_t)pilLe32(ph + 20);
+			pFlags  = pilLe32(ph + 24);
+		} else {
+			pType   = pilLe32(ph + 0);
+			pFlags  = pilLe32(ph + 4);
+			pOff    = pilLe64(ph + 8);
+			pPaddr  = pilLe64(ph + 24);
+			pFilesz = pilLe64(ph + 32);
+			pMemsz  = pilLe64(ph + 40);
+		}
+
+		if (pType != kIOQcomPilElfPtLoad) continue;
+		if ((pFlags & kIOQcomPilMdtTypeMask) == kIOQcomPilMdtTypeHash) continue;
+		if (pMemsz == 0ULL) continue;
+
+		/* Reject corrupt segment sizes or arithmetic overflow! */
+		if (pFilesz > pMemsz) return kIOReturnBadArgument;
+		if (pPaddr > (~0ULL - pMemsz)) return kIOReturnBadArgument;
+		if (loadCount >= kIOQcomPilMaxLoadSegs) return kIOReturnNoSpace;
+
+		if ((pFlags & kIOQcomPilMdtRelocatable) != 0u) {
+			relocate = true;
+		}
+		if (pPaddr < minAddr) minAddr = pPaddr;
+		uint64_t segEnd = pilAlign4k(pPaddr + pMemsz);
+		if (segEnd < pPaddr) return kIOReturnBadArgument;
+		if (segEnd > maxAddr) maxAddr = segEnd;
+
+		if (pFilesz > 0ULL && (pOff > (uint64_t)mdtLen || pFilesz > ((uint64_t)mdtLen - pOff))) {
+			anyOutsideMdt = true;
+		}
+
+		IOQcomPilElfSeg &s = planOut->segs[loadCount++];
+		s.phIndex = i;
+		s.flags   = pFlags;
+		s.paddr   = pPaddr;
+		s.offset  = pOff;
+		s.filesz  = pFilesz;
+		s.memsz   = pMemsz;
+		totalFileBytes += pFilesz;
+	}
+
+	if (loadCount == 0u || minAddr >= maxAddr) {
+		return kIOReturnBadArgument;
+	}
+
+	uint64_t memSpan = maxAddr - minAddr;
+	uint64_t relocBase = relocate ? minAddr : carveBase;
+
+	/* HARD LG G8X CARVE-OUT BOUNDS CHECK: refuse ANY segment outside carveout! */
+	if (memSpan > carveSize) {
+		return kIOReturnNoSpace;
+	}
+	for (uint32_t i = 0u; i < loadCount; ++i) {
+		IOQcomPilElfSeg &s = planOut->segs[i];
+		if (s.paddr < relocBase) {
+			return kIOReturnNotPermitted;
+		}
+		uint64_t rel = s.paddr - relocBase;
+		if (rel > carveSize || s.memsz > (carveSize - rel)) {
+			return kIOReturnNotPermitted;
+		}
+		s.relOffset = rel;
+	}
+
+	planOut->relocatable    = relocate;
+	planOut->isSplit        = anyOutsideMdt;
+	planOut->loadSegCount   = loadCount;
+	planOut->minAddr        = minAddr;
+	planOut->maxAddr        = maxAddr;
+	planOut->memSpan        = memSpan;
+	planOut->totalFileBytes = totalFileBytes;
+	return kIOReturnSuccess;
+}
+
+/* ---- IOQcomPIL IOService ---- */
+
+OSDefineMetaClassAndStructors(IOQcomPIL, IOService);
+static_assert(sizeof(IOQcomPIL) <= (16u * 1024u), "IOQcomPIL exceeds XNU 16 KiB OSObject limit");
+
+IOQcomPIL *
+IOQcomPIL::copyController(void)
+{
+	IOSimpleLock *glock = pilGlobalLock();
+	if (!glock) return NULL;
+	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
+	IOQcomPIL *ctrl = gPilController;
+	if (ctrl) ctrl->retain();
+	IOSimpleLockUnlockEnableInterrupt(glock, saved);
+	return ctrl;
+}
+
+const IOQcomPilSubsysConfig *
+IOQcomPIL::subsysConfig(uint32_t subsysIdx)
+{
+	if (subsysIdx >= kIOQcomPilSubsysCount) return NULL;
+	return &kPilSubsysTable[subsysIdx];
+}
+
+bool
+IOQcomPIL::init(OSDictionary *dictionary)
+{
+	if (!IOService::init(dictionary)) return false;
+	fLock = NULL;
+	fProvider = NULL;
+	fDryRunCall = NULL;
+	fMode = 1u;
+	fReady = false;
+	fStopping = false;
+	fSuperStarted = false;
+	fUfsCbRegistered = false;
+	fDryRunScheduled = false;
+	fDryRunComplete = false;
+	memset(fStates, 0, sizeof(fStates));
+	return true;
+}
+
+void
+IOQcomPIL::ufsReadyTrampoline(void *ctx)
+{
+	IOQcomPIL *self = (IOQcomPIL *)ctx;
+	if (self) self->notifyUfsReady();
+}
+
+void
+IOQcomPIL::dryRunWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1)
+{
+	(void)p1;
+	IOQcomPIL *self = (IOQcomPIL *)p0;
+	if (self) self->runDryRunWork();
+}
+
+IOReturn
+IOQcomPIL::fatReadAdapter(void *ctx, uint64_t byteOff, void *buf, uint32_t len)
+{
+	IOQcomPIL *self = (IOQcomPIL *)ctx;
+	if (!self) return kIOReturnBadArgument;
+	return self->readModemPartition(byteOff, buf, len);
+}
+
+/* ---- Virtual Platform Hooks (overridden in host unit tests) ---- */
+
+IOReturn
+IOQcomPIL::readModemPartition(uint64_t byteOff, void *buf, uint32_t len)
+{
+	if (!buf || len == 0u) return kIOReturnBadArgument;
+	uint32_t actual = 0u;
+	int err = sweet_ufs_ctrl_read_partition("modem_a", byteOff, buf, len, &actual);
+	if (err != 0 || actual != len) {
+		return kIOReturnIOError;
+	}
+	return kIOReturnSuccess;
+}
+
+void *
+IOQcomPIL::mapCarveout(uint64_t physBase, uint64_t size, void **handleOut)
+{
+	if (!handleOut || size == 0u) return NULL;
+	*handleOut = NULL;
+	IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
+	    (IOPhysicalAddress)physBase, (IOByteCount)size, kIODirectionInOut);
+	if (!desc) return NULL;
+	IOMemoryMap *map = desc->map(kIOMapWriteCombineCache);
+	if (!map) {
+		desc->release();
+		return NULL;
+	}
+	PilCarveMapHandle *h = IONewZero(PilCarveMapHandle, 1u);
+	if (!h) {
+		map->release();
+		desc->release();
+		return NULL;
+	}
+	h->desc = desc;
+	h->map  = map;
+	*handleOut = h;
+	return (void *)map->getVirtualAddress();
+}
+
+void
+IOQcomPIL::unmapCarveout(void *va, uint64_t size, void *handle)
+{
+	(void)va; (void)size;
+	PilCarveMapHandle *h = (PilCarveMapHandle *)handle;
+	if (!h) return;
+	if (h->map)  h->map->release();
+	if (h->desc) h->desc->release();
+	IODelete(h, PilCarveMapHandle, 1u);
+}
+
+IOReturn
+IOQcomPIL::allocMdtDma(uint32_t size, void **vaOut, uint64_t *paOut, void **handleOut)
+{
+	if (size == 0u || !vaOut || !paOut || !handleOut) return kIOReturnBadArgument;
+	uint32_t allocSz = (size + 4095u) & ~4095u;
+	IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+	    kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryMapperNone,
+	    (mach_vm_size_t)allocSz, 0x00000000FFFFF000ULL);
+	if (!buf) return kIOReturnNoMemory;
+	if (buf->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+		buf->release();
+		return kIOReturnIOError;
+	}
+	void *va = buf->getBytesNoCopy();
+	IOByteCount segLen = 0u;
+	uint64_t pa = (uint64_t)buf->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+	if (!va || pa == 0ULL || segLen < allocSz || (pa >> 32) != 0ULL) {
+		buf->complete(kIODirectionInOut);
+		buf->release();
+		return kIOReturnNoMemory;
+	}
+	*vaOut = va;
+	*paOut = pa;
+	*handleOut = buf;
+	return kIOReturnSuccess;
+}
+
+void
+IOQcomPIL::freeMdtDma(void *handle)
+{
+	IOBufferMemoryDescriptor *buf = (IOBufferMemoryDescriptor *)handle;
+	if (!buf) return;
+	buf->complete(kIODirectionInOut);
+	buf->release();
+}
+
+void
+IOQcomPIL::flushDmaRange(void *va, uint32_t size)
+{
+	if (!va || size == 0u) return;
+	FlushPoC_DcacheRegion((vm_offset_t)va, (size_t)size);
+	pilMemoryBarrier();
+}
+
+/* ---- Core PIL Operations ---- */
+
+IOReturn
+IOQcomPIL::ensureFatMountedLocked(void)
+{
+	if (fFat.isMounted()) return kIOReturnSuccess;
+	return fFat.mount(&IOQcomPIL::fatReadAdapter, this);
+}
+
+IOReturn
+IOQcomPIL::dryRunSubsystem(uint32_t subsysIdx, IOQcomPilDryRunReport *reportOut)
+{
+	if (subsysIdx >= kIOQcomPilSubsysCount) return kIOReturnBadArgument;
+	if (!fLock) return kIOReturnNotReady;
+
+	const IOQcomPilSubsysConfig &cfg = kPilSubsysTable[subsysIdx];
+	IOQcomPilDryRunReport rep;
+	memset(&rep, 0, sizeof(rep));
+
+	IOLockLock(fLock);
+	if (!fReady || fStopping) {
+		IOLockUnlock(fLock);
+		rep.status = kIOReturnNotReady;
+		if (reportOut) *reportOut = rep;
+		return rep.status;
+	}
+	IOReturn rc = ensureFatMountedLocked();
+	if (rc != kIOReturnSuccess) {
+		fStates[subsysIdx].dryRunDone = true;
+		fStates[subsysIdx].dryRunOk   = false;
+		fStates[subsysIdx].lastError  = rc;
+		IOLockUnlock(fLock);
+		rep.status = rc;
+		if (reportOut) *reportOut = rep;
+		return rc;
+	}
+
+	char mdtPath[96];
+	snprintf(mdtPath, sizeof(mdtPath), "%s.mdt", cfg.fwStem);
+	uint32_t mdtSize = 0u;
+	rc = fFat.statFile(mdtPath, &mdtSize, NULL, NULL);
+	if (rc != kIOReturnSuccess || mdtSize < 52u || mdtSize > kIOQcomPilMaxMdtBytes) {
+		rc = (rc == kIOReturnSuccess) ? kIOReturnBadArgument : rc;
+		fStates[subsysIdx].dryRunDone = true;
+		fStates[subsysIdx].dryRunOk   = false;
+		fStates[subsysIdx].lastError  = rc;
+		IOLockUnlock(fLock);
+		rep.status = rc;
+		if (reportOut) *reportOut = rep;
+		return rc;
+	}
+
+	uint8_t *mdtBuf = (uint8_t *)IOMallocData(mdtSize);
+	IOQcomPilElfPlan *plan = IONewZero(IOQcomPilElfPlan, 1u);
+	if (!mdtBuf || !plan) {
+		if (mdtBuf) IOFreeData(mdtBuf, mdtSize);
+		if (plan)   IODelete(plan, IOQcomPilElfPlan, 1u);
+		IOLockUnlock(fLock);
+		rep.status = kIOReturnNoMemory;
+		if (reportOut) *reportOut = rep;
+		return rep.status;
+	}
+
+	uint32_t actual = 0u;
+	rc = fFat.readFile(mdtPath, mdtBuf, mdtSize, &actual);
+	if (rc == kIOReturnSuccess && actual == mdtSize) {
+		rc = ioQcomPilParseAndValidateMdt(mdtBuf, mdtSize, cfg.carveBase, cfg.carveSize, plan);
+	} else if (rc == kIOReturnSuccess) {
+		rc = kIOReturnIOError;
+	}
+	IOFreeData(mdtBuf, mdtSize);
+
+	bool allFilesOk = (rc == kIOReturnSuccess);
+	uint32_t filesChecked = 0u;
+	if (rc == kIOReturnSuccess) {
+		for (uint32_t i = 0u; i < plan->loadSegCount; ++i) {
+			const IOQcomPilElfSeg &seg = plan->segs[i];
+			if (seg.filesz == 0ULL) continue;
+			if (plan->isSplit) {
+				char segPath[96];
+				snprintf(segPath, sizeof(segPath), "%s.b%02u", cfg.fwStem, (unsigned)seg.phIndex);
+				uint32_t segFileSz = 0u;
+				IOReturn frc = fFat.statFile(segPath, &segFileSz, NULL, NULL);
+				if (frc != kIOReturnSuccess || (uint64_t)segFileSz != seg.filesz) {
+					allFilesOk = false;
+					rc = (frc == kIOReturnSuccess) ? kIOReturnIOError : frc;
+					break;
+				}
+				filesChecked++;
+			} else {
+				if (seg.offset > (uint64_t)mdtSize || seg.filesz > ((uint64_t)mdtSize - seg.offset)) {
+					allFilesOk = false;
+					rc = kIOReturnIOError;
+					break;
+				}
+				filesChecked++;
+			}
+		}
+	}
+
+	rep.ok              = (rc == kIOReturnSuccess && allFilesOk);
+	rep.filesOk         = allFilesOk;
+	rep.elfClass        = plan->elfClass;
+	rep.relocatable     = plan->relocatable;
+	rep.isSplit         = plan->isSplit;
+	rep.mdtBytes        = mdtSize;
+	rep.loadSegCount    = plan->loadSegCount;
+	rep.segFilesChecked = filesChecked;
+	rep.minAddr         = plan->minAddr;
+	rep.maxAddr         = plan->maxAddr;
+	rep.memSpan         = plan->memSpan;
+	rep.totalFileBytes  = plan->totalFileBytes;
+	rep.status          = rc;
+
+	fStates[subsysIdx].dryRunDone = true;
+	fStates[subsysIdx].dryRunOk   = rep.ok;
+	fStates[subsysIdx].lastError  = rc;
+	IOLockUnlock(fLock);
+
+	IODelete(plan, IOQcomPilElfPlan, 1u);
+	if (reportOut) *reportOut = rep;
+	return rc;
+}
+
+IOReturn
+IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs)
+{
+	if (subsysIdx >= kIOQcomPilSubsysCount) return kIOReturnBadArgument;
+	if (!fLock) return kIOReturnNotReady;
+	if (readyTimeoutMs == 0u) readyTimeoutMs = kIOQcomPilDefaultReadyMs;
+
+	const IOQcomPilSubsysConfig &cfg = kPilSubsysTable[subsysIdx];
+
+	/* Step 1: Mandatory SMP2P reload safety fence BEFORE touching TZ or carveout! */
+	IOQcomSMP2P *smp2p = NULL;
+	if (cfg.smp2pEdge != kIOQcomPilNoEdge) {
+		smp2p = IOQcomSMP2P::copyController();
+		if (!smp2p) return kIOReturnNotReady;
+		IOReturn fenceRc = smp2p->checkReloadSafe(cfg.smp2pEdge, false);
+		if (fenceRc != kIOReturnSuccess) {
+			SWEET_LOG_ERROR("SWEET PIL: planID=P0 phase=boot subsys=%s result=%d detail=smp2p-reload-fence-refused\n",
+			    cfg.name, fenceRc);
+			smp2p->release();
+			return fenceRc;
+		}
+	}
+
+	IOQcomSCM *scm = IOQcomSCM::copyController();
+	if (!scm) {
+		if (smp2p) smp2p->release();
+		return kIOReturnNotReady;
+	}
+	IOQcomQMP *qmp = cfg.qmpName ? IOQcomQMP::copyController() : NULL;
+	IOQcomGLINK *glink = (cfg.glinkEdge != kIOQcomPilNoEdge) ? IOQcomGLINK::copyController() : NULL;
+
+	IOLockLock(fLock);
+	if (!fReady || fStopping) {
+		IOLockUnlock(fLock);
+		if (glink) glink->release();
+		if (qmp)   qmp->release();
+		scm->release();
+		if (smp2p) smp2p->release();
+		return kIOReturnNotReady;
+	}
+	if (fStates[subsysIdx].booted) {
+		IOLockUnlock(fLock);
+		if (glink) glink->release();
+		if (qmp)   qmp->release();
+		scm->release();
+		if (smp2p) smp2p->release();
+		return kIOReturnBusy;
+	}
+
+	IOReturn rc = ensureFatMountedLocked();
+	char mdtPath[96];
+	snprintf(mdtPath, sizeof(mdtPath), "%s.mdt", cfg.fwStem);
+	uint32_t mdtSize = 0u;
+	if (rc == kIOReturnSuccess) {
+		rc = fFat.statFile(mdtPath, &mdtSize, NULL, NULL);
+		if (rc == kIOReturnSuccess && (mdtSize < 52u || mdtSize > kIOQcomPilMaxMdtBytes)) {
+			rc = kIOReturnBadArgument;
+		}
+	}
+
+	IOQcomPilElfPlan *plan = NULL;
+	void *mdtDmaVa = NULL;
+	uint64_t mdtDmaPa = 0ULL;
+	void *mdtDmaHandle = NULL;
+	void *carveVa = NULL;
+	void *carveHandle = NULL;
+	bool qmpLoadOn = false;
+
+	if (rc == kIOReturnSuccess) {
+		plan = IONewZero(IOQcomPilElfPlan, 1u);
+		if (!plan) rc = kIOReturnNoMemory;
+	}
+	if (rc == kIOReturnSuccess) {
+		rc = allocMdtDma(mdtSize, &mdtDmaVa, &mdtDmaPa, &mdtDmaHandle);
+	}
+	if (rc == kIOReturnSuccess) {
+		uint32_t actual = 0u;
+		rc = fFat.readFile(mdtPath, mdtDmaVa, mdtSize, &actual);
+		if (rc == kIOReturnSuccess && actual != mdtSize) rc = kIOReturnIOError;
+	}
+	if (rc == kIOReturnSuccess) {
+		rc = ioQcomPilParseAndValidateMdt(mdtDmaVa, mdtSize, cfg.carveBase, cfg.carveSize, plan);
+	}
+
+	/* Step 2: Notify AOSS QMP load_state=on (if configured and QMP is ready). */
+	if (rc == kIOReturnSuccess && qmp && cfg.qmpName) {
+		char msg[96];
+		snprintf(msg, sizeof(msg), "{class: image, res: load_state, name: %s, val: on}", cfg.qmpName);
+		IOReturn qrc = qmp->sendText(msg);
+		if (qrc == kIOReturnSuccess) {
+			qmpLoadOn = true;
+		}
+	}
+
+	/* Step 3: Flush .mdt metadata to PoC + dsb sy and call TZ pasInitImage + pasMemSetup. */
+	if (rc == kIOReturnSuccess) {
+		flushDmaRange(mdtDmaVa, mdtSize);
+		rc = scm->pasInitImage(cfg.pasId, mdtDmaPa);
+	}
+	if (rc == kIOReturnSuccess) {
+		rc = scm->pasMemSetup(cfg.pasId, cfg.carveBase, plan->memSpan);
+	}
+
+	/* Step 4: Map LG G8X carve-out WCOMB, load all ELF segments, zero BSS, flush & unmap! */
+	if (rc == kIOReturnSuccess) {
+		carveVa = mapCarveout(cfg.carveBase, cfg.carveSize, &carveHandle);
+		if (!carveVa) rc = kIOReturnNoMemory;
+	}
+	if (rc == kIOReturnSuccess) {
+		uint8_t *base = (uint8_t *)carveVa;
+		for (uint32_t i = 0u; i < plan->loadSegCount; ++i) {
+			const IOQcomPilElfSeg &seg = plan->segs[i];
+			uint8_t *dst = base + (size_t)seg.relOffset;
+			if (seg.filesz > 0ULL) {
+				if (plan->isSplit) {
+					char segPath[96];
+					snprintf(segPath, sizeof(segPath), "%s.b%02u", cfg.fwStem, (unsigned)seg.phIndex);
+					uint32_t got = 0u;
+					rc = fFat.readFile(segPath, dst, (uint32_t)seg.filesz, &got);
+					if (rc != kIOReturnSuccess || (uint64_t)got != seg.filesz) {
+						rc = (rc == kIOReturnSuccess) ? kIOReturnIOError : rc;
+						break;
+					}
+				} else {
+					memcpy(dst, (const uint8_t *)mdtDmaVa + (size_t)seg.offset, (size_t)seg.filesz);
+				}
+			}
+			if (seg.memsz > seg.filesz) {
+				memset(dst + (size_t)seg.filesz, 0, (size_t)(seg.memsz - seg.filesz));
+			}
+		}
+		if (rc == kIOReturnSuccess) {
+			flushDmaRange(carveVa, (uint32_t)plan->memSpan);
+		}
+		unmapCarveout(carveVa, cfg.carveSize, carveHandle);
+		carveVa = NULL;
+		carveHandle = NULL;
+	}
+
+	if (mdtDmaHandle) {
+		freeMdtDma(mdtDmaHandle);
+		mdtDmaHandle = NULL;
+	}
+
+	/* Step 5: Authenticate and release subsystem from reset via TrustZone! */
+	if (rc == kIOReturnSuccess) {
+		rc = scm->pasAuthAndReset(cfg.pasId);
+	}
+
+	/* Step 6: Start GLINK edge and wait for SMP2P READY/HANDOVER via true IRQ. */
+	if (rc == kIOReturnSuccess && glink && cfg.glinkEdge != kIOQcomPilNoEdge) {
+		(void)glink->startEdge(cfg.glinkEdge);
+	}
+	if (rc == kIOReturnSuccess && smp2p && cfg.smp2pEdge != kIOQcomPilNoEdge) {
+		uint32_t finalBits = 0u;
+		rc = smp2p->waitForInboundBits(cfg.smp2pEdge, "slave-kernel",
+		    kIOQcomSmp2pInReady, kIOQcomSmp2pInReady, readyTimeoutMs, &finalBits);
+	}
+
+	if (rc == kIOReturnSuccess) {
+		fStates[subsysIdx].booted = true;
+		fStates[subsysIdx].bootCount++;
+		fStates[subsysIdx].lastError = kIOReturnSuccess;
+	} else {
+		fStates[subsysIdx].lastError = rc;
+		if (qmpLoadOn && qmp && cfg.qmpName) {
+			char offMsg[96];
+			snprintf(offMsg, sizeof(offMsg), "{class: image, res: load_state, name: %s, val: off}", cfg.qmpName);
+			(void)qmp->sendText(offMsg);
+		}
+	}
+	IOLockUnlock(fLock);
+
+	if (plan)  IODelete(plan, IOQcomPilElfPlan, 1u);
+	if (glink) glink->release();
+	if (qmp)   qmp->release();
+	scm->release();
+	if (smp2p) smp2p->release();
+	return rc;
+}
+
+IOReturn
+IOQcomPIL::shutdownSubsystem(uint32_t subsysIdx, uint32_t stopTimeoutMs)
+{
+	if (subsysIdx >= kIOQcomPilSubsysCount) return kIOReturnBadArgument;
+	if (!fLock) return kIOReturnNotReady;
+	if (stopTimeoutMs == 0u) stopTimeoutMs = kIOQcomPilDefaultStopMs;
+
+	const IOQcomPilSubsysConfig &cfg = kPilSubsysTable[subsysIdx];
+
+	IOLockLock(fLock);
+	if (!fStates[subsysIdx].booted) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotFound;
+	}
+	IOLockUnlock(fLock);
+
+	/* Step 1: Mandatory SMP2P DSP_STOP -> STOP_ACK clean shutdown fence! */
+	IOReturn stopRc = kIOReturnSuccess;
+	if (cfg.smp2pEdge != kIOQcomPilNoEdge) {
+		IOQcomSMP2P *smp2p = IOQcomSMP2P::copyController();
+		if (smp2p) {
+			bool acked = false;
+			stopRc = smp2p->requestStop(cfg.smp2pEdge, stopTimeoutMs, &acked);
+			smp2p->release();
+		}
+	}
+
+	/* Step 2: Reset GLINK edge before TZ pasShutdown. */
+	if (cfg.glinkEdge != kIOQcomPilNoEdge) {
+		IOQcomGLINK *glink = IOQcomGLINK::copyController();
+		if (glink) {
+			(void)glink->resetEdge(cfg.glinkEdge);
+			glink->release();
+		}
+	}
+
+	/* Step 3: TZ pasShutdown + AOSS QMP load_state=off. */
+	IOReturn scmRc = kIOReturnNotReady;
+	IOQcomSCM *scm = IOQcomSCM::copyController();
+	if (scm) {
+		scmRc = scm->pasShutdown(cfg.pasId);
+		scm->release();
+	}
+	if (cfg.qmpName) {
+		IOQcomQMP *qmp = IOQcomQMP::copyController();
+		if (qmp) {
+			char offMsg[96];
+			snprintf(offMsg, sizeof(offMsg), "{class: image, res: load_state, name: %s, val: off}", cfg.qmpName);
+			(void)qmp->sendText(offMsg);
+			qmp->release();
+		}
+	}
+
+	IOLockLock(fLock);
+	fStates[subsysIdx].booted = false;
+	fStates[subsysIdx].shutdownCount++;
+	fStates[subsysIdx].lastError = (stopRc != kIOReturnSuccess) ? stopRc : scmRc;
+	IOLockUnlock(fLock);
+
+	return (stopRc != kIOReturnSuccess) ? stopRc : scmRc;
+}
+
+IOReturn
+IOQcomPIL::copySubsysState(uint32_t subsysIdx, IOQcomPilSubsysState *out)
+{
+	if (subsysIdx >= kIOQcomPilSubsysCount || !out) return kIOReturnBadArgument;
+	if (!fLock) return kIOReturnNotReady;
+	IOLockLock(fLock);
+	*out = fStates[subsysIdx];
+	IOLockUnlock(fLock);
+	return kIOReturnSuccess;
+}
+
+void
+IOQcomPIL::notifyUfsReady(void)
+{
+	if (!fLock || !fDryRunCall) return;
+	bool shouldSchedule = false;
+	IOLockLock(fLock);
+	if (fReady && !fStopping && !fDryRunScheduled) {
+		fDryRunScheduled = true;
+		shouldSchedule = true;
+	}
+	IOLockUnlock(fLock);
+	if (shouldSchedule) {
+		thread_call_enter(fDryRunCall);
+	}
+}
+
+void
+IOQcomPIL::runDryRunWork(void)
+{
+	if (!fLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+
+	IOLockLock(fLock);
+	IOReturn mountRc = ensureFatMountedLocked();
+	uint8_t fatBits = fFat.fatBits();
+	uint32_t clusBytes = fFat.clusterBytes();
+	uint32_t imgFiles = 0u;
+	if (mountRc == kIOReturnSuccess) {
+		(void)fFat.countDirFiles("image", &imgFiles);
+	}
+	IOLockUnlock(fLock);
+
+	SWEET_LOG_INFO(
+	    "SWEET PIL: planID=P0 phase=fat-mount part=modem_a result=%d fat=%u clus=%u image-files=%u writes=0\n",
+	    mountRc, (unsigned)fatBits, clusBytes, imgFiles);
+
+	if (mountRc != kIOReturnSuccess) return;
+
+	uint32_t okMask = 0u;
+	/* Dry-run all 4 DSP/Modem subsystems strictly read-only against LG G8X +18 MiB table. */
+	for (uint32_t i = 0u; i < 4u; ++i) {
+		if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) break;
+		const IOQcomPilSubsysConfig &cfg = kPilSubsysTable[i];
+		IOQcomPilDryRunReport rep;
+		IOReturn rc = dryRunSubsystem(i, &rep);
+		if (rc == kIOReturnSuccess && rep.ok) okMask |= (1u << i);
+		SWEET_LOG_INFO(
+		    "SWEET PIL: planID=P0 phase=dryrun subsys=%s pas=%u elf=%u rel=%u segs=%u(%u) span=%#llx carve=%#llx/%#llx ok=%u rc=%d\n",
+		    cfg.name, cfg.pasId, (unsigned)rep.elfClass, (unsigned)rep.relocatable,
+		    rep.loadSegCount, rep.segFilesChecked,
+		    (unsigned long long)rep.memSpan,
+		    (unsigned long long)cfg.carveBase, (unsigned long long)cfg.carveSize,
+		    rep.ok ? 1u : 0u, rc);
+	}
+
+	IOLockLock(fLock);
+	fDryRunComplete = true;
+	IOLockUnlock(fLock);
+
+	SWEET_LOG_INFO(
+	    "SWEET PIL: planID=P0 phase=ready result=0 mode=%u ok-mask=%#x writes=0\n",
+	    fMode, okMask);
+}
+
+/* ---- IOService Lifecycle ---- */
+
+bool
+IOQcomPIL::start(IOService *provider)
+{
+	if (!provider || !IOService::start(provider)) return false;
+	fSuperStarted = true;
+
+	uint32_t abi = 0u;
+	if (!pilReadU32Prop(provider, "sweet,pil-abi", &abi) || abi != kIOQcomPilAbiVersion) {
+		SWEET_LOG_ERROR("SWEET PIL: planID=P0 phase=start result=%d detail=invalid-abi\n",
+		    kIOReturnBadArgument);
+		IOService::stop(provider);
+		fSuperStarted = false;
+		return false;
+	}
+
+	/* sweetpil=0 disabled, 1 P0 read-only dry-run (default), 2 live PAS enabled. */
+	uint32_t mode = 1u;
+	(void)PE_parse_boot_argn("sweetpil", &mode, sizeof(mode));
+	fMode = mode;
+	if (mode == 0u) {
+		SWEET_LOG_INFO("SWEET PIL: planID=P0 phase=start result=0 detail=boot-arg-disabled writes=0\n");
+		IOService::stop(provider);
+		fSuperStarted = false;
+		return false;
+	}
+
+	fLock = IOLockAlloc();
+	fDryRunCall = thread_call_allocate(&IOQcomPIL::dryRunWorkTrampoline, (thread_call_param_t)this);
+	if (!fLock || !fDryRunCall) {
+		releaseResources();
+		IOService::stop(provider);
+		fSuperStarted = false;
+		return false;
+	}
+
+	IOSimpleLock *glock = pilGlobalLock();
+	if (!glock) {
+		releaseResources();
+		IOService::stop(provider);
+		fSuperStarted = false;
+		return false;
+	}
+	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
+	bool taken = (gPilController != NULL);
+	if (!taken) gPilController = this;
+	IOSimpleLockUnlockEnableInterrupt(glock, saved);
+	if (taken) {
+		SWEET_LOG_WARN("SWEET PIL: planID=P0 phase=start result=%d detail=already-owned\n",
+		    kIOReturnBusy);
+		releaseResources();
+		IOService::stop(provider);
+		fSuperStarted = false;
+		return false;
+	}
+
+	provider->retain();
+	fProvider = provider;
+
+	IOLockLock(fLock);
+	fReady = true;
+	IOLockUnlock(fLock);
+
+	if (sweet_ufs_ctrl_register_ready_callback(&IOQcomPIL::ufsReadyTrampoline, this) == 0) {
+		fUfsCbRegistered = true;
+	}
+
+	setProperty("SweetPilABI", (unsigned long long)kIOQcomPilAbiVersion, 32);
+	setProperty("SweetPilMode", (unsigned long long)fMode, 32);
+	registerService();
+	return true;
+}
+
+void
+IOQcomPIL::shutdown(void)
+{
+	__atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
+	if (fUfsCbRegistered) {
+		sweet_ufs_ctrl_unregister_ready_callback(&IOQcomPIL::ufsReadyTrampoline, this);
+		fUfsCbRegistered = false;
+	}
+	if (fLock) {
+		IOLockLock(fLock);
+		fReady = false;
+		IOLockUnlock(fLock);
+	}
+	if (fDryRunCall) {
+		thread_call_cancel_wait(fDryRunCall);
+	}
+	IOSimpleLock *glock = pilGlobalLock();
+	if (glock) {
+		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
+		if (gPilController == this) gPilController = NULL;
+		IOSimpleLockUnlockEnableInterrupt(glock, saved);
+	}
+}
+
+void
+IOQcomPIL::releaseResources(void)
+{
+	if (fUfsCbRegistered) {
+		sweet_ufs_ctrl_unregister_ready_callback(&IOQcomPIL::ufsReadyTrampoline, this);
+		fUfsCbRegistered = false;
+	}
+	if (fDryRunCall) {
+		thread_call_cancel_wait(fDryRunCall);
+		thread_call_free(fDryRunCall);
+		fDryRunCall = NULL;
+	}
+	if (fProvider) { fProvider->release(); fProvider = NULL; }
+	if (fLock) { IOLockFree(fLock); fLock = NULL; }
+}
+
+bool
+IOQcomPIL::willTerminate(IOService *provider, IOOptionBits options)
+{
+	shutdown();
+	return IOService::willTerminate(provider, options);
+}
+
+void
+IOQcomPIL::stop(IOService *provider)
+{
+	shutdown();
+	releaseResources();
+	if (fSuperStarted) {
+		fSuperStarted = false;
+		IOService::stop(provider);
+	}
+}
+
+void
+IOQcomPIL::free(void)
+{
+	shutdown();
+	releaseResources();
+	IOService::free();
+}
+
+#endif /* ARM64_BOARD_CONFIG_MH2LM */

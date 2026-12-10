@@ -810,6 +810,15 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomQRTR.cpp 'SWEET QRTR: planID=H5 phase=ready result=0'
             require_marker xnu/iokit/Kernel/arm/IOQcomQMI.cpp 'IOQcomQmiClient::sendRequestSync('
             require_marker xnu/iokit/Kernel/arm/IOQcomQMI.cpp 'IOQcomQmiServer::sendResponse('
+            # 0249: P0 IOQcomPIL (LG G8X +18 MiB carve-out table + LUN 4 modem_a FAT16/32 + ELF32/64 MDT dry-run & PAS engine).
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomPIL.cpp'
+            require_marker xnu/iokit/KernelConfigTables.cpp "'IONameMatch'     = 'qcom,sm8150-pil';"
+            require_marker xnu/iokit/Kernel/arm/IOQcomPIL.cpp 'ioQcomPilParseAndValidateMdt('
+            require_marker xnu/iokit/Kernel/arm/IOQcomPIL.cpp 'IOQcomPIL::dryRunSubsystem('
+            require_marker xnu/iokit/Kernel/arm/IOQcomPIL.cpp 'IOQcomPIL::bootSubsystem('
+            require_marker xnu/iokit/Kernel/arm/IOQcomPIL.cpp 'IOQcomPIL::shutdownSubsystem('
+            require_marker xnu/iokit/Kernel/arm/IOQcomPIL.cpp 'SWEET PIL: planID=P0 phase=ready result=0'
+            require_marker xnu/iokit/Kernel/arm/IOQcomUFS.cpp 'sweet_ufs_ctrl_register_ready_callback('
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=executor result=0 channel=display drv=%u owner=%s intid=%u epoch=%u windows=%u ranges=%u stores=0 writes-at-start=0 workloop=own'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=line result=0 channel=display drv=%u intid=%u epoch=%u owner=channel; ACTIVE completion on own workloop, no status polling'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=install result=0 channel=display drv=%u epoch=%u detail=completion-client'

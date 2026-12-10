@@ -1788,6 +1788,7 @@ IOQcomUFS::activateStorage(sweet_ufs_part_info_t *rootOut, bool *ssdAttrsOut)
 	if (ssdAttrsOut) *ssdAttrsOut = ssdCopy;
 
 	(void)enableAutoHibernate(kIOQcomUfsAh8DefaultMs);
+	notifyStorageReadyCallbacks();
 	return kIOReturnSuccess;
 }
 
@@ -2662,6 +2663,77 @@ sweet_ufs_ctrl_disable_ah8(const char *reason)
 	ctrl->release();
 }
 
+namespace {
+struct UfsReadySlot {
+	void (*cb)(void *);
+	void *ctx;
+};
+static constexpr uint32_t kUfsMaxReadyCbs = 4u;
+static UfsReadySlot gUfsReadySlots[kUfsMaxReadyCbs] = {};
+static bool gUfsStorageReadyNotified = false;
+} /* namespace */
+
+void
+IOQcomUFS::notifyStorageReadyCallbacks(void)
+{
+	UfsReadySlot copies[kUfsMaxReadyCbs] = {};
+	uint32_t count = 0u;
+	IOSimpleLock *glock = ufsGlobalLock();
+	if (glock) {
+		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
+		gUfsStorageReadyNotified = true;
+		for (uint32_t i = 0u; i < kUfsMaxReadyCbs; ++i) {
+			if (gUfsReadySlots[i].cb) {
+				copies[count++] = gUfsReadySlots[i];
+			}
+		}
+		IOSimpleLockUnlockEnableInterrupt(glock, saved);
+	}
+	for (uint32_t i = 0u; i < count; ++i) {
+		copies[i].cb(copies[i].ctx);
+	}
+}
+
+extern "C" int
+sweet_ufs_ctrl_register_ready_callback(void (*cb)(void *ctx), void *ctx)
+{
+	if (!cb) return EINVAL;
+	bool fireNow = false;
+	IOSimpleLock *glock = ufsGlobalLock();
+	if (!glock) return ENOMEM;
+	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
+	bool placed = false;
+	for (uint32_t i = 0u; i < kUfsMaxReadyCbs; ++i) {
+		if (!gUfsReadySlots[i].cb) {
+			gUfsReadySlots[i].cb = cb;
+			gUfsReadySlots[i].ctx = ctx;
+			placed = true;
+			break;
+		}
+	}
+	fireNow = gUfsStorageReadyNotified;
+	IOSimpleLockUnlockEnableInterrupt(glock, saved);
+	if (!placed) return ENOSPC;
+	if (fireNow) cb(ctx);
+	return 0;
+}
+
+extern "C" void
+sweet_ufs_ctrl_unregister_ready_callback(void (*cb)(void *ctx), void *ctx)
+{
+	if (!cb) return;
+	IOSimpleLock *glock = ufsGlobalLock();
+	if (!glock) return;
+	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
+	for (uint32_t i = 0u; i < kUfsMaxReadyCbs; ++i) {
+		if (gUfsReadySlots[i].cb == cb && gUfsReadySlots[i].ctx == ctx) {
+			gUfsReadySlots[i].cb = NULL;
+			gUfsReadySlots[i].ctx = NULL;
+		}
+	}
+	IOSimpleLockUnlockEnableInterrupt(glock, saved);
+}
+
 #else
 
 #include "IOQcomUFS.h"
@@ -2685,5 +2757,7 @@ extern "C" uint32_t sweet_ufs_ctrl_block_size(void) { return 4096u; }
 extern "C" uint32_t sweet_ufs_ctrl_command_pool_size(void) { return 1u; }
 extern "C" int  sweet_ufs_ctrl_enable_ah8(void) { return -1; }
 extern "C" void sweet_ufs_ctrl_disable_ah8(const char *r) { (void)r; }
+extern "C" int  sweet_ufs_ctrl_register_ready_callback(void (*cb)(void *), void *c) { (void)cb; (void)c; return ENXIO; }
+extern "C" void sweet_ufs_ctrl_unregister_ready_callback(void (*cb)(void *), void *c) { (void)cb; (void)c; }
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

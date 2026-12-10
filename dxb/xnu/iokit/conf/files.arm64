@@ -83,3 +83,4 @@ iokit/Kernel/arm/IOQcomSMP2P.cpp                                  optional iokit
 iokit/Kernel/arm/IOQcomGLINK.cpp                                  optional iokitcpp
 iokit/Kernel/arm/IOQcomQRTR.cpp                                   optional iokitcpp
 iokit/Kernel/arm/IOQcomQMI.cpp                                    optional iokitcpp
+iokit/Kernel/arm/IOQcomPIL.cpp                                    optional iokitcpp
