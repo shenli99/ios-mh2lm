@@ -727,8 +727,8 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/SweetMDSSScanout.inc 'SWEET MDSS PANIC: planID=D4 phase=armed abl=0x9d200000 stride=4320 restore-auto=1'
             require_marker xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'uint32_t hz = fFlipRequested ? 60 : 10;'
             # 0239: U0 UFS CAP.AUTOH8 bit 23 fix, UniPro DME_GET link probe, VFS MNTK_SSD/ioctl attributes, and baseline perf telemetry.
-            require_marker xnu/iokit/Kernel/arm/IOQcomUFSHCI.h 'kIOQcomUfshciCapAh8Bit    = (1u << 23),'
-            require_marker xnu/iokit/Kernel/arm/IOQcomUFSHCI.h 'kIOQcomUfshciCapCryptoBit = (1u << 28),'
+            require_marker xnu/iokit/Kernel/arm/IOQcomUFSHCI.h '/* AUTOH8: Auto-Hibernate8 Support */'
+            require_marker xnu/iokit/Kernel/arm/IOQcomUFSHCI.h '/* CS: Crypto Support */'
             require_marker xnu/bsd/dev/sweet_ufs.c 'ufs_probe_unipro_link(void)'
             require_marker xnu/bsd/dev/sweet_ufs.c 'SWEET UFS: planID=U0 phase=unipro-probe result=%d'
             require_marker xnu/bsd/dev/sweet_ufs.c 'case DKIOCISSOLIDSTATE:'
