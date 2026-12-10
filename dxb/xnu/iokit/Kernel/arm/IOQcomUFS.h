@@ -51,6 +51,10 @@ typedef struct sweet_ufs_stats {
 	uint32_t desc_wcomb;
 	uint32_t irq_active;
 	uint32_t direct_sg;
+	uint32_t link_tx_lanes;
+	uint32_t link_rx_lanes;
+	uint32_t link_gear;
+	uint32_t link_series;
 	uint64_t lat_hist[5];   /* <100us, <500us, <2ms, <10ms, >=10ms */
 } sweet_ufs_stats_t;
 
@@ -123,6 +127,7 @@ enum : uint32_t {
 
 	/* IS (0x20) / IE (0x24) status & interrupt-enable bits. */
 	kIOQcomUfsIsUtrcsBit     = (1u << 0),   /* UTRL Completion Status */
+	kIOQcomUfsIsUpmsBit      = (1u << 4),   /* UIC Power Mode Status */
 	kIOQcomUfsIsUhesBit      = (1u << 5),   /* UIC Hibernate Enter Status */
 	kIOQcomUfsIsUhxsBit      = (1u << 6),   /* UIC Hibernate Exit Status */
 	kIOQcomUfsIsUccsBit      = (1u << 10),  /* UIC Command Completion Status */
@@ -168,17 +173,35 @@ enum : uint32_t {
 	/* HCE (0x34) bitfield. */
 	kIOQcomUfsHceEnableBit   = (1u << 0),
 
-	/* UIC DME_GET & UniPro PA attributes. */
+	/* UIC DME_GET / DME_SET & UniPro PA attributes. */
 	kIOQcomUfsUicDmeGet      = 0x01u,
+	kIOQcomUfsUicDmeSet      = 0x02u,
+	kIOQcomUfsUpmcrsOk       = 0x00u,
+	kIOQcomUfsUpmcrsLocal    = 0x01u,
 	kIOQcomUfsPaAvailTxLanes = 0x1520u,
 	kIOQcomUfsPaAvailRxLanes = 0x1540u,
 	kIOQcomUfsPaActTxLanes   = 0x1560u,
+	kIOQcomUfsPaConnTxLanes  = 0x1561u,
 	kIOQcomUfsPaTxGear       = 0x1568u,
+	kIOQcomUfsPaTxTerm       = 0x1569u,
 	kIOQcomUfsPaHsSeries     = 0x156au,
 	kIOQcomUfsPaPwrMode      = 0x1571u,
 	kIOQcomUfsPaActRxLanes   = 0x1580u,
+	kIOQcomUfsPaConnRxLanes  = 0x1581u,
 	kIOQcomUfsPaRxGear       = 0x1583u,
+	kIOQcomUfsPaRxTerm       = 0x1584u,
 	kIOQcomUfsPaMaxRxHsGear  = 0x1587u,
+	kIOQcomUfsPaPwrModeUd0   = 0x15b0u,
+	kIOQcomUfsPaPwrModeUd1   = 0x15b1u,
+	kIOQcomUfsPaPwrModeUd2   = 0x15b2u,
+	kIOQcomUfsPaTxHsAdapt    = 0x15d4u,
+	kIOQcomUfsPaNoAdapt      = 0x03u,
+	kIOQcomUfsDmeLocalFc0    = 0xd041u,
+	kIOQcomUfsDmeLocalTc0    = 0xd042u,
+	kIOQcomUfsDmeLocalAfc0   = 0xd043u,
+	kIOQcomUfsDlFc0Def       = 8191u,
+	kIOQcomUfsDlTc0Def       = 65535u,
+	kIOQcomUfsDlAfc0Def      = 32767u,
 };
 
 enum IOQcomUfsPmAttachState : uint32_t {
@@ -226,6 +249,10 @@ struct IOQcomUfsSnapshot {
 	bool     directSgEnabled;
 	uint32_t queueDepth;
 	uint32_t maxInFlight;
+	uint32_t linkTxLanes;
+	uint32_t linkRxLanes;
+	uint32_t linkGear;
+	uint32_t linkSeries;
 	uint32_t partitionCount;
 	uint32_t writablePartitionCount;
 	bool     ready;
@@ -334,6 +361,10 @@ private:
 	bool         fDirectSgEnabled;
 	uint32_t     fQueueDepth;
 	uint32_t     fSlotLimitMask;
+	uint32_t     fLinkTxLanes;
+	uint32_t     fLinkRxLanes;
+	uint32_t     fLinkGear;
+	uint32_t     fLinkSeries;
 
 	/* U2/U3: GIC SPI 265 (INTID 297) direct primary IRQ + 32-slot parallel UTRL state. */
 	bool         fIrqRegistered;
@@ -387,9 +418,16 @@ private:
 	void     setupInterrupts(bool wantIrq);
 	void     teardownInterrupts(void);
 
+	struct UniProLinkInfo {
+		uint32_t txGear, rxGear, maxHs, series;
+		uint32_t actTx, actRx, connTx, connRx, availTx, availRx, pwrMode;
+	};
 	IOReturn takeOverHostLocked(void);
 	IOReturn dmeGetLocked(uint16_t attr, uint32_t *valOut);
-	void     probeUniProLinkLocked(void);
+	IOReturn dmeSetLocked(uint16_t attr, uint32_t val);
+	IOReturn dmeSetPwrModeLocked(uint32_t pwrMode, uint32_t *upmcrsOut);
+	void     probeUniProLinkLocked(UniProLinkInfo *out);
+	void     upgradeUniProLanesLocked(UniProLinkInfo *link);
 	bool     authorizeWriteRange(uint8_t lun, uint64_t lba, uint32_t count) const;
 
 	/* U3: lock-free / fine-grained 32-slot UTRL + direct Scatter-Gather PRDT engine. */

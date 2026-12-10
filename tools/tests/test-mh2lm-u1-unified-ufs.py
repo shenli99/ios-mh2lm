@@ -506,8 +506,16 @@ struct FakeUfsDevice {
     uint32_t regs[0x100 / 4];
     uint32_t totalWritesIssued = 0;
     uint32_t totalUicGets = 0;
+    uint32_t totalUicSets = 0;
     uint32_t totalPrdtSegsMax = 0;
     uint32_t pendingMask = 0;
+    uint32_t paActTx = 1u, paActRx = 1u;
+    uint32_t paConnTx = 2u, paConnRx = 2u;
+    uint32_t paAvailTx = 2u, paAvailRx = 2u;
+    uint32_t paTxGear = 3u, paRxGear = 3u, paHsSeries = 2u, paPwrMode = 0x11u;
+    uint32_t stagedActTx = 1u, stagedActRx = 1u;
+    std::map<uint16_t, uint32_t> dmeAttrs;
+    bool fail2LanePwrMode = false;
 
     void init() {
         std::lock_guard<std::mutex> lk(hwMu);
@@ -518,8 +526,16 @@ struct FakeUfsDevice {
         regs[kIOQcomUfsRegHce / 4] = 0x00000001u;
         totalWritesIssued = 0;
         totalUicGets = 0;
+        totalUicSets = 0;
         totalPrdtSegsMax = 0;
         pendingMask = 0;
+        paActTx = 1u; paActRx = 1u;
+        paConnTx = 2u; paConnRx = 2u;
+        paAvailTx = 2u; paAvailRx = 2u;
+        paTxGear = 3u; paRxGear = 3u; paHsSeries = 2u; paPwrMode = 0x11u;
+        stagedActTx = 1u; stagedActRx = 1u;
+        dmeAttrs.clear();
+        fail2LanePwrMode = false;
         luns.clear();
         for (uint8_t lun : { (uint8_t)0, (uint8_t)4, (uint8_t)5 }) {
             luns[lun].assign(kBlksPerLun * kIOQcomUfsBlockSize, 0u);
@@ -552,15 +568,17 @@ struct FakeUfsDevice {
 
     uint32_t lookupPa(uint16_t attr) {
         switch (attr) {
-        case kIOQcomUfsPaTxGear:       return 3u;
-        case kIOQcomUfsPaRxGear:       return 3u;
+        case kIOQcomUfsPaTxGear:       return paTxGear;
+        case kIOQcomUfsPaRxGear:       return paRxGear;
         case kIOQcomUfsPaMaxRxHsGear:  return 3u;
-        case kIOQcomUfsPaHsSeries:     return 2u;
-        case kIOQcomUfsPaActTxLanes:   return 1u;
-        case kIOQcomUfsPaActRxLanes:   return 1u;
-        case kIOQcomUfsPaAvailTxLanes: return 2u;
-        case kIOQcomUfsPaAvailRxLanes: return 2u;
-        case kIOQcomUfsPaPwrMode:      return 0x11u;
+        case kIOQcomUfsPaHsSeries:     return paHsSeries;
+        case kIOQcomUfsPaActTxLanes:   return paActTx;
+        case kIOQcomUfsPaActRxLanes:   return paActRx;
+        case kIOQcomUfsPaConnTxLanes:  return paConnTx;
+        case kIOQcomUfsPaConnRxLanes:  return paConnRx;
+        case kIOQcomUfsPaAvailTxLanes: return paAvailTx;
+        case kIOQcomUfsPaAvailRxLanes: return paAvailRx;
+        case kIOQcomUfsPaPwrMode:      return paPwrMode;
         default:                       return 0xdeadbeefu;
         }
     }
@@ -679,12 +697,39 @@ struct FakeUfsDevice {
             } else {
                 regs[off / 4] = val;
                 if (off == kIOQcomUfsRegUicCmd && val == kIOQcomUfsUicDmeGet) {
+                    /* Must have waited for & cleared IS.UPMS after any prior PA_PWRMODE change! */
+                    assert((regs[kIOQcomUfsRegIs / 4] & kIOQcomUfsIsUpmsBit) == 0u);
                     totalUicGets++;
                     uint16_t attr = (uint16_t)(regs[kIOQcomUfsRegUicArg1 / 4] >> 16);
                     uint32_t v = lookupPa(attr);
                     regs[kIOQcomUfsRegUicArg2 / 4] = (v == 0xdeadbeefu) ? 1u : 0u;
                     regs[kIOQcomUfsRegUicArg3 / 4] = (v == 0xdeadbeefu) ? 0u : v;
                     regs[kIOQcomUfsRegIs / 4] |= kIOQcomUfsIsUccsBit;
+                } else if (off == kIOQcomUfsRegUicCmd && val == kIOQcomUfsUicDmeSet) {
+                    totalUicSets++;
+                    uint16_t attr = (uint16_t)(regs[kIOQcomUfsRegUicArg1 / 4] >> 16);
+                    uint32_t aval = regs[kIOQcomUfsRegUicArg3 / 4];
+                    dmeAttrs[attr] = aval;
+                    regs[kIOQcomUfsRegUicArg2 / 4] = 0u;
+                    regs[kIOQcomUfsRegIs / 4] |= kIOQcomUfsIsUccsBit;
+                    if (attr == kIOQcomUfsPaActTxLanes) stagedActTx = aval;
+                    else if (attr == kIOQcomUfsPaActRxLanes) stagedActRx = aval;
+                    else if (attr == kIOQcomUfsPaPwrMode) {
+                        uint32_t upmcrs = kIOQcomUfsUpmcrsLocal;
+                        if (fail2LanePwrMode && (stagedActTx > 1u || stagedActRx > 1u)) {
+                            upmcrs = 2u; /* PWR_REMOTE / failed even if lane attr latched */
+                            paActTx = stagedActTx;
+                            paActRx = stagedActRx;
+                        } else {
+                            paActTx = stagedActTx;
+                            paActRx = stagedActRx;
+                            paPwrMode = aval;
+                        }
+                        regs[kIOQcomUfsRegHcs / 4] =
+                            (regs[kIOQcomUfsRegHcs / 4] & ~(kIOQcomUfsHcsUpmcrsMsk << kIOQcomUfsHcsUpmcrsSh)) |
+                            (upmcrs << kIOQcomUfsHcsUpmcrsSh);
+                        regs[kIOQcomUfsRegIs / 4] |= kIOQcomUfsIsUpmsBit;
+                    }
                 }
             }
         }
@@ -785,7 +830,13 @@ int main() {
     sweet_ufs_part_info_t rootInfo; bool ssd = false;
     assert(ufs->activateStorage(&rootInfo, &ssd) == kIOReturnSuccess);
     assert(ssd && strcmp(rootInfo.name, "userdata") == 0 && rootInfo.writable == 0);
-    assert(gDev.totalUicGets == 9u);
+    assert(gDev.totalUicGets == 15u); // 11 initial probe + 4 post-U4 readback
+    assert(gDev.totalUicSets == 15u); // 14 UniPro attributes + PA_PWRMODE commit
+    assert(gDev.paActTx == 2u && gDev.paActRx == 2u);
+    assert(gDev.dmeAttrs[kIOQcomUfsPaTxTerm] == 1u && gDev.dmeAttrs[kIOQcomUfsPaRxTerm] == 1u);
+    assert(gDev.dmeAttrs[kIOQcomUfsPaTxHsAdapt] == kIOQcomUfsPaNoAdapt);
+    assert(gDev.dmeAttrs[kIOQcomUfsPaPwrModeUd0] == kIOQcomUfsDlFc0Def);
+    assert(hasLog("planID=U4 phase=lane-upgrade result=0 lanes=1/1->2/2 conn=2/2 gear=3/3 ser=2 pwr=0x11 upmcrs=1"));
     assert((gDescOpts & kIOMapWriteCombineCache) != 0u);
     assert(gDescCacheOps == 0u); // ZERO descriptor cache flushes on WCOMB!
     assert(prov->fIrqLineEnabled && gDev.regs[kIOQcomUfsRegIe / 4] == kIOQcomUfsIeEnableMask);
@@ -807,7 +858,9 @@ int main() {
     sweet_ufs_stats_t st;
     assert(ufs->copyStats(&st) == kIOReturnSuccess);
     assert(st.irq_cmds == 2ULL && st.irq_hits == 2ULL && st.irq_active == 1u &&
-           st.desc_wcomb == 1u && st.queue_depth == 32u && st.direct_sg == 1u && gWakeups == 2u);
+           st.desc_wcomb == 1u && st.queue_depth == 32u && st.direct_sg == 1u &&
+           st.link_tx_lanes == 2u && st.link_rx_lanes == 2u && st.link_gear == 3u && st.link_series == 2u &&
+           gWakeups == 2u);
 
     // Default-RO blocks all writes at doorbell gate
     alignas(64) uint8_t blk[2 * kIOQcomUfsBlockSize];
@@ -1043,9 +1096,42 @@ int main() {
     for (int i = 0; i < 3; ++i) { assert(qRcs[i] == kIOReturnSuccess); free(qBufs[i]); }
     assert(ufs->copyStats(&st) == kIOReturnSuccess);
     assert(st.max_inflight == 2u && st.slot_waits >= 1ULL);
+    ufs->stop(prov); ufs->release();
+
+    // ---- T7: U4 Safety Guards (ufslanes=1 opt-out, conn=1/1 refusal, UPMCRS!=PWR_LOCAL auto-rollback) ----
+    // T7a: ufslanes=1 A/B opt-out -> 0 DME_SET writes, stays 1/1
+    gDev.init(); gIntArgs.clear(); gStrArgs.clear(); gLogs.clear(); clearSgPages();
+    gIntArgs["ufslanes"] = 1u;
+    ufs = new IOQcomUFS();
+    assert(ufs->init() && ufs->start(prov));
+    assert(ufs->activateStorage(&rootInfo, &ssd) == kIOReturnSuccess);
+    assert(gDev.totalUicSets == 0u && gDev.paActTx == 1u && gDev.paActRx == 1u);
+    assert(hasLog("planID=U4 phase=lane-upgrade result=0 lanes=1/1->1/1 conn=2/2 detail=boot-arg-1lane"));
+    assert(ufs->copyStats(&st) == kIOReturnSuccess && st.link_tx_lanes == 1u && st.link_rx_lanes == 1u);
+    ufs->stop(prov); ufs->release();
+
+    // T7b: Single-lane connected (conn=1/1 even with avail=2/2) -> 0 DME_SET writes, stays 1/1
+    gDev.init(); gIntArgs.clear(); gStrArgs.clear(); gLogs.clear(); clearSgPages();
+    gDev.paConnTx = 1u; gDev.paConnRx = 1u;
+    ufs = new IOQcomUFS();
+    assert(ufs->init() && ufs->start(prov));
+    assert(ufs->activateStorage(&rootInfo, &ssd) == kIOReturnSuccess);
+    assert(gDev.totalUicSets == 0u && gDev.paActTx == 1u && gDev.paActRx == 1u);
+    assert(hasLog("planID=U4 phase=lane-upgrade result=0 lanes=1/1->1/1 conn=1/1 avail=2/2 detail=single-lane-connected"));
+    ufs->stop(prov); ufs->release();
+
+    // T7c: PA_PWRMODE failure (UPMCRS=2 != PWR_LOCAL) -> clean automatic rollback to 1/1!
+    gDev.init(); gIntArgs.clear(); gStrArgs.clear(); gLogs.clear(); clearSgPages();
+    gDev.fail2LanePwrMode = true;
+    ufs = new IOQcomUFS();
+    assert(ufs->init() && ufs->start(prov));
+    assert(ufs->activateStorage(&rootInfo, &ssd) == kIOReturnSuccess);
+    assert(gDev.paActTx == 1u && gDev.paActRx == 1u);
+    assert(hasLog("planID=U4 phase=lane-upgrade result=-8 lanes=1/1->1/1 conn=2/2 upmcrs=2 rollback=0"));
+    assert(ufs->copyStats(&st) == kIOReturnSuccess && st.link_tx_lanes == 1u && st.link_rx_lanes == 1u);
 
     ufs->stop(prov); ufs->release(); prov->release(); pmRoot->release();
-    std::printf("PASS: U1+U2+U3 unified IOQcomUFS QD=32 concurrent OOO + direct SG-PRDT + SPI-265 IRQ + WCOMB T1..T6\n");
+    std::printf("PASS: U1+U2+U3+U4 unified IOQcomUFS 2-lane UniPro + QD=32 concurrent OOO + direct SG-PRDT + SPI-265 IRQ + WCOMB T1..T7\n");
     return 0;
 }
 '''
@@ -1154,9 +1240,20 @@ mutations = [
      ufs_cpp.replace('write32(kIOQcomUfsRegUtrldbr, bit);', 'write32(kIOQcomUfsRegUtrldbr, 1u);'), ufs_h),
     ('M15-skip-multislot-irq-wakeup',
      ufs_cpp.replace('uint32_t completed = fInFlightMask & ~activeHw;', 'uint32_t completed = (fInFlightMask & ~activeHw) & 1u;'), ufs_h),
+    ('M16-skip-conn-lane-guard',
+     ufs_cpp.replace('if (link->connTx < 2u || link->connRx < 2u || link->availTx < 2u || link->availRx < 2u) {', 'if (false) {'), ufs_h),
+    ('M17-skip-upms-wait',
+     ufs_cpp.replace('while (!(read32(kIOQcomUfsRegIs) & kIOQcomUfsIsUpmsBit)) {\n\t\tif (mach_absolute_time() > pwrDeadline) {\n\t\t\treturn kIOReturnTimeout;\n\t\t}\n\t\tdelay(10);\n\t}\n\tufsMemoryBarrier();\n\twrite32(kIOQcomUfsRegIs, kIOQcomUfsIsUpmsBit);', '/* mutated: skipped UPMS wait/clear */'), ufs_h),
+    ('M18-skip-upmcrs-local-check',
+     ufs_cpp.replace('return (upmcrs == kIOQcomUfsUpmcrsLocal) ? kIOReturnSuccess : kIOReturnIOError;', 'return kIOReturnSuccess;'), ufs_h),
 ]
+import concurrent.futures
 for name, mc, mh in mutations:
     assert (mc, mh) != (ufs_cpp, ufs_h), f'mutation {name} had no effect'
-    mrc, _ = run_harness(mc, mh)
-    assert mrc != 0, f'mutation {name} survived!'
+with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+    futs = {ex.submit(run_harness, mc, mh): name for name, mc, mh in mutations}
+    for fut in concurrent.futures.as_completed(futs):
+        name = futs[fut]
+        mrc, _ = fut.result()
+        assert mrc != 0, f'mutation {name} survived!'
 print(f'PASS: {len(mutations)}/{len(mutations)} mutations killed')

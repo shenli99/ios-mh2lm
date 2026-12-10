@@ -729,7 +729,7 @@ jobs:
             # 0239 + 0240: U0+U1 unified IOQcomUFS IOService (CAP.AUTOH8 bit 23, UniPro DME_GET, MNTK_SSD, multi-LUN GPT, default-RO + ufsrwparts= whitelist + hard-RO blacklist + doorbell write-gate).
             require_marker xnu/iokit/Kernel/arm/IOQcomUFS.h '/* AUTOH8: Auto-Hibernate8 Support */'
             require_marker xnu/iokit/Kernel/arm/IOQcomUFS.h '/* CS: Crypto Support */'
-            require_marker xnu/iokit/Kernel/arm/IOQcomUFS.cpp 'IOQcomUFS::probeUniProLinkLocked(void)'
+            require_marker xnu/iokit/Kernel/arm/IOQcomUFS.cpp 'IOQcomUFS::probeUniProLinkLocked('
             require_marker xnu/iokit/Kernel/arm/IOQcomUFS.cpp 'SWEET UFS: planID=U0 phase=unipro-probe result=%d'
             require_marker xnu/iokit/Kernel/arm/IOQcomUFS.cpp 'IOQcomUFS::authorizeWriteRange('
             require_marker xnu/iokit/Kernel/arm/IOQcomUFS.cpp 'IOQcomUFS::isHardReadOnlyPartitionName('
@@ -755,6 +755,13 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomUFS.cpp 'IOQcomUFS::allocSlot('
             require_marker xnu/iokit/Kernel/arm/IOQcomUFS.cpp 'IOQcomUFS::executeScsiSlot('
             require_marker xnu/bsd/dev/sweet_ufs.c 'SWEET UFS: planID=U3 phase=qd-sg-stats seq=%llu'
+            # 0243: U4 UniPro 1-lane -> 2-lane upgrade (HS-Gear 3 Rate B dual-lane, ufslanes=1 A/B + auto-rollback).
+            require_marker xnu/iokit/Kernel/arm/IOQcomUFS.h 'kIOQcomUfsUicDmeSet      = 0x02u,'
+            require_marker xnu/iokit/Kernel/arm/IOQcomUFS.h 'kIOQcomUfsPaConnTxLanes  = 0x1561u,'
+            require_marker xnu/iokit/Kernel/arm/IOQcomUFS.cpp 'IOQcomUFS::dmeSetLocked('
+            require_marker xnu/iokit/Kernel/arm/IOQcomUFS.cpp 'IOQcomUFS::dmeSetPwrModeLocked('
+            require_marker xnu/iokit/Kernel/arm/IOQcomUFS.cpp 'IOQcomUFS::upgradeUniProLanesLocked('
+            require_marker xnu/iokit/Kernel/arm/IOQcomUFS.cpp 'SWEET UFS: planID=U4 phase=lane-upgrade result=0 lanes=%u/%u->%u/%u'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=executor result=0 channel=display drv=%u owner=%s intid=%u epoch=%u windows=%u ranges=%u stores=0 writes-at-start=0 workloop=own'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=line result=0 channel=display drv=%u intid=%u epoch=%u owner=channel; ACTIVE completion on own workloop, no status polling'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=install result=0 channel=display drv=%u epoch=%u detail=completion-client'

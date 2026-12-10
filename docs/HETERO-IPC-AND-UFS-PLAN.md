@@ -1,6 +1,6 @@
 # MH2LM 异核通信栈（SCM / SMEM / GLINK / SMP2P / PIL / QRTR / QMI）与 UFS 存储优化总计划
 
-> **状态**：🚀 **活跃推进中（`U0`–`U2` 已于 `0239`–`0241` 全部实机闭环，`U3` `0242` 构建验证中）**
+> **状态**：🚀 **活跃推进中（`U0`–`U3` 已于 `0239`–`0242` 全部实机闭环，`U4` `0243` 构建验证中）**
 > **制定日期**：2026-12-09（2026-12-10 评审确认并启动执行，`U0`–`U2` 已实机收口）
 > **适用基线**：LG G8X ThinQ（`mh2lm` / Qualcomm SM8150），基于 `0238`（`1540962` / `effd89b`，`D1–D4` 100% 零拷贝显示 + `4.75 GiB` RAM + `PSCI-2b` 96% C4 深睡全部实机闭环）。
 > **参考来源**：`ref/hackios-raphael`（同平台 SM8150 异核实机验证经验）、`android_kernel_lge_sm8150`（LG G8X 设备树与保留内存真值）、`COM7_PartitionsList.xml`（LG G8X UFS 多 LUN 分区表）、Linux `ufshcd` / `qcom_scm` / `qcom_glink_smem` / `qcom_q6v5_pas`。
@@ -189,8 +189,8 @@ flowchart LR
 | `U0` | Track U | ✅ 已闭环（`0239`） | `4c6488a` / `sweetlog-0239-0.bin`（`7,998` 行，0 真错）：`cap=0x1587031f`（`ah8=1 cs=1`）、`MNTK_SSD=1`（`max-segs=64`）、实锤 **ABL 仅开 `lanes=1/1`（`avail=2/2`, HS-G3B）** 与 **首启 10 s 读 `734.6 MiB` 大锁争用高达 `81.21` 线程·秒（`13,563` 次阻塞，均等 `6.0 ms` vs 实际读 `277 us`）** |
 | `U1` | Track U | ✅ 已闭环（`0240`） | `47ecc9a` / `sweetlog-0240-0.bin`（`6,437` 行，0 真错）：统一 `IOQcomUFS` 独占 `/arm-io/ufshci`（0 写启动）、`sweet_ufs.c` 彻底零 MMIO 瘦身、实机扫出 **`parts=100(l0=31,l4=64,l5=5)`**、`rw=1` 仅 `userdata` 可写（99/100 只读）、**LUN 4 `modem_a=1(fat=1)`** 校验通过、**LUN 5 `efs=4`**（`modemst1/2`/`fsg`/`fsc`）全定位 |
 | `U2` | Track U | ✅ 已闭环（`0241`） | `f363c48` / `sweetlog-0241-0.bin`（`7,830` 行，0 真错）：GIC SPI 265（`INTID 297`）直通硬中断 **`irq-cmds=39,489 / irqs=39,489`（精确 1:1 零杂散、`99.975%` 真中断完成、`spur=0 err=0`）** + 64 KiB 非缓存 WCOMB 描述符（`wcomb=1`，零描述符刷 Cache）+ `boot-15s` 整簇掉电跃升至 `3,669 ms`（+2.8×） |
-| `U3` | Track U | 🔄 构建验证中（`0242`） | `IOQcomUFS` 32 槽位并发 UTRL（`QD=32`）+ 细粒度 `fSlotLock` + 直连零拷贝 SG-PRDT（128 KiB WCOMB 描述符池，单测 T1..T6 + 15/15 变异全杀） |
-| `U4` | Track U | ⬜ 已确认实施 | UniPro `lanes=1/1 → 2/2`（HS-G3B 双通道带宽翻倍 `5.8 → 11.6 Gbps`） |
+| `U3` | Track U | ✅ 已闭环（`0242`） | `b8d9964` / `sweetlog-0242-0.bin`（`43,917` 行，0 真 `[ERR]`）：32 槽位并发 UTRL **`max-inflight=25`**（`qd=32`, `slot-waits=0`）、大锁争用 **`lk=0/0ms`**（较 `U0` 基线 `81.21` 线程·秒 **100% 归零**！）、直连零拷贝 SG-PRDT **`sg=39,580/1,510,884KB` (`1.44 GiB`, `98.5%` 零拷贝命中)** + `1,378` 次多槽合并中断（`spur=0 err=0`） |
+| `U4` | Track U | 🔄 构建验证中（`0243`） | UniPro `lanes=1/1 → 2/2`（HS-G3B 双通道带宽翻倍 `5.8 → 11.6 Gbps`，含 `conn=2/2` 预检、`ufslanes=1` A/B 与异常自动回滚） |
 | `H0` | Track H | ⬜ 待启动 | `IOQcomSCM` SMC64 + PAS 只读探测 |
 | `H1` | Track H | ⬜ 待启动 | `IOQcomTcsrMutex` + `IOQcomSMEM` v12 |
 | `H2` | Track H | ⬜ 待启动 | `IOQcomAPCS` + `IOQcomQMP` (`SPI 389`) |

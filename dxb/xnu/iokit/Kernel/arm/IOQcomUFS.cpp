@@ -44,6 +44,7 @@ constexpr uint64_t kUfsCmdTimeoutNs   = 5ull * 1000000000ull;
 constexpr uint64_t kUfsCmdSpinNs      = 50ull * 1000ull;
 constexpr uint64_t kUfsCmdSleepNs     = 200ull * 1000ull;
 constexpr uint64_t kUfsUicTimeoutNs   = 50ull * 1000000ull;
+constexpr uint64_t kUfsUicPwrTimeoutNs= 500ull * 1000000ull;
 constexpr uint32_t kUfsMaxBounceBlks  = kIOQcomUfsBounceSize / kIOQcomUfsBlockSize;
 
 struct UfsUtrd {
@@ -371,6 +372,10 @@ IOQcomUFS::init(OSDictionary *dictionary)
 	fDirectSgEnabled = true;
 	fQueueDepth = kIOQcomUfsCommandPool;
 	fSlotLimitMask = 0xffffffffu;
+	fLinkTxLanes = 0u;
+	fLinkRxLanes = 0u;
+	fLinkGear = 0u;
+	fLinkSeries = 0u;
 	fIrqRegistered = false;
 	fIrqEnabled = false;
 	fSlotAllocMask = 0u;
@@ -422,6 +427,10 @@ IOQcomUFS::fillSnapshotLocked(IOQcomUfsSnapshot *out) const
 	out->directSgEnabled = fDirectSgEnabled;
 	out->queueDepth      = fQueueDepth;
 	out->maxInFlight     = __atomic_load_n(&fMaxInFlight, __ATOMIC_ACQUIRE);
+	out->linkTxLanes     = fLinkTxLanes;
+	out->linkRxLanes     = fLinkRxLanes;
+	out->linkGear        = fLinkGear;
+	out->linkSeries      = fLinkSeries;
 	out->partitionCount  = fPartitionCount;
 	uint32_t rwCnt = 0u;
 	for (uint32_t i = 0u; i < fPartitionCount; ++i) {
@@ -634,33 +643,226 @@ IOQcomUFS::dmeGetLocked(uint16_t attr, uint32_t *valOut)
 	return kIOReturnSuccess;
 }
 
-void
-IOQcomUFS::probeUniProLinkLocked(void)
+IOReturn
+IOQcomUFS::dmeSetLocked(uint16_t attr, uint32_t val)
 {
+	if (!(read32(kIOQcomUfsRegHcs) & kIOQcomUfsHcsUcRdy) ||
+	    read32(kIOQcomUfsRegUtrldbr) != 0u) {
+		return kIOReturnBusy;
+	}
+	write32(kIOQcomUfsRegIs, kIOQcomUfsIsUccsBit);
+	write32(kIOQcomUfsRegUicArg1, uicArgMib(attr));
+	write32(kIOQcomUfsRegUicArg2, 0u);
+	write32(kIOQcomUfsRegUicArg3, val);
+	write32(kIOQcomUfsRegUicCmd, kIOQcomUfsUicDmeSet);
+	ufsMemoryBarrier();
+
+	uint64_t deadline = 0ULL;
+	nanoseconds_to_absolutetime(kUfsUicTimeoutNs, &deadline);
+	deadline += mach_absolute_time();
+	while (!(read32(kIOQcomUfsRegIs) & kIOQcomUfsIsUccsBit)) {
+		if (mach_absolute_time() > deadline) {
+			return kIOReturnTimeout;
+		}
+		delay(1);
+	}
+	ufsMemoryBarrier();
+	write32(kIOQcomUfsRegIs, kIOQcomUfsIsUccsBit);
+	uint32_t res = read32(kIOQcomUfsRegUicArg2) & 0xffu;
+	return (res == 0u) ? kIOReturnSuccess : kIOReturnIOError;
+}
+
+IOReturn
+IOQcomUFS::dmeSetPwrModeLocked(uint32_t pwrMode, uint32_t *upmcrsOut)
+{
+	if (upmcrsOut) *upmcrsOut = 0u;
+	if (!(read32(kIOQcomUfsRegHcs) & kIOQcomUfsHcsUcRdy) ||
+	    read32(kIOQcomUfsRegUtrldbr) != 0u) {
+		return kIOReturnBusy;
+	}
+	/* Clear both UCCS and UPMS before issuing PA_PWRMODE DME_SET. */
+	write32(kIOQcomUfsRegIs, kIOQcomUfsIsUccsBit | kIOQcomUfsIsUpmsBit);
+	write32(kIOQcomUfsRegUicArg1, uicArgMib(kIOQcomUfsPaPwrMode));
+	write32(kIOQcomUfsRegUicArg2, 0u);
+	write32(kIOQcomUfsRegUicArg3, pwrMode);
+	write32(kIOQcomUfsRegUicCmd, kIOQcomUfsUicDmeSet);
+	ufsMemoryBarrier();
+
+	/* Phase 1: wait for DME_SET command completion (IS.UCCS) without clearing IS.UPMS. */
+	uint64_t cmdDeadline = 0ULL;
+	nanoseconds_to_absolutetime(kUfsUicTimeoutNs, &cmdDeadline);
+	cmdDeadline += mach_absolute_time();
+	while (!(read32(kIOQcomUfsRegIs) & kIOQcomUfsIsUccsBit)) {
+		if (mach_absolute_time() > cmdDeadline) {
+			return kIOReturnTimeout;
+		}
+		delay(1);
+	}
+	ufsMemoryBarrier();
+	write32(kIOQcomUfsRegIs, kIOQcomUfsIsUccsBit);
+	if ((read32(kIOQcomUfsRegUicArg2) & 0xffu) != 0u) {
+		return kIOReturnIOError;
+	}
+
+	/* Phase 2: wait for UniPro PACP_PWR handshake completion (IS.UPMS). */
+	uint64_t pwrDeadline = 0ULL;
+	nanoseconds_to_absolutetime(kUfsUicPwrTimeoutNs, &pwrDeadline);
+	pwrDeadline += mach_absolute_time();
+	while (!(read32(kIOQcomUfsRegIs) & kIOQcomUfsIsUpmsBit)) {
+		if (mach_absolute_time() > pwrDeadline) {
+			return kIOReturnTimeout;
+		}
+		delay(10);
+	}
+	ufsMemoryBarrier();
+	write32(kIOQcomUfsRegIs, kIOQcomUfsIsUpmsBit);
+
+	uint32_t upmcrs = (read32(kIOQcomUfsRegHcs) >> kIOQcomUfsHcsUpmcrsSh) & kIOQcomUfsHcsUpmcrsMsk;
+	if (upmcrsOut) *upmcrsOut = upmcrs;
+	return (upmcrs == kIOQcomUfsUpmcrsLocal) ? kIOReturnSuccess : kIOReturnIOError;
+}
+
+void
+IOQcomUFS::probeUniProLinkLocked(UniProLinkInfo *out)
+{
+	if (out) memset(out, 0, sizeof(*out));
 	uint32_t enabled = 1u;
 	(void)PE_parse_boot_argn("ufsuicprobe", &enabled, sizeof(enabled));
 	if (!enabled) {
 		SWEET_LOG_INFO("SWEET UFS: planID=U0 phase=unipro-probe result=0 detail=skipped\n");
 		return;
 	}
-	uint32_t txGear = 0u, rxGear = 0u, maxHs = 0u, series = 0u;
-	uint32_t actTx = 0u, actRx = 0u, availTx = 0u, availRx = 0u, pwrmode = 0u;
+	UniProLinkInfo info;
+	memset(&info, 0, sizeof(info));
 	IOReturn firstErr = kIOReturnSuccess, err;
 
-	if ((err = dmeGetLocked(kIOQcomUfsPaTxGear, &txGear)) != kIOReturnSuccess && firstErr == kIOReturnSuccess) firstErr = err;
-	if ((err = dmeGetLocked(kIOQcomUfsPaRxGear, &rxGear)) != kIOReturnSuccess && firstErr == kIOReturnSuccess) firstErr = err;
-	if ((err = dmeGetLocked(kIOQcomUfsPaMaxRxHsGear, &maxHs)) != kIOReturnSuccess && firstErr == kIOReturnSuccess) firstErr = err;
-	if ((err = dmeGetLocked(kIOQcomUfsPaHsSeries, &series)) != kIOReturnSuccess && firstErr == kIOReturnSuccess) firstErr = err;
-	if ((err = dmeGetLocked(kIOQcomUfsPaActTxLanes, &actTx)) != kIOReturnSuccess && firstErr == kIOReturnSuccess) firstErr = err;
-	if ((err = dmeGetLocked(kIOQcomUfsPaActRxLanes, &actRx)) != kIOReturnSuccess && firstErr == kIOReturnSuccess) firstErr = err;
-	if ((err = dmeGetLocked(kIOQcomUfsPaAvailTxLanes, &availTx)) != kIOReturnSuccess && firstErr == kIOReturnSuccess) firstErr = err;
-	if ((err = dmeGetLocked(kIOQcomUfsPaAvailRxLanes, &availRx)) != kIOReturnSuccess && firstErr == kIOReturnSuccess) firstErr = err;
-	if ((err = dmeGetLocked(kIOQcomUfsPaPwrMode, &pwrmode)) != kIOReturnSuccess && firstErr == kIOReturnSuccess) firstErr = err;
+	if ((err = dmeGetLocked(kIOQcomUfsPaTxGear, &info.txGear)) != kIOReturnSuccess && firstErr == kIOReturnSuccess) firstErr = err;
+	if ((err = dmeGetLocked(kIOQcomUfsPaRxGear, &info.rxGear)) != kIOReturnSuccess && firstErr == kIOReturnSuccess) firstErr = err;
+	if ((err = dmeGetLocked(kIOQcomUfsPaMaxRxHsGear, &info.maxHs)) != kIOReturnSuccess && firstErr == kIOReturnSuccess) firstErr = err;
+	if ((err = dmeGetLocked(kIOQcomUfsPaHsSeries, &info.series)) != kIOReturnSuccess && firstErr == kIOReturnSuccess) firstErr = err;
+	if ((err = dmeGetLocked(kIOQcomUfsPaActTxLanes, &info.actTx)) != kIOReturnSuccess && firstErr == kIOReturnSuccess) firstErr = err;
+	if ((err = dmeGetLocked(kIOQcomUfsPaActRxLanes, &info.actRx)) != kIOReturnSuccess && firstErr == kIOReturnSuccess) firstErr = err;
+	if ((err = dmeGetLocked(kIOQcomUfsPaConnTxLanes, &info.connTx)) != kIOReturnSuccess && firstErr == kIOReturnSuccess) firstErr = err;
+	if ((err = dmeGetLocked(kIOQcomUfsPaConnRxLanes, &info.connRx)) != kIOReturnSuccess && firstErr == kIOReturnSuccess) firstErr = err;
+	if ((err = dmeGetLocked(kIOQcomUfsPaAvailTxLanes, &info.availTx)) != kIOReturnSuccess && firstErr == kIOReturnSuccess) firstErr = err;
+	if ((err = dmeGetLocked(kIOQcomUfsPaAvailRxLanes, &info.availRx)) != kIOReturnSuccess && firstErr == kIOReturnSuccess) firstErr = err;
+	if ((err = dmeGetLocked(kIOQcomUfsPaPwrMode, &info.pwrMode)) != kIOReturnSuccess && firstErr == kIOReturnSuccess) firstErr = err;
+
+	fLinkTxLanes = info.actTx;
+	fLinkRxLanes = info.actRx;
+	fLinkGear    = info.rxGear;
+	fLinkSeries  = info.series;
+	if (out) *out = info;
 
 	SWEET_LOG_INFO(
-	    "SWEET UFS: planID=U0 phase=unipro-probe result=%d tx-g=%u rx-g=%u max-hs=%u ser=%u lanes=%u/%u avail=%u/%u pwr=%#x hcs=%#x\n",
-	    ioreturnToErrno(firstErr), txGear, rxGear, maxHs, series, actTx, actRx,
-	    availTx, availRx, pwrmode, read32(kIOQcomUfsRegHcs));
+	    "SWEET UFS: planID=U0 phase=unipro-probe result=%d tx-g=%u rx-g=%u max-hs=%u ser=%u lanes=%u/%u conn=%u/%u avail=%u/%u pwr=%#x hcs=%#x\n",
+	    ioreturnToErrno(firstErr), info.txGear, info.rxGear, info.maxHs, info.series,
+	    info.actTx, info.actRx, info.connTx, info.connRx, info.availTx, info.availRx,
+	    info.pwrMode, read32(kIOQcomUfsRegHcs));
+}
+
+void
+IOQcomUFS::upgradeUniProLanesLocked(UniProLinkInfo *link)
+{
+	if (!link) return;
+	uint32_t wantLanes = 2u;
+	(void)PE_parse_boot_argn("ufslanes", &wantLanes, sizeof(wantLanes));
+	if (wantLanes <= 1u) {
+		SWEET_LOG_INFO("SWEET UFS: planID=U4 phase=lane-upgrade result=0 lanes=%u/%u->%u/%u conn=%u/%u detail=boot-arg-1lane\n",
+		    link->actTx, link->actRx, link->actTx, link->actRx, link->connTx, link->connRx);
+		return;
+	}
+	if (link->actTx >= 2u && link->actRx >= 2u) {
+		SWEET_LOG_INFO("SWEET UFS: planID=U4 phase=lane-upgrade result=0 lanes=%u/%u->%u/%u conn=%u/%u detail=already-2lane\n",
+		    link->actTx, link->actRx, link->actTx, link->actRx, link->connTx, link->connRx);
+		return;
+	}
+	if (link->connTx < 2u || link->connRx < 2u || link->availTx < 2u || link->availRx < 2u) {
+		SWEET_LOG_INFO("SWEET UFS: planID=U4 phase=lane-upgrade result=0 lanes=%u/%u->%u/%u conn=%u/%u avail=%u/%u detail=single-lane-connected\n",
+		    link->actTx, link->actRx, link->actTx, link->actRx,
+		    link->connTx, link->connRx, link->availTx, link->availRx);
+		return;
+	}
+	uint32_t txMode = link->pwrMode & 0xfu;
+	uint32_t rxMode = (link->pwrMode >> 4) & 0xfu;
+	bool isHsFast = ((txMode == 1u || txMode == 4u) && (rxMode == 1u || rxMode == 4u));
+	if (!isHsFast || link->txGear == 0u || link->rxGear == 0u ||
+	    (link->series != 1u && link->series != 2u)) {
+		SWEET_LOG_WARN("SWEET UFS: planID=U4 phase=lane-upgrade result=%d lanes=%u/%u pwr=%#x g=%u/%u ser=%u detail=unsupported-mode\n",
+		    kIOReturnUnsupported, link->actTx, link->actRx, link->pwrMode,
+		    link->txGear, link->rxGear, link->series);
+		return;
+	}
+	if (read32(kIOQcomUfsRegAhit) != 0u || read32(kIOQcomUfsRegUtrldbr) != 0u) {
+		SWEET_LOG_WARN("SWEET UFS: planID=U4 phase=lane-upgrade result=%d detail=host-not-idle\n",
+		    kIOReturnBusy);
+		return;
+	}
+
+	const uint32_t prevTx = link->actTx;
+	const uint32_t prevRx = link->actRx;
+	const uint32_t targetTx = 2u;
+	const uint32_t targetRx = 2u;
+	const uint32_t ver = read32(kIOQcomUfsRegVer);
+
+	auto programMode = [&](uint32_t txLanes, uint32_t rxLanes, uint32_t *upmcrsOut) -> IOReturn {
+		IOReturn rc = kIOReturnSuccess;
+		if ((rc = dmeSetLocked(kIOQcomUfsPaRxGear, link->rxGear)) != kIOReturnSuccess) return rc;
+		if ((rc = dmeSetLocked(kIOQcomUfsPaActRxLanes, rxLanes)) != kIOReturnSuccess) return rc;
+		if ((rc = dmeSetLocked(kIOQcomUfsPaRxTerm, 1u)) != kIOReturnSuccess) return rc;
+		if ((rc = dmeSetLocked(kIOQcomUfsPaTxGear, link->txGear)) != kIOReturnSuccess) return rc;
+		if ((rc = dmeSetLocked(kIOQcomUfsPaActTxLanes, txLanes)) != kIOReturnSuccess) return rc;
+		if ((rc = dmeSetLocked(kIOQcomUfsPaTxTerm, 1u)) != kIOReturnSuccess) return rc;
+		if ((rc = dmeSetLocked(kIOQcomUfsPaHsSeries, link->series)) != kIOReturnSuccess) return rc;
+		if (ver >= 0x300u && link->txGear <= 3u) {
+			if ((rc = dmeSetLocked(kIOQcomUfsPaTxHsAdapt, kIOQcomUfsPaNoAdapt)) != kIOReturnSuccess) return rc;
+		}
+		if ((rc = dmeSetLocked(kIOQcomUfsPaPwrModeUd0, kIOQcomUfsDlFc0Def)) != kIOReturnSuccess) return rc;
+		if ((rc = dmeSetLocked(kIOQcomUfsPaPwrModeUd1, kIOQcomUfsDlTc0Def)) != kIOReturnSuccess) return rc;
+		if ((rc = dmeSetLocked(kIOQcomUfsPaPwrModeUd2, kIOQcomUfsDlAfc0Def)) != kIOReturnSuccess) return rc;
+		if ((rc = dmeSetLocked(kIOQcomUfsDmeLocalFc0, kIOQcomUfsDlFc0Def)) != kIOReturnSuccess) return rc;
+		if ((rc = dmeSetLocked(kIOQcomUfsDmeLocalTc0, kIOQcomUfsDlTc0Def)) != kIOReturnSuccess) return rc;
+		if ((rc = dmeSetLocked(kIOQcomUfsDmeLocalAfc0, kIOQcomUfsDlAfc0Def)) != kIOReturnSuccess) return rc;
+		return dmeSetPwrModeLocked(link->pwrMode, upmcrsOut);
+	};
+
+	uint32_t upmcrs = 0u;
+	IOReturn rc = programMode(targetTx, targetRx, &upmcrs);
+	uint32_t afterTx = prevTx, afterRx = prevRx, afterGear = link->rxGear, afterPwr = link->pwrMode;
+	if (rc == kIOReturnSuccess) {
+		(void)dmeGetLocked(kIOQcomUfsPaActTxLanes, &afterTx);
+		(void)dmeGetLocked(kIOQcomUfsPaActRxLanes, &afterRx);
+		(void)dmeGetLocked(kIOQcomUfsPaRxGear, &afterGear);
+		(void)dmeGetLocked(kIOQcomUfsPaPwrMode, &afterPwr);
+	}
+	if (rc != kIOReturnSuccess || afterTx != targetTx || afterRx != targetRx) {
+		/* Safe automatic rollback to arrival 1-lane config if 2-lane switch did not stick. */
+		uint32_t rbUpmcrs = 0u;
+		IOReturn rbRc = programMode(prevTx, prevRx, &rbUpmcrs);
+		(void)dmeGetLocked(kIOQcomUfsPaActTxLanes, &afterTx);
+		(void)dmeGetLocked(kIOQcomUfsPaActRxLanes, &afterRx);
+		link->actTx = afterTx;
+		link->actRx = afterRx;
+		fLinkTxLanes = afterTx;
+		fLinkRxLanes = afterRx;
+		SWEET_LOG_WARN(
+		    "SWEET UFS: planID=U4 phase=lane-upgrade result=%d lanes=%u/%u->%u/%u conn=%u/%u upmcrs=%u rollback=%d\n",
+		    (rc != kIOReturnSuccess) ? rc : kIOReturnIOError,
+		    prevTx, prevRx, afterTx, afterRx, link->connTx, link->connRx, upmcrs, rbRc);
+		return;
+	}
+
+	link->actTx = afterTx;
+	link->actRx = afterRx;
+	link->rxGear = afterGear;
+	link->pwrMode = afterPwr;
+	fLinkTxLanes = afterTx;
+	fLinkRxLanes = afterRx;
+	fLinkGear = afterGear;
+	SWEET_LOG_INFO(
+	    "SWEET UFS: planID=U4 phase=lane-upgrade result=0 lanes=%u/%u->%u/%u conn=%u/%u gear=%u/%u ser=%u pwr=%#x upmcrs=%u\n",
+	    prevTx, prevRx, afterTx, afterRx, link->connTx, link->connRx,
+	    link->txGear, afterGear, link->series, afterPwr, upmcrs);
 }
 
 bool
@@ -1527,8 +1729,10 @@ IOQcomUFS::activateStorage(sweet_ufs_part_info_t *rootOut, bool *ssdAttrsOut)
 		return rc;
 	}
 
-	/* Probe UniPro link state while link is awake and AH8 is off. */
-	probeUniProLinkLocked();
+	/* Probe UniPro link state and upgrade 1/1 -> 2/2 lanes while link is awake and AH8 is off. */
+	UniProLinkInfo linkInfo;
+	probeUniProLinkLocked(&linkInfo);
+	upgradeUniProLanesLocked(&linkInfo);
 
 	/* Scan LUN 0 (required root), LUN 4 (firmware), and LUN 5 (modem EFS). */
 	fPartitionCount = 0u;
@@ -2011,6 +2215,10 @@ IOQcomUFS::copyStats(sweet_ufs_stats_t *out)
 	out->desc_wcomb      = fDescWcomb ? 1u : 0u;
 	out->irq_active      = __atomic_load_n(&fIrqEnabled, __ATOMIC_ACQUIRE) ? 1u : 0u;
 	out->direct_sg       = fDirectSgEnabled ? 1u : 0u;
+	out->link_tx_lanes   = fLinkTxLanes;
+	out->link_rx_lanes   = fLinkRxLanes;
+	out->link_gear       = fLinkGear;
+	out->link_series     = fLinkSeries;
 	for (unsigned i = 0u; i < 5u; ++i) {
 		out->lat_hist[i] = __atomic_load_n(&fStats.lat_hist[i], __ATOMIC_ACQUIRE);
 	}
