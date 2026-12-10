@@ -923,6 +923,18 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/SweetMDSSPanelSupply.inc 'fCorePreCollapseIntfSel=dp_rd(fMaps[9]->getVirtualAddress(),0x1004);'
             require_marker xnu/iokit/Kernel/arm/SweetMDSSLifecycle.inc 'SWEET MDSS CORE: arc-park op=lower own=0 agg=%u'
             require_marker xnu/iokit/Kernel/arm/SweetMDSSLifecycle.inc 'SWEET MDSS CORE: arc-park op=raise own=4 agg=%u'
+            # 0254: P3 MPSS host companion services (PD-Mapper 64:0x101 + RMTFS 14:1 + TFTP 4096:1) & PIL QMP/SMP2P readiness wait.
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomModemServices.cpp'
+            require_marker xnu/iokit/Kernel/arm/IOQcomModemServices.h 'class IOQcomModemServices : public OSObject'
+            require_marker xnu/iokit/Kernel/arm/IOQcomModemServices.h 'kIOQcomP3PdMapperService      = 64u,'
+            require_marker xnu/iokit/Kernel/arm/IOQcomModemServices.h 'kIOQcomP3RmtfsService         = 14u,'
+            require_marker xnu/iokit/Kernel/arm/IOQcomModemServices.h 'kIOQcomP3TftpService          = 4096u,'
+            require_marker xnu/iokit/Kernel/arm/IOQcomModemServices.cpp 'SWEET P3: planID=P3 phase=pd-mapper result=0'
+            require_marker xnu/iokit/Kernel/arm/IOQcomModemServices.cpp 'SWEET P3: planID=P3 phase=rmtfs result=0'
+            require_marker xnu/iokit/Kernel/arm/IOQcomModemServices.cpp 'SWEET P3: planID=P3 phase=tftp result=0'
+            require_marker xnu/iokit/Kernel/arm/IOQcomModemServices.cpp 'SWEET P3: planID=P3 phase=ready result=0'
+            require_marker xnu/iokit/Kernel/arm/IOQcomPIL.cpp 'qs.state == kIOQcomQmpChannelConnected'
+            require_marker xnu/iokit/Kernel/arm/IOQcomPIL.cpp 'IOQcomPIL::readModemFile('
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

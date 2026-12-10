@@ -53,12 +53,14 @@ enum : uint32_t {
 	kIOQcomQmiErrEncoding         = 58u,
 	kIOQcomQmiErrNotSupported     = 94u,
 
-	/* Well-known Qualcomm QMI service IDs (used in Track P). */
+	/* Well-known Qualcomm QMI / QRTR service IDs (used in Track P). */
 	kIOQcomQmiSvcDms              = 2u,    /* Device Management Service (MPSS) */
-	kIOQcomQmiSvcRmtfs            = 14u,   /* Remote Filesystem (P3) */
+	kIOQcomQmiSvcRmtfs            = 14u,   /* Remote Filesystem (P3, instance 1) */
 	kIOQcomQmiSvcSysmon           = 23u,   /* Subsystem Monitor (ADSP/MPSS) */
-	kIOQcomQmiSvcPdMapper         = 42u,   /* Protection Domain Mapper (P3) */
+	kIOQcomQmiSvcPdMapper         = 64u,   /* SERVREG_LOC / PD-Mapper (P3, 0x40, instance 0x101) */
+	kIOQcomQmiSvcServregNotif     = 66u,   /* SERVREG_NOTIF / PDR (0x42) */
 	kIOQcomQmiSvcWlfw             = 69u,   /* WLAN Firmware (WCN3990) */
+	kIOQcomQmiSvcTftp             = 4096u, /* Qualcomm TFTP over QRTR (P3, 0x1000, instance 1) */
 };
 
 struct IOQcomQmiHeader {

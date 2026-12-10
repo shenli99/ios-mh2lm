@@ -40,6 +40,7 @@
 #include "IOQcomQRTR.h"
 
 class SweetRPMh;
+class IOQcomModemServices;
 
 enum : uint32_t {
 	kIOQcomPilAbiVersion          = 1u,
@@ -216,6 +217,11 @@ public:
 
 	IOReturn copySubsysState(uint32_t subsysIdx, IOQcomPilSubsysState *out);
 
+	/* Read-only modem_a FAT access for P3 host services (PD-Mapper .jsn & TFTP). */
+	IOReturn statModemFile(const char *relPath, uint32_t *sizeOut);
+	IOReturn readModemFile(const char *relPath, void *dst, uint32_t dstCap,
+	    uint32_t *actualOut = NULL);
+
 	/* Trigger UFS-ready dry-run (called via UFS callback or host tests). */
 	void notifyUfsReady(void);
 
@@ -248,6 +254,8 @@ protected:
 	IOService            *fProvider;
 	SweetRPMh            *fRpmh;
 	uint64_t              fRpmhClient;
+	IOQcomModemServices  *fModemServices;
+	bool                  fP3Enabled;
 	thread_call_t         fDryRunCall;
 	IOQcomFatVolume       fFat;
 

@@ -82,8 +82,8 @@ enum : uint32_t {
 	/* Qualcomm VMIDs & permissions for assignMem(). */
 	kIOQcomVmHlos                = 3u,
 	kIOQcomVmMssMsa              = 15u,
-	kIOQcomVmWlan                = 18u,
-	kIOQcomVmWlanCe              = 19u,
+	kIOQcomVmWlan                = 24u,  /* QCOM_SCM_VMID_WLAN (0x18) */
+	kIOQcomVmWlanCe              = 25u,  /* QCOM_SCM_VMID_WLAN_CE (0x19) */
 	kIOQcomPermExec              = 0x1u,
 	kIOQcomPermWrite             = 0x2u,
 	kIOQcomPermRead              = 0x4u,

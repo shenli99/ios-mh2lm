@@ -931,6 +931,7 @@ def run_build_and_test(src_pil_cpp: str, tag: str) -> tuple[bool, str]:
             '-Wshorten-64-to-32', '-Wimplicit-int-conversion',
             '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
             '-DARM64_BOARD_CONFIG_MH2LM=1',
+            '-DSWEET_PIL_HOST_TEST=1',
             '-I', str(t), '-I', str(arm_dir),
             str(arm_dir / 'IOQcomPIL.cpp'),
             str(arm_dir / 'harness.cpp'),

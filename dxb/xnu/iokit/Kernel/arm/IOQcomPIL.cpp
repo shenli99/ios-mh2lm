@@ -17,6 +17,9 @@
 #include "IOQcomUFS.h"
 #include "IOQcomSMEM.h"
 #include "SweetRPMh.h"
+#if !defined(SWEET_PIL_HOST_TEST)
+#include "IOQcomModemServices.h"
+#endif
 #define SWEET_LOG_SINK IOLog
 #include "../../../bsd/dev/sweet_log_level.h"
 
@@ -695,6 +698,8 @@ IOQcomPIL::init(OSDictionary *dictionary)
 	fProvider = NULL;
 	fRpmh = NULL;
 	fRpmhClient = 0ULL;
+	fModemServices = NULL;
+	fP3Enabled = true;
 	fDryRunCall = NULL;
 	fMode = 2u;
 	fReady = false;
@@ -999,6 +1004,63 @@ IOQcomPIL::waitForBootDeps(uint32_t subsysIdx)
 		bool r2 = pilWaitForServiceClass("SweetRPMh", kDepTimeoutNs);
 		rpmhOk = r1 && r2;
 	}
+	/* Wait for async post-start readiness on QMP (AOP LIAM handshake), SMP2P
+	 * (SMEM outbound item), GLINK (SMEM TX FIFO), and QRTR so bootSubsystem()
+	 * never races kIOReturnNotReady right after IORegistry publication. */
+	if (scmOk && qmpOk && smpOk && glOk && qrtrOk && rpmhOk) {
+		IOQcomQMP   *qmp   = cfg.qmpName ? IOQcomQMP::copyController() : NULL;
+		IOQcomSMP2P *smp2p = (cfg.smp2pEdge != kIOQcomPilNoEdge) ? IOQcomSMP2P::copyController() : NULL;
+		IOQcomGLINK *glink = (cfg.glinkEdge != kIOQcomPilNoEdge) ? IOQcomGLINK::copyController() : NULL;
+		IOQcomQRTR  *qrtr  = (cfg.glinkEdge != kIOQcomPilNoEdge) ? IOQcomQRTR::copyController() : NULL;
+		bool qmpOpen = (qmp == NULL);
+		bool smpUp   = (smp2p == NULL);
+		bool glUp    = (glink == NULL);
+		bool qrtrUp  = (qrtr == NULL);
+		for (unsigned step = 0u; step < 250u; ++step) {
+			if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) break;
+			if (!qmpOpen && qmp) {
+				IOQcomQmpSnapshot qs;
+				memset(&qs, 0, sizeof(qs));
+				if (qmp->copySnapshot(&qs) == kIOReturnSuccess &&
+				    qs.ready && qs.state == kIOQcomQmpChannelConnected) {
+					qmpOpen = true;
+				}
+			}
+			if (!smpUp && smp2p) {
+				IOQcomSmp2pEdgeSnapshot ss;
+				memset(&ss, 0, sizeof(ss));
+				if (smp2p->copyEdgeSnapshot(cfg.smp2pEdge, &ss) == kIOReturnSuccess &&
+				    ss.outReady) {
+					smpUp = true;
+				}
+			}
+			if (!glUp && glink) {
+				IOQcomGlinkEdgeSnapshot gs;
+				memset(&gs, 0, sizeof(gs));
+				if (glink->copyEdgeSnapshot(cfg.glinkEdge, &gs) == kIOReturnSuccess &&
+				    gs.smemReady) {
+					glUp = true;
+				}
+			}
+			if (!qrtrUp && qrtr) {
+				IOQcomQrtrSnapshot qrs;
+				memset(&qrs, 0, sizeof(qrs));
+				if (qrtr->copySnapshot(&qrs) == kIOReturnSuccess && qrs.ready) {
+					qrtrUp = true;
+				}
+			}
+			if (qmpOpen && smpUp && glUp && qrtrUp) break;
+			IOSleep(20u);
+		}
+		if (qmp)   qmp->release();
+		if (smp2p) smp2p->release();
+		if (glink) glink->release();
+		if (qrtr)  qrtr->release();
+		qmpOk  = qmpOpen;
+		smpOk  = smpUp;
+		glOk   = glUp;
+		qrtrOk = qrtrUp;
+	}
 	SWEET_LOG_INFO(
 	    "SWEET PIL: planID=P1 phase=deps-ready subsys=%s scm=%u qmp=%u smp2p=%u glink=%u qrtr=%u rpmh=%u\n",
 	    cfg.name, scmOk ? 1u : 0u, qmpOk ? 1u : 0u, smpOk ? 1u : 0u,
@@ -1112,6 +1174,39 @@ IOQcomPIL::ensureFatMountedLocked(void)
 {
 	if (fFat.isMounted()) return kIOReturnSuccess;
 	return fFat.mount(&IOQcomPIL::fatReadAdapter, this);
+}
+
+IOReturn
+IOQcomPIL::statModemFile(const char *relPath, uint32_t *sizeOut)
+{
+	if (!relPath || !sizeOut || !fLock) return kIOReturnBadArgument;
+	IOLockLock(fLock);
+	if (!fReady || fStopping) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotReady;
+	}
+	IOReturn rc = ensureFatMountedLocked();
+	IOLockUnlock(fLock);
+	if (rc != kIOReturnSuccess) return rc;
+	bool isDir = false;
+	rc = fFat.statFile(relPath, sizeOut, NULL, &isDir);
+	if (rc != kIOReturnSuccess) return rc;
+	return isDir ? kIOReturnBadArgument : kIOReturnSuccess;
+}
+
+IOReturn
+IOQcomPIL::readModemFile(const char *relPath, void *dst, uint32_t dstCap, uint32_t *actualOut)
+{
+	if (!relPath || !dst || !fLock) return kIOReturnBadArgument;
+	IOLockLock(fLock);
+	if (!fReady || fStopping) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotReady;
+	}
+	IOReturn rc = ensureFatMountedLocked();
+	IOLockUnlock(fLock);
+	if (rc != kIOReturnSuccess) return rc;
+	return fFat.readFile(relPath, dst, dstCap, actualOut);
 }
 
 IOReturn
@@ -1657,12 +1752,32 @@ IOQcomPIL::runDryRunWork(void)
 	    "SWEET PIL: planID=P0 phase=ready result=0 mode=%u ok-mask=%#x writes=0\n",
 	    fMode, okMask);
 
-	/* P1: Under default mode >= 2, bring up real-silicon ADSP (PAS 1) cleanly once all
-	 * hetero IPC + single-writer SweetRPMh dependencies are live! */
+	/* P1 + P3: Under default mode >= 2, wait for all hetero IPC + single-writer
+	 * SweetRPMh dependencies, start P3 host companion services (PD-Mapper / RMTFS /
+	 * TFTP) BEFORE live DSP boots so QRTR automatically advertises them on every
+	 * GLINK edge open, then bring up real-silicon ADSP (PAS 1)! */
 	if (fMode >= 2u && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) &&
 	    (okMask & (1u << kIOQcomPilSubsysAdsp)) != 0u) {
 		if (waitForBootDeps(kIOQcomPilSubsysAdsp) &&
 		    !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+#if !defined(SWEET_PIL_HOST_TEST)
+			if (fP3Enabled) {
+				IOQcomModemServices *ms = OSTypeAlloc(IOQcomModemServices);
+				if (ms && ms->init()) {
+					IOReturn p3rc = ms->startServices(this);
+					if (p3rc == kIOReturnSuccess) {
+						IOLockLock(fLock);
+						fModemServices = ms;
+						IOLockUnlock(fLock);
+					} else {
+						ms->stopServices();
+						ms->release();
+					}
+				} else if (ms) {
+					ms->release();
+				}
+			}
+#endif
 			IOReturn brc = bootSubsystem(kIOQcomPilSubsysAdsp, kIOQcomPilDefaultReadyMs);
 			SWEET_LOG_INFO(
 			    "SWEET PIL: planID=P1 phase=ready subsys=adsp result=%d mode=%u\n",
@@ -1689,6 +1804,16 @@ IOQcomPIL::shutdownAllBooted(uint32_t stopTimeoutMs)
 		    "SWEET PIL: planID=P1 phase=shutdown subsys=%s pas=%u result=%d\n",
 		    kPilSubsysTable[i].name, kPilSubsysTable[i].pasId, rc);
 	}
+#if !defined(SWEET_PIL_HOST_TEST)
+	IOLockLock(fLock);
+	IOQcomModemServices *ms = fModemServices;
+	fModemServices = NULL;
+	IOLockUnlock(fLock);
+	if (ms) {
+		ms->stopServices();
+		ms->release();
+	}
+#endif
 }
 
 extern "C" void
@@ -1720,7 +1845,10 @@ IOQcomPIL::start(IOService *provider)
 	/* sweetpil=0 disabled, 1 P0 read-only dry-run only, 2 P0 + P1 live ADSP (default). */
 	uint32_t mode = 2u;
 	(void)PE_parse_boot_argn("sweetpil", &mode, sizeof(mode));
+	uint32_t p3Mode = 1u;
+	(void)PE_parse_boot_argn("sweetp3", &p3Mode, sizeof(p3Mode));
 	fMode = mode;
+	fP3Enabled = (p3Mode != 0u);
 	if (mode == 0u) {
 		SWEET_LOG_INFO("SWEET PIL: planID=P0 phase=start result=0 detail=boot-arg-disabled writes=0\n");
 		IOService::stop(provider);
@@ -1810,6 +1938,13 @@ IOQcomPIL::releaseResources(void)
 		thread_call_free(fDryRunCall);
 		fDryRunCall = NULL;
 	}
+#if !defined(SWEET_PIL_HOST_TEST)
+	if (fModemServices) {
+		fModemServices->stopServices();
+		fModemServices->release();
+		fModemServices = NULL;
+	}
+#endif
 	if (fRpmh) {
 		if (fRpmhClient != 0ULL) {
 			(void)fRpmh->detachConsumer(fRpmhClient);
