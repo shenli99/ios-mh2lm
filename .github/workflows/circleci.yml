@@ -775,6 +775,18 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomTcsrMutex.cpp 'SWEET TCSR: planID=H1 phase=start result=0'
             require_marker xnu/iokit/Kernel/arm/IOQcomSMEM.cpp 'SWEET SMEM: planID=H1 phase=start result=0'
             require_marker xnu/iokit/Kernel/arm/IOQcomSMEM.cpp 'IOQcomSMEM::allocItem('
+            # 0245: H2 IOQcomAPCS (0x17c0000C IPC doorbell) + IOQcomQMP (0x0c300000 LIAM v1 + GIC SPI 389 INTID 421).
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomAPCS.cpp'
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomQMP.cpp'
+            require_marker xnu/iokit/KernelConfigTables.cpp "'IONameMatch'     = 'qcom,sm8150-apcs-hmss-global';"
+            require_marker xnu/iokit/KernelConfigTables.cpp "'IONameMatch'     = 'qcom,sm8150-qmp-aop';"
+            require_marker xnu/iokit/Kernel/arm/IOQcomAPCS.cpp 'IOQcomAPCS::ringBit('
+            require_marker xnu/iokit/Kernel/arm/IOQcomAPCS.cpp 'SWEET APCS: planID=H2 phase=start result=0'
+            require_marker xnu/iokit/Kernel/arm/IOQcomQMP.cpp 'IOQcomQMP::openChannel('
+            require_marker xnu/iokit/Kernel/arm/IOQcomQMP.cpp 'IOQcomQMP::sendPacket('
+            require_marker xnu/iokit/Kernel/arm/IOQcomQMP.cpp 'SWEET QMP: planID=H2 phase=probe result=0'
+            require_marker xnu/iokit/Kernel/arm/IOQcomQMP.cpp 'SWEET QMP: planID=H2 phase=handshake result=0'
+            require_marker xnu/iokit/Kernel/arm/IOQcomSCM.cpp 'p1=s(%lld,%#llx)/f(%lld,%#llx)'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=executor result=0 channel=display drv=%u owner=%s intid=%u epoch=%u windows=%u ranges=%u stores=0 writes-at-start=0 workloop=own'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=line result=0 channel=display drv=%u intid=%u epoch=%u owner=channel; ACTIVE completion on own workloop, no status polling'
             require_marker xnu/iokit/Kernel/arm/IOQcomRSC.cpp 'SWEET DISP RSC: phase=install result=0 channel=display drv=%u epoch=%u detail=completion-client'

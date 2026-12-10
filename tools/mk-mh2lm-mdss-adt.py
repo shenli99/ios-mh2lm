@@ -525,6 +525,32 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
                                ('reg', 0, encode(((0x86000000, 0x200000),))),
                                ('sweet,smem-abi', 0, struct.pack('<I', 1))]
             arm.children.append(smem_node)
+        if not any(n.name == 'apcs-ipc' for n in arm.children):
+            # H2a (0245): SM8150 APCS HMSS Global IPC doorbell block (0x17c00000 / 0x1000,
+            # IPC write-1-to-ring register at +0x0c; strictly 0 writes at start).
+            apcs_node = adt.Node()
+            apcs_node.props = [('name', 0, b'apcs-ipc\0'),
+                               ('compatible', 0, b'qcom,sm8150-apcs-hmss-global\0'),
+                               ('reg', 0, encode(((0x17c00000, 0x1000),))),
+                               ('sweet,apcs-ipc-offset', 0, struct.pack('<I', 0x0c)),
+                               ('sweet,apcs-abi', 0, struct.pack('<I', 1))]
+            arm.children.append(apcs_node)
+        if not any(n.name == 'aop-qmp' for n in arm.children):
+            # H2b (0245): SM8150 AOSS QMP AOP mailbox (MSGRAM 0x0c300000 / 0x1000,
+            # APCS TX doorbell bit 0, RX GIC SPI 389 -> INTID 421 edge-rising).
+            qmp_node = adt.Node()
+            qmp_node.props = [('name', 0, b'aop-qmp\0'),
+                              ('compatible', 0, b'qcom,sm8150-qmp-aop\0'),
+                              ('reg', 0, encode(((0x0c300000, 0x1000),))),
+                              ('sweet,qmp-doorbell-bit', 0, struct.pack('<I', 0)),
+                              ('sweet,qmp-abi', 0, struct.pack('<I', 1))]
+            ph = gic_phandle()
+            if ph:
+                qmp_node.props.extend([
+                    ('interrupt-parent', 0, struct.pack('<I', ph)),
+                    ('interrupts', 0, struct.pack('<III', 421, 0, 1)),
+                ])
+            arm.children.append(qmp_node)
     if qupv3_2 and not any(n.name == 'qupv3-2' for n in arm.children):
         # Q2/Q3/G3: ADT-driven QUPv3_2 wrapper (0x00cc0000) with child generic
         # GENI SE17 I2C controller (0x00c80000, 400 kHz, gpio55/56 func=1,

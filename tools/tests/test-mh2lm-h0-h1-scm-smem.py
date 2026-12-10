@@ -573,7 +573,7 @@ int main() {
     IOQcomScmSnapshot ssnap;
     assert(scm->copySnapshot(&ssnap) == kIOReturnSuccess);
     assert(ssnap.ready && ssnap.smc64 && ssnap.availMask == 0x3fu && ssnap.pasMask == 0x7fu);
-    assert(hasLog("planID=H0 phase=probe result=0 smc64=1 avail=0x3f pas=0x7f(adsp=1 mpss=1 venus=1 slpi=1 zap=1 ipa=1 cdsp=1)"));
+    assert(hasLog("planID=H0 phase=probe result=0 smc64=1 avail=0x3f pas=0x7f(a=1 m=1 v=1 s=1 z=1 i=1 c=1)"));
 
     // SCM_INTERRUPTED x6 session retry + EBUSY retry
     gTz.interruptCountdown = 2;

@@ -1,6 +1,6 @@
 # MH2LM 异核通信栈（SCM / SMEM / GLINK / SMP2P / PIL / QRTR / QMI）与 UFS 存储优化总计划
 
-> **状态**：🚀 **活跃推进中（Track U `U0`–`U4` 已 100% 实机闭环，Track H `H0 + H1` `0244` 构建验证中）**
+> **状态**：🚀 **活跃推进中（Track U `U0`–`U4` 已 100% 实机闭环；Track H `H0 + H1` `0244` 已实机闭环，`H2` `0245` 构建验证中）**
 > **制定日期**：2026-12-09（2026-12-10 评审确认并启动执行，`U0`–`U2` 已实机收口）
 > **适用基线**：LG G8X ThinQ（`mh2lm` / Qualcomm SM8150），基于 `0238`（`1540962` / `effd89b`，`D1–D4` 100% 零拷贝显示 + `4.75 GiB` RAM + `PSCI-2b` 96% C4 深睡全部实机闭环）。
 > **参考来源**：`ref/hackios-raphael`（同平台 SM8150 异核实机验证经验）、`android_kernel_lge_sm8150`（LG G8X 设备树与保留内存真值）、`COM7_PartitionsList.xml`（LG G8X UFS 多 LUN 分区表）、Linux `ufshcd` / `qcom_scm` / `qcom_glink_smem` / `qcom_q6v5_pas`。
@@ -191,9 +191,9 @@ flowchart LR
 | `U2` | Track U | ✅ 已闭环（`0241`） | `f363c48` / `sweetlog-0241-0.bin`（`7,830` 行，0 真错）：GIC SPI 265（`INTID 297`）直通硬中断 **`irq-cmds=39,489 / irqs=39,489`（精确 1:1 零杂散、`99.975%` 真中断完成、`spur=0 err=0`）** + 64 KiB 非缓存 WCOMB 描述符（`wcomb=1`，零描述符刷 Cache）+ `boot-15s` 整簇掉电跃升至 `3,669 ms`（+2.8×） |
 | `U3` | Track U | ✅ 已闭环（`0242`） | `b8d9964` / `sweetlog-0242-0.bin`（`43,917` 行，0 真 `[ERR]`）：32 槽位并发 UTRL **`max-inflight=25`**（`qd=32`, `slot-waits=0`）、大锁争用 **`lk=0/0ms`**（较 `U0` 基线 `81.21` 线程·秒 **100% 归零**！）、直连零拷贝 SG-PRDT **`sg=39,580/1,510,884KB` (`1.44 GiB`, `98.5%` 零拷贝命中)** + `1,378` 次多槽合并中断（`spur=0 err=0`） |
 | `U4` | Track U | ✅ 已闭环（`0243`） | `f02c775` / `sweetlog-0243-0.bin`（`43,867` 行，0 真 `[ERR]`）：实机 **`conn=2/2`** 一次升档 **`lanes=1/1->2/2 gear=3/3 ser=2 pwr=0x11 upmcrs=1`**（物理带宽 `5.8 → 11.6 Gbps` 翻倍！）、并发打满 **`max-inflight=32/32`**（`slot-waits=1`、`lk=0/0ms`）、`sg=37,813/1,405,748KB`（`98.55%` 零拷贝）、`83.2%` 命令 `<500 us` 完成；**Track U 100% 收官！** |
-| `H0` | Track H | 🔄 构建验证中（`0244`） | `IOQcomSCM` SMC64 + `x6` 会话重试 + 间接 DMA 页 + PAS/AssignMem API + 启动只读 6 调用 / 7 PAS 探测 |
-| `H1` | Track H | 🔄 构建验证中（`0244`） | `IOQcomTcsrMutex`（`0x01f40000`, 0 写启动）+ `IOQcomSMEM` v12（`0x86000000/2M WCOMB`, `$TOC`/`SIII`/`$PRT`, 0 写启动 + `getItem`/`allocItem`） |
-| `H2` | Track H | ⬜ 待启动 | `IOQcomAPCS` + `IOQcomQMP` (`SPI 389`) |
+| `H0` | Track H | ✅ 已闭环（`0244`） | `ea1514c` / `sweetlog-0244-0.bin`（`5,780` 行，0 真 `[ERR]`）：`smc64=1`、**`avail=0x3f`**（全部 6 个 PIL/MP 调用均受 LG G8X TZ 支持）、`dma=0xc446c000 writes=0`；实锤 SM8150 TZ 特性：`PAS_IS_SUPPORTED (0x0207)` 对 7 个 ID 均返回 `0`（与 LG 官方 `subsys-pil-tz.c` 不调用 `0x0207` 及 `hackios-raphael` 实测一致），Track P 不以此为前置拦截 |
+| `H1` | Track H | ✅ 已闭环（`0244`） | `ea1514c` / `sweetlog-0244-0.bin`：`IOQcomTcsrMutex` `0x1f40000/0x20000 locks=32 owner3=0 writes=0`；`IOQcomSMEM` `0x86000000/2048KB ver=0xc0000(v12) toc=17 items=625 gprt=1(712KB/679KB) pmask=0x12e(5: MPSS/ADSP/SLPI/CDSP/TZ) soc137=1(252B) writes=0`（WCOMB 映射） |
+| `H2` | Track H | 🔄 构建验证中（`0245`） | `IOQcomAPCS`（`0x17c00000 +0x0c` 32 位门铃，0 写启动）+ `IOQcomQMP`（`0x0c300000` MSGRAM `LIAM` v1 双向握手 + GIC SPI `389` / `INTID 421` 边沿真中断） |
 | `H3` | Track H | ⬜ 待启动 | `IOQcomSMP2P`（真中断 + `STOP_ACK` 栅栏） |
 | `H4` | Track H | ⬜ 待启动 | `IOQcomGLINK`（真中断 + `dsb ld` + 完整状态机） |
 | `H5` | Track H | ⬜ 待启动 | `IOQcomQRTR`（含 `node 0`）+ `IOQcomQMI` |
