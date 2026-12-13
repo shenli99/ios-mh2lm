@@ -285,7 +285,7 @@ int main(){
  assert(s->fExecuting&&voteStatus(s,id,token).state==SweetRPMhPending);
  /* Past the transaction deadline with no completion: nothing about the time
   * that passed turns Pending into Complete. */
- fakeTicks+=200ull*1000ull*1000ull;
+ fakeTicks+=1200ull*1000ull*1000ull;
  tick(s,0);
  assert(!s->fBusy);
  auto failed=voteStatus(s,id,token);
@@ -392,7 +392,7 @@ int main(){
  tick(s);assert(s->fExecuting);
  /* Past the deadline with no completion: the page cannot prove the vote is
   * gone, so it must not act as if it were. */
- fakeTicks+=200ull*1000ull*1000ull;
+ fakeTicks+=1200ull*1000ull*1000ull;
  tick(s,0);
  auto dead=voteStatus(s,id,lost);
  assert(dead.state==SweetRPMhFailed&&dead.result==kIOReturnTimeout&&dead.uncertain);
@@ -617,7 +617,7 @@ int main(){
  ask(s,id,CLOCK,4,2,kIOReturnSuccess,&doomed,&cached);
  assert(!cached&&s->fBusy);
  tick(s);
- fakeTicks+=200ull*1000ull*1000ull;
+ fakeTicks+=1200ull*1000ull*1000ull;
  tick(s,0);
  assert(!s->fBusy&&voteStatus(s,id,doomed).state==SweetRPMhFailed);
  assert(!s->fClockConfirmedValid&&!s->fClockConfirmedToken);

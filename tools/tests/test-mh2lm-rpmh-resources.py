@@ -295,7 +295,7 @@ int main(){
  // programming, uncleared IRQ, stop before/after first write and late event.
  for(unsigned test=0;test<8;++test){fixtures();s=make(n);id=attach(s);messages.clear();
   token=vote(s,id,SweetRailVDDI,{true,1800,1880,62000});
-  if(test==0){tick(s);tick(s,100001);}
+  if(test==0){tick(s);tick(s,1000001);}
   if(test==1){rpmhDrop=0x30;tick(s);assert(s->fBusy);tick(s,1001);}
   if(test==2){tick(s);rpmhKeepIRQ=true;ack(s);}
   if(test==3){s->stop(n);}
@@ -303,8 +303,8 @@ int main(){
   if(test==5){tick(s);regs[TCS+4]=~0u;tick(s);}
   // A late first callback must say program (not falsely report a PMIC ACK
   // timeout); a late cleanup callback must retain the confirmed payload.
-  if(test==6){tick(s,100001);assert(!writes());}
-  if(test==7){tick(s);regs[TCS+4]=1;tick(s);tick(s,100001);}
+  if(test==6){tick(s,1000001);assert(!writes());}
+  if(test==7){tick(s);regs[TCS+4]=1;tick(s);tick(s,1000001);}
   if(test==2){assert(s->fBusy);tick(s,1001);}
   assert(!s->fBusy);q=s->fClients[0].status;
   assert(q.state==SweetRPMhFailed&&q.uncertain==(test!=3));
@@ -444,7 +444,7 @@ int main(){
  arcFixtures();s=make(n);id=attach(s);other=attach(s);tok1=tok2=0;
  tok1=displayVote(s,id,SweetDisplayLowSVS);
  assert(s->requestVote(other,SweetRailPHY,{true,880,880,36000},&tok2)==0&&tok2&&s->fQueue.depth()==1);
- tick(s);tick(s,100001);
+ tick(s);tick(s,1000001);
  assert(s->fPoisoned&&s->fQueue.empty()&&!s->fBusy&&!s->fCurrentValid);
  SweetRPMhStatus qst2=status(s,other,tok2);
  assert(qst2.state==SweetRPMhFailed&&qst2.result==kIOReturnNotReady&&!qst2.uncertain&&!s->fOwned[SweetRailPHY]);
@@ -470,7 +470,7 @@ int main(){
   token=displayVote(s,id,SweetDisplayLowSVS);
   if(stage>0)arcStage(s,0,6);if(stage>1)arcStage(s,1,6);
   if(stage>2)arcStage(s,2,1);if(stage>3)arcStage(s,1,3);
-  tick(s);tick(s,100001);pq=displayStatus(s,id,token);
+  tick(s);tick(s,1000001);pq=displayStatus(s,id,token);
   const unsigned masks[]={0,1,3,7,7};
   assert(pq.state==SweetRPMhFailed&&pq.uncertain&&pq.acknowledged==masks[stage]&&pq.known==masks[stage]);
   assert(s->fPoisoned&&s->fARC->fVotes[0]==SweetDisplayOff);
@@ -825,7 +825,7 @@ int main(){
   assert(sweet_rpmh_irq(37));
   queued.clear();
   assert(s->fIRQPosted);
-  fakeTicks+=200000*1000;s->advance();
+  fakeTicks+=1200000ULL*1000ULL;s->advance();
   assert(!s->fBusy&&s->fRetiredUncertain);
   SweetTransactionStatus st={};
   assert(s->fQuarantine&&s->fQuarantineTcs==tcs&&s->fQuarantineCause==kIOReturnTimeout);

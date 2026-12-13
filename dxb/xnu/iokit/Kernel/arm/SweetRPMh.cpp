@@ -258,6 +258,9 @@ void SweetRPMh::stopIRQ(void)
  fIRQClaimed=false;
  if (fIRQEventAdded) { fIRQEvent->disable(); fLoop->removeEventSource(fIRQEvent); fIRQEventAdded=false; }
 }
+static constexpr uint64_t kSweetRpmhStepTimeoutNS = 1000000000ULL;
+static constexpr uint64_t kSweetRpmhArcTimeoutNS  = 3000000000ULL;
+
 void SweetRPMh::waitCompletion(void)
 {
  uint64_t now=nowNS(),deadline=fDeadline;
@@ -1814,7 +1817,7 @@ IOReturn SweetRPMh::launchRegisterBandwidth(const SweetAppsRequest &request)
  addOperation(b+Address,address);
  addOperation(b+Data,value);
  addOperation(b+Wait,1); addOperation(b+Enable,1); addOperation(b+Control,0); addOperation(b+Control,AMC); addOperation(IRQEnable,0);
- fDeadline=nowNS()+100000000ULL; fTimer->setTimeoutUS(1); return kIOReturnSuccess;
+ fDeadline=nowNS()+kSweetRpmhStepTimeoutNS; fTimer->setTimeoutUS(1); return kIOReturnSuccess;
 }
 
 bool SweetRPMh::loadDisplayPower(void)
@@ -1911,7 +1914,7 @@ IOReturn SweetRPMh::launchClockVote(const SweetAppsRequest &request)
  addOperation(b+Data,level);
  addOperation(b+Wait,1); addOperation(b+Enable,1);
  addOperation(b+Control,0); addOperation(b+Control,AMC); addOperation(IRQEnable,0);
- fDeadline=nowNS()+100000000ULL;
+ fDeadline=nowNS()+kSweetRpmhStepTimeoutNS;
  fTimer->setTimeoutUS(1); return kIOReturnSuccess;
 }
 
@@ -1956,7 +1959,7 @@ IOReturn SweetRPMh::launchClockWithdraw(const SweetAppsRequest &request)
  addOperation(b+Data,level);
  addOperation(b+Wait,1); addOperation(b+Enable,1);
  addOperation(b+Control,0); addOperation(b+Control,AMC); addOperation(IRQEnable,0);
- fDeadline=nowNS()+100000000ULL;
+ fDeadline=nowNS()+kSweetRpmhStepTimeoutNS;
  fTimer->setTimeoutUS(1); return kIOReturnSuccess;
 }
 
@@ -2031,7 +2034,7 @@ IOReturn SweetRPMh::launchArcNamedFloor(const SweetAppsRequest &request)
  addOperation(b+Data,level);
  addOperation(b+Wait,1); addOperation(b+Enable,1);
  addOperation(b+Control,0); addOperation(b+Control,AMC); addOperation(IRQEnable,0);
- fDeadline=nowNS()+100000000ULL;
+ fDeadline=nowNS()+kSweetRpmhStepTimeoutNS;
  fTimer->setTimeoutUS(1); return kIOReturnSuccess;
 }
 
@@ -2148,7 +2151,7 @@ IOReturn SweetRPMh::launchVrmNamedRail(const SweetAppsRequest &request)
  }
  addOperation(b+Wait,fCommandMask); addOperation(b+Enable,fCommandMask);
  addOperation(b+Control,0); addOperation(b+Control,AMC); addOperation(IRQEnable,0);
- fDeadline=nowNS()+100000000ULL;
+ fDeadline=nowNS()+kSweetRpmhStepTimeoutNS;
  fTimer->setTimeoutUS(1); return kIOReturnSuccess;
 }
 
@@ -2315,7 +2318,7 @@ IOReturn SweetRPMh::queueArcStage(void)
  addOperation(b+Data,selector);
  addOperation(b+Wait,1); addOperation(b+Enable,1);
  addOperation(b+Control,0); addOperation(b+Control,AMC); addOperation(IRQEnable,0);
- fStageDeadline=nowNS()+100000000ULL;
+ fStageDeadline=nowNS()+kSweetRpmhStepTimeoutNS;
  fTimer->setTimeoutUS(1); return kIOReturnSuccess;
 }
 
@@ -2357,7 +2360,7 @@ IOReturn SweetRPMh::launchDisplayPower(const SweetAppsRequest &request)
  fARC->describe(status);
  fClients[client].displayStatus=status;
  fArcRequest=true; fCxFloorRequest=false; fRegisterRequest=false; fClockRequest=false; fClientIndex=client;
- fBusy=true; fDeadline=nowNS()+500000000ULL;
+ fBusy=true; fDeadline=nowNS()+kSweetRpmhArcTimeoutNS;
  if (!stages) finish(kIOReturnSuccess,false);
  return kIOReturnSuccess;
 }
@@ -2393,7 +2396,7 @@ IOReturn SweetRPMh::launchCxFloor(const SweetAppsRequest &request)
  fARC->describe(status);
  fClients[client].displayStatus=status;
  fArcRequest=true; fCxFloorRequest=true; fRegisterRequest=false; fClockRequest=false; fClientIndex=client;
- fBusy=true; fDeadline=nowNS()+500000000ULL;
+ fBusy=true; fDeadline=nowNS()+kSweetRpmhArcTimeoutNS;
  if (!stages) finish(kIOReturnSuccess,false);
  return kIOReturnSuccess;
 }
@@ -2833,16 +2836,18 @@ unsigned SweetRPMh::tableIrqs(void *context)
 bool SweetRPMh::completionThunk(void *target)
 {
  SweetRPMh *self=(SweetRPMh *)target;
- if (!self || !self->fAccepting) return false;
- self->completionArrived();
- return true;
+ if (!self || !self->fAccepting || !self->fGateAdded || !self->fGate) return false;
+ /* Serialize delegated IOQcomRSCChannel IRQ completions onto SweetRPMh's own
+  * workloop gate so completionArrived()/advance() never race with fTimer or
+  * client gate actions (prevents false quarantine under boot load). */
+ return self->fGate->runAction(completionAction)==kIOReturnSuccess;
 }
 
 IOReturn SweetRPMh::completionAction(OSObject *owner,void *,void *,void *,void *)
 {
- /* Delegated mode: the channel's top half posted its event source, so the
-  * completion runs on a workloop thread and never inside the channel's lock. */
- (void)SweetRPMh::completionThunk(owner);
+ SweetRPMh *self=(SweetRPMh *)owner;
+ if (!self || !self->fAccepting) return kIOReturnNotReady;
+ self->completionArrived();
  return kIOReturnSuccess;
 }
 
@@ -2979,7 +2984,7 @@ IOReturn SweetRPMh::launchRail(const SweetAppsRequest &request)
  }
  addOperation(b+Wait,fCommandMask); addOperation(b+Enable,fCommandMask);
  addOperation(b+Control,0); addOperation(b+Control,AMC); addOperation(IRQEnable,0);
- fDeadline=nowNS()+100000000ULL;
+ fDeadline=nowNS()+kSweetRpmhStepTimeoutNS;
  fTimer->setTimeoutUS(1); return kIOReturnSuccess;
 }
 
@@ -3064,7 +3069,7 @@ IOReturn SweetRPMh::launchRailProgram(const SweetAppsRequest &request)
  }
  addOperation(b+Wait,fCommandMask); addOperation(b+Enable,fCommandMask);
  addOperation(b+Control,0); addOperation(b+Control,AMC); addOperation(IRQEnable,0);
- fDeadline=nowNS()+100000000ULL;
+ fDeadline=nowNS()+kSweetRpmhStepTimeoutNS;
  fTimer->setTimeoutUS(1); return kIOReturnSuccess;
 }
 
@@ -3330,7 +3335,8 @@ void SweetRPMh::advance(void)
     tcsRead(command+Data),tcsRead(command+CommandStatus));
   }
  };
- if (now>=fDeadline || (fArcRequest && now>=fStageDeadline)) {
+ bool irqReady = fExecuting && !fOperationCount && fIRQObserved;
+ if (!irqReady && (now>=fDeadline || (fArcRequest && now>=fStageDeadline))) {
   diagnose("deadline"); finish(kIOReturnTimeout,true); return;
  }
  /* Every store and every line step of this transaction goes through the one

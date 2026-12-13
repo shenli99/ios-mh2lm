@@ -356,17 +356,34 @@ int main(){
   assert(says("detail=corner-unmappable")&&!s->fARC->holds(0));
   destroy(s,n);dropNub(n);assert(!live&&!liveMaps);reboot();
  }
- /* The per-stage deadline is the channel's, and it is still the 100 ms the
-  * pre-migration chain used: a stage that never answers is not a longer wait. */
+ /* The per-stage deadline is the channel's (1000 ms boot-storm-safe budget):
+  * a stage that never answers still poisons, while an already-observed IRQ
+  * completion that lands slightly past fStageDeadline must complete cleanly! */
  {IOService*n=nub();arcFixtures();resourceMode=2;SweetRPMh*s=make(n);uint64_t id=attach(s);
   displayVote(s,id,SweetDisplayLowSVS);
-  assert(s->fStageDeadline==fakeTicks+100000000ULL);
+  assert(s->fStageDeadline==fakeTicks+1000000000ULL);
   tick(s);assert(s->fArcRequest&&s->fARC->stage()==0);
   fakeTicks=s->fStageDeadline+1;
   s->fTimer->action(s,s->fTimer);
   assert(!s->fBusy&&s->fPoisoned);
   assert(s->fARC->acknowledged()==0&&!s->fARC->holds(0)&&!s->fARC->fOwned[0]);
   assert(says("SWEET RPMH SNAPSHOT: reason=deadline")&&says("arc-stage=0"));
+  destroy(s,n);dropNub(n);assert(!live&&!liveMaps);reboot();
+ }
+ /* Late-observed IRQ completion (reproduces 0267 boot storm stage-late-us=1076):
+  * once completionArrived() observes the hardware IRQ, advance() must NOT
+  * discard it as a deadline timeout and quarantine the APPS RPMh queue. */
+ {IOService*n=nub();arcFixtures();resourceMode=2;SweetRPMh*s=make(n);uint64_t id=attach(s);
+  displayVote(s,id,SweetDisplayLowSVS);
+  tick(s);assert(s->fArcRequest&&s->fExecuting&&s->fARC->stage()==0);
+  uint32_t b=s->fTCSIndex*0x2a0u, bit=1u<<s->fTCSIndex;
+  /* Hardware completed TCS0 and asserted IRQStatus + CMD_STATUS=0x10101. */
+  regs[TCS+4]|=bit;
+  regs[TCS+b+0x18]=1u;
+  regs[TCS+b+0x3c]=(1u<<8)|(1u<<16);
+  fakeTicks=s->fStageDeadline+1076000ULL;
+  assert(SweetRPMh::completionThunk(s));
+  assert(!s->fPoisoned&&s->fBusy&&s->fOperationCount>0);
   destroy(s,n);dropNub(n);assert(!live&&!liveMaps);reboot();
  }
  puts("PASS: unbound refusal changes nothing, the level map is 48/16/-1 arithmetic and never a voltage,");

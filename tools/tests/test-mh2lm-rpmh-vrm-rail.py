@@ -435,7 +435,7 @@ int main(){
   unsigned w=writes();assert(w>0);
   /* No acknowledgement ever arrives: the deadline expires with the array's
    * status words unable to say whether the three commands landed. */
-  tick(s,100001);
+  tick(s,1000001);
   assert(!s->fBusy);
   SweetRPMhStatus st=status(s,id,t);
   assert(st.uncertain&&st.result!=kIOReturnSuccess&&st.state!=SweetRPMhComplete);
