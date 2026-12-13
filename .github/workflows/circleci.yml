@@ -987,6 +987,15 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomSCM.h 'kIOQcomScmEbusyMaxRetry      = 67u,'
             require_marker xnu/iokit/Kernel/arm/IOQcomPIL.cpp 'SWEET PIL: planID=P1 phase=pas-auth-enter subsys=%s pas=%u'
             require_marker xnu/iokit/Kernel/arm/IOQcomPIL.cpp 'SWEET PIL: planID=P1 phase=pas-auth subsys=%s pas=%u result=%d intr=%llu ebusy=%llu'
+            # 0263: W2 read-only ext4 vendor_a BDF loader + WCN3990 QMI WLFW handshake -> FW_READY_IND (0x21).
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.h 'ioQcomExt4ReadFile('
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.h 'ioQcomWlfwEncodeBdfDownloadReq('
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W2 phase=host-cap result=%d'
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W2 phase=bdf-load result=0'
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W2 phase=bdf-dnld result=%d'
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W2 phase=cal-report result=%d'
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W2 phase=fw-ready result=%d'
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W2 phase=w2-ready result=0'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

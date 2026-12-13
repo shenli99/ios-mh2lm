@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-W0 + W1 host test: Qualcomm SM8150 WCN3990 ICNSS (0257 W0 + 0258 W1).
+W0 + W1 + W2 host test: Qualcomm SM8150 WCN3990 ICNSS (0257 W0 + 0258 W1 + 0263 W2).
 
 Verifies:
   - ADT /arm-io/icnss under --qupv3-2 (0x18800000/0x800000, 12 level-high CE SPIs
@@ -18,13 +18,24 @@ Verifies:
       * T3: sweeticnss=1 (W0 read-only mode): 0 SMMU/SCM/VRM/QDSS writes, FTM MAC read,
             SERVREG_NOTIF (66:46081) PDR subscribe + indication ACK, WLFW 0x0020 probe.
       * T4: sweeticnss=2 (W1 live bring-up): exact trace ordering (IND_REGISTER ->
-            SMMU Stage-1 -> MSA_INFO -> SCM assignMem -> MSA_READY -> CAP_REQ ->
-            4-rail VRM ldoa1/a7/c2/c11 -> QDSS=1) + clean symmetric reverse teardown
-            on stop() (QDSS=0 -> VRM off reverse -> SCM revoke -> SMMU unbind).
+            SMMU Stage-1 -> MSA_INFO -> SCM assignMem -> MSA_READY -> CAP_REQ with
+            1-byte QMI string length prefix fix -> 4-rail VRM ldoa1/a7/c2/c11 -> QDSS=1)
+            + clean symmetric reverse teardown on stop() (QDSS=0 -> VRM off reverse ->
+            SCM revoke -> SMMU unbind).
       * T5: Rollback on mid-flight VRM failure (revokes MSA & unbinds SMMU cleanly).
       * T6: Negative codec tests (MSA bounds/overlap/alignment, multicast/zero MAC,
             PDR domain mismatch, WLFW error responses) + all SWEET logs <= 254 B.
-      * T7: 8/8 targeted mutations killed.
+      * T7: sweeticnss=3 (W2 default full handshake): HOST_CAP (0x34) -> W1 ->
+            DYN_FEATURE_MASK (0x3b) -> wait MSA_READY_IND (0x2b) -> 26,328 B BDF load ->
+            5x 6144 B chunked BDF_DOWNLOAD (0x25, exact byte reassembly & u16 len TLV 0x13) ->
+            CAL_REPORT (0x26, u8 len=0) -> wait FW_READY_IND (0x21) -> MAC_ADDR (0x33) ->
+            w2-ready + symmetric reverse teardown on sweet_icnss_shutdown().
+      * T8: W2 failure rollback on BDF load error AND on FW_READY_IND timeout
+            (resets w1Ready/w2Ready, disables QDSS & 4 VRM rails, revokes MSA, unbinds SMMU).
+      * T9: Read-only ext4 single-file reader ioQcomExt4ReadFile() on crafted multi-extent
+            + depth-1 extent tree + corrupt magic/rec_len/bounds/dir-not-file rejection
+            + real LG G8X vendor_a.bin verification when present on host.
+      * T10: 13/13 targeted W0+W1+W2 mutations killed.
 """
 import importlib.util
 import struct
@@ -467,6 +478,7 @@ HARNESS = r"""
 #include <vector>
 #include <map>
 #include <string>
+#include <tuple>
 #include "IOQcomQRTR.h"
 #include "IOQcomQMI.h"
 #include "IOQcomICNSS.h"
@@ -485,11 +497,21 @@ IONotifier *IOService::gLastNotifier = nullptr;
 class MockQrtr : public IOQcomQRTR {
 public:
     bool autoReply = true;
+    bool injectMsaReadyInd = true;
+    bool injectFwReadyInd = true;
     uint64_t mockFwStatus = 0ULL;
     bool sawIndReg = false;
+    bool sawHostCap = false;
     bool sawMsaInfo = false;
     bool sawMsaReady = false;
     bool sawCap = false;
+    bool sawDynFeat = false;
+    bool sawCalReport = false;
+    bool sawMacAddr = false;
+    uint8_t rxMac[6] = {};
+    uint32_t bdfSegCount = 0u;
+    bool bdfSawEnd = false;
+    std::vector<uint8_t> rxBdf;
     bool sawPdrSub = false;
     bool sawPdrAck = false;
     uint16_t lastPdrAckTxn = 0u;
@@ -572,6 +594,12 @@ public:
                 w.putResult(0u, 0u);
                 w.putU64(0x10u, mockFwStatus);
                 sendReply(42u, hdr.srcPort, qh.txnId, qh.msgId, w.data(), w.length());
+            } else if (qh.msgId == 0x0034u) { /* HOST_CAP */
+                uint32_t daemonSup = 0xffu;
+                assert(rd.readU32(0x10u, &daemonSup) && daemonSup == 0u);
+                sawHostCap = true;
+                w.putResult(0u, 0u);
+                sendReply(42u, hdr.srcPort, qh.txnId, qh.msgId, w.data(), w.length());
             } else if (qh.msgId == 0x002du) { /* MSA_INFO */
                 uint64_t base = 0; uint32_t sz = 0;
                 assert(rd.readU64(0x01u, &base) && base == 0x8bc00000ULL);
@@ -593,18 +621,64 @@ public:
                 sawMsaReady = true;
                 w.putResult(0u, 0u);
                 sendReply(42u, hdr.srcPort, qh.txnId, qh.msgId, w.data(), w.length());
+                if (injectMsaReadyInd) {
+                    injectIndication(42u, hdr.srcPort, 0x002bu, nullptr, 0u);
+                }
             } else if (qh.msgId == 0x0024u) { /* CAP_REQ */
                 sawCap = true;
                 w.putResult(0u, 0u);
-                uint32_t chip[2] = { 0x20u, 0x400u };
+                uint32_t chip[2] = { 0x30224u, 0x4001u };
                 w.putBytes(0x10u, chip, sizeof(chip));
-                w.putU32(0x11u, 0x11u);
-                w.putU32(0x12u, 0x8150u);
-                uint8_t fwv[16] = {};
-                uint32_t v = 0x01020304u;
+                w.putU32(0x11u, 0x0u);
+                w.putU32(0x12u, 0x40060000u);
+                /* Match exact real-silicon WCN3990 TLV 0x13: u32 fw_ver + u8 len (16) + "2021-04-28 10:50" */
+                uint8_t fwv[24] = {};
+                uint32_t v = 0x300e00b4u;
                 memcpy(fwv, &v, 4);
-                memcpy(fwv + 4, "2020-09-01", 10);
-                w.putBytes(0x13u, fwv, 14u);
+                fwv[4] = 16u;
+                memcpy(fwv + 5, "2021-04-28 10:50", 16);
+                w.putBytes(0x13u, fwv, 21u);
+                sendReply(42u, hdr.srcPort, qh.txnId, qh.msgId, w.data(), w.length());
+            } else if (qh.msgId == 0x003bu) { /* DYN_FEATURE_MASK */
+                uint64_t mask = 0ULL;
+                assert(rd.readU64(0x10u, &mask) && mask == 0x01ULL);
+                sawDynFeat = true;
+                w.putResult(0u, 0u);
+                sendReply(42u, hdr.srcPort, qh.txnId, qh.msgId, w.data(), w.length());
+            } else if (qh.msgId == 0x0025u) { /* BDF_DOWNLOAD */
+                uint8_t valid = 0u, isEnd = 0u;
+                uint32_t fileId = 0xffu, totalSz = 0u, segId = 0xffu;
+                const uint8_t *dataTlv = nullptr; uint16_t dataTlvLen = 0u;
+                assert(rd.readU8(0x01u, &valid) && valid == 1u);
+                assert(rd.readU32(0x10u, &fileId) && fileId == 0u);
+                assert(rd.readU32(0x11u, &totalSz) && totalSz == 26328u);
+                assert(rd.readU32(0x12u, &segId) && segId == bdfSegCount);
+                assert(rd.find(0x13u, &dataTlv, &dataTlvLen) && dataTlvLen >= 2u);
+                uint16_t innerLen = (uint16_t)((uint16_t)dataTlv[0] | ((uint16_t)dataTlv[1] << 8));
+                assert((uint32_t)innerLen + 2u == (uint32_t)dataTlvLen);
+                assert(innerLen > 0u && innerLen <= 6144u);
+                assert(rd.readU8(0x14u, &isEnd));
+                assert(!bdfSawEnd);
+                rxBdf.insert(rxBdf.end(), dataTlv + 2u, dataTlv + 2u + innerLen);
+                bdfSegCount++;
+                if (isEnd == 1u) bdfSawEnd = true;
+                w.putResult(0u, 0u);
+                sendReply(42u, hdr.srcPort, qh.txnId, qh.msgId, w.data(), w.length());
+            } else if (qh.msgId == 0x0026u) { /* CAL_REPORT */
+                const uint8_t *meta = nullptr; uint16_t metaLen = 0u;
+                assert(rd.find(0x01u, &meta, &metaLen) && metaLen == 1u && meta[0] == 0u);
+                sawCalReport = true;
+                w.putResult(0u, 0u);
+                sendReply(42u, hdr.srcPort, qh.txnId, qh.msgId, w.data(), w.length());
+                if (injectFwReadyInd) {
+                    injectIndication(42u, hdr.srcPort, 0x0021u, nullptr, 0u);
+                }
+            } else if (qh.msgId == 0x0033u) { /* MAC_ADDR */
+                const uint8_t *m = nullptr; uint16_t ml = 0u;
+                assert(rd.find(0x10u, &m, &ml) && ml == 6u);
+                memcpy(rxMac, m, 6u);
+                sawMacAddr = true;
+                w.putResult(0u, 0u);
                 sendReply(42u, hdr.srcPort, qh.txnId, qh.msgId, w.data(), w.length());
             }
         }
@@ -658,6 +732,8 @@ public:
     std::vector<std::string> trace;
     std::string failVrmRail;
     bool smmuBound = false;
+    bool failBdfLoad = false;
+    std::vector<uint8_t> mockBdf;
 
     bool checkSmmuReadOnly(uint32_t sid, uint32_t sidMask,
         bool *sidFreeOut, uint32_t *freeCbOut, uint32_t *freeSmrOut) override {
@@ -716,7 +792,159 @@ public:
         fWrites++;
         return kIOReturnSuccess;
     }
+    IOReturn loadBdfFile(uint8_t *dst, uint32_t dstCap,
+        uint32_t *sizeOut, bool *fromVendorOut) override {
+        if (failBdfLoad || mockBdf.empty() || mockBdf.size() > dstCap) {
+            return kIOReturnNotFound;
+        }
+        memcpy(dst, mockBdf.data(), mockBdf.size());
+        if (sizeOut) *sizeOut = (uint32_t)mockBdf.size();
+        if (fromVendorOut) *fromVendorOut = true;
+        return kIOReturnSuccess;
+    }
+    bool waitForIndicationFlag(const bool *flag, uint32_t) override {
+        IOLockLock(fLock);
+        bool hit = flag ? *flag : false;
+        IOLockUnlock(fLock);
+        return hit;
+    }
 };
+
+struct MemDisk {
+    std::vector<uint8_t> img;
+};
+
+static bool memDiskReadAt(void *ctx, uint64_t off, void *dst, uint32_t len) {
+    auto *d = (MemDisk *)ctx;
+    if (!d || off > d->img.size() || (uint64_t)len > d->img.size() - off) return false;
+    memcpy(dst, d->img.data() + off, len);
+    return true;
+}
+
+static void putLe16(std::vector<uint8_t> &v, size_t off, uint16_t val) {
+    v[off] = (uint8_t)(val & 0xffu);
+    v[off + 1] = (uint8_t)((val >> 8) & 0xffu);
+}
+static void putLe32(std::vector<uint8_t> &v, size_t off, uint32_t val) {
+    v[off] = (uint8_t)(val & 0xffu);
+    v[off + 1] = (uint8_t)((val >> 8) & 0xffu);
+    v[off + 2] = (uint8_t)((val >> 16) & 0xffu);
+    v[off + 3] = (uint8_t)((val >> 24) & 0xffu);
+}
+
+static MemDisk buildSyntheticExt4(const std::vector<uint8_t> &payload, bool useDepth1Tree) {
+    /* 4 KiB blocks, 64 blocks total (256 KiB):
+     *   blk 0: boot + superblock at 1024
+     *   blk 1: GDT (desc 0: itbl=2)
+     *   blk 2: inode table (inode_size=256, inodes 1..16)
+     *   blk 3: root '/' dir
+     *   blk 4: '/etc' dir (extent 0)
+     *   blk 5: '/etc' dir (extent 1, tests multi-extent directory!)
+     *   blk 6: '/etc/wifi' dir
+     *   blk 7: '/etc/wifi/GLOBAL' dir
+     *   blk 8: optional depth-1 extent index leaf block for bdwlan.bin
+     *   blk 10..11: bdwlan.bin extent 0 (2 blocks = 8192 B)
+     *   blk 15..19: bdwlan.bin extent 1 (5 blocks = 20480 B) */
+    const uint32_t bs = 4096u;
+    MemDisk d;
+    d.img.assign(64u * bs, 0u);
+    size_t sb = 1024u;
+    putLe32(d.img, sb + 0x00u, 32u);      /* s_inodes_count */
+    putLe32(d.img, sb + 0x04u, 64u);      /* s_blocks_count_lo */
+    putLe32(d.img, sb + 0x18u, 2u);       /* s_log_block_size -> 4096 */
+    putLe32(d.img, sb + 0x28u, 32u);      /* s_inodes_per_group */
+    putLe16(d.img, sb + 0x38u, 0xef53u);  /* s_magic */
+    putLe32(d.img, sb + 0x4cu, 1u);       /* s_rev_level = DYNAMIC */
+    putLe16(d.img, sb + 0x58u, 256u);     /* s_inode_size */
+    putLe32(d.img, sb + 0x60u, 0x42u);    /* FILETYPE | EXTENTS */
+
+    /* GDT at block 1: bg_inode_table_lo = 2 */
+    putLe32(d.img, bs + 8u, 2u);
+
+    auto writeInode = [&](uint32_t ino, uint16_t mode, uint32_t size,
+                          const std::vector<std::tuple<uint32_t, uint16_t, uint32_t>> &exts,
+                          bool depth1, uint32_t leafBlk) {
+        size_t off = 2u * bs + (size_t)(ino - 1u) * 256u;
+        putLe16(d.img, off + 0x00u, mode);
+        putLe32(d.img, off + 0x04u, size);
+        putLe32(d.img, off + 0x20u, 0x80000u); /* EXT4_EXTENTS_FL */
+        if (!depth1) {
+            size_t eh = off + 0x28u;
+            putLe16(d.img, eh + 0u, 0xf30au);
+            putLe16(d.img, eh + 2u, (uint16_t)exts.size());
+            putLe16(d.img, eh + 4u, 4u);
+            putLe16(d.img, eh + 6u, 0u);
+            for (size_t i = 0; i < exts.size(); ++i) {
+                size_t ee = eh + 12u + i * 12u;
+                putLe32(d.img, ee + 0u, std::get<0>(exts[i]));
+                putLe16(d.img, ee + 4u, std::get<1>(exts[i]));
+                putLe16(d.img, ee + 6u, 0u);
+                putLe32(d.img, ee + 8u, std::get<2>(exts[i]));
+            }
+        } else {
+            size_t eh = off + 0x28u;
+            putLe16(d.img, eh + 0u, 0xf30au);
+            putLe16(d.img, eh + 2u, 1u);
+            putLe16(d.img, eh + 4u, 4u);
+            putLe16(d.img, eh + 6u, 1u); /* depth=1 */
+            putLe32(d.img, eh + 12u + 0u, 0u);
+            putLe32(d.img, eh + 12u + 4u, leafBlk);
+            putLe16(d.img, eh + 12u + 8u, 0u);
+
+            size_t lh = (size_t)leafBlk * bs;
+            putLe16(d.img, lh + 0u, 0xf30au);
+            putLe16(d.img, lh + 2u, (uint16_t)exts.size());
+            putLe16(d.img, lh + 4u, 340u);
+            putLe16(d.img, lh + 6u, 0u);
+            for (size_t i = 0; i < exts.size(); ++i) {
+                size_t ee = lh + 12u + i * 12u;
+                putLe32(d.img, ee + 0u, std::get<0>(exts[i]));
+                putLe16(d.img, ee + 4u, std::get<1>(exts[i]));
+                putLe16(d.img, ee + 6u, 0u);
+                putLe32(d.img, ee + 8u, std::get<2>(exts[i]));
+            }
+        }
+    };
+
+    auto writeDirBlock = [&](uint32_t blk, const std::vector<std::pair<uint32_t, std::string>> &ents) {
+        size_t pos = (size_t)blk * bs;
+        size_t end = pos + bs;
+        for (size_t i = 0; i < ents.size(); ++i) {
+            size_t nlen = ents[i].second.size();
+            uint16_t rlen = (i + 1 == ents.size()) ? (uint16_t)(end - pos)
+                                                   : (uint16_t)((8u + nlen + 3u) & ~3u);
+            putLe32(d.img, pos + 0u, ents[i].first);
+            putLe16(d.img, pos + 4u, rlen);
+            d.img[pos + 6u] = (uint8_t)nlen;
+            d.img[pos + 7u] = 2u;
+            memcpy(d.img.data() + pos + 8u, ents[i].second.data(), nlen);
+            pos += rlen;
+        }
+    };
+
+    writeInode(2u, 0x41ed, bs, {{0u, 1u, 3u}}, false, 0u);
+    writeDirBlock(3u, {{2u, "."}, {2u, ".."}, {11u, "etc"}});
+
+    writeInode(11u, 0x41ed, 2u * bs, {{0u, 1u, 4u}, {1u, 1u, 5u}}, false, 0u);
+    writeDirBlock(4u, {{11u, "."}, {2u, ".."}, {0u, "deleted"}});
+    writeDirBlock(5u, {{12u, "wifi"}}); /* Found in 2nd extent! */
+
+    writeInode(12u, 0x41ed, bs, {{0u, 1u, 6u}}, false, 0u);
+    writeDirBlock(6u, {{12u, "."}, {11u, ".."}, {13u, "GLOBAL"}});
+
+    writeInode(13u, 0x41ed, bs, {{0u, 1u, 7u}}, false, 0u);
+    writeDirBlock(7u, {{13u, "."}, {12u, ".."}, {14u, "bdwlan.bin"}});
+
+    /* Non-contiguous multi-extent regular file (26,328 B across blk 10..11 + blk 15..19). */
+    writeInode(14u, 0x81a4, (uint32_t)payload.size(),
+               {{0u, 2u, 10u}, {2u, 5u, 15u}}, useDepth1Tree, 8u);
+    size_t firstPart = std::min(payload.size(), (size_t)(2u * bs));
+    memcpy(d.img.data() + 10u * bs, payload.data(), firstPart);
+    if (payload.size() > firstPart) {
+        memcpy(d.img.data() + 15u * bs, payload.data() + firstPart, payload.size() - firstPart);
+    }
+    return d;
+}
 
 static IOService *makeValidProvider(uint32_t abi = 1u, uint64_t mmioBase = 0x18800000ULL,
     uint32_t irqFlags = 4u, uint64_t msaBase = 0x8bc00000ULL) {
@@ -834,9 +1062,10 @@ int main(void) {
         gBootArgs.clear();
     }
 
-    /* T4: sweeticnss=2 (W1 live bring-up default) + clean symmetric reverse teardown */
+    /* T4: sweeticnss=2 (W1-only mode) + CAP ts prefix fix + clean symmetric reverse teardown */
     {
         gBootArgs.clear();
+        gBootArgs["sweeticnss"] = 2u;
         auto *qprov = makeQrtrProvider();
         auto *qrtr = new MockQrtr();
         assert(qrtr->init() && qrtr->start(qprov));
@@ -856,12 +1085,14 @@ int main(void) {
         drainThreadCalls();
 
         assert(qrtr->sawIndReg && qrtr->sawMsaInfo && qrtr->sawMsaReady && qrtr->sawCap && qrtr->sawPdrSub);
+        assert(!qrtr->sawHostCap && !qrtr->sawDynFeat && !qrtr->sawCalReport && !qrtr->sawMacAddr);
 
         IOQcomIcnssSnapshot snap;
         assert(icnss->copySnapshot(&snap) == kIOReturnSuccess);
-        assert(snap.w1Ready && snap.smmuActive && snap.smmuCb == 4u && snap.smmuSmr == 6u);
-        assert(snap.msaAssigned && snap.msaRegionCount == 2u && snap.msaReadySent);
-        assert(snap.capOk && snap.cap.chipId == 0x20u && snap.cap.boardId == 0x11u && snap.cap.socId == 0x8150u);
+        assert(snap.w1Ready && !snap.w2Ready && snap.smmuActive && snap.smmuCb == 4u && snap.smmuSmr == 6u);
+        assert(snap.msaAssigned && snap.msaRegionCount == 2u && snap.msaReadySent && snap.msaReadyInd);
+        assert(snap.capOk && snap.cap.chipId == 0x30224u && snap.cap.boardId == 0u && snap.cap.socId == 0x40060000u);
+        assert(strcmp(snap.cap.fwTimestamp, "2021-04-28 10:50") == 0); /* 1-byte QMI string length prefix stripped! */
         assert(snap.vrmPowered && snap.qdssOn);
 
         /* Verify exact W1 power-on sequence order! */
@@ -877,7 +1108,7 @@ int main(void) {
 
         /* Deliver WLFW indication (0x0021) */
         qrtr->injectIndication(42u, qrtr->lastWlfwClientPort, 0x0021u, nullptr, 0u);
-        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess && snap.indCount == 1u);
+        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess && snap.indCount == 2u && snap.fwReadyInd);
 
         /* Clean symmetric teardown via sweet_icnss_shutdown()! */
         icnss->trace.clear();
@@ -894,6 +1125,7 @@ int main(void) {
 
         icnss->stop(prov); icnss->release(); prov->release();
         qrtr->stop(qprov); qrtr->release(); qprov->release();
+        gBootArgs.clear();
     }
 
     /* T5: Rollback on mid-flight VRM failure (ldoc2 fails -> disables rails, revokes MSA, unbinds SMMU) */
@@ -958,8 +1190,130 @@ int main(void) {
         assert(!ioQcomPdrDecodeStateInd(pw.data(), pw.length(), "msm/modem/wlan_pd", &st, &txn));
     }
 
+    /* T7: sweeticnss=3 (W2 default full handshake -> 26,328 B chunked BDF -> CAL_REPORT -> FW_READY_IND -> MAC_ADDR) */
+    {
+        gBootArgs.clear(); /* Default mode must be 3 (W2)! */
+        std::vector<uint8_t> expectedBdf(26328u);
+        for (size_t i = 0; i < expectedBdf.size(); ++i) {
+            expectedBdf[i] = (uint8_t)((i * 73u + 0x5au) & 0xffu);
+        }
+
+        auto *qprov = makeQrtrProvider();
+        auto *qrtr = new MockQrtr();
+        assert(qrtr->init() && qrtr->start(qprov));
+        qrtr->handleEdgeState(0u, true);
+        qrtr->injectNewServer(66u, 46081u, 0u, 2u);
+        qrtr->injectNewServer(69u, 0u, 0u, 42u);
+
+        auto *prov = makeValidProvider();
+        auto *icnss = new TestIcnss();
+        icnss->mockBdf = expectedBdf;
+        assert(icnss->init() && icnss->start(prov));
+        drainThreadCalls();
+
+        assert(qrtr->sawIndReg && qrtr->sawHostCap && qrtr->sawMsaInfo && qrtr->sawMsaReady);
+        assert(qrtr->sawCap && qrtr->sawDynFeat && qrtr->sawCalReport && qrtr->sawMacAddr);
+        assert(qrtr->bdfSegCount == 5u && qrtr->bdfSawEnd);
+        assert(qrtr->rxBdf == expectedBdf);
+        const uint8_t expMac[6] = { 0x98, 0xb8, 0xba, 0x13, 0x5d, 0x44 };
+        assert(memcmp(qrtr->rxMac, expMac, 6u) == 0);
+
+        IOQcomIcnssSnapshot snap;
+        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess);
+        assert(snap.mode == 3u && snap.w1Ready && snap.w2Ready);
+        assert(snap.hostCapOk && snap.dynFeatOk && snap.msaReadyInd);
+        assert(snap.bdfLoaded && snap.bdfFromVendor && snap.bdfSize == 26328u && snap.bdfSegs == 5u && snap.bdfDownloaded);
+        assert(snap.calReportOk && snap.fwReadyInd && snap.macAddrSent);
+
+        /* Symmetric teardown via sweet_icnss_shutdown() */
+        icnss->trace.clear();
+        sweet_icnss_shutdown();
+        assert(icnss->trace.size() == 8u);
+        assert(icnss->trace[0] == "QDSS:0");
+        assert(icnss->trace[7] == "SMMU:unbind");
+
+        icnss->stop(prov); icnss->release(); prov->release();
+        qrtr->stop(qprov); qrtr->release(); qprov->release();
+    }
+
+    /* T8: W2 failure rollback (case 0: BDF load failure; case 1: FW_READY_IND timeout) */
+    for (int failCase = 0; failCase < 2; ++failCase) {
+        gBootArgs.clear();
+        auto *qprov = makeQrtrProvider();
+        auto *qrtr = new MockQrtr();
+        qrtr->injectFwReadyInd = (failCase == 0);
+        assert(qrtr->init() && qrtr->start(qprov));
+        qrtr->handleEdgeState(0u, true);
+        qrtr->injectNewServer(69u, 0u, 0u, 42u);
+
+        auto *prov = makeValidProvider();
+        auto *icnss = new TestIcnss();
+        icnss->mockBdf.assign(26328u, 0x3cu);
+        icnss->failBdfLoad = (failCase == 0);
+        assert(icnss->init() && icnss->start(prov));
+        drainThreadCalls();
+
+        IOQcomIcnssSnapshot snap;
+        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess);
+        assert(!snap.w2Ready && !snap.w1Ready && !snap.vrmPowered && !snap.qdssOn && !snap.msaAssigned && !snap.smmuActive);
+        assert(!icnss->smmuBound);
+        if (failCase == 1) {
+            assert(snap.bdfDownloaded && snap.calReportOk && !snap.fwReadyInd);
+        }
+
+        icnss->stop(prov); icnss->release(); prov->release();
+        qrtr->stop(qprov); qrtr->release(); qprov->release();
+    }
+
+    /* T9: Read-only ext4 single-file reader (multi-extent depth=0 & depth=1 + corrupt rejection) */
+    {
+        std::vector<uint8_t> want(26328u);
+        for (size_t i = 0; i < want.size(); ++i) want[i] = (uint8_t)((i * 131u + 17u) & 0xffu);
+
+        for (int depth1 = 0; depth1 < 2; ++depth1) {
+            MemDisk d = buildSyntheticExt4(want, depth1 == 1);
+            std::vector<uint8_t> got(32768u, 0u);
+            uint32_t outSz = 0u;
+            IOReturn rc = ioQcomExt4ReadFile(&memDiskReadAt, &d,
+                "/etc/wifi/GLOBAL/bdwlan.bin", got.data(), (uint32_t)got.size(), &outSz);
+            assert(rc == kIOReturnSuccess && outSz == want.size());
+            assert(memcmp(got.data(), want.data(), want.size()) == 0);
+
+            /* Directory path rejected as non-regular file */
+            assert(ioQcomExt4ReadFile(&memDiskReadAt, &d, "/etc/wifi/GLOBAL",
+                got.data(), (uint32_t)got.size(), &outSz) == kIOReturnNotFound);
+            /* Missing file rejected */
+            assert(ioQcomExt4ReadFile(&memDiskReadAt, &d, "/etc/wifi/GLOBAL/missing.bin",
+                got.data(), (uint32_t)got.size(), &outSz) == kIOReturnNotFound);
+            /* Undersized buffer rejected */
+            assert(ioQcomExt4ReadFile(&memDiskReadAt, &d, "/etc/wifi/GLOBAL/bdwlan.bin",
+                got.data(), 1024u, &outSz) == kIOReturnNoSpace);
+
+            /* Corrupt superblock magic rejected */
+            d.img[1024u + 0x38u] ^= 0xffu;
+            assert(ioQcomExt4ReadFile(&memDiskReadAt, &d, "/etc/wifi/GLOBAL/bdwlan.bin",
+                got.data(), (uint32_t)got.size(), &outSz) == kIOReturnUnsupported);
+        }
+
+        /* Real LG G8X vendor_a.bin check when present on host */
+        FILE *vf = fopen("/home/shenli/work1/lgg8x_backup/vendor_a.bin", "rb");
+        if (vf) {
+            auto fileReadAt = [](void *ctx, uint64_t off, void *dst, uint32_t len) -> bool {
+                FILE *f = (FILE *)ctx;
+                if (fseeko(f, (off_t)off, SEEK_SET) != 0) return false;
+                return fread(dst, 1u, len, f) == (size_t)len;
+            };
+            std::vector<uint8_t> realBdf(131072u, 0u);
+            uint32_t realSz = 0u;
+            IOReturn vrc = ioQcomExt4ReadFile(fileReadAt, vf,
+                "/etc/wifi/GLOBAL/bdwlan.bin", realBdf.data(), (uint32_t)realBdf.size(), &realSz);
+            fclose(vf);
+            assert(vrc == kIOReturnSuccess && realSz == 26328u);
+        }
+    }
+
     assert(gLongestSweetLog <= 254u);
-    printf("PASS: W0+W1 IOQcomICNSS (W0 RO + W1 SMMU/MSA/SCM/CAP/4-VRM/QDSS/PDR/FTM-MAC/rollback, longest_log=%u/254)\n",
+    printf("PASS: W0+W1+W2 IOQcomICNSS (W0 RO + W1 SMMU/MSA/SCM/4-VRM/QDSS + W2 ext4/HOST_CAP/DYN_FEAT/BDF/CAL/FW_READY/MAC/rollback, longest_log=%u/254)\n",
            gLongestSweetLog);
     return 0;
 }
@@ -1049,6 +1403,26 @@ with tempfile.TemporaryDirectory(prefix="w1-icnss-") as tmp:
          icnss_h,
          icnss_cpp.replace("IOReturn qrc = setQdssClock(true);",
                            "IOReturn qrc = kIOReturnSuccess;")),
+        ("M9_wrong_bdf_msg_id",
+         icnss_h.replace("kIOQcomWlfwMsgBdfDownload      = 0x0025u,",
+                         "kIOQcomWlfwMsgBdfDownload      = 0x0027u,"),
+         icnss_cpp),
+        ("M10_wrong_bdf_u16_len",
+         icnss_h,
+         icnss_cpp.replace("icnssPutLe16(buf + pos, chunkLen); pos += 2u;",
+                           "icnssPutLe16(buf + pos, (uint16_t)(chunkLen - 1u)); pos += 2u;")),
+        ("M11_skip_cal_report",
+         icnss_h,
+         icnss_cpp.replace("calRc = sendWlfwSync(node, port, kIOQcomWlfwMsgCalReport,",
+                           "calOk = true; calRc = kIOReturnSuccess; if (false) calRc = sendWlfwSync(node, port, kIOQcomWlfwMsgCalReport,")),
+        ("M12_skip_fw_ready_wait",
+         icnss_h,
+         icnss_cpp.replace("bool fwReady = waitForIndicationFlag(&fFwReadyInd, kIOQcomWlfwFwReadyTimeoutMs);",
+                           "bool fwReady = true;")),
+        ("M13_ext4_skip_magic_check",
+         icnss_h,
+         icnss_cpp.replace("if (icnssLe16(sb + 0x38u) != 0xef53u) return false;",
+                           "if (false && icnssLe16(sb + 0x38u) != 0xef53u) return false;")),
     ]
     for name, mh, mc in mutations:
         assert mh != icnss_h or mc != icnss_cpp, f"Mutation {name} did not apply!"
@@ -1056,4 +1430,4 @@ with tempfile.TemporaryDirectory(prefix="w1-icnss-") as tmp:
         assert mrc != 0, f"SURVIVED mutation: {name}"
         print(f"KILLED mutation: {name} (rc={mrc})")
 
-print("ALL W0+W1 IOQcomICNSS tests + 8/8 mutations PASSED!")
+print("ALL W0+W1+W2 IOQcomICNSS tests + 13/13 mutations PASSED!")

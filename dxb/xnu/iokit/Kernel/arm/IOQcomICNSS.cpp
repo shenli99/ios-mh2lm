@@ -1,5 +1,5 @@
 /*
- * Qualcomm SM8150 WCN3990 Integrated Wi-Fi Platform Driver (IOQcomICNSS) — W0 + W1 Bring-Up.
+ * Qualcomm SM8150 WCN3990 Integrated Wi-Fi Platform Driver (IOQcomICNSS) — W0 + W1 + W2 Bring-Up.
  */
 #include "IOQcomICNSS.h"
 
@@ -9,6 +9,8 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
@@ -27,7 +29,11 @@
 
 namespace {
 
-static const char kWlanPdrDomain[] = "msm/modem/wlan_pd";
+static const char kWlanPdrDomain[]    = "msm/modem/wlan_pd";
+#if !defined(SWEET_ICNSS_HOST_TEST)
+static const char kVendorBdfPath[]    = "/etc/wifi/GLOBAL/bdwlan.bin";
+static const char kModemBdfFallback[] = "image/bdwlan.bin";
+#endif
 
 /*
  * Strict LG G8X (mh2lm) WCN3990 4-rail VRM table (sm8150.dtsi:3850-3855).
@@ -40,6 +46,12 @@ static const IOQcomIcnssVrmRailSpec kMh2lmVrmRails[kIOQcomIcnssVrmRailCount] = {
 	{ "ldoc11", 3104u, 4u }, /* pm8150l_l11 vdd-3.3-ch0 (3104..3312)  */
 };
 
+static inline uint16_t
+icnssLe16(const uint8_t *p)
+{
+	return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
 static inline uint32_t
 icnssLe32(const uint8_t *p)
 {
@@ -51,6 +63,222 @@ static inline uint64_t
 icnssLe64(const uint8_t *p)
 {
 	return (uint64_t)icnssLe32(p) | ((uint64_t)icnssLe32(p + 4u) << 32);
+}
+
+static inline void
+icnssPutLe16(uint8_t *p, uint16_t v)
+{
+	p[0] = (uint8_t)(v & 0xffu);
+	p[1] = (uint8_t)((v >> 8) & 0xffu);
+}
+
+static inline void
+icnssPutLe32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)(v & 0xffu);
+	p[1] = (uint8_t)((v >> 8) & 0xffu);
+	p[2] = (uint8_t)((v >> 16) & 0xffu);
+	p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+/* ---- Read-only ext4 helpers (pure, zero writes, bounded memory) ---- */
+
+struct Ext4SbInfo {
+	uint32_t blockSize;
+	uint32_t inodesCount;
+	uint64_t blocksCount;
+	uint32_t inodesPerGroup;
+	uint32_t inodeSize;
+	uint32_t descSize;
+	bool     is64Bit;
+};
+
+static bool
+ext4ParseSuperblock(IOQcomExt4ReadAtFn readAt, void *ctx, Ext4SbInfo *sbOut)
+{
+	uint8_t sb[1024];
+	if (!readAt(ctx, 1024ULL, sb, (uint32_t)sizeof(sb))) return false;
+	if (icnssLe16(sb + 0x38u) != 0xef53u) return false;
+
+	uint32_t inodesCount    = icnssLe32(sb + 0x00u);
+	uint32_t blocksLo       = icnssLe32(sb + 0x04u);
+	uint32_t logBlockSize   = icnssLe32(sb + 0x18u);
+	uint32_t inodesPerGroup = icnssLe32(sb + 0x28u);
+	uint32_t revLevel       = icnssLe32(sb + 0x4cu);
+	uint32_t featIncompat   = icnssLe32(sb + 0x60u);
+
+	if (inodesCount < 2u || inodesPerGroup == 0u || logBlockSize > 4u) return false;
+	uint32_t blockSize = 1024u << logBlockSize;
+	if (blockSize < 1024u || blockSize > 16384u) return false;
+
+	uint32_t inodeSize = (revLevel >= 1u) ? (uint32_t)icnssLe16(sb + 0x58u) : 128u;
+	if (inodeSize < 128u || inodeSize > blockSize) return false;
+
+	bool is64Bit = (featIncompat & 0x80u) != 0u;
+	uint32_t rawDesc = (uint32_t)icnssLe16(sb + 0xfeu);
+	uint32_t descSize = (is64Bit && rawDesc >= 64u) ? rawDesc : 32u;
+	if (descSize > 1024u) return false;
+
+	uint64_t blocksCount = (uint64_t)blocksLo;
+	if (is64Bit) {
+		blocksCount |= ((uint64_t)icnssLe32(sb + 0x150u) << 32);
+	}
+	if (blocksCount == 0ULL) return false;
+
+	sbOut->blockSize      = blockSize;
+	sbOut->inodesCount    = inodesCount;
+	sbOut->blocksCount    = blocksCount;
+	sbOut->inodesPerGroup = inodesPerGroup;
+	sbOut->inodeSize      = inodeSize;
+	sbOut->descSize       = descSize;
+	sbOut->is64Bit        = is64Bit;
+	return true;
+}
+
+static bool
+ext4ReadInode128(IOQcomExt4ReadAtFn readAt, void *ctx, const Ext4SbInfo &sb,
+    uint32_t ino, uint8_t inodeOut[128])
+{
+	if (ino == 0u || ino > sb.inodesCount) return false;
+	uint32_t grp = (ino - 1u) / sb.inodesPerGroup;
+	uint32_t idx = (ino - 1u) % sb.inodesPerGroup;
+	uint64_t gdtBlock = (sb.blockSize > 1024u) ? 1ULL : 2ULL;
+	uint64_t gdtOff = gdtBlock * (uint64_t)sb.blockSize + (uint64_t)grp * (uint64_t)sb.descSize;
+
+	uint8_t gd[64];
+	uint32_t gdReadLen = (sb.descSize >= 64u) ? 64u : 32u;
+	if (!readAt(ctx, gdtOff, gd, gdReadLen)) return false;
+
+	uint64_t itblBlock = (uint64_t)icnssLe32(gd + 8u);
+	if (sb.is64Bit && sb.descSize >= 64u) {
+		itblBlock |= ((uint64_t)icnssLe32(gd + 40u) << 32);
+	}
+	if (itblBlock == 0ULL || itblBlock >= sb.blocksCount) return false;
+
+	uint64_t inoOff = itblBlock * (uint64_t)sb.blockSize + (uint64_t)idx * (uint64_t)sb.inodeSize;
+	return readAt(ctx, inoOff, inodeOut, 128u);
+}
+
+static bool
+ext4ReadExtentNode(IOQcomExt4ReadAtFn readAt, void *ctx, const Ext4SbInfo &sb,
+    const uint8_t *nodeBuf, uint32_t nodeLen, uint32_t maxDepth,
+    uint8_t *dst, uint32_t fileSize, uint8_t *blkScratch)
+{
+	if (nodeLen < 12u) return false;
+	uint16_t magic   = icnssLe16(nodeBuf + 0u);
+	uint16_t entries = icnssLe16(nodeBuf + 2u);
+	uint16_t depth   = icnssLe16(nodeBuf + 6u);
+	if (magic != 0xf30au || depth > maxDepth) return false;
+	if (12u + (uint32_t)entries * 12u > nodeLen) return false;
+
+	if (depth == 0u) {
+		for (uint16_t i = 0u; i < entries; ++i) {
+			const uint8_t *ee = nodeBuf + 12u + (uint32_t)i * 12u;
+			uint32_t eeBlock  = icnssLe32(ee + 0u);
+			uint16_t rawLen   = icnssLe16(ee + 4u);
+			if (rawLen > 32768u) continue; /* Unwritten extent -> stays zero */
+			uint32_t eeLen    = (uint32_t)rawLen;
+			uint64_t physBlk  = (uint64_t)icnssLe32(ee + 8u) |
+			                    ((uint64_t)icnssLe16(ee + 6u) << 32);
+			if (eeLen == 0u) continue;
+			if (physBlk >= sb.blocksCount || (uint64_t)eeLen > sb.blocksCount - physBlk) {
+				return false;
+			}
+			for (uint32_t k = 0u; k < eeLen; ++k) {
+				uint64_t logicalOff = (uint64_t)(eeBlock + k) * (uint64_t)sb.blockSize;
+				if (logicalOff >= (uint64_t)fileSize) break;
+				uint64_t diskOff = (physBlk + (uint64_t)k) * (uint64_t)sb.blockSize;
+				if (!readAt(ctx, diskOff, blkScratch, sb.blockSize)) return false;
+				uint32_t rem = fileSize - (uint32_t)logicalOff;
+				uint32_t cp  = (rem < sb.blockSize) ? rem : sb.blockSize;
+				memcpy(dst + (size_t)logicalOff, blkScratch, cp);
+			}
+		}
+		return true;
+	}
+
+	uint8_t *childBuf = (uint8_t *)IOMallocData(sb.blockSize);
+	if (!childBuf) return false;
+	bool ok = true;
+	for (uint16_t i = 0u; i < entries; ++i) {
+		const uint8_t *ei = nodeBuf + 12u + (uint32_t)i * 12u;
+		uint64_t leafBlk = (uint64_t)icnssLe32(ei + 4u) |
+		                   ((uint64_t)icnssLe16(ei + 8u) << 32);
+		if (leafBlk == 0ULL || leafBlk >= sb.blocksCount) { ok = false; break; }
+		if (!readAt(ctx, leafBlk * (uint64_t)sb.blockSize, childBuf, sb.blockSize)) {
+			ok = false; break;
+		}
+		if (!ext4ReadExtentNode(readAt, ctx, sb, childBuf, sb.blockSize,
+		    depth - 1u, dst, fileSize, blkScratch)) {
+			ok = false; break;
+		}
+	}
+	IOFreeData(childBuf, sb.blockSize);
+	return ok;
+}
+
+static bool
+ext4ReadInodeContent(IOQcomExt4ReadAtFn readAt, void *ctx, const Ext4SbInfo &sb,
+    const uint8_t inode[128], uint8_t *dst, uint32_t fileSize)
+{
+	if (fileSize == 0u) return true;
+	memset(dst, 0, fileSize);
+	uint8_t *blkScratch = (uint8_t *)IOMallocData(sb.blockSize);
+	if (!blkScratch) return false;
+
+	uint32_t flags = icnssLe32(inode + 0x20u);
+	bool ok = false;
+	if ((flags & 0x80000u) != 0u) {
+		/* EXT4_EXTENTS_FL */
+		ok = ext4ReadExtentNode(readAt, ctx, sb, inode + 0x28u, 60u, 4u,
+		    dst, fileSize, blkScratch);
+	} else {
+		/* Classic direct block pointers (0..11) */
+		uint32_t numBlocks = (fileSize + sb.blockSize - 1u) / sb.blockSize;
+		if (numBlocks <= 12u) {
+			ok = true;
+			for (uint32_t k = 0u; k < numBlocks; ++k) {
+				uint32_t blk = icnssLe32(inode + 0x28u + k * 4u);
+				if (blk == 0u) continue;
+				if ((uint64_t)blk >= sb.blocksCount) { ok = false; break; }
+				uint64_t off = (uint64_t)k * (uint64_t)sb.blockSize;
+				if (!readAt(ctx, (uint64_t)blk * (uint64_t)sb.blockSize, blkScratch, sb.blockSize)) {
+					ok = false; break;
+				}
+				uint32_t rem = fileSize - (uint32_t)off;
+				uint32_t cp  = (rem < sb.blockSize) ? rem : sb.blockSize;
+				memcpy(dst + (size_t)off, blkScratch, cp);
+			}
+		}
+	}
+	IOFreeData(blkScratch, sb.blockSize);
+	return ok;
+}
+
+static bool
+ext4LookupDirEntry(const uint8_t *dirData, uint32_t dirSize, uint32_t blockSize,
+    const char *comp, uint32_t compLen, uint32_t *inoOut)
+{
+	if (!dirData || !comp || compLen == 0u || !inoOut) return false;
+	for (uint32_t blkOff = 0u; blkOff < dirSize; blkOff += blockSize) {
+		uint32_t blkEnd = blkOff + blockSize;
+		if (blkEnd > dirSize) blkEnd = dirSize;
+		uint32_t pos = blkOff;
+		while (pos + 8u <= blkEnd) {
+			uint32_t ino    = icnssLe32(dirData + pos + 0u);
+			uint16_t recLen = icnssLe16(dirData + pos + 4u);
+			uint8_t  nLen   = dirData[pos + 6u];
+			if (recLen < 8u || pos + (uint32_t)recLen > blkEnd) break;
+			if (ino != 0u && nLen == compLen && pos + 8u + (uint32_t)nLen <= pos + (uint32_t)recLen) {
+				if (memcmp(dirData + pos + 8u, comp, compLen) == 0) {
+					*inoOut = ino;
+					return true;
+				}
+			}
+			pos += (uint32_t)recLen;
+		}
+	}
+	return false;
 }
 
 static bool
@@ -76,6 +304,65 @@ icnssReadU64Prop(IOService *provider, const char *key, uint64_t *out)
 static IOQcomSingletonSlot<IOQcomICNSS> gIcnssSlot = { NULL, NULL };
 
 } /* namespace */
+
+/* ---- Standalone Read-Only ext4 Single-File Reader (0 writes, host-testable) ---- */
+
+IOReturn
+ioQcomExt4ReadFile(IOQcomExt4ReadAtFn readAt, void *ctx,
+    const char *absPath, uint8_t *dst, uint32_t dstCap, uint32_t *sizeOut)
+{
+	if (sizeOut) *sizeOut = 0u;
+	if (!readAt || !absPath || !dst || dstCap == 0u || !sizeOut) return kIOReturnBadArgument;
+
+	Ext4SbInfo sb;
+	memset(&sb, 0, sizeof(sb));
+	if (!ext4ParseSuperblock(readAt, ctx, &sb)) return kIOReturnUnsupported;
+
+	uint32_t curIno = 2u; /* EXT4_ROOT_INO */
+	const char *p = absPath;
+	while (*p == '/') p++;
+	if (*p == '\0') return kIOReturnBadArgument;
+
+	uint8_t inode[128];
+	while (*p != '\0') {
+		const char *slash = p;
+		while (*slash != '\0' && *slash != '/') slash++;
+		uint32_t compLen = (uint32_t)(slash - p);
+		if (compLen == 0u || compLen > 255u) return kIOReturnBadArgument;
+
+		if (!ext4ReadInode128(readAt, ctx, sb, curIno, inode)) return kIOReturnIOError;
+		uint16_t mode = icnssLe16(inode + 0x00u);
+		if ((mode & 0xf000u) != 0x4000u) return kIOReturnNotFound; /* Must be directory */
+		uint32_t dirSize = icnssLe32(inode + 0x04u);
+		if (dirSize == 0u || dirSize > (1024u * 1024u)) return kIOReturnIOError;
+
+		uint8_t *dirBuf = (uint8_t *)IOMallocData(dirSize);
+		if (!dirBuf) return kIOReturnNoMemory;
+		bool readOk = ext4ReadInodeContent(readAt, ctx, sb, inode, dirBuf, dirSize);
+		uint32_t nextIno = 0u;
+		bool found = readOk && ext4LookupDirEntry(dirBuf, dirSize, sb.blockSize, p, compLen, &nextIno);
+		IOFreeData(dirBuf, dirSize);
+		if (!readOk) return kIOReturnIOError;
+		if (!found)  return kIOReturnNotFound;
+
+		curIno = nextIno;
+		p = slash;
+		while (*p == '/') p++;
+	}
+
+	if (!ext4ReadInode128(readAt, ctx, sb, curIno, inode)) return kIOReturnIOError;
+	uint16_t fmode = icnssLe16(inode + 0x00u);
+	if ((fmode & 0xf000u) != 0x8000u) return kIOReturnNotFound; /* Must be regular file */
+	uint64_t fsize = (uint64_t)icnssLe32(inode + 0x04u) |
+	                 ((uint64_t)icnssLe32(inode + 0x6cu) << 32);
+	if (fsize == 0ULL || fsize > (uint64_t)dstCap) return kIOReturnNoSpace;
+
+	if (!ext4ReadInodeContent(readAt, ctx, sb, inode, dst, (uint32_t)fsize)) {
+		return kIOReturnIOError;
+	}
+	*sizeOut = (uint32_t)fsize;
+	return kIOReturnSuccess;
+}
 
 /* ---- Standalone Pure Codecs & Validators (host-testable, 0 HW access) ---- */
 
@@ -228,16 +515,115 @@ ioQcomWlfwDecodeCapResp(const void *tlvData, uint32_t tlvLen,
 	if (rd.find(0x13u, &v, &l) && l >= 4u) {
 		capOut->hasFwVersion = true;
 		capOut->fwVersion    = icnssLe32(v);
+		/* QMI_STRING embedded in wlfw_fw_version_info_s_v01 carries a 1-byte length prefix. */
+		uint32_t tsOff = 4u;
 		uint32_t tsLen = (uint32_t)(l - 4u);
+		if (tsLen >= 1u && v[4u] <= (tsLen - 1u)) {
+			tsLen = v[4u];
+			tsOff = 5u;
+		}
 		if (tsLen >= sizeof(capOut->fwTimestamp)) tsLen = (uint32_t)sizeof(capOut->fwTimestamp) - 1u;
 		uint32_t outPos = 0u;
 		for (uint32_t i = 0u; i < tsLen; ++i) {
-			unsigned char c = v[4u + i];
+			unsigned char c = v[tsOff + i];
 			if (c == 0u) break;
 			capOut->fwTimestamp[outPos++] = (c >= 0x20u && c <= 0x7eu && c != '"') ? (char)c : '?';
 		}
 		capOut->fwTimestamp[outPos] = '\0';
 	}
+	return true;
+}
+
+bool
+ioQcomWlfwEncodeHostCapReq(uint32_t daemonSupport,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut)
+{
+	if (!buf || cap == 0u || !lenOut) return false;
+	IOQcomQmiTlvWriter w(buf, cap);
+	(void)w.putU32(0x10u, daemonSupport); /* daemon_support (QMI_UNSIGNED_4_BYTE) */
+	if (!w.ok()) return false;
+	*lenOut = w.length();
+	return true;
+}
+
+bool
+ioQcomWlfwEncodeDynFeatureMaskReq(uint64_t mask,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut)
+{
+	if (!buf || cap == 0u || !lenOut) return false;
+	IOQcomQmiTlvWriter w(buf, cap);
+	(void)w.putU64(0x10u, mask); /* mask (QMI_UNSIGNED_8_BYTE) */
+	if (!w.ok()) return false;
+	*lenOut = w.length();
+	return true;
+}
+
+bool
+ioQcomWlfwEncodeBdfDownloadReq(uint32_t fileId, uint32_t totalSize,
+    uint32_t segId, const uint8_t *chunk, uint16_t chunkLen, bool isEnd,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut)
+{
+	if (!buf || !lenOut || !chunk || chunkLen == 0u || chunkLen > kIOQcomWlfwMaxDataSize ||
+	    totalSize == 0u) {
+		return false;
+	}
+	/* Wire format from LG SM8150 ath10k/qmi_wlfw_v01.c:
+	 *   0x01: u8  valid = 1                 (3 + 1 = 4)
+	 *   0x10: s32 file_id                   (3 + 4 = 7)
+	 *   0x11: u32 total_size                (3 + 4 = 7)
+	 *   0x12: u32 seg_id                    (3 + 4 = 7)
+	 *   0x13: u16 data_len + u8[data_len]   (3 + 2 + chunkLen)
+	 *   0x14: u8  end                       (3 + 1 = 4)
+	 */
+	uint32_t need = 4u + 7u + 7u + 7u + (5u + (uint32_t)chunkLen) + 4u;
+	if (need > cap) return false;
+
+	uint32_t pos = 0u;
+	buf[pos++] = 0x01u; icnssPutLe16(buf + pos, 1u); pos += 2u;
+	buf[pos++] = 1u;
+
+	buf[pos++] = 0x10u; icnssPutLe16(buf + pos, 4u); pos += 2u;
+	icnssPutLe32(buf + pos, fileId); pos += 4u;
+
+	buf[pos++] = 0x11u; icnssPutLe16(buf + pos, 4u); pos += 2u;
+	icnssPutLe32(buf + pos, totalSize); pos += 4u;
+
+	buf[pos++] = 0x12u; icnssPutLe16(buf + pos, 4u); pos += 2u;
+	icnssPutLe32(buf + pos, segId); pos += 4u;
+
+	buf[pos++] = 0x13u; icnssPutLe16(buf + pos, (uint16_t)(2u + chunkLen)); pos += 2u;
+	icnssPutLe16(buf + pos, chunkLen); pos += 2u;
+	memcpy(buf + pos, chunk, chunkLen); pos += (uint32_t)chunkLen;
+
+	buf[pos++] = 0x14u; icnssPutLe16(buf + pos, 1u); pos += 2u;
+	buf[pos++] = isEnd ? 1u : 0u;
+
+	*lenOut = pos;
+	return true;
+}
+
+bool
+ioQcomWlfwEncodeCalReportReq(uint8_t *buf, uint32_t cap, uint32_t *lenOut)
+{
+	if (!buf || cap == 0u || !lenOut) return false;
+	/* TLV 0x01: u8 meta_data_len (0 entries -> 1 byte: 0x00). */
+	IOQcomQmiTlvWriter w(buf, cap);
+	(void)w.putU8(0x01u, 0u);
+	if (!w.ok()) return false;
+	*lenOut = w.length();
+	return true;
+}
+
+bool
+ioQcomWlfwEncodeMacAddrReq(const uint8_t mac[6],
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut)
+{
+	if (!mac || !ioQcomIcnssValidateMac(mac) || !buf || cap == 0u || !lenOut) return false;
+	/* TLV 0x10: STATIC_ARRAY u8 mac_addr[6] (6 raw bytes, no length prefix). */
+	IOQcomQmiTlvWriter w(buf, cap);
+	(void)w.putBytes(0x10u, mac, 6u);
+	if (!w.ok()) return false;
+	*lenOut = w.length();
 	return true;
 }
 
@@ -308,6 +694,9 @@ IOQcomICNSS::init(OSDictionary *dictionary)
 {
 	if (!IOService::init(dictionary)) return false;
 	fLock            = NULL;
+	fIndWaitLock     = NULL;
+	fIndWaitEpoch    = 0u;
+	fIndWaitChan     = 0u;
 	fProvider        = NULL;
 	fQrtr            = NULL;
 	fQrtrNotifier    = NULL;
@@ -316,7 +705,7 @@ IOQcomICNSS::init(OSDictionary *dictionary)
 	fBindCall        = NULL;
 	fProbeCall       = NULL;
 	fPdrCall         = NULL;
-	fMode            = 2u; /* Default: W1 live bring-up (0=off, 1=W0 recon, 2=W1 live) */
+	fMode            = 3u; /* Default: W2 full QMI WLFW handshake (0=off, 1=W0, 2=W1, 3=W2) */
 	fReady           = false;
 	fStopping        = false;
 	fSuperStarted    = false;
@@ -374,6 +763,18 @@ IOQcomICNSS::init(OSDictionary *dictionary)
 	fVrmPowered      = false;
 	fQdssOn          = false;
 	fW1Ready         = false;
+	fHostCapOk       = false;
+	fDynFeatOk       = false;
+	fMsaReadyInd     = false;
+	fBdfLoaded       = false;
+	fBdfFromVendor   = false;
+	fBdfSize         = 0u;
+	fBdfSegs         = 0u;
+	fBdfDownloaded   = false;
+	fCalReportOk     = false;
+	fFwReadyInd      = false;
+	fMacAddrSent     = false;
+	fW2Ready         = false;
 	fIndCount        = 0u;
 	fWrites          = 0u;
 	return true;
@@ -803,8 +1204,111 @@ IOQcomICNSS::sendWlfwSync(uint32_t node, uint32_t port, uint16_t msgId,
 	if (orc != kIOReturnSuccess && orc != kIOReturnBusy) {
 		return orc;
 	}
+	uint32_t timeoutMs = (msgId == kIOQcomWlfwMsgBdfDownload || msgId == kIOQcomWlfwMsgCalReport)
+	    ? kIOQcomWlfwBdfTimeoutMs : kIOQcomWlfwProbeTimeoutMs;
 	return fWlfwClient.sendRequestSync(node, port, msgId, reqTlv, reqLen,
-	    respTlv, respCap, respLenOut, kIOQcomWlfwProbeTimeoutMs);
+	    respTlv, respCap, respLenOut, timeoutMs);
+}
+
+#if !defined(SWEET_ICNSS_HOST_TEST)
+static bool
+icnssVendorExt4ReadAt(void *ctx, uint64_t byteOffset, void *dst, uint32_t len)
+{
+	(void)ctx;
+	uint32_t got = 0u;
+	return (sweet_ufs_ctrl_read_partition("vendor_a", byteOffset, dst, len, &got) == 0 && got == len);
+}
+#endif
+
+IOReturn
+IOQcomICNSS::loadBdfFile(uint8_t *dst, uint32_t dstCap,
+    uint32_t *sizeOut, bool *fromVendorOut)
+{
+	if (sizeOut)       *sizeOut = 0u;
+	if (fromVendorOut) *fromVendorOut = false;
+	if (!dst || dstCap == 0u || !sizeOut) return kIOReturnBadArgument;
+
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	/* Primary: LG G8X factory tuned BDF from LUN 0 vendor_a (strictly read-only ext4). */
+	uint32_t got = 0u;
+	IOReturn vrc = ioQcomExt4ReadFile(&icnssVendorExt4ReadAt, NULL, kVendorBdfPath, dst, dstCap, &got);
+	if (vrc == kIOReturnSuccess && got > 0u) {
+		*sizeOut = got;
+		if (fromVendorOut) *fromVendorOut = true;
+		return kIOReturnSuccess;
+	}
+	SWEET_LOG_WARN("SWEET ICNSS: planID=W2 phase=bdf-vendor-miss result=%d path=%s; falling back to modem_a\n",
+	    vrc, kVendorBdfPath);
+
+	/* Fallback: LUN 4 modem_a FAT16 image/bdwlan.bin (strictly read-only). */
+	IOQcomPIL *pil = IOQcomPIL::copyController();
+	if (pil) {
+		got = 0u;
+		IOReturn mrc = pil->readModemFile(kModemBdfFallback, dst, dstCap, &got);
+		pil->release();
+		if (mrc == kIOReturnSuccess && got > 0u) {
+			*sizeOut = got;
+			if (fromVendorOut) *fromVendorOut = false;
+			return kIOReturnSuccess;
+		}
+		return mrc;
+	}
+	return kIOReturnNotFound;
+#else
+	return kIOReturnNotFound;
+#endif
+}
+
+void
+IOQcomICNSS::wakeIndicationWaiters(void)
+{
+	if (!fIndWaitLock) return;
+	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fIndWaitLock);
+	fIndWaitEpoch++;
+	IOSimpleLockUnlockEnableInterrupt(fIndWaitLock, saved);
+	thread_wakeup((event_t)&fIndWaitChan);
+}
+
+bool
+IOQcomICNSS::waitForIndicationFlag(const bool *flag, uint32_t timeoutMs)
+{
+	if (!flag || !fLock || !fIndWaitLock) return false;
+	uint64_t deadline = 0ULL, stepAbs = 0ULL;
+	clock_interval_to_deadline(timeoutMs, NSEC_PER_MSEC, &deadline);
+	clock_interval_to_deadline(250u, NSEC_PER_MSEC, &stepAbs);
+	uint64_t now0 = mach_absolute_time();
+	stepAbs = (stepAbs > now0) ? (stepAbs - now0) : 1ULL;
+
+	for (;;) {
+		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fIndWaitLock);
+		uint32_t seen = fIndWaitEpoch;
+		IOSimpleLockUnlockEnableInterrupt(fIndWaitLock, saved);
+
+		IOLockLock(fLock);
+		bool hit = *flag;
+		bool stopping = fStopping;
+		IOLockUnlock(fLock);
+		if (hit) return true;
+		if (stopping) return false;
+
+		uint64_t now = mach_absolute_time();
+		if (now >= deadline) return false;
+
+		saved = IOSimpleLockLockDisableInterrupt(fIndWaitLock);
+		if (fIndWaitEpoch == seen) {
+			uint64_t rem  = deadline - now;
+			uint64_t wake = now + ((stepAbs < rem) ? stepAbs : rem);
+			wait_result_t wr = assert_wait_deadline_with_leeway(
+			    (event_t)&fIndWaitChan, THREAD_UNINT,
+			    TIMEOUT_URGENCY_SYS_CRITICAL, wake, 0);
+			IOSimpleLockUnlockEnableInterrupt(fIndWaitLock, saved);
+			if (wr == THREAD_WAITING) {
+				thread_block(THREAD_CONTINUE_NULL);
+			}
+		} else {
+			IOSimpleLockUnlockEnableInterrupt(fIndWaitLock, saved);
+		}
+	}
 }
 
 IOReturn
@@ -1293,10 +1797,40 @@ IOQcomICNSS::runWlfwProbeWork(void)
 	    rc, (unsigned)qmiErr, hasStatus ? 1u : 0u, (unsigned long long)fwStatus, fWrites);
 
 	/* W0 read-only mode stops here with 0 hardware writes! */
-	if (mode < 2u || rc != kIOReturnSuccess || (hasStatus && (fwStatus & 1ULL) != 0ULL)) {
+	if (mode < 2u || rc != kIOReturnSuccess) {
+		return;
+	}
+	if (hasStatus && (fwStatus & 1ULL) != 0ULL) {
+		IOLockLock(fLock);
+		fFwReadyInd = true;
+		IOLockUnlock(fLock);
+		wakeIndicationWaiters();
 		return;
 	}
 	if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+
+	/* Step 1b (W2): WLFW_HOST_CAP_REQ (0x0034, daemon_support=0) matching ath10k/qmi.c:750. */
+	if (mode >= 3u) {
+		uint8_t hcReq[24], hcResp[64];
+		uint32_t hcReqLen = 0u, hcRespLen = 0u;
+		uint16_t hcQres = 1u, hcQerr = 0u;
+		bool hcOk = false;
+		IOReturn hrc = kIOReturnBadArgument;
+		if (ioQcomWlfwEncodeHostCapReq(0u, hcReq, (uint32_t)sizeof(hcReq), &hcReqLen)) {
+			hrc = sendWlfwSync(node, port, kIOQcomWlfwMsgHostCap,
+			    hcReq, hcReqLen, hcResp, (uint32_t)sizeof(hcResp), &hcRespLen);
+			if (hrc == kIOReturnSuccess) {
+				IOQcomQmiTlvReader rd(hcResp, hcRespLen);
+				hcOk = (rd.readResult(&hcQres, &hcQerr) && hcQres == 0u);
+			}
+		}
+		IOLockLock(fLock);
+		fHostCapOk = hcOk;
+		IOLockUnlock(fLock);
+		SWEET_LOG_INFO("SWEET ICNSS: planID=W2 phase=host-cap result=%d qmi-err=%u daemon=0\n",
+		    hcOk ? kIOReturnSuccess : (hrc != kIOReturnSuccess ? hrc : kIOReturnError),
+		    (unsigned)hcQerr);
+	}
 
 	/* Step 2: Program apps_smmu Stage-1 Context Bank + SMR (0x0640/0x1). */
 	uint32_t cb = 0u, smr = 0u;
@@ -1421,6 +1955,204 @@ IOQcomICNSS::runWlfwProbeWork(void)
 	SWEET_LOG_INFO(
 	    "SWEET ICNSS: planID=W1 phase=w1-ready result=0 smmu=%u/%u msa=%u vrm=4 qdss=1 chip=%#x board=%#x\n",
 	    cb, smr, regionCount, cap.chipId, cap.boardId);
+
+	/* W1-only mode stops cleanly here (boot-arg sweeticnss=2). */
+	if (mode < 3u || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+
+	/* Step 7 (W2): WLFW_DYNAMIC_FEATURE_MASK_REQ (0x003b, mask=0x1, LG icnss.c:1042, non-fatal). */
+	{
+		uint8_t dfReq[24], dfResp[64];
+		uint32_t dfReqLen = 0u, dfRespLen = 0u;
+		uint16_t dfQres = 1u, dfQerr = 0u;
+		bool dfOk = false;
+		IOReturn drc = kIOReturnBadArgument;
+		if (ioQcomWlfwEncodeDynFeatureMaskReq((uint64_t)kIOQcomWlfwDefaultDynFeatMask,
+		    dfReq, (uint32_t)sizeof(dfReq), &dfReqLen)) {
+			drc = sendWlfwSync(node, port, kIOQcomWlfwMsgDynFeatureMask,
+			    dfReq, dfReqLen, dfResp, (uint32_t)sizeof(dfResp), &dfRespLen);
+			if (drc == kIOReturnSuccess) {
+				IOQcomQmiTlvReader rd(dfResp, dfRespLen);
+				dfOk = (rd.readResult(&dfQres, &dfQerr) && dfQres == 0u);
+			}
+		}
+		IOLockLock(fLock);
+		fDynFeatOk = dfOk;
+		IOLockUnlock(fLock);
+		SWEET_LOG_INFO("SWEET ICNSS: planID=W2 phase=dyn-feat result=%d qmi-err=%u mask=%#x\n",
+		    dfOk ? kIOReturnSuccess : (drc != kIOReturnSuccess ? drc : kIOReturnError),
+		    (unsigned)dfQerr, kIOQcomWlfwDefaultDynFeatMask);
+	}
+
+	auto rollbackW2 = [&]() {
+		IOLockLock(fLock);
+		fW1Ready = false;
+		IOLockUnlock(fLock);
+		(void)powerRailsAndQdss(false);
+		revokeMsaRegions();
+		teardownSmmuStage1();
+	};
+
+	/* Step 8 (W2): Wait event-driven for WLFW_MSA_READY_IND (0x002b) before BDF download. */
+	bool msaIndOk = waitForIndicationFlag(&fMsaReadyInd, kIOQcomWlfwProbeTimeoutMs);
+	SWEET_LOG_INFO("SWEET ICNSS: planID=W2 phase=msa-ready-ind result=%d received=%u\n",
+	    msaIndOk ? kIOReturnSuccess : kIOReturnTimeout, msaIndOk ? 1u : 0u);
+	if (!msaIndOk || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		rollbackW2();
+		return;
+	}
+
+	/* Step 9 (W2): Load LG G8X BDF from LUN 0 vendor_a (ext4 RO) with LUN 4 modem_a fallback. */
+	uint8_t *bdfBuf = (uint8_t *)IOMallocData(kIOQcomIcnssMaxBdfBytes);
+	if (!bdfBuf) {
+		SWEET_LOG_ERROR("SWEET ICNSS: planID=W2 phase=bdf-load result=%d detail=no-mem\n",
+		    kIOReturnNoMemory);
+		rollbackW2();
+		return;
+	}
+	uint32_t bdfSize = 0u;
+	bool fromVendor = false;
+	IOReturn brc = loadBdfFile(bdfBuf, kIOQcomIcnssMaxBdfBytes, &bdfSize, &fromVendor);
+	if (brc != kIOReturnSuccess || bdfSize == 0u) {
+		IOFreeData(bdfBuf, kIOQcomIcnssMaxBdfBytes);
+		SWEET_LOG_ERROR("SWEET ICNSS: planID=W2 phase=bdf-load result=%d bytes=%u\n", brc, bdfSize);
+		rollbackW2();
+		return;
+	}
+	IOLockLock(fLock);
+	fBdfLoaded     = true;
+	fBdfFromVendor = fromVendor;
+	fBdfSize       = bdfSize;
+	IOLockUnlock(fLock);
+	SWEET_LOG_INFO("SWEET ICNSS: planID=W2 phase=bdf-load result=0 src=%s bytes=%u head=%02x%02x%02x%02x\n",
+	    fromVendor ? "vendor_a-ext4" : "modem_a-fat", bdfSize,
+	    bdfSize > 0u ? bdfBuf[0] : 0u, bdfSize > 1u ? bdfBuf[1] : 0u,
+	    bdfSize > 2u ? bdfBuf[2] : 0u, bdfSize > 3u ? bdfBuf[3] : 0u);
+
+	/* Step 10 (W2): Chunked WLFW_BDF_DOWNLOAD_REQ (0x0025, 6144 B chunks, ath10k/qmi.c:228-295). */
+	const uint32_t bdfReqCap = kIOQcomWlfwMaxDataSize + 64u;
+	uint8_t *bdfReq = (uint8_t *)IOMallocData(bdfReqCap);
+	if (!bdfReq) {
+		IOFreeData(bdfBuf, kIOQcomIcnssMaxBdfBytes);
+		rollbackW2();
+		return;
+	}
+	uint32_t remaining = bdfSize;
+	uint32_t offset = 0u, segId = 0u;
+	uint16_t bdfQerr = 0u;
+	IOReturn dnldRc = kIOReturnSuccess;
+	uint32_t fileId = cap.hasBoardInfo ? cap.boardId : 0u;
+	while (remaining > 0u && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		uint16_t chunkLen = (remaining > kIOQcomWlfwMaxDataSize)
+		    ? (uint16_t)kIOQcomWlfwMaxDataSize : (uint16_t)remaining;
+		bool isEnd = (remaining <= (uint32_t)chunkLen);
+		uint32_t reqLen = 0u;
+		if (!ioQcomWlfwEncodeBdfDownloadReq(fileId, bdfSize, segId,
+		    bdfBuf + offset, chunkLen, isEnd, bdfReq, bdfReqCap, &reqLen)) {
+			dnldRc = kIOReturnBadArgument;
+			break;
+		}
+		uint8_t bdfResp[64];
+		uint32_t bdfRespLen = 0u;
+		IOReturn src = sendWlfwSync(node, port, kIOQcomWlfwMsgBdfDownload,
+		    bdfReq, reqLen, bdfResp, (uint32_t)sizeof(bdfResp), &bdfRespLen);
+		uint16_t qres = 1u, qerr = 0u;
+		bool segOk = false;
+		if (src == kIOReturnSuccess) {
+			IOQcomQmiTlvReader rd(bdfResp, bdfRespLen);
+			segOk = (rd.readResult(&qres, &qerr) && qres == 0u);
+		}
+		bdfQerr = qerr;
+		if (!segOk) {
+			dnldRc = (src != kIOReturnSuccess) ? src : kIOReturnError;
+			break;
+		}
+		offset    += (uint32_t)chunkLen;
+		remaining -= (uint32_t)chunkLen;
+		segId++;
+	}
+	IOFreeData(bdfReq, bdfReqCap);
+	IOFreeData(bdfBuf, kIOQcomIcnssMaxBdfBytes);
+
+	SWEET_LOG_INFO("SWEET ICNSS: planID=W2 phase=bdf-dnld result=%d qmi-err=%u segs=%u bytes=%u file-id=%u\n",
+	    dnldRc, (unsigned)bdfQerr, segId, bdfSize, fileId);
+	if (dnldRc != kIOReturnSuccess || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		rollbackW2();
+		return;
+	}
+	IOLockLock(fLock);
+	fBdfSegs       = segId;
+	fBdfDownloaded = true;
+	IOLockUnlock(fLock);
+
+	/* Step 11 (W2): WLFW_CAL_REPORT_REQ (0x0026, meta_data_len=0, ath10k/qmi.c:306-354). */
+	uint8_t calReq[16], calResp[64];
+	uint32_t calReqLen = 0u, calRespLen = 0u;
+	uint16_t calQres = 1u, calQerr = 0u;
+	bool calOk = false;
+	IOReturn calRc = kIOReturnBadArgument;
+	if (ioQcomWlfwEncodeCalReportReq(calReq, (uint32_t)sizeof(calReq), &calReqLen)) {
+		calRc = sendWlfwSync(node, port, kIOQcomWlfwMsgCalReport,
+		    calReq, calReqLen, calResp, (uint32_t)sizeof(calResp), &calRespLen);
+		if (calRc == kIOReturnSuccess) {
+			IOQcomQmiTlvReader rd(calResp, calRespLen);
+			calOk = (rd.readResult(&calQres, &calQerr) && calQres == 0u);
+		}
+	}
+	SWEET_LOG_INFO("SWEET ICNSS: planID=W2 phase=cal-report result=%d qmi-err=%u\n",
+	    calOk ? kIOReturnSuccess : (calRc != kIOReturnSuccess ? calRc : kIOReturnError),
+	    (unsigned)calQerr);
+	if (!calOk || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		rollbackW2();
+		return;
+	}
+	IOLockLock(fLock);
+	fCalReportOk = true;
+	IOLockUnlock(fLock);
+
+	/* Step 12 (W2): Event-driven wait for WLFW_FW_READY_IND (0x0021) — zero IOSleep polling! */
+	bool fwReady = waitForIndicationFlag(&fFwReadyInd, kIOQcomWlfwFwReadyTimeoutMs);
+	SWEET_LOG_INFO("SWEET ICNSS: planID=W2 phase=fw-ready result=%d ind=%u\n",
+	    fwReady ? kIOReturnSuccess : kIOReturnTimeout, fwReady ? 1u : 0u);
+	if (!fwReady || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		rollbackW2();
+		return;
+	}
+
+	/* Step 13 (W2): Optional WLFW_MAC_ADDR_REQ (0x0033) with LUN 0 ftm@0x6000 factory MAC. */
+	uint8_t mac[6];
+	bool hasMac = copyWlanMac(mac);
+	if (hasMac) {
+		uint8_t macReq[24], macResp[64];
+		uint32_t macReqLen = 0u, macRespLen = 0u;
+		uint16_t mQres = 1u, mQerr = 0u;
+		bool macOk = false;
+		IOReturn macRc = kIOReturnBadArgument;
+		if (ioQcomWlfwEncodeMacAddrReq(mac, macReq, (uint32_t)sizeof(macReq), &macReqLen)) {
+			macRc = sendWlfwSync(node, port, kIOQcomWlfwMsgMacAddr,
+			    macReq, macReqLen, macResp, (uint32_t)sizeof(macResp), &macRespLen);
+			if (macRc == kIOReturnSuccess) {
+				IOQcomQmiTlvReader rd(macResp, macRespLen);
+				macOk = (rd.readResult(&mQres, &mQerr) && mQres == 0u);
+			}
+		}
+		IOLockLock(fLock);
+		fMacAddrSent = macOk;
+		IOLockUnlock(fLock);
+		SWEET_LOG_INFO(
+		    "SWEET ICNSS: planID=W2 phase=mac-set result=%d qmi-err=%u mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
+		    macOk ? kIOReturnSuccess : (macRc != kIOReturnSuccess ? macRc : kIOReturnError),
+		    (unsigned)mQerr, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+	}
+
+	IOLockLock(fLock);
+	fW2Ready = true;
+	IOLockUnlock(fLock);
+
+	SWEET_LOG_INFO(
+	    "SWEET ICNSS: planID=W2 phase=w2-ready result=0 chip=%#x board=%#x bdf=%s(%uB) fw-ready=1\n",
+	    cap.chipId, cap.boardId, fromVendor ? "vendor_a" : "modem_a", bdfSize);
 }
 
 void
@@ -1431,10 +2163,22 @@ IOQcomICNSS::handleWlfwIndication(uint32_t srcNode, uint32_t srcPort,
 	if (!fLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
 
 	uint32_t count = 0u;
+	bool needWake = false;
 	IOLockLock(fLock);
 	fIndCount++;
 	count = fIndCount;
+	if (msgId == kIOQcomWlfwIndMsaReady) {
+		fMsaReadyInd = true;
+		needWake = true;
+	} else if (msgId == kIOQcomWlfwIndFwReady) {
+		fFwReadyInd = true;
+		needWake = true;
+	}
 	IOLockUnlock(fLock);
+
+	if (needWake) {
+		wakeIndicationWaiters();
+	}
 
 	if (count <= 16u) {
 		SWEET_LOG_INFO(
@@ -1451,7 +2195,7 @@ IOQcomICNSS::start(IOService *provider)
 	if (!provider || !IOService::start(provider)) return false;
 	fSuperStarted = true;
 
-	uint32_t mode = 2u; /* Default: W1 live bring-up (0=off, 1=W0 recon, 2=W1 live) */
+	uint32_t mode = 3u; /* Default: W2 full QMI WLFW handshake (0=off, 1=W0, 2=W1, 3=W2) */
 	(void)PE_parse_boot_argn("sweeticnss", &mode, sizeof(mode));
 	fMode = mode;
 	if (mode == 0u) {
@@ -1467,11 +2211,12 @@ IOQcomICNSS::start(IOService *provider)
 		return false;
 	}
 
-	fLock      = IOLockAlloc();
-	fBindCall  = thread_call_allocate(&IOQcomICNSS::bindWorkTrampoline, (thread_call_param_t)this);
-	fProbeCall = thread_call_allocate(&IOQcomICNSS::probeWorkTrampoline, (thread_call_param_t)this);
-	fPdrCall   = thread_call_allocate(&IOQcomICNSS::pdrWorkTrampoline, (thread_call_param_t)this);
-	if (!fLock || !fBindCall || !fProbeCall || !fPdrCall) {
+	fLock        = IOLockAlloc();
+	fIndWaitLock = IOSimpleLockAlloc();
+	fBindCall    = thread_call_allocate(&IOQcomICNSS::bindWorkTrampoline, (thread_call_param_t)this);
+	fProbeCall   = thread_call_allocate(&IOQcomICNSS::probeWorkTrampoline, (thread_call_param_t)this);
+	fPdrCall     = thread_call_allocate(&IOQcomICNSS::pdrWorkTrampoline, (thread_call_param_t)this);
+	if (!fLock || !fIndWaitLock || !fBindCall || !fProbeCall || !fPdrCall) {
 		releaseResources();
 		IOService::stop(provider);
 		fSuperStarted = false;
@@ -1606,6 +2351,18 @@ IOQcomICNSS::copySnapshot(IOQcomIcnssSnapshot *out)
 	out->vrmPowered      = fVrmPowered;
 	out->qdssOn          = fQdssOn;
 	out->w1Ready         = fW1Ready;
+	out->hostCapOk       = fHostCapOk;
+	out->dynFeatOk       = fDynFeatOk;
+	out->msaReadyInd     = fMsaReadyInd;
+	out->bdfLoaded       = fBdfLoaded;
+	out->bdfFromVendor   = fBdfFromVendor;
+	out->bdfSize         = fBdfSize;
+	out->bdfSegs         = fBdfSegs;
+	out->bdfDownloaded   = fBdfDownloaded;
+	out->calReportOk     = fCalReportOk;
+	out->fwReadyInd      = fFwReadyInd;
+	out->macAddrSent     = fMacAddrSent;
+	out->w2Ready         = fW2Ready;
 	out->indCount        = fIndCount;
 	out->writes          = fWrites;
 	IOLockUnlock(fLock);
@@ -1622,6 +2379,7 @@ void
 IOQcomICNSS::shutdown(void)
 {
 	if (__atomic_exchange_n(&fStopping, true, __ATOMIC_ACQ_REL)) return;
+	wakeIndicationWaiters();
 
 	if (fQrtrNotifier) {
 		fQrtrNotifier->remove();
@@ -1650,6 +2408,7 @@ IOQcomICNSS::shutdown(void)
 		IOLockLock(fLock);
 		fReady       = false;
 		fW1Ready     = false;
+		fW2Ready     = false;
 		qrtr         = fQrtr;
 		fQrtr        = NULL;
 		wlfwWatchId  = fQrtrBound ? fQrtrWatchId : 0u;
@@ -1689,8 +2448,9 @@ IOQcomICNSS::releaseResources(void)
 	if (fBindCall)  { thread_call_free(fBindCall);  fBindCall  = NULL; }
 	if (fProbeCall) { thread_call_free(fProbeCall); fProbeCall = NULL; }
 	if (fPdrCall)   { thread_call_free(fPdrCall);   fPdrCall   = NULL; }
-	if (fProvider)  { fProvider->release();         fProvider  = NULL; }
-	if (fLock)      { IOLockFree(fLock);            fLock      = NULL; }
+	if (fProvider)    { fProvider->release();              fProvider    = NULL; }
+	if (fIndWaitLock) { IOSimpleLockFree(fIndWaitLock);    fIndWaitLock = NULL; }
+	if (fLock)        { IOLockFree(fLock);                 fLock        = NULL; }
 }
 
 bool

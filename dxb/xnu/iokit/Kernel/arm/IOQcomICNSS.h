@@ -13,9 +13,11 @@
  *   - Boot-arg `sweeticnss`:
  *       * 0: disabled (0 writes)
  *       * 1: W0 zero-write reconnaissance only (ADT/SMMU check, FTM MAC, PDR, WLFW 0x0020)
- *       * 2: W1 live bring-up (default): SMMU Stage-1 -> WLFW IND_REGISTER (0x20) ->
- *            MSA_INFO (0x2d) -> SCM assignMem -> MSA_READY (0x2e) -> CAP_REQ (0x24) ->
- *            4-rail VRM + QDSS power-on, with symmetric teardown on shutdown/reboot.
+ *       * 2: W1 bring-up only (SMMU + MSA + CAP + 4-rail VRM + QDSS)
+ *       * 3: W2 full QMI WLFW handshake (default): W1 + HOST_CAP (0x34) +
+ *            DYN_FEATURE_MASK (0x3b) + read-only ext4 vendor_a BDF (modem_a fallback) +
+ *            chunked BDF_DOWNLOAD (0x25) + CAL_REPORT (0x26) + wait FW_READY_IND (0x21) +
+ *            MAC_ADDR (0x33), with symmetric teardown on shutdown/reboot.
  */
 #ifndef IOQCOM_ICNSS_H
 #define IOQCOM_ICNSS_H
@@ -54,8 +56,9 @@ enum : uint32_t {
 	kIOQcomIcnssMaxMsaRegions      = 2u,
 	kIOQcomIcnssVrmRailCount       = 4u,   /* LG G8X: ldoa1, ldoa7, ldoc2, ldoc11 (NO ldoc10!) */
 	kIOQcomIcnssFtmMacOffset       = 0x6000u, /* LGFTM_WLAN_MAC_ADDR item 6 in LUN 0 ftm */
+	kIOQcomIcnssMaxBdfBytes        = 131072u, /* 128 KiB BDF ceiling (LG G8X bdwlan.bin = 26,328 B) */
 
-	/* QMI Services & Message IDs. */
+	/* QMI Services & Message IDs (verified against LG SM8150 qmi_wlfw_v01.h). */
 	kIOQcomIcnssQmiSvcServregNotif = 66u,          /* 0x42 SERVREG_NOTIF */
 	kIOQcomIcnssServregWlanInst    = 46081u,       /* (180 << 8) | 1 */
 	kIOQcomPdrMsgRegister          = 0x0020u,
@@ -66,14 +69,24 @@ enum : uint32_t {
 	kIOQcomWlfwMsgIndRegister      = 0x0020u,
 	kIOQcomWlfwIndFwReady          = 0x0021u,
 	kIOQcomWlfwMsgCap              = 0x0024u,
-	kIOQcomWlfwIndMsaReady         = 0x0025u,
-	kIOQcomWlfwIndPinConnect       = 0x0029u,
+	kIOQcomWlfwMsgBdfDownload      = 0x0025u,
+	kIOQcomWlfwMsgCalReport        = 0x0026u,
+	kIOQcomWlfwIndMsaReady         = 0x002bu,
+	kIOQcomWlfwIndPinConnect       = 0x002cu,
 	kIOQcomWlfwMsgMsaInfo          = 0x002du,
 	kIOQcomWlfwMsgMsaReady         = 0x002eu,
+	kIOQcomWlfwMsgIni              = 0x002fu,
+	kIOQcomWlfwMsgMacAddr          = 0x0033u,
+	kIOQcomWlfwMsgHostCap          = 0x0034u,
 	kIOQcomWlfwIndFwInitDone       = 0x0038u,
 	kIOQcomWlfwIndFatal            = 0x0039u,
+	kIOQcomWlfwMsgDynFeatureMask   = 0x003bu,
+	kIOQcomWlfwMaxDataSize         = 6144u,        /* QMI_WLFW_MAX_DATA_SIZE_V01 */
+	kIOQcomWlfwDefaultDynFeatMask  = 0x01u,        /* ICNSS_DEFAULT_FEATURE_MASK */
 	kIOQcomWlfwIndClientId         = 0x4b4e454cu,  /* "KNEL" */
 	kIOQcomWlfwProbeTimeoutMs      = 3000u,
+	kIOQcomWlfwBdfTimeoutMs        = 5000u,
+	kIOQcomWlfwFwReadyTimeoutMs    = 10000u,
 };
 
 struct IOQcomWlfwMsaRegion {
@@ -147,15 +160,36 @@ struct IOQcomIcnssSnapshot {
 	bool     vrmPowered;
 	bool     qdssOn;
 	bool     w1Ready;
+	bool     hostCapOk;
+	bool     dynFeatOk;
+	bool     msaReadyInd;
+	bool     bdfLoaded;
+	bool     bdfFromVendor;
+	uint32_t bdfSize;
+	uint32_t bdfSegs;
+	bool     bdfDownloaded;
+	bool     calReportOk;
+	bool     fwReadyInd;
+	bool     macAddrSent;
+	bool     w2Ready;
 	uint32_t indCount;
 	uint32_t writes;
 };
+
+/* Read-only ext4 single-file reader callback & entrypoint (0 writes, host-testable). */
+typedef bool (*IOQcomExt4ReadAtFn)(void *ctx, uint64_t byteOffset, void *dst, uint32_t len);
+IOReturn ioQcomExt4ReadFile(IOQcomExt4ReadAtFn readAt, void *ctx,
+    const char *absPath, uint8_t *dst, uint32_t dstCap, uint32_t *sizeOut);
 
 /* Standalone WLFW / PDR / MAC codecs (host-testable, zero hardware access). */
 bool ioQcomIcnssValidateMac(const uint8_t mac[6]);
 bool ioQcomWlfwEncodeIndRegisterReq(uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 bool ioQcomWlfwDecodeIndRegisterResp(const void *tlvData, uint32_t tlvLen,
     uint16_t *qmiErrOut, bool *hasFwStatusOut, uint64_t *fwStatusOut);
+bool ioQcomWlfwEncodeHostCapReq(uint32_t daemonSupport,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut);
+bool ioQcomWlfwEncodeDynFeatureMaskReq(uint64_t mask,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 bool ioQcomWlfwEncodeMsaInfoReq(uint64_t msaBase, uint32_t msaSize,
     uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 bool ioQcomWlfwDecodeMsaInfoResp(const void *tlvData, uint32_t tlvLen,
@@ -163,6 +197,12 @@ bool ioQcomWlfwDecodeMsaInfoResp(const void *tlvData, uint32_t tlvLen,
     IOQcomWlfwMsaRegion *regionsOut, uint32_t *countOut, uint16_t *qmiErrOut);
 bool ioQcomWlfwDecodeCapResp(const void *tlvData, uint32_t tlvLen,
     IOQcomWlfwCapInfo *capOut, uint16_t *qmiErrOut);
+bool ioQcomWlfwEncodeBdfDownloadReq(uint32_t fileId, uint32_t totalSize,
+    uint32_t segId, const uint8_t *chunk, uint16_t chunkLen, bool isEnd,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut);
+bool ioQcomWlfwEncodeCalReportReq(uint8_t *buf, uint32_t cap, uint32_t *lenOut);
+bool ioQcomWlfwEncodeMacAddrReq(const uint8_t mac[6],
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 bool ioQcomPdrEncodeRegisterReq(const char *domain, uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 bool ioQcomPdrDecodeStateInd(const void *tlvData, uint32_t tlvLen, const char *expectedDomain,
     uint32_t *stateOut, uint16_t *txnIdOut);
@@ -203,6 +243,9 @@ public:
 	virtual IOReturn sendWlfwSync(uint32_t node, uint32_t port, uint16_t msgId,
 	    const void *reqTlv, uint32_t reqLen,
 	    void *respTlv, uint32_t respCap, uint32_t *respLenOut);
+	virtual IOReturn loadBdfFile(uint8_t *dst, uint32_t dstCap,
+	    uint32_t *sizeOut, bool *fromVendorOut);
+	virtual bool     waitForIndicationFlag(const bool *flag, uint32_t timeoutMs);
 
 	/* Exposed for host tests to drive async callbacks deterministically. */
 	void handleWlfwServiceEvent(bool arrived, uint32_t service, uint32_t instance,
@@ -233,12 +276,16 @@ protected:
 	void     runBindWork(void);
 	void     runPdrWork(void);
 	void     runWlfwProbeWork(void);
+	void     wakeIndicationWaiters(void);
 	IOReturn powerRailsAndQdss(bool enable);
 	void     revokeMsaRegions(void);
 	void     shutdown(void);
 	void     releaseResources(void);
 
 	IOLock         *fLock;
+	IOSimpleLock   *fIndWaitLock;
+	uint32_t        fIndWaitEpoch;
+	uint32_t        fIndWaitChan;
 	IOService      *fProvider;
 	IOQcomQRTR     *fQrtr;
 	IONotifier     *fQrtrNotifier;
@@ -321,6 +368,18 @@ protected:
 	bool            fVrmPowered;
 	bool            fQdssOn;
 	bool            fW1Ready;
+	bool            fHostCapOk;
+	bool            fDynFeatOk;
+	bool            fMsaReadyInd;
+	bool            fBdfLoaded;
+	bool            fBdfFromVendor;
+	uint32_t        fBdfSize;
+	uint32_t        fBdfSegs;
+	bool            fBdfDownloaded;
+	bool            fCalReportOk;
+	bool            fFwReadyInd;
+	bool            fMacAddrSent;
+	bool            fW2Ready;
 	uint32_t        fIndCount;
 	uint32_t        fWrites;
 };
