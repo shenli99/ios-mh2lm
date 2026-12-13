@@ -448,7 +448,16 @@ IOQcomSMEM::acquireHwLock(IOQcomTcsrMutex **heldOut)
 	if (!heldOut) return kIOReturnBadArgument;
 	*heldOut = NULL;
 	IOQcomTcsrMutex *tcsr = IOQcomTcsrMutex::copyController();
+	uint32_t waitedMs = 0u;
+	while (!tcsr && !fStopping && waitedMs < 3000u) {
+		IOSleep(10u);
+		waitedMs += 10u;
+		tcsr = IOQcomTcsrMutex::copyController();
+	}
 	if (!tcsr) return kIOReturnNotReady;
+	if (waitedMs > 0u) {
+		SWEET_LOG_INFO("SWEET SMEM: planID=H1 phase=tcsr-wait result=0 waited-ms=%u\n", waitedMs);
+	}
 	IOReturn rc = tcsr->lock(kIOQcomTcsrMutexSmemLockId, kIOQcomTcsrMutexDefaultMs);
 	if (rc != kIOReturnSuccess) {
 		tcsr->release();
