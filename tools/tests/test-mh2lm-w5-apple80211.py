@@ -38,6 +38,8 @@ assert 'IONetworkStackUserClient' in wlan_cpp and 'IODTFindMatchingEntries' in w
 assert 'phase=dt-wlan-node' in wlan_cpp and 'phase=netstack-ready' in wlan_cpp
 kct = (XNU / "iokit/KernelConfigTables.cpp").read_text()
 assert "'IOClass'         = IONetworkStack;" in kct
+master_mh2lm = (XNU / "config/MASTER.arm64.mh2lm").read_text()
+assert "no_kextd" in master_mh2lm, "MASTER.arm64.mh2lm must enable no_kextd so IOKit busyState drops to 0!"
 assert 'IFNET_SUBFAMILY_WIFI' in net_c and 'IFM_IEEE80211' in net_c
 assert 'KEV_DL_LINK_ON' in net_c and 'sweet_apple80211_ioctl(' in net_c
 assert 'lck_mtx_sleep(&g_a80211_lock' in a80211_c and 'KEV_IEEE80211_CLASS' in a80211_c

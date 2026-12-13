@@ -1086,6 +1086,7 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomWlanInterface.cpp 'SWEET WIFI: planID=W5 phase=dt-wlan-node'
             require_marker xnu/iokit/Kernel/arm/IOQcomWlanInterface.cpp 'SWEET WIFI: planID=W5 phase=netstack-ready result=0'
             require_marker xnu/iokit/KernelConfigTables.cpp 'IONetworkStack'
+            require_marker xnu/config/MASTER.arm64.mh2lm 'no_kextd'
             require_marker xnu/iokit/Kernel/arm/IOQcomWlanInterface.cpp 'SWEET WIFI: planID=W5 phase=userclient-fallback'
             require_marker xnu/bsd/dev/sweet_wifi_net.c 'SWEET WIFI: planID=W4b phase=en0-attach result=0'
             require_marker xnu/bsd/dev/sweet_wifi_net.c 'IFNET_SUBFAMILY_WIFI'

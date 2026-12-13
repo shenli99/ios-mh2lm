@@ -53,7 +53,7 @@
 #else /*!(SOC_CONFIG_t8020 || SOC_IS_VIRTUALIZED)*/
 #  HIBERNATION =    [ ]
 #endif /*SOC_CONFIG_t8020 || SOC_IS_VIRTUALIZED*/
-#  IOKIT_BASE =     [ iokit iokitcpp no_kernel_hid config_sleep iokitstats HIBERNATION ]
+#  IOKIT_BASE =     [ iokit iokitcpp no_kextd no_kernel_hid config_sleep iokitstats HIBERNATION ]
 #  IOKIT_RELEASE =  [ IOKIT_BASE ]
 #  IOKIT_DEV =      [ IOKIT_BASE iotracking ]
 #  IOKIT_DEBUG =    [ IOKIT_BASE iotracking ]
