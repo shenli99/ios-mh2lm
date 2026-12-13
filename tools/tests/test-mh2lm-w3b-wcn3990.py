@@ -800,6 +800,9 @@ public:
 				injectWmiEvent(kWcnWmiEvServiceReady, tlv, false);
 			}
 		} else if (ceIdx == 3u && eid == 1u && payLen >= 4u) {
+			/* Real WCN3990 FW only sends standalone credit reports when HTC TX
+			 * sets ATH10K_HTC_FLAG_NEED_CREDIT_UPDATE (0x01) on WMI endpoint! */
+			bool wantCreditUpdate = ((pkt[1] & kWcnHtcFlagNeedCreditUpdate) != 0u);
 			uint32_t cmdId = rdLe32(pay);
 			const uint8_t *tlv = pay + 4;
 			uint32_t tlvLen = payLen - 4;
@@ -831,12 +834,12 @@ public:
 				pdevParamCount++;
 				if (pid == kWcnWmiPdevParamTxChainMask) sawTxChainMask = pval;
 				if (pid == kWcnWmiPdevParamRxChainMask) sawRxChainMask = pval;
-				injectCreditOnly(1u, 1u);
+				if (wantCreditUpdate) injectCreditOnly(1u, 1u);
 			} else if (cmdId == kWcnWmiCmdPdevSetRegdomain) {
 				assert(tlvLen == 28u && rdLe16(tlv + 0) == 24u && rdLe16(tlv + 2) == kWcnWmiTagPdevSetRdCmd);
 				assert(rdLe32(tlv + 8) == 0x60u);
 				sawPdevRd = true;
-				injectCreditOnly(1u, 1u);
+				if (wantCreditUpdate) injectCreditOnly(1u, 1u);
 			} else if (cmdId == kWcnWmiCmdVdevCreate) {
 				sawVdevCreate = true;
 				assert(tlvLen == 24u && rdLe16(tlv + 0) == 20u && rdLe16(tlv + 2) == kWcnWmiTagVdevCreateCmd);
@@ -1095,6 +1098,9 @@ MUTATIONS = [
     ("M13_teardown_mmio_after_wlan_off",
      "teardownCopyEngines(false);",
      "teardownCopyEngines(true);"),
+    ("M14_skip_need_credit_update_flag",
+     "pkt[1] = (eid == fWmiEid && fHtcCredits > 0u) ? kWcnHtcFlagNeedCreditUpdate : 0u;",
+     "pkt[1] = 0u;"),
 ]
 
 killed = 0

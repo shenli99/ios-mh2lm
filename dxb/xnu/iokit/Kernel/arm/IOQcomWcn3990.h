@@ -78,6 +78,7 @@ enum : uint32_t {
 	kWcnHtcSvcRsvdCtrl          = 0x0001u,
 	kWcnHtcSvcWmiControl        = 0x0100u,
 	kWcnHtcSvcHttData           = 0x0300u,
+	kWcnHtcFlagNeedCreditUpdate = 0x01u,
 	kWcnHtcFlagTrailerPresent   = 0x02u,
 	kWcnHtcRecCreditReport      = 1u,
 

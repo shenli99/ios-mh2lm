@@ -1262,7 +1262,10 @@ IOQcomWcn3990::htcSend(uint8_t eid, uint32_t ceId, const void *payload, uint32_t
 	uint8_t pkt[kWcnCeBufSize];
 	memset(pkt, 0, kWcnHtcHdrSize);
 	pkt[0] = eid;
-	pkt[1] = 0u;
+	/* Match ath10k_htc_prepare_tx_skb: credit-flow-controlled WMI endpoint MUST set
+	 * ATH10K_HTC_FLAG_NEED_CREDIT_UPDATE (0x01) so FW returns credits for commands
+	 * that do not emit a WMI event (e.g. WMI_PDEV_SET_PARAM). */
+	pkt[1] = (eid == fWmiEid && fHtcCredits > 0u) ? kWcnHtcFlagNeedCreditUpdate : 0u;
 	wcnPutLe16(pkt + 2u, (uint16_t)len);
 	pkt[4] = 0u;
 	pkt[5] = fHtcSeq[eid & 7u]++;
@@ -1494,20 +1497,22 @@ IOQcomWcn3990::runBringupAndScan(IOQcomICNSS *icnss)
 		}
 		return wmiSendCmd(kWcnWmiCmdPdevSetParam, pt, pl);
 	};
-	(void)sendPdevParam(kWcnWmiPdevParamPmfQos, 1u);
-	(void)sendPdevParam(kWcnWmiPdevParamDynamicBw, 1u);
-	(void)sendPdevParam(kWcnWmiPdevParamTxChainMask, chainMask);
-	(void)sendPdevParam(kWcnWmiPdevParamRxChainMask, chainMask);
-	(void)sendPdevParam(kWcnWmiPdevParamAniEnable, 1u);
+	uint32_t pdevOk = 0u;
+	if (sendPdevParam(kWcnWmiPdevParamPmfQos, 1u) == kIOReturnSuccess) pdevOk++;
+	if (sendPdevParam(kWcnWmiPdevParamDynamicBw, 1u) == kIOReturnSuccess) pdevOk++;
+	if (sendPdevParam(kWcnWmiPdevParamTxChainMask, chainMask) == kIOReturnSuccess) pdevOk++;
+	if (sendPdevParam(kWcnWmiPdevParamRxChainMask, chainMask) == kIOReturnSuccess) pdevOk++;
+	if (sendPdevParam(kWcnWmiPdevParamAniEnable, 1u) == kIOReturnSuccess) pdevOk++;
 	{
 		uint32_t rd = (fSvcInfo.eepromRd != 0u) ? (fSvcInfo.eepromRd & 0xfffu) : 0x0060u;
 		uint8_t rdTlv[28];
 		uint32_t rdLen = 0u;
-		if (ioQcomWcnEncodeWmiPdevSetRegdomain(rd, 0x10u, 0x10u, rdTlv, (uint32_t)sizeof(rdTlv), &rdLen)) {
-			(void)wmiSendCmd(kWcnWmiCmdPdevSetRegdomain, rdTlv, rdLen);
+		if (ioQcomWcnEncodeWmiPdevSetRegdomain(rd, 0x10u, 0x10u, rdTlv, (uint32_t)sizeof(rdTlv), &rdLen) &&
+		    wmiSendCmd(kWcnWmiCmdPdevSetRegdomain, rdTlv, rdLen) == kIOReturnSuccess) {
+			pdevOk++;
 		}
-		SWEET_LOG_INFO("SWEET WIFI: planID=W3b phase=pdev-cfg result=0 chains=%#x rd=%#x\n",
-		    chainMask, rd);
+		SWEET_LOG_INFO("SWEET WIFI: planID=W3b phase=pdev-cfg result=%d chains=%#x rd=%#x ok=%u/6\n",
+		    (pdevOk == 6u) ? kIOReturnSuccess : kIOReturnTimeout, chainMask, rd, pdevOk);
 	}
 
 	/* 7. Create STA VDEV 0 + program 2.4G/5G scan channel list + start live scan! */
