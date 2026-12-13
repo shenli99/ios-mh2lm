@@ -1033,6 +1033,10 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'IOQcomICNSS::disableWlanForTeardown('
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'SWEET WIFI: planID=W3b phase=pdev-cfg result=0'
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'SWEET WIFI: planID=W3b phase=w3b-wmi-stats'
+            # 0267: IOQcomUFS migrated to IOQcomServiceReady.h (gUfsSlot + waitForController in sweet_ufs_ctrl_activate_root eliminates IOFindBSDRoot ENXIO race).
+            require_marker xnu/iokit/Kernel/arm/IOQcomUFS.cpp 'IOQcomSingletonSlot<IOQcomUFS> gUfsSlot;'
+            require_marker xnu/iokit/Kernel/arm/IOQcomUFS.cpp 'IOQcomUFS::waitForController('
+            require_marker xnu/iokit/Kernel/arm/IOQcomUFS.cpp 'IOQcomUFS::waitForController(10000000000ULL)'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

@@ -61,6 +61,7 @@ print('PASS: ADT /arm-io/ufshci carries GIC SPI 265 (INTID 297, level-high) clea
 
 ufs_h = (xnu / 'iokit/Kernel/arm/IOQcomUFS.h').read_text()
 ufs_cpp = (xnu / 'iokit/Kernel/arm/IOQcomUFS.cpp').read_text()
+svc_ready_h = (xnu / 'iokit/Kernel/arm/IOQcomServiceReady.h').read_text()
 
 STUBS = {
     'IOKit/IOReturn.h': r'''
@@ -176,6 +177,9 @@ static inline void thread_wakeup(event_t e) { test_thread_wakeup(e); }
 #include <string>
 #include <vector>
 #include <map>
+#include <mutex>
+#include <condition_variable>
+#include <chrono>
 #define APPLE_KEXT_OVERRIDE override
 #define OSDeclareDefaultStructors(cls) \
     public: cls() = default; virtual ~cls() = default; \
@@ -186,6 +190,11 @@ struct IORegistryPlane {};
 extern const IORegistryPlane *gIOPowerPlane;
 class IOService;
 class OSObject;
+class OSDictionary;
+class IONotifier;
+struct OSSymbol {};
+extern const OSSymbol *gIOFirstPublishNotification;
+typedef bool (*IOServiceMatchingNotificationHandler)(void *target, void *refCon, IOService *newService, IONotifier *notifier);
 typedef void (*IOInterruptAction)(OSObject *target, void *refCon, IOService *nub, int source);
 class OSObject {
 public:
@@ -216,7 +225,14 @@ public:
     size_t getLength() const { return fBytes.size(); }
     const void *getBytesNoCopy() const { return fBytes.empty() ? nullptr : fBytes.data(); }
 };
-class OSDictionary : public OSObject {};
+class OSDictionary : public OSObject {
+public:
+    std::string fMatchClass;
+};
+class IONotifier : public OSObject {
+public:
+    virtual void remove() { release(); }
+};
 class IODeviceMemory : public OSObject {
 public:
     uint64_t fPa = 0, fLen = 0;
@@ -265,7 +281,52 @@ public:
     virtual bool start(IOService *) { return true; }
     virtual bool willTerminate(IOService *, IOOptionBits) { return true; }
     virtual void stop(IOService *) {}
-    virtual void registerService(IOOptionBits = 0) {}
+    virtual void registerService(IOOptionBits = 0) {
+        std::lock_guard<std::mutex> lk(gMatchMtx);
+        gPublished.push_back(this);
+        gMatchCv.notify_all();
+    }
+    static inline std::mutex gMatchMtx;
+    static inline std::condition_variable gMatchCv;
+    static inline std::vector<IOService *> gPublished;
+    static void resetPublishedForTest() {
+        std::lock_guard<std::mutex> lk(gMatchMtx);
+        gPublished.clear();
+    }
+    static OSDictionary *serviceMatching(const char *cls) {
+        auto *d = new OSDictionary();
+        d->fMatchClass = cls ? cls : "";
+        return d;
+    }
+    static IONotifier *addMatchingNotification(const OSSymbol *, OSDictionary *matching,
+        IOServiceMatchingNotificationHandler handler, void *target, void *ref) {
+        auto *n = new IONotifier();
+        IOService *found = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(gMatchMtx);
+            for (auto *s : gPublished) {
+                if (matching && std::string(s->className()) == matching->fMatchClass) { found = s; break; }
+            }
+        }
+        if (found && handler) handler(target, ref, found, n);
+        return n;
+    }
+    static IOService *waitForMatchingService(OSDictionary *matching, uint64_t timeoutNs) {
+        std::unique_lock<std::mutex> lk(gMatchMtx);
+        auto pred = [&]() -> IOService * {
+            for (auto *s : gPublished) {
+                if (matching && std::string(s->className()) == matching->fMatchClass) return s;
+            }
+            return nullptr;
+        };
+        IOService *found = pred();
+        if (!found && timeoutNs > 0) {
+            auto waitMs = std::chrono::milliseconds(timeoutNs > 200000000ULL ? 200 : (timeoutNs / 1000000ULL));
+            gMatchCv.wait_for(lk, waitMs, [&]() { found = pred(); return found != nullptr; });
+        }
+        if (found) found->retain();
+        return found;
+    }
     virtual IOReturn registerInterrupt(int src, OSObject *tgt, IOInterruptAction act, void *ref) {
         if (src != 0) return kIOReturnBadArgument;
         fRegTarget = tgt; fRegAction = act; fRegRefCon = ref;
@@ -364,6 +425,8 @@ extern "C" {
 
 static IORegistryPlane gPowerPlaneObj;
 const IORegistryPlane *gIOPowerPlane = &gPowerPlaneObj;
+static OSSymbol gFirstPublishSym;
+const OSSymbol *gIOFirstPublishNotification = &gFirstPublishSym;
 static OSBoolean gBoolTrue(true), gBoolFalse(false);
 OSBoolean *kOSBooleanTrue = &gBoolTrue;
 OSBoolean *kOSBooleanFalse = &gBoolFalse;
@@ -1130,8 +1193,29 @@ int main() {
     assert(hasLog("planID=U4 phase=lane-upgrade result=-8 lanes=1/1->1/1 conn=2/2 upmcrs=2 rollback=0"));
     assert(ufs->copyStats(&st) == kIOReturnSuccess && st.link_tx_lanes == 1u && st.link_rx_lanes == 1u);
 
-    ufs->stop(prov); ufs->release(); prov->release(); pmRoot->release();
-    std::printf("PASS: U1+U2+U3+U4 unified IOQcomUFS 2-lane UniPro + QD=32 concurrent OOO + direct SG-PRDT + SPI-265 IRQ + WCOMB T1..T7\n");
+    ufs->stop(prov); ufs->release();
+    IOService::resetPublishedForTest();
+
+    // ---- T8: Late IOQcomUFS arrival race (reproduces 0266 IOFindBSDRoot ENXIO panic) ----
+    // sweet_ufs_ctrl_activate_root() must wait via IOQcomUFS::waitForController() until
+    // /arm-io/ufshci finishes IOQcomUFS::start() + registerService() on an async matching thread!
+    gDev.init(); gIntArgs.clear(); gStrArgs.clear(); gLogs.clear(); clearSgPages();
+    IOQcomUFS *lateUfs = new IOQcomUFS();
+    assert(lateUfs->init());
+    std::thread lateMatcher([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        assert(lateUfs->start(prov));
+    });
+    sweet_ufs_part_info_t lateRoot;
+    int lateSsd = 0;
+    int lateErr = sweet_ufs_ctrl_activate_root(&lateRoot, &lateSsd);
+    lateMatcher.join();
+    assert(lateErr == 0 && lateSsd == 1 && strcmp(lateRoot.name, "userdata") == 0);
+    lateUfs->stop(prov); lateUfs->release();
+    IOService::resetPublishedForTest();
+
+    prov->release(); pmRoot->release();
+    std::printf("PASS: U1+U2+U3+U4 unified IOQcomUFS 2-lane UniPro + QD=32 concurrent OOO + direct SG-PRDT + SPI-265 IRQ + WCOMB + waitForController T1..T8\n");
     return 0;
 }
 '''
@@ -1187,6 +1271,7 @@ def run_harness(cpp_src, h_src):
         )
         arm = td / 'iokit/Kernel/arm'
         arm.mkdir(parents=True, exist_ok=True)
+        (arm / 'IOQcomServiceReady.h').write_text(svc_ready_h)
         (arm / 'IOQcomUFS.h').write_text(h_src)
         (arm / 'IOQcomUFS.cpp').write_text(patch_mmio_hooks(cpp_src))
         (td / 'main.cpp').write_text(HARNESS)
@@ -1246,6 +1331,8 @@ mutations = [
      ufs_cpp.replace('while (!(read32(kIOQcomUfsRegIs) & kIOQcomUfsIsUpmsBit)) {\n\t\tif (mach_absolute_time() > pwrDeadline) {\n\t\t\treturn kIOReturnTimeout;\n\t\t}\n\t\tdelay(10);\n\t}\n\tufsMemoryBarrier();\n\twrite32(kIOQcomUfsRegIs, kIOQcomUfsIsUpmsBit);', '/* mutated: skipped UPMS wait/clear */'), ufs_h),
     ('M18-skip-upmcrs-local-check',
      ufs_cpp.replace('return (upmcrs == kIOQcomUfsUpmcrsLocal) ? kIOReturnSuccess : kIOReturnIOError;', 'return kIOReturnSuccess;'), ufs_h),
+    ('M19-ufs-activate-root-no-wait',
+     ufs_cpp.replace('IOQcomUFS *ctrl = IOQcomUFS::waitForController(10000000000ULL);', 'IOQcomUFS *ctrl = IOQcomUFS::copyController();'), ufs_h),
 ]
 import concurrent.futures
 for name, mc, mh in mutations:

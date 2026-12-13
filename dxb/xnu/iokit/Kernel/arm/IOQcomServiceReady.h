@@ -20,7 +20,7 @@
 #include <stdint.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
-#if defined(KERNEL) || defined(SWEET_SERVICE_READY_PROP_MATCH_TEST)
+#if defined(KERNEL)
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSString.h>
 #endif
@@ -118,7 +118,7 @@ ioQcomBuildMatchingDict(const char *className,
 	OSDictionary *matching = IOService::serviceMatching(className);
 	if (!matching) return NULL;
 	if (propKey && propVal) {
-#if defined(KERNEL) || defined(SWEET_SERVICE_READY_PROP_MATCH_TEST)
+#if defined(KERNEL)
 		OSDictionary *propDict = OSDictionary::withCapacity(1);
 		OSString *valStr = OSString::withCString(propVal);
 		if (!propDict || !valStr) {

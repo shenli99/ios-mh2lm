@@ -11,6 +11,7 @@
  */
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 #include "IOQcomUFS.h"
+#include "IOQcomServiceReady.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPM.h>
@@ -150,27 +151,7 @@ static IOPMPowerState kIOQcomUfsPowerStates[kIOQcomUfsPowerStateCount] = {
 	  kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }
 };
 
-static IOQcomUFS *gUfsController;
-static IOSimpleLock *gUfsGlobalLock;
-
-static IOSimpleLock *
-ufsGlobalLock(void)
-{
-	IOSimpleLock *lock = __atomic_load_n(&gUfsGlobalLock, __ATOMIC_ACQUIRE);
-	if (!lock) {
-		IOSimpleLock *fresh = IOSimpleLockAlloc();
-		if (!fresh) return NULL;
-		IOSimpleLock *expected = NULL;
-		if (__atomic_compare_exchange_n(&gUfsGlobalLock, &expected, fresh,
-		    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-			lock = fresh;
-		} else {
-			IOSimpleLockFree(fresh);
-			lock = expected;
-		}
-	}
-	return lock;
-}
+static IOQcomSingletonSlot<IOQcomUFS> gUfsSlot;
 
 static vm_offset_t
 ufsMapMMIO(uint64_t pa, uint64_t size)
@@ -334,13 +315,19 @@ IOQcomUFS::csvListContainsName(const char *csv, const char *name)
 IOQcomUFS *
 IOQcomUFS::copyController(void)
 {
-	IOSimpleLock *lock = __atomic_load_n(&gUfsGlobalLock, __ATOMIC_ACQUIRE);
-	if (!lock) return NULL;
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(lock);
-	IOQcomUFS *ctrl = gUfsController;
-	if (ctrl) ctrl->retain();
-	IOSimpleLockUnlockEnableInterrupt(lock, saved);
-	return ctrl;
+	return gUfsSlot.copy();
+}
+
+IONotifier *
+IOQcomUFS::watchController(bool (*cb)(void *ctx, IOQcomUFS *ctrl), void *ctx)
+{
+	return ioQcomWatchService<IOQcomUFS>("IOQcomUFS", cb, ctx);
+}
+
+IOQcomUFS *
+IOQcomUFS::waitForController(uint64_t timeoutNs)
+{
+	return ioQcomWaitForService<IOQcomUFS>("IOQcomUFS", gUfsSlot, timeoutNs);
 }
 
 bool
@@ -500,18 +487,7 @@ IOQcomUFS::start(IOService *provider)
 		return false;
 	}
 
-	IOSimpleLock *glock = ufsGlobalLock();
-	if (!glock) {
-		releaseResources();
-		IOService::stop(provider);
-		fSuperStarted = false;
-		return false;
-	}
-
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-	bool taken = (gUfsController != NULL);
-	IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	if (taken) {
+	if (gUfsSlot.isOwned()) {
 		SWEET_LOG_WARN("SWEET UFS: planID=U1 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
 		releaseResources();
@@ -545,14 +521,8 @@ IOQcomUFS::start(IOService *provider)
 	memset(&pmState, 0, sizeof(pmState));
 	copyPowerPlaneState(&pmState);
 
-	saved = IOSimpleLockLockDisableInterrupt(glock);
-	taken = (gUfsController != NULL);
-	if (!taken) gUfsController = this;
-	IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	if (taken) {
-		IOLockLock(fLock);
-		fReady = false;
-		IOLockUnlock(fLock);
+	if (!gUfsSlot.publish(this)) {
+		shutdown();
 		SWEET_LOG_WARN("SWEET UFS: planID=U1 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
 		releaseResources();
@@ -2440,15 +2410,9 @@ IOQcomUFS::requestPowerPlaneTransition(unsigned long targetState, IOQcomUfsPower
 void
 IOQcomUFS::shutdown(void)
 {
+	gUfsSlot.unpublish(this);
 	teardownInterrupts();
 	detachPowerPlane();
-
-	IOSimpleLock *glock = __atomic_load_n(&gUfsGlobalLock, __ATOMIC_ACQUIRE);
-	if (glock) {
-		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-		if (gUfsController == this) gUfsController = NULL;
-		IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	}
 
 	if (!fLock) return;
 	IOLockLock(fLock);
@@ -2547,9 +2511,12 @@ sweet_ufs_ctrl_is_active(void)
 extern "C" int
 sweet_ufs_ctrl_activate_root(sweet_ufs_part_info_t *root_out, int *ssd_attrs_out)
 {
-	IOQcomUFS *ctrl = IOQcomUFS::copyController();
+	/* Event-driven IOKit wait (safe on bsd_init thread, identical to upstream
+	 * IOFindBSDRoot): fast-paths if IOQcomUFS::start() already published, or
+	 * blocks on waitForMatchingService("IOQcomUFS") until /arm-io/ufshci starts. */
+	IOQcomUFS *ctrl = IOQcomUFS::waitForController(10000000000ULL);
 	if (!ctrl) {
-		SWEET_LOG_ERROR("SWEET UFS: planID=U1 phase=activate result=%d detail=no-controller\n",
+		SWEET_LOG_ERROR("SWEET UFS: planID=U1 phase=activate result=%d detail=wait-timeout\n",
 		    kIOReturnNotReady);
 		return ENXIO;
 	}
@@ -2690,7 +2657,7 @@ IOQcomUFS::notifyStorageReadyCallbacks(void)
 {
 	UfsReadySlot copies[kUfsMaxReadyCbs] = {};
 	uint32_t count = 0u;
-	IOSimpleLock *glock = ufsGlobalLock();
+	IOSimpleLock *glock = gUfsSlot.ensureLock();
 	if (glock) {
 		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
 		gUfsStorageReadyNotified = true;
@@ -2711,7 +2678,7 @@ sweet_ufs_ctrl_register_ready_callback(void (*cb)(void *ctx), void *ctx)
 {
 	if (!cb) return EINVAL;
 	bool fireNow = false;
-	IOSimpleLock *glock = ufsGlobalLock();
+	IOSimpleLock *glock = gUfsSlot.ensureLock();
 	if (!glock) return ENOMEM;
 	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
 	bool placed = false;
@@ -2734,7 +2701,7 @@ extern "C" void
 sweet_ufs_ctrl_unregister_ready_callback(void (*cb)(void *ctx), void *ctx)
 {
 	if (!cb) return;
-	IOSimpleLock *glock = ufsGlobalLock();
+	IOSimpleLock *glock = gUfsSlot.ensureLock();
 	if (!glock) return;
 	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
 	for (uint32_t i = 0u; i < kUfsMaxReadyCbs; ++i) {

@@ -33,6 +33,7 @@ dwc3_h = (xnu / 'iokit/Kernel/arm/IOQcomDWC3.h').read_text()
 dwc3_cpp = (xnu / 'iokit/Kernel/arm/IOQcomDWC3.cpp').read_text()
 ufs_h = (xnu / 'iokit/Kernel/arm/IOQcomUFS.h').read_text()
 ufs_cpp = (xnu / 'iokit/Kernel/arm/IOQcomUFS.cpp').read_text()
+svc_ready_h = (xnu / 'iokit/Kernel/arm/IOQcomServiceReady.h').read_text()
 files_arm64 = (xnu / 'iokit/conf/files.arm64').read_text()
 kcfg = (xnu / 'iokit/KernelConfigTables.cpp').read_text()
 usb_c = (xnu / 'bsd/dev/sweet_usb.c').read_text()
@@ -77,10 +78,11 @@ assert 'dwc_wr(DEVTEN, 0x57);' in usb_c
 assert 'sweet_ufs_ctrl_activate_root(&su.root, &ssd_flag)' in ufs_c
 assert 'sweet_ufs_ctrl_rw_bytes(' in ufs_c
 
-# Standard IOKit waitForMatchingService (zero polling loop in SweetSynapticsTCM::workerLoop)
-assert 'IOService::waitForMatchingService(' in tcm_cpp
-assert 'IOService::serviceMatching(' in tcm_cpp
-assert 'phase=deps-ready mode=wait-matching ok=%u panel-irq=%u delay=%u' in tcm_cpp
+# Standard IOKit event-driven waitForController (zero polling loop in SweetSynapticsTCM::workerLoop)
+assert 'IOQcomSMMU::waitForController(' in tcm_cpp
+assert 'IOQcomQupClock::waitForController(' in tcm_cpp
+assert 'IOQcomGPIDMA::waitForController(' in tcm_cpp
+assert 'phase=deps-ready mode=wait-matching ok=%u direct-gpio=1 delay=%u' in tcm_cpp
 assert 'depWaitMs' not in tcm_cpp, 'stale 50 ms polling loop survived in SweetSynapticsTCM.cpp'
 assert 'IOQcomPDC::copyController()' in pdc_cpp.split('sweet_pdc_start(void)')[1]
 assert 'phase=skip result=0 detail=live-qup2-consumer' in smmu_cpp
@@ -107,7 +109,11 @@ base_blob = make_base_adt()
 disp_blob = mk_adt.derive(base_blob, dispcc=True)
 disp_root, _ = adt.parse(disp_blob)
 disp_arm = next(n for n in disp_root.children if n.name == 'arm-io')
-opt_nodes = {'pdc', 'apps-smmu', 'gpu-smmu', 'qup2-clock', 'gpi-dma2', 'usb-dwc3', 'ufshci', 'pm8150-rtc', 'qcom-scm', 'tcsr-mutex', 'smem', 'qupv3-2'}
+opt_nodes = {
+    'pdc', 'apps-smmu', 'gpu-smmu', 'qup2-clock', 'gpi-dma2', 'usb-dwc3', 'ufshci',
+    'pm8150-rtc', 'qcom-scm', 'tcsr-mutex', 'smem', 'apcs-ipc', 'aop-qmp', 'smp2p',
+    'glink', 'qrtr', 'qcom-pil', 'icnss', 'qupv3-2',
+}
 assert not any(n.name in opt_nodes for n in disp_arm.children)
 
 full_blob = mk_adt.derive(base_blob, dispcc=True, qupv3_2=True)
@@ -295,6 +301,11 @@ public:
 #include <map>
 class IOService;
 class OSObject;
+class OSDictionary;
+class IONotifier;
+struct OSSymbol {};
+extern const OSSymbol *gIOFirstPublishNotification;
+typedef bool (*IOServiceMatchingNotificationHandler)(void *target, void *refCon, IOService *newService, IONotifier *notifier);
 typedef void (*IOInterruptAction)(OSObject *, void *, IOService *, int);
 
 #define APPLE_KEXT_OVERRIDE override
@@ -344,6 +355,10 @@ public:
 class OSDictionary : public OSObject {
 public:
     const char *className() const override { return "OSDictionary"; }
+};
+class IONotifier : public OSObject {
+public:
+    virtual void remove() { release(); }
 };
 
 class IODeviceMemory : public OSObject {
@@ -418,6 +433,10 @@ public:
     virtual bool willTerminate(IOService *p, IOOptionBits o) { (void)p; (void)o; return true; }
     virtual void stop(IOService *p) { (void)p; }
     virtual void registerService(IOOptionBits o = 0) { (void)o; }
+    static OSDictionary *serviceMatching(const char *) { return new OSDictionary(); }
+    static IONotifier *addMatchingNotification(const OSSymbol *, OSDictionary *,
+        IOServiceMatchingNotificationHandler, void *, void *) { return new IONotifier(); }
+    static IOService *waitForMatchingService(OSDictionary *, uint64_t) { return nullptr; }
     bool propertyExists(const char *k) const { return getProperty(k) != nullptr; }
     typedef void (*IOInterruptAction)(OSObject *, void *, IOService *, int);
     virtual IOReturn registerInterrupt(int, OSObject *, IOInterruptAction, void *) { return kIOReturnSuccess; }
@@ -464,6 +483,8 @@ extern "C" ppnum_t pmap_find_phys(pmap_t, addr64_t) { return 0u; }
 
 static IORegistryPlane gPowerPlaneObj;
 const IORegistryPlane *gIOPowerPlane = &gPowerPlaneObj;
+static OSSymbol gFirstPublishSym;
+const OSSymbol *gIOFirstPublishNotification = &gFirstPublishSym;
 static OSBoolean gBoolTrue(true), gBoolFalse(false);
 OSBoolean *kOSBooleanTrue = &gBoolTrue;
 OSBoolean *kOSBooleanFalse = &gBoolFalse;
@@ -769,6 +790,7 @@ def run_harness(dwc3_src, ufs_src, ufs_hdr):
         )
         arm = td / 'iokit/Kernel/arm'
         arm.mkdir(parents=True, exist_ok=True)
+        (arm / 'IOQcomServiceReady.h').write_text(svc_ready_h)
         (arm / 'IOQcomDWC3.h').write_text(dwc3_h)
         (arm / 'IOQcomDWC3.cpp').write_text(dwc3_src)
         (arm / 'IOQcomUFS.h').write_text(ufs_hdr)

@@ -277,6 +277,8 @@ struct IOQcomUfsPowerPlaneState {
 
 typedef void (*IOQcomUFSCompletion)(void *context, IOReturn status, uint64_t actualByteCount);
 
+class IONotifier;
+
 class IOQcomUFS : public IOService {
 	OSDeclareDefaultStructors(IOQcomUFS);
 
@@ -291,7 +293,9 @@ public:
 	IOReturn powerStateWillChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 	IOReturn powerStateDidChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 
-	static IOQcomUFS *copyController(void);
+	static IOQcomUFS  *copyController(void);
+	static IONotifier *watchController(bool (*cb)(void *ctx, IOQcomUFS *ctrl), void *ctx);
+	static IOQcomUFS  *waitForController(uint64_t timeoutNs = 10000000000ULL);
 	static uint32_t encodeAhitMs(uint32_t idleMs);
 	static bool     isHardReadOnlyPartitionName(const char *name);
 	static bool     csvListContainsName(const char *csv, const char *name);
