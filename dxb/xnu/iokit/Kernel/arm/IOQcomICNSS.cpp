@@ -1,5 +1,5 @@
 /*
- * Qualcomm SM8150 WCN3990 Integrated Wi-Fi Platform Driver (IOQcomICNSS) — W0 + W1 + W2 Bring-Up.
+ * Qualcomm SM8150 WCN3990 Integrated Wi-Fi Platform Driver (IOQcomICNSS) — W0 + W1 + W2 + W3a.
  */
 #include "IOQcomICNSS.h"
 
@@ -8,6 +8,9 @@
 #include "IOQcomServiceReady.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
+#if !defined(SWEET_ICNSS_HOST_TEST)
+#include <IOKit/IOMemoryDescriptor.h>
+#endif
 #include <IOKit/IOPlatformExpert.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
@@ -627,6 +630,225 @@ ioQcomWlfwEncodeMacAddrReq(const uint8_t mac[6],
 	return true;
 }
 
+/*
+ * LG SM8150 WCN3990 default Copy-Engine target pipe config, HTC service-to-CE map,
+ * and shadow register config (verbatim from drivers/net/wireless/ath/ath10k/snoc.c).
+ */
+static const IOQcomWlfwCeTgtPipeCfg kWcn3990DefaultTgtCeCfg[12] = {
+	{  0u, 2u,   32u,  2048u, 0u }, /* CE0:  host->target HTC ctrl (PIPEDIR_OUT) */
+	{  1u, 1u,   32u,  2048u, 0u }, /* CE1:  target->host HTT+HTC  (PIPEDIR_IN)  */
+	{  2u, 1u,   64u,  2048u, 0u }, /* CE2:  target->host WMI      (PIPEDIR_IN)  */
+	{  3u, 2u,   32u,  2048u, 0u }, /* CE3:  host->target WMI      (PIPEDIR_OUT) */
+	{  4u, 2u,  256u,   256u, 8u }, /* CE4:  host->target HTT      (DIS_INTR)    */
+	{  5u, 2u, 1024u,    64u, 8u }, /* CE5:  host->target HTT      (DIS_INTR)    */
+	{  6u, 3u,   32u, 16384u, 0u }, /* CE6:  target autonomous     (INOUT)       */
+	{  7u, 4u,    0u,     0u, 8u }, /* CE7:  host-only diag        (DIS_INTR)    */
+	{  8u, 1u,   32u,  2048u, 0u }, /* CE8:  target to uMC         (PIPEDIR_IN)  */
+	{  9u, 1u,   32u,  2048u, 0u }, /* CE9:  target->host HTT2     (PIPEDIR_IN)  */
+	{ 10u, 1u,   32u,  2048u, 0u }, /* CE10: target->host HTT3     (PIPEDIR_IN)  */
+	{ 11u, 1u,   32u,  2048u, 0u }, /* CE11: target->host pktlog   (PIPEDIR_IN)  */
+};
+
+static const IOQcomWlfwCeSvcPipeCfg kWcn3990DefaultSvcCeMap[20] = {
+	{ 0x0104u, 2u,  3u }, { 0x0104u, 1u,  2u }, /* WMI_DATA_VO */
+	{ 0x0102u, 2u,  3u }, { 0x0102u, 1u,  2u }, /* WMI_DATA_BK */
+	{ 0x0101u, 2u,  3u }, { 0x0101u, 1u,  2u }, /* WMI_DATA_BE */
+	{ 0x0103u, 2u,  3u }, { 0x0103u, 1u,  2u }, /* WMI_DATA_VI */
+	{ 0x0100u, 2u,  3u }, { 0x0100u, 1u,  2u }, /* WMI_CONTROL */
+	{ 0x0001u, 2u,  0u }, { 0x0001u, 1u,  2u }, /* RSVD_CTRL   */
+	{ 0xfe00u, 2u,  0u }, { 0xfe00u, 1u,  2u }, /* TEST_RAW    */
+	{ 0x0300u, 2u,  4u }, { 0x0300u, 1u,  1u }, /* HTT_DATA    */
+	{ 0xfe00u, 2u,  5u },                       /* TEST_RAW    */
+	{ 0x0301u, 1u,  9u },                       /* HTT_DATA2   */
+	{ 0x0302u, 1u, 10u },                       /* HTT_DATA3   */
+	{ 0x0600u, 1u, 11u },                       /* HTT_LOG     */
+};
+
+static const IOQcomWlfwShadowRegCfg kWcn3990DefaultShadowRegs[12] = {
+	{  0u, (uint16_t)kIOQcomWcn3990CeSrWrIdxOff  },
+	{  3u, (uint16_t)kIOQcomWcn3990CeSrWrIdxOff  },
+	{  4u, (uint16_t)kIOQcomWcn3990CeSrWrIdxOff  },
+	{  5u, (uint16_t)kIOQcomWcn3990CeSrWrIdxOff  },
+	{  7u, (uint16_t)kIOQcomWcn3990CeSrWrIdxOff  },
+	{  1u, (uint16_t)kIOQcomWcn3990CeDstWrIdxOff },
+	{  2u, (uint16_t)kIOQcomWcn3990CeDstWrIdxOff },
+	{  7u, (uint16_t)kIOQcomWcn3990CeDstWrIdxOff },
+	{  8u, (uint16_t)kIOQcomWcn3990CeDstWrIdxOff },
+	{  9u, (uint16_t)kIOQcomWcn3990CeDstWrIdxOff },
+	{ 10u, (uint16_t)kIOQcomWcn3990CeDstWrIdxOff },
+	{ 11u, (uint16_t)kIOQcomWcn3990CeDstWrIdxOff },
+};
+
+bool
+ioQcomWlfwEncodeWlanCfgReq(const IOQcomWlfwCeTgtPipeCfg *tgtCfg, uint32_t tgtCount,
+    const IOQcomWlfwCeSvcPipeCfg *svcCfg, uint32_t svcCount,
+    const IOQcomWlfwShadowRegCfg *shadowCfg, uint32_t shadowCount,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut)
+{
+	if (!buf || !lenOut || !tgtCfg || tgtCount == 0u || tgtCount > 12u ||
+	    !svcCfg || svcCount == 0u || svcCount > 24u ||
+	    !shadowCfg || shadowCount == 0u || shadowCount > 24u) {
+		return false;
+	}
+	uint32_t t11Len = 1u + tgtCount * 20u;
+	uint32_t t12Len = 1u + svcCount * 12u;
+	uint32_t t13Len = 1u + shadowCount * 4u;
+	uint32_t need   = (3u + t11Len) + (3u + t12Len) + (3u + t13Len);
+	if (need > cap) return false;
+
+	uint32_t pos = 0u;
+	/* TLV 0x11: u8 tgt_cfg_len + wlfw_ce_tgt_pipe_cfg_s_v01[tgt_cfg_len] */
+	buf[pos++] = 0x11u; icnssPutLe16(buf + pos, (uint16_t)t11Len); pos += 2u;
+	buf[pos++] = (uint8_t)tgtCount;
+	for (uint32_t i = 0u; i < tgtCount; ++i) {
+		icnssPutLe32(buf + pos, tgtCfg[i].pipeNum);   pos += 4u;
+		icnssPutLe32(buf + pos, tgtCfg[i].pipeDir);   pos += 4u;
+		icnssPutLe32(buf + pos, tgtCfg[i].nentries);  pos += 4u;
+		icnssPutLe32(buf + pos, tgtCfg[i].nbytesMax); pos += 4u;
+		icnssPutLe32(buf + pos, tgtCfg[i].flags);     pos += 4u;
+	}
+
+	/* TLV 0x12: u8 svc_cfg_len + wlfw_ce_svc_pipe_cfg_s_v01[svc_cfg_len] */
+	buf[pos++] = 0x12u; icnssPutLe16(buf + pos, (uint16_t)t12Len); pos += 2u;
+	buf[pos++] = (uint8_t)svcCount;
+	for (uint32_t i = 0u; i < svcCount; ++i) {
+		icnssPutLe32(buf + pos, svcCfg[i].serviceId); pos += 4u;
+		icnssPutLe32(buf + pos, svcCfg[i].pipeDir);   pos += 4u;
+		icnssPutLe32(buf + pos, svcCfg[i].pipeNum);   pos += 4u;
+	}
+
+	/* TLV 0x13: u8 shadow_reg_len + wlfw_shadow_reg_cfg_s_v01[shadow_reg_len] */
+	buf[pos++] = 0x13u; icnssPutLe16(buf + pos, (uint16_t)t13Len); pos += 2u;
+	buf[pos++] = (uint8_t)shadowCount;
+	for (uint32_t i = 0u; i < shadowCount; ++i) {
+		icnssPutLe16(buf + pos, shadowCfg[i].ceId);      pos += 2u;
+		icnssPutLe16(buf + pos, shadowCfg[i].regOffset); pos += 2u;
+	}
+
+	*lenOut = pos;
+	return true;
+}
+
+bool
+ioQcomWlfwEncodeDefaultWlanCfgReq(uint8_t *buf, uint32_t cap, uint32_t *lenOut)
+{
+	return ioQcomWlfwEncodeWlanCfgReq(
+	    kWcn3990DefaultTgtCeCfg, 12u,
+	    kWcn3990DefaultSvcCeMap, 20u,
+	    kWcn3990DefaultShadowRegs, 12u,
+	    buf, cap, lenOut);
+}
+
+bool
+ioQcomWlfwEncodeWlanModeReq(uint32_t mode, uint8_t hwDebug,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut)
+{
+	if (!buf || cap == 0u || !lenOut) return false;
+	/* TLV 0x01: s32 mode (0=MISSION, 4=OFF), TLV 0x10: u8 hw_debug. */
+	IOQcomQmiTlvWriter w(buf, cap);
+	(void)w.putU32(0x01u, mode);
+	(void)w.putU8(0x10u, hwDebug);
+	if (!w.ok()) return false;
+	*lenOut = w.length();
+	return true;
+}
+
+/* ---- Pure Coalescing Stage-1 IOVA Pool (zero leaks, host-testable) ---- */
+
+void
+IOQcomIcnssIovaPool::reset(uint64_t base, uint64_t size)
+{
+	fBase        = base;
+	fSize        = size;
+	fLiveCount   = 0u;
+	fLiveBytes   = 0ULL;
+	fExtentCount = 0u;
+	memset(fExtents, 0, sizeof(fExtents));
+	if (base != 0ULL && size >= 4096ULL && (base & 0xfffULL) == 0ULL &&
+	    (size & 0xfffULL) == 0ULL && base + size > base) {
+		fExtents[0].base = base;
+		fExtents[0].size = size;
+		fExtentCount     = 1u;
+	}
+}
+
+bool
+IOQcomIcnssIovaPool::alloc(uint64_t size, uint64_t *iovaOut)
+{
+	if (iovaOut) *iovaOut = 0ULL;
+	if (!iovaOut || size == 0ULL || size > fSize) return false;
+	uint64_t aligned = (size + 4095ULL) & ~4095ULL;
+	if (aligned == 0ULL || aligned > fSize) return false;
+
+	for (uint32_t i = 0u; i < fExtentCount; ++i) {
+		if (fExtents[i].size >= aligned) {
+			uint64_t addr = fExtents[i].base;
+			if (fExtents[i].size == aligned) {
+				for (uint32_t j = i; j + 1u < fExtentCount; ++j) {
+					fExtents[j] = fExtents[j + 1u];
+				}
+				fExtentCount--;
+			} else {
+				fExtents[i].base += aligned;
+				fExtents[i].size -= aligned;
+			}
+			fLiveCount++;
+			fLiveBytes += aligned;
+			*iovaOut = addr;
+			return true;
+		}
+	}
+	return false;
+}
+
+bool
+IOQcomIcnssIovaPool::free(uint64_t iova, uint64_t size)
+{
+	if (size == 0ULL || (iova & 0xfffULL) != 0ULL) return false;
+	uint64_t aligned = (size + 4095ULL) & ~4095ULL;
+	if (aligned == 0ULL || iova < fBase || iova + aligned <= iova ||
+	    iova + aligned > fBase + fSize || fLiveCount == 0u || aligned > fLiveBytes) {
+		return false;
+	}
+	uint64_t end = iova + aligned;
+
+	/* Find sorted insertion position & reject overlaps with already-free extents. */
+	uint32_t idx = 0u;
+	while (idx < fExtentCount && fExtents[idx].base < iova) {
+		if (fExtents[idx].base + fExtents[idx].size > iova) return false;
+		idx++;
+	}
+	if (idx < fExtentCount && end > fExtents[idx].base) return false;
+
+	bool mergeLeft  = (idx > 0u) && (fExtents[idx - 1u].base + fExtents[idx - 1u].size == iova);
+	bool mergeRight = (idx < fExtentCount) && (end == fExtents[idx].base);
+
+	if (mergeLeft && mergeRight) {
+		fExtents[idx - 1u].size += aligned + fExtents[idx].size;
+		for (uint32_t j = idx; j + 1u < fExtentCount; ++j) {
+			fExtents[j] = fExtents[j + 1u];
+		}
+		fExtentCount--;
+	} else if (mergeLeft) {
+		fExtents[idx - 1u].size += aligned;
+	} else if (mergeRight) {
+		fExtents[idx].base  = iova;
+		fExtents[idx].size += aligned;
+	} else {
+		if (fExtentCount >= kIOQcomIcnssMaxIovaExtents) return false;
+		for (uint32_t j = fExtentCount; j > idx; --j) {
+			fExtents[j] = fExtents[j - 1u];
+		}
+		fExtents[idx].base = iova;
+		fExtents[idx].size = aligned;
+		fExtentCount++;
+	}
+
+	fLiveCount--;
+	fLiveBytes -= aligned;
+	return true;
+}
+
 bool
 ioQcomPdrEncodeRegisterReq(const char *domain, uint8_t *buf, uint32_t cap, uint32_t *lenOut)
 {
@@ -705,7 +927,7 @@ IOQcomICNSS::init(OSDictionary *dictionary)
 	fBindCall        = NULL;
 	fProbeCall       = NULL;
 	fPdrCall         = NULL;
-	fMode            = 3u; /* Default: W2 full QMI WLFW handshake (0=off, 1=W0, 2=W1, 3=W2) */
+	fMode            = 4u; /* Default: W3a SNOC platform bridge (0=off, 1=W0, 2=W1, 3=W2, 4=W3a) */
 	fReady           = false;
 	fStopping        = false;
 	fSuperStarted    = false;
@@ -775,6 +997,25 @@ IOQcomICNSS::init(OSDictionary *dictionary)
 	fFwReadyInd      = false;
 	fMacAddrSent     = false;
 	fW2Ready         = false;
+	fMmioMap         = NULL;
+	fMmioVirt        = 0;
+	fMmioMapped      = false;
+	memset(fCeIrqRegistered, 0, sizeof(fCeIrqRegistered));
+	memset(fCeIrqEnabled, 0, sizeof(fCeIrqEnabled));
+	memset(fCeIrqHandlers, 0, sizeof(fCeIrqHandlers));
+	memset(fCeIrqCtxs, 0, sizeof(fCeIrqCtxs));
+	fCeIrqCountReg   = 0u;
+	fCeIrqSpurious   = 0u;
+	fIovaPool.reset(0ULL, 0ULL);
+	fWlanCfgOk       = false;
+	fWlanModeMission = false;
+	fWlanModeOffOk   = false;
+	fDmaSelfTestOk   = false;
+	fCeWrapIntrSum   = 0u;
+	fCe0Ctrl1        = 0u;
+	fCe1Ctrl1        = 0u;
+	fSmmuCbFsr       = 0u;
+	fW3aReady        = false;
 	fIndCount        = 0u;
 	fWrites          = 0u;
 	return true;
@@ -1340,6 +1581,471 @@ IOQcomICNSS::probeWlfwIndRegister(uint32_t node, uint32_t port,
 	if (qmiErrOut)      *qmiErrOut = qerr;
 	if (hasFwStatusOut) *hasFwStatusOut = hasStatus;
 	if (fwStatusOut)    *fwStatusOut = fwStatus;
+	return ok ? kIOReturnSuccess : kIOReturnError;
+}
+
+/* ---- W3a SNOC MMIO, 12 CE IRQs & Stage-1 IOVA DMA Bridge ---- */
+
+IOReturn
+IOQcomICNSS::mapSnocMmio(void)
+{
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	if (fMmioMapped && fMmioVirt != 0) return kIOReturnSuccess;
+	if (!fProvider) return kIOReturnNotReady;
+	IOMemoryMap *map = fProvider->mapDeviceMemoryWithIndex(0);
+	if (!map) return kIOReturnNoMemory;
+	vm_offset_t va = (vm_offset_t)map->getVirtualAddress();
+	if (!va || map->getLength() < fMmioSize) {
+		map->release();
+		return kIOReturnNoResources;
+	}
+	fMmioMap    = map;
+	fMmioVirt   = va;
+	fMmioMapped = true;
+	return kIOReturnSuccess;
+#else
+	return kIOReturnUnsupported;
+#endif
+}
+
+void
+IOQcomICNSS::unmapSnocMmio(void)
+{
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	fMmioMapped = false;
+	fMmioVirt   = 0;
+	if (fMmioMap) {
+		fMmioMap->release();
+		fMmioMap = NULL;
+	}
+#else
+	fMmioMapped = false;
+	fMmioVirt   = 0;
+#endif
+}
+
+uint32_t
+IOQcomICNSS::hwReadMmio32(uint32_t offset)
+{
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	if (!fMmioMapped || !fMmioVirt || (offset & 3u) != 0u || (uint64_t)offset + 4ULL > fMmioSize) {
+		return 0xffffffffu;
+	}
+	volatile uint32_t *reg = (volatile uint32_t *)(fMmioVirt + (vm_offset_t)offset);
+	uint32_t v = *reg;
+	__asm__ volatile("dsb ld" ::: "memory");
+	return v;
+#else
+	(void)offset;
+	return 0xffffffffu;
+#endif
+}
+
+void
+IOQcomICNSS::hwWriteMmio32(uint32_t offset, uint32_t val)
+{
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	if (!fMmioMapped || !fMmioVirt || (offset & 3u) != 0u || (uint64_t)offset + 4ULL > fMmioSize) {
+		return;
+	}
+	volatile uint32_t *reg = (volatile uint32_t *)(fMmioVirt + (vm_offset_t)offset);
+	__asm__ volatile("dsb st" ::: "memory");
+	*reg = val;
+	__asm__ volatile("dsb st" ::: "memory");
+	fWrites++;
+#else
+	(void)offset; (void)val;
+#endif
+}
+
+IOReturn
+IOQcomICNSS::readMmio32(uint32_t offset, uint32_t *valOut)
+{
+	if (!valOut || (offset & 3u) != 0u || (uint64_t)offset + 4ULL > fMmioSize) {
+		return kIOReturnBadArgument;
+	}
+	if (!fMmioMapped || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		return kIOReturnNotReady;
+	}
+	*valOut = hwReadMmio32(offset);
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IOQcomICNSS::writeMmio32(uint32_t offset, uint32_t val)
+{
+	if ((offset & 3u) != 0u || (uint64_t)offset + 4ULL > fMmioSize) {
+		return kIOReturnBadArgument;
+	}
+	if (!fMmioMapped || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		return kIOReturnNotReady;
+	}
+	hwWriteMmio32(offset, val);
+	return kIOReturnSuccess;
+}
+
+void
+IOQcomICNSS::ceInterruptTrampoline(OSObject *target, void *refCon, IOService *nub, int source)
+{
+	(void)nub; (void)source;
+	IOQcomICNSS *self = OSDynamicCast(IOQcomICNSS, target);
+	uint32_t ceIdx = (uint32_t)(uintptr_t)refCon;
+	if (self) self->handleCeInterrupt(ceIdx);
+}
+
+void
+IOQcomICNSS::handleCeInterrupt(uint32_t ceIdx)
+{
+	if (ceIdx >= kIOQcomIcnssCeIrqCount) return;
+	bool enabled = __atomic_load_n(&fCeIrqEnabled[ceIdx], __ATOMIC_ACQUIRE);
+	IOQcomIcnssCeIrqHandler fn = __atomic_load_n(&fCeIrqHandlers[ceIdx], __ATOMIC_ACQUIRE);
+	void *ctx = __atomic_load_n(&fCeIrqCtxs[ceIdx], __ATOMIC_ACQUIRE);
+	if (!enabled || !fn || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		/* Level-high spurious guard: mask line immediately so it can never storm. */
+		__atomic_fetch_add(&fCeIrqSpurious, 1u, __ATOMIC_RELAXED);
+		(void)hwSetCeIrqEnabled(ceIdx, false);
+		return;
+	}
+	fn(ctx, ceIdx);
+}
+
+IOReturn
+IOQcomICNSS::hwRegisterCeIrq(uint32_t ceIdx)
+{
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	if (!fProvider || ceIdx >= kIOQcomIcnssCeIrqCount) return kIOReturnBadArgument;
+	return fProvider->registerInterrupt((int)ceIdx, this,
+	    (IOInterruptAction)&IOQcomICNSS::ceInterruptTrampoline,
+	    (void *)(uintptr_t)ceIdx);
+#else
+	(void)ceIdx;
+	return kIOReturnUnsupported;
+#endif
+}
+
+void
+IOQcomICNSS::hwUnregisterCeIrq(uint32_t ceIdx)
+{
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	if (!fProvider || ceIdx >= kIOQcomIcnssCeIrqCount) return;
+	(void)fProvider->disableInterrupt((int)ceIdx);
+	(void)fProvider->unregisterInterrupt((int)ceIdx);
+#else
+	(void)ceIdx;
+#endif
+}
+
+IOReturn
+IOQcomICNSS::hwSetCeIrqEnabled(uint32_t ceIdx, bool enable)
+{
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	if (!fProvider || ceIdx >= kIOQcomIcnssCeIrqCount) return kIOReturnBadArgument;
+	return enable ? fProvider->enableInterrupt((int)ceIdx)
+	              : fProvider->disableInterrupt((int)ceIdx);
+#else
+	(void)ceIdx; (void)enable;
+	return kIOReturnUnsupported;
+#endif
+}
+
+IOReturn
+IOQcomICNSS::setupCeInterrupts(void)
+{
+	uint32_t regCount = 0u;
+	for (uint32_t i = 0u; i < kIOQcomIcnssCeIrqCount; ++i) {
+		if (fCeIrqRegistered[i]) {
+			regCount++;
+			continue;
+		}
+		__atomic_store_n(&fCeIrqEnabled[i], false, __ATOMIC_RELEASE);
+		__atomic_store_n(&fCeIrqHandlers[i], (IOQcomIcnssCeIrqHandler)NULL, __ATOMIC_RELEASE);
+		__atomic_store_n(&fCeIrqCtxs[i], (void *)NULL, __ATOMIC_RELEASE);
+		IOReturn rc = hwRegisterCeIrq(i);
+		if (rc != kIOReturnSuccess) {
+			teardownCeInterrupts();
+			return rc;
+		}
+		fCeIrqRegistered[i] = true;
+		regCount++;
+	}
+	fCeIrqCountReg = regCount;
+	return kIOReturnSuccess;
+}
+
+void
+IOQcomICNSS::teardownCeInterrupts(void)
+{
+	for (uint32_t i = 0u; i < kIOQcomIcnssCeIrqCount; ++i) {
+		__atomic_store_n(&fCeIrqEnabled[i], false, __ATOMIC_RELEASE);
+		__atomic_store_n(&fCeIrqHandlers[i], (IOQcomIcnssCeIrqHandler)NULL, __ATOMIC_RELEASE);
+		__atomic_store_n(&fCeIrqCtxs[i], (void *)NULL, __ATOMIC_RELEASE);
+		if (fCeIrqRegistered[i]) {
+			hwUnregisterCeIrq(i);
+			fCeIrqRegistered[i] = false;
+		}
+	}
+	fCeIrqCountReg = 0u;
+}
+
+IOReturn
+IOQcomICNSS::attachCeIrq(uint32_t ceIdx, IOQcomIcnssCeIrqHandler handler, void *ctx)
+{
+	if (ceIdx >= kIOQcomIcnssCeIrqCount || !handler) return kIOReturnBadArgument;
+	if (!fLock || !fCeIrqRegistered[ceIdx] || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		return kIOReturnNotReady;
+	}
+	IOLockLock(fLock);
+	if (__atomic_load_n(&fCeIrqHandlers[ceIdx], __ATOMIC_ACQUIRE) != NULL) {
+		IOLockUnlock(fLock);
+		return kIOReturnBusy;
+	}
+	__atomic_store_n(&fCeIrqCtxs[ceIdx], ctx, __ATOMIC_RELEASE);
+	__atomic_store_n(&fCeIrqHandlers[ceIdx], handler, __ATOMIC_RELEASE);
+	IOLockUnlock(fLock);
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IOQcomICNSS::detachCeIrq(uint32_t ceIdx)
+{
+	if (ceIdx >= kIOQcomIcnssCeIrqCount) return kIOReturnBadArgument;
+	if (!fLock) return kIOReturnNotReady;
+	(void)disableCeIrq(ceIdx);
+	IOLockLock(fLock);
+	__atomic_store_n(&fCeIrqHandlers[ceIdx], (IOQcomIcnssCeIrqHandler)NULL, __ATOMIC_RELEASE);
+	__atomic_store_n(&fCeIrqCtxs[ceIdx], (void *)NULL, __ATOMIC_RELEASE);
+	IOLockUnlock(fLock);
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IOQcomICNSS::enableCeIrq(uint32_t ceIdx)
+{
+	if (ceIdx >= kIOQcomIcnssCeIrqCount) return kIOReturnBadArgument;
+	if (!fCeIrqRegistered[ceIdx] || !__atomic_load_n(&fCeIrqHandlers[ceIdx], __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		return kIOReturnNotReady;
+	}
+	__atomic_store_n(&fCeIrqEnabled[ceIdx], true, __ATOMIC_RELEASE);
+	IOReturn rc = hwSetCeIrqEnabled(ceIdx, true);
+	if (rc != kIOReturnSuccess) {
+		__atomic_store_n(&fCeIrqEnabled[ceIdx], false, __ATOMIC_RELEASE);
+	}
+	return rc;
+}
+
+IOReturn
+IOQcomICNSS::disableCeIrq(uint32_t ceIdx)
+{
+	if (ceIdx >= kIOQcomIcnssCeIrqCount) return kIOReturnBadArgument;
+	__atomic_store_n(&fCeIrqEnabled[ceIdx], false, __ATOMIC_RELEASE);
+	if (!fCeIrqRegistered[ceIdx]) return kIOReturnSuccess;
+	return hwSetCeIrqEnabled(ceIdx, false);
+}
+
+IOReturn
+IOQcomICNSS::hwAllocMapDma(uint64_t iova, size_t size, IOQcomIcnssDmaBuf *out)
+{
+	if (!out || size == 0u || (size & 4095u) != 0u) return kIOReturnBadArgument;
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	if (!fSmmuActive) return kIOReturnNotReady;
+	IOQcomSMMU *smmu = IOQcomSMMU::copyController();
+	if (!smmu) return kIOReturnNotReady;
+
+	IOQcomSmmuDmaBuffer sb;
+	memset(&sb, 0, sizeof(sb));
+	IOReturn rc = IOQcomSMMU::allocDmaBuffer(size, &sb);
+	if (rc != kIOReturnSuccess) {
+		smmu->release();
+		return rc;
+	}
+	rc = smmu->mapDmaBuffer(&fIommuDomain, fSmmuCb, fSmmuCbToken, iova,
+	    kIOQcomIommuProtRead | kIOQcomIommuProtWrite, &sb);
+	smmu->release();
+	if (rc != kIOReturnSuccess) {
+		IOQcomSMMU::freeDmaBuffer(&sb);
+		return rc;
+	}
+	out->va     = sb.va;
+	out->pa     = sb.pa;
+	out->iova   = sb.iova;
+	out->size   = sb.size;
+	out->cookie = sb.cookie;
+	out->mapped = sb.mapped;
+	return kIOReturnSuccess;
+#else
+	(void)iova;
+	return kIOReturnUnsupported;
+#endif
+}
+
+void
+IOQcomICNSS::hwUnmapFreeDma(IOQcomIcnssDmaBuf *buf)
+{
+	if (!buf) return;
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	IOQcomSmmuDmaBuffer sb;
+	sb.va     = buf->va;
+	sb.pa     = buf->pa;
+	sb.iova   = buf->iova;
+	sb.size   = buf->size;
+	sb.cookie = buf->cookie;
+	sb.mapped = buf->mapped;
+	if (sb.mapped && fSmmuActive) {
+		IOQcomSMMU *smmu = IOQcomSMMU::copyController();
+		if (smmu) {
+			(void)smmu->unmapDmaBuffer(&fIommuDomain, fSmmuCb, fSmmuCbToken, &sb);
+			smmu->release();
+		}
+	}
+	IOQcomSMMU::freeDmaBuffer(&sb);
+#endif
+	memset(buf, 0, sizeof(*buf));
+}
+
+bool
+IOQcomICNSS::hwQuerySmmuCbFsr(uint32_t *fsrOut)
+{
+	if (fsrOut) *fsrOut = 0u;
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	if (!fSmmuActive) return false;
+	IOQcomSMMU *smmu = IOQcomSMMU::copyController();
+	if (!smmu) return false;
+	IOQcomSmmuCbFaultStatus cf;
+	memset(&cf, 0, sizeof(cf));
+	IOReturn rc = smmu->queryContextFault(fSmmuCb, &cf);
+	smmu->release();
+	if (rc != kIOReturnSuccess) return false;
+	if (fsrOut) *fsrOut = cf.fsr;
+	return true;
+#else
+	return false;
+#endif
+}
+
+IOReturn
+IOQcomICNSS::allocDma(size_t size, IOQcomIcnssDmaBuf *out)
+{
+	if (!out || size == 0u) return kIOReturnBadArgument;
+	memset(out, 0, sizeof(*out));
+	if (!fLock || !fSmmuActive || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		return kIOReturnNotReady;
+	}
+	size_t aligned = (size + 4095u) & ~((size_t)4095u);
+	if (aligned == 0u || aligned > (size_t)fIovaSize) return kIOReturnBadArgument;
+
+	uint64_t iova = 0ULL;
+	IOLockLock(fLock);
+	bool gotIova = fIovaPool.alloc((uint64_t)aligned, &iova);
+	IOLockUnlock(fLock);
+	if (!gotIova) return kIOReturnNoSpace;
+
+	IOReturn rc = hwAllocMapDma(iova, aligned, out);
+	if (rc != kIOReturnSuccess) {
+		IOLockLock(fLock);
+		(void)fIovaPool.free(iova, (uint64_t)aligned);
+		IOLockUnlock(fLock);
+		memset(out, 0, sizeof(*out));
+		return rc;
+	}
+	return kIOReturnSuccess;
+}
+
+void
+IOQcomICNSS::freeDma(IOQcomIcnssDmaBuf *buf)
+{
+	if (!buf || buf->size == 0u) return;
+	uint64_t iova = buf->iova;
+	size_t   size = buf->size;
+	hwUnmapFreeDma(buf);
+	if (fLock && iova != 0ULL) {
+		IOLockLock(fLock);
+		(void)fIovaPool.free(iova, (uint64_t)size);
+		IOLockUnlock(fLock);
+	}
+}
+
+IOReturn
+IOQcomICNSS::sendWlanConfigDefault(uint16_t *qmiErrOut)
+{
+	if (qmiErrOut) *qmiErrOut = 0u;
+	if (!fLock) return kIOReturnNotReady;
+
+	uint32_t node = 0u, port = 0u;
+	bool arrived = false;
+	IOLockLock(fLock);
+	arrived = fWlfwArrived;
+	node    = fWlfwNode;
+	port    = fWlfwPort;
+	IOLockUnlock(fLock);
+	if (!arrived) return kIOReturnNotReady;
+
+	uint8_t *cfgReq = (uint8_t *)IOMallocData(640u);
+	if (!cfgReq) return kIOReturnNoMemory;
+	uint32_t cfgLen = 0u;
+	bool encOk = ioQcomWlfwEncodeDefaultWlanCfgReq(cfgReq, 640u, &cfgLen);
+	if (!encOk) {
+		IOFreeData(cfgReq, 640u);
+		return kIOReturnBadArgument;
+	}
+
+	uint8_t resp[64];
+	uint32_t respLen = 0u;
+	IOReturn rc = sendWlfwSync(node, port, kIOQcomWlfwMsgWlanCfg,
+	    cfgReq, cfgLen, resp, (uint32_t)sizeof(resp), &respLen);
+	IOFreeData(cfgReq, 640u);
+	if (rc != kIOReturnSuccess) return rc;
+
+	uint16_t qres = 1u, qerr = 0u;
+	IOQcomQmiTlvReader rd(resp, respLen);
+	bool ok = (rd.readResult(&qres, &qerr) && qres == 0u);
+	if (qmiErrOut) *qmiErrOut = qerr;
+	if (ok) {
+		IOLockLock(fLock);
+		fWlanCfgOk = true;
+		IOLockUnlock(fLock);
+	}
+	return ok ? kIOReturnSuccess : kIOReturnError;
+}
+
+IOReturn
+IOQcomICNSS::setWlanMode(uint32_t mode, uint16_t *qmiErrOut)
+{
+	if (qmiErrOut) *qmiErrOut = 0u;
+	if (!fLock) return kIOReturnNotReady;
+
+	uint32_t node = 0u, port = 0u;
+	bool arrived = false;
+	IOLockLock(fLock);
+	arrived = fWlfwArrived;
+	node    = fWlfwNode;
+	port    = fWlfwPort;
+	IOLockUnlock(fLock);
+	if (!arrived) return kIOReturnNotReady;
+
+	uint8_t req[24], resp[64];
+	uint32_t reqLen = 0u, respLen = 0u;
+	if (!ioQcomWlfwEncodeWlanModeReq(mode, 0u, req, (uint32_t)sizeof(req), &reqLen)) {
+		return kIOReturnBadArgument;
+	}
+	IOReturn rc = sendWlfwSync(node, port, kIOQcomWlfwMsgWlanMode,
+	    req, reqLen, resp, (uint32_t)sizeof(resp), &respLen);
+	if (rc != kIOReturnSuccess) return rc;
+
+	uint16_t qres = 1u, qerr = 0u;
+	IOQcomQmiTlvReader rd(resp, respLen);
+	bool ok = (rd.readResult(&qres, &qerr) && qres == 0u);
+	if (qmiErrOut) *qmiErrOut = qerr;
+	if (ok) {
+		IOLockLock(fLock);
+		if (mode == kIOQcomWlfwModeMission) {
+			fWlanModeMission = true;
+		} else if (mode == kIOQcomWlfwModeOff) {
+			fWlanModeMission = false;
+			fWlanModeOffOk   = true;
+		}
+		IOLockUnlock(fLock);
+	}
 	return ok ? kIOReturnSuccess : kIOReturnError;
 }
 
@@ -2153,6 +2859,131 @@ IOQcomICNSS::runWlfwProbeWork(void)
 	SWEET_LOG_INFO(
 	    "SWEET ICNSS: planID=W2 phase=w2-ready result=0 chip=%#x board=%#x bdf=%s(%uB) fw-ready=1\n",
 	    cap.chipId, cap.boardId, fromVendor ? "vendor_a" : "modem_a", bdfSize);
+
+	/* W2-only mode stops cleanly here (boot-arg sweeticnss=3). */
+	if (mode < 4u || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+
+	auto rollbackW3a = [&]() {
+		if (fWlanModeMission) {
+			uint16_t offErr = 0u;
+			(void)setWlanMode(kIOQcomWlfwModeOff, &offErr);
+		}
+		teardownCeInterrupts();
+		unmapSnocMmio();
+		IOLockLock(fLock);
+		fW3aReady = false;
+		IOLockUnlock(fLock);
+	};
+
+	/* Step 14 (W3a): Register all 12 GICv3 level-high CE IRQs (INTID 446..457, kept masked). */
+	IOReturn irqRc = setupCeInterrupts();
+	SWEET_LOG_INFO("SWEET ICNSS: planID=W3a phase=ce-irq result=%d count=%u first=%u last=%u masked=1\n",
+	    irqRc, fCeIrqCountReg, fCeIntids[0], fCeIntids[fCeIrqCount - 1u]);
+	if (irqRc != kIOReturnSuccess || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		rollbackW3a();
+		return;
+	}
+
+	/* Step 15 (W3a): QMI WLFW_WLAN_CFG_REQ (0x0023) + WLFW_WLAN_MODE_REQ (0x0022, MISSION=0). */
+	uint16_t cfgErr = 0u;
+	IOReturn cfgRc = sendWlanConfigDefault(&cfgErr);
+	SWEET_LOG_INFO("SWEET ICNSS: planID=W3a phase=wlan-cfg result=%d qmi-err=%u ce=12 svc=20 shadow=12\n",
+	    cfgRc, (unsigned)cfgErr);
+	if (cfgRc != kIOReturnSuccess || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		rollbackW3a();
+		return;
+	}
+
+	uint16_t modeOnErr = 0u;
+	IOReturn modeOnRc = setWlanMode(kIOQcomWlfwModeMission, &modeOnErr);
+	SWEET_LOG_INFO("SWEET ICNSS: planID=W3a phase=wlan-mode result=%d mode=mission qmi-err=%u\n",
+	    modeOnRc, (unsigned)modeOnErr);
+	if (modeOnRc != kIOReturnSuccess || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		rollbackW3a();
+		return;
+	}
+
+	/* Step 16 (W3a): Map SNOC 8 MiB MMIO (0x18800000) & read-only probe CE registers. */
+	IOReturn mmioRc = mapSnocMmio();
+	uint32_t wrapSum = 0u, ce0Ctrl = 0u, ce1Ctrl = 0u;
+	if (mmioRc == kIOReturnSuccess) {
+		(void)readMmio32(kIOQcomWcn3990CeWrapIntrSumOff, &wrapSum);
+		(void)readMmio32(kIOQcomWcn3990Ce0Base + kIOQcomWcn3990CeCtrl1Off, &ce0Ctrl);
+		(void)readMmio32(kIOQcomWcn3990Ce0Base + kIOQcomWcn3990CeStride + kIOQcomWcn3990CeCtrl1Off, &ce1Ctrl);
+		IOLockLock(fLock);
+		fCeWrapIntrSum = wrapSum;
+		fCe0Ctrl1      = ce0Ctrl;
+		fCe1Ctrl1      = ce1Ctrl;
+		IOLockUnlock(fLock);
+	}
+	SWEET_LOG_INFO(
+	    "SWEET ICNSS: planID=W3a phase=snoc-mmio result=%d base=%#llx wrap-is=%#x ce0-ctrl1=%#x ce1-ctrl1=%#x\n",
+	    mmioRc, (unsigned long long)fMmioBase, wrapSum, ce0Ctrl, ce1Ctrl);
+	if (mmioRc != kIOReturnSuccess || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		rollbackW3a();
+		return;
+	}
+
+	/* Step 17 (W3a): Stage-1 IOVA DMA alloc -> write/read -> free + SMMU CB_FSR==0 verification. */
+	IOQcomIcnssDmaBuf probeBuf;
+	memset(&probeBuf, 0, sizeof(probeBuf));
+	IOReturn dmaRc = allocDma(4096u, &probeBuf);
+	bool dmaOk = false;
+	uint64_t probeIova = 0ULL, probePa = 0ULL;
+	if (dmaRc == kIOReturnSuccess && probeBuf.va != NULL && probeBuf.iova == fIovaBase) {
+		probeIova = probeBuf.iova;
+		probePa   = probeBuf.pa;
+		volatile uint32_t *p32 = (volatile uint32_t *)probeBuf.va;
+		p32[0] = 0x57336131u; /* "W3a1" */
+		p32[1] = 0xa5a55a5au;
+		dmaOk = (p32[0] == 0x57336131u && p32[1] == 0xa5a55a5au);
+	}
+	if (dmaRc == kIOReturnSuccess) {
+		freeDma(&probeBuf);
+	}
+	uint32_t liveCnt = 0u;
+	IOLockLock(fLock);
+	liveCnt = fIovaPool.liveCount();
+	IOLockUnlock(fLock);
+	uint32_t cbFsr = 0u;
+	bool fsrQueried = hwQuerySmmuCbFsr(&cbFsr);
+	if (dmaOk && liveCnt == 0u && (!fsrQueried || cbFsr == 0u)) {
+		IOLockLock(fLock);
+		fDmaSelfTestOk = true;
+		fSmmuCbFsr     = cbFsr;
+		IOLockUnlock(fLock);
+	} else {
+		dmaOk = false;
+		if (dmaRc == kIOReturnSuccess) dmaRc = kIOReturnError;
+	}
+	SWEET_LOG_INFO(
+	    "SWEET ICNSS: planID=W3a phase=dma-probe result=%d iova=%#llx pa=%#llx live=%u cb-fsr=%#x\n",
+	    dmaOk ? kIOReturnSuccess : dmaRc,
+	    (unsigned long long)probeIova, (unsigned long long)probePa, liveCnt, cbFsr);
+	if (!dmaOk || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		rollbackW3a();
+		return;
+	}
+
+	/* Step 18 (W3a): Cleanly return WCN3990 to WLAN_MODE=OFF (until W3b ath10k drives HTC/WMI). */
+	uint16_t modeOffErr = 0u;
+	IOReturn modeOffRc = setWlanMode(kIOQcomWlfwModeOff, &modeOffErr);
+	SWEET_LOG_INFO("SWEET ICNSS: planID=W3a phase=wlan-mode result=%d mode=off qmi-err=%u\n",
+	    modeOffRc, (unsigned)modeOffErr);
+	if (modeOffRc != kIOReturnSuccess) {
+		rollbackW3a();
+		return;
+	}
+
+	IOLockLock(fLock);
+	fW3aReady = true;
+	IOLockUnlock(fLock);
+
+	SWEET_LOG_INFO(
+	    "SWEET ICNSS: planID=W3a phase=w3a-ready result=0 mmio=1 ce-irq=%u spurious=%u dma-ok=1 mode-rt=1 cb-fsr=%#x\n",
+	    fCeIrqCountReg, __atomic_load_n(&fCeIrqSpurious, __ATOMIC_RELAXED), cbFsr);
 }
 
 void
@@ -2195,7 +3026,7 @@ IOQcomICNSS::start(IOService *provider)
 	if (!provider || !IOService::start(provider)) return false;
 	fSuperStarted = true;
 
-	uint32_t mode = 3u; /* Default: W2 full QMI WLFW handshake (0=off, 1=W0, 2=W1, 3=W2) */
+	uint32_t mode = 4u; /* Default: W3a SNOC platform bridge (0=off, 1=W0, 2=W1, 3=W2, 4=W3a) */
 	(void)PE_parse_boot_argn("sweeticnss", &mode, sizeof(mode));
 	fMode = mode;
 	if (mode == 0u) {
@@ -2210,6 +3041,7 @@ IOQcomICNSS::start(IOService *provider)
 		fSuperStarted = false;
 		return false;
 	}
+	fIovaPool.reset(fIovaBase, fIovaSize);
 
 	fLock        = IOLockAlloc();
 	fIndWaitLock = IOSimpleLockAlloc();
@@ -2363,6 +3195,20 @@ IOQcomICNSS::copySnapshot(IOQcomIcnssSnapshot *out)
 	out->fwReadyInd      = fFwReadyInd;
 	out->macAddrSent     = fMacAddrSent;
 	out->w2Ready         = fW2Ready;
+	out->mmioMapped      = fMmioMapped;
+	out->ceIrqRegistered = fCeIrqCountReg;
+	out->ceIrqSpurious   = __atomic_load_n(&fCeIrqSpurious, __ATOMIC_RELAXED);
+	out->wlanCfgOk       = fWlanCfgOk;
+	out->wlanModeMission = fWlanModeMission;
+	out->wlanModeOffOk   = fWlanModeOffOk;
+	out->dmaSelfTestOk   = fDmaSelfTestOk;
+	out->dmaLiveCount    = fIovaPool.liveCount();
+	out->dmaLiveBytes    = fIovaPool.liveBytes();
+	out->ceWrapIntrSum   = fCeWrapIntrSum;
+	out->ce0Ctrl1        = fCe0Ctrl1;
+	out->ce1Ctrl1        = fCe1Ctrl1;
+	out->smmuCbFsr       = fSmmuCbFsr;
+	out->w3aReady        = fW3aReady;
 	out->indCount        = fIndCount;
 	out->writes          = fWrites;
 	IOLockUnlock(fLock);
@@ -2389,7 +3235,13 @@ IOQcomICNSS::shutdown(void)
 	if (fProbeCall) thread_call_cancel_wait(fProbeCall);
 	if (fPdrCall)   thread_call_cancel_wait(fPdrCall);
 
-	/* Symmetric W1 hardware teardown: QDSS off -> 4-rail VRM disable -> SCM MSA revoke -> SMMU unbind. */
+	/* Symmetric W3a -> W1 teardown: WLAN_MODE=OFF -> CE IRQs -> MMIO -> QDSS -> 4-rail VRM -> MSA -> SMMU. */
+	if (fWlanModeMission) {
+		uint16_t offErr = 0u;
+		(void)setWlanMode(kIOQcomWlfwModeOff, &offErr);
+	}
+	teardownCeInterrupts();
+	unmapSnocMmio();
 	if (fQdssOn || fVrmTouched) {
 		(void)powerRailsAndQdss(false);
 	}
@@ -2409,6 +3261,7 @@ IOQcomICNSS::shutdown(void)
 		fReady       = false;
 		fW1Ready     = false;
 		fW2Ready     = false;
+		fW3aReady    = false;
 		qrtr         = fQrtr;
 		fQrtr        = NULL;
 		wlfwWatchId  = fQrtrBound ? fQrtrWatchId : 0u;

@@ -14,10 +14,11 @@
  *       * 0: disabled (0 writes)
  *       * 1: W0 zero-write reconnaissance only (ADT/SMMU check, FTM MAC, PDR, WLFW 0x0020)
  *       * 2: W1 bring-up only (SMMU + MSA + CAP + 4-rail VRM + QDSS)
- *       * 3: W2 full QMI WLFW handshake (default): W1 + HOST_CAP (0x34) +
- *            DYN_FEATURE_MASK (0x3b) + read-only ext4 vendor_a BDF (modem_a fallback) +
- *            chunked BDF_DOWNLOAD (0x25) + CAL_REPORT (0x26) + wait FW_READY_IND (0x21) +
- *            MAC_ADDR (0x33), with symmetric teardown on shutdown/reboot.
+ *       * 3: W2 full QMI WLFW handshake only (through FW_READY_IND 0x21 + MAC_ADDR 0x33)
+ *       * 4: W3a SNOC platform bridge (default): W2 + SNOC MMIO map + 12 CE GICv3 IRQs
+ *            (masked until client enables) + Stage-1 IOVA DMA allocator self-test +
+ *            WLFW_WLAN_CFG (0x23) + WLFW_WLAN_MODE (0x22 MISSION -> CE MMIO readback -> OFF),
+ *            plus full runtime MMIO/IRQ/DMA/QMI APIs for W3b ath10k, with symmetric teardown.
  */
 #ifndef IOQCOM_ICNSS_H
 #define IOQCOM_ICNSS_H
@@ -38,6 +39,7 @@
 #include "IOQcomIommuDomain.h"
 #endif
 
+class IOMemoryMap;
 class SweetRPMh;
 
 enum : uint32_t {
@@ -68,6 +70,8 @@ enum : uint32_t {
 	kIOQcomIcnssQmiSvcWlfw         = 69u,          /* 0x45 WLFW */
 	kIOQcomWlfwMsgIndRegister      = 0x0020u,
 	kIOQcomWlfwIndFwReady          = 0x0021u,
+	kIOQcomWlfwMsgWlanMode         = 0x0022u,
+	kIOQcomWlfwMsgWlanCfg          = 0x0023u,
 	kIOQcomWlfwMsgCap              = 0x0024u,
 	kIOQcomWlfwMsgBdfDownload      = 0x0025u,
 	kIOQcomWlfwMsgCalReport        = 0x0026u,
@@ -81,12 +85,81 @@ enum : uint32_t {
 	kIOQcomWlfwIndFwInitDone       = 0x0038u,
 	kIOQcomWlfwIndFatal            = 0x0039u,
 	kIOQcomWlfwMsgDynFeatureMask   = 0x003bu,
+	kIOQcomWlfwModeMission         = 0u,
+	kIOQcomWlfwModeOff             = 4u,
 	kIOQcomWlfwMaxDataSize         = 6144u,        /* QMI_WLFW_MAX_DATA_SIZE_V01 */
 	kIOQcomWlfwDefaultDynFeatMask  = 0x01u,        /* ICNSS_DEFAULT_FEATURE_MASK */
 	kIOQcomWlfwIndClientId         = 0x4b4e454cu,  /* "KNEL" */
 	kIOQcomWlfwProbeTimeoutMs      = 3000u,
 	kIOQcomWlfwBdfTimeoutMs        = 5000u,
 	kIOQcomWlfwFwReadyTimeoutMs    = 10000u,
+
+	/* WCN3990 SNOC CE register offsets (LG SM8150 ath10k/hw.c). */
+	kIOQcomWcn3990Ce0Base          = 0x00240000u,
+	kIOQcomWcn3990CeStride         = 0x00001000u,
+	kIOQcomWcn3990CeCtrl1Off       = 0x00000018u,
+	kIOQcomWcn3990CeHostIeOff      = 0x0000002cu,
+	kIOQcomWcn3990CeSrWrIdxOff     = 0x0000003cu,
+	kIOQcomWcn3990CeDstWrIdxOff    = 0x00000040u,
+	kIOQcomWcn3990CeWrapBase       = 0x0024c000u,
+	kIOQcomWcn3990CeWrapIntrSumOff = 0x0024c000u,
+	kIOQcomWcn3990CeRriLowOff      = 0x0024c004u,
+	kIOQcomWcn3990CeRriHighOff     = 0x0024c008u,
+	kIOQcomIcnssMaxIovaExtents     = 64u,
+};
+
+struct IOQcomWlfwCeTgtPipeCfg {
+	uint32_t pipeNum;
+	uint32_t pipeDir;
+	uint32_t nentries;
+	uint32_t nbytesMax;
+	uint32_t flags;
+};
+
+struct IOQcomWlfwCeSvcPipeCfg {
+	uint32_t serviceId;
+	uint32_t pipeDir;
+	uint32_t pipeNum;
+};
+
+struct IOQcomWlfwShadowRegCfg {
+	uint16_t ceId;
+	uint16_t regOffset;
+};
+
+struct IOQcomIcnssDmaBuf {
+	void     *va;
+	uint64_t  pa;
+	uint64_t  iova;
+	size_t    size;
+	void     *cookie;
+	bool      mapped;
+};
+
+typedef void (*IOQcomIcnssCeIrqHandler)(void *ctx, uint32_t ceIdx);
+
+/* Pure coalescing Stage-1 IOVA free-extent allocator (zero leaks, host-testable). */
+struct IOQcomIcnssIovaExtent {
+	uint64_t base;
+	uint64_t size;
+};
+
+class IOQcomIcnssIovaPool {
+public:
+	void     reset(uint64_t base, uint64_t size);
+	bool     alloc(uint64_t size, uint64_t *iovaOut);
+	bool     free(uint64_t iova, uint64_t size);
+	uint32_t liveCount(void) const { return fLiveCount; }
+	uint64_t liveBytes(void) const { return fLiveBytes; }
+	uint32_t extentCount(void) const { return fExtentCount; }
+
+private:
+	uint64_t fBase        = 0ULL;
+	uint64_t fSize        = 0ULL;
+	uint32_t fExtentCount = 0u;
+	uint32_t fLiveCount   = 0u;
+	uint64_t fLiveBytes   = 0ULL;
+	IOQcomIcnssIovaExtent fExtents[kIOQcomIcnssMaxIovaExtents];
 };
 
 struct IOQcomWlfwMsaRegion {
@@ -172,6 +245,20 @@ struct IOQcomIcnssSnapshot {
 	bool     fwReadyInd;
 	bool     macAddrSent;
 	bool     w2Ready;
+	bool     mmioMapped;
+	uint32_t ceIrqRegistered;
+	uint32_t ceIrqSpurious;
+	bool     wlanCfgOk;
+	bool     wlanModeMission;
+	bool     wlanModeOffOk;
+	bool     dmaSelfTestOk;
+	uint32_t dmaLiveCount;
+	uint64_t dmaLiveBytes;
+	uint32_t ceWrapIntrSum;
+	uint32_t ce0Ctrl1;
+	uint32_t ce1Ctrl1;
+	uint32_t smmuCbFsr;
+	bool     w3aReady;
 	uint32_t indCount;
 	uint32_t writes;
 };
@@ -203,6 +290,13 @@ bool ioQcomWlfwEncodeBdfDownloadReq(uint32_t fileId, uint32_t totalSize,
 bool ioQcomWlfwEncodeCalReportReq(uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 bool ioQcomWlfwEncodeMacAddrReq(const uint8_t mac[6],
     uint8_t *buf, uint32_t cap, uint32_t *lenOut);
+bool ioQcomWlfwEncodeWlanCfgReq(const IOQcomWlfwCeTgtPipeCfg *tgtCfg, uint32_t tgtCount,
+    const IOQcomWlfwCeSvcPipeCfg *svcCfg, uint32_t svcCount,
+    const IOQcomWlfwShadowRegCfg *shadowCfg, uint32_t shadowCount,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut);
+bool ioQcomWlfwEncodeDefaultWlanCfgReq(uint8_t *buf, uint32_t cap, uint32_t *lenOut);
+bool ioQcomWlfwEncodeWlanModeReq(uint32_t mode, uint8_t hwDebug,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 bool ioQcomPdrEncodeRegisterReq(const char *domain, uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 bool ioQcomPdrDecodeStateInd(const void *tlvData, uint32_t tlvLen, const char *expectedDomain,
     uint32_t *stateOut, uint16_t *txnIdOut);
@@ -227,6 +321,18 @@ public:
 	bool     copyWlanMac(uint8_t out[6]);
 	void     shutdownNow(void);
 
+	/* W3a/W3b runtime platform bridge for ath10k SNOC (MMIO, 12 CE IRQs, Stage-1 DMA, WLFW). */
+	IOReturn readMmio32(uint32_t offset, uint32_t *valOut);
+	IOReturn writeMmio32(uint32_t offset, uint32_t val);
+	IOReturn attachCeIrq(uint32_t ceIdx, IOQcomIcnssCeIrqHandler handler, void *ctx);
+	IOReturn detachCeIrq(uint32_t ceIdx);
+	IOReturn enableCeIrq(uint32_t ceIdx);
+	IOReturn disableCeIrq(uint32_t ceIdx);
+	IOReturn allocDma(size_t size, IOQcomIcnssDmaBuf *out);
+	void     freeDma(IOQcomIcnssDmaBuf *buf);
+	IOReturn sendWlanConfigDefault(uint16_t *qmiErrOut = NULL);
+	IOReturn setWlanMode(uint32_t mode, uint16_t *qmiErrOut = NULL);
+
 	/* Virtual platform hooks for host ASan/UBSan & mutation tests. */
 	virtual bool     checkSmmuReadOnly(uint32_t sid, uint32_t sidMask,
 	    bool *sidFreeOut, uint32_t *freeCbOut, uint32_t *freeSmrOut);
@@ -246,6 +352,16 @@ public:
 	virtual IOReturn loadBdfFile(uint8_t *dst, uint32_t dstCap,
 	    uint32_t *sizeOut, bool *fromVendorOut);
 	virtual bool     waitForIndicationFlag(const bool *flag, uint32_t timeoutMs);
+	virtual IOReturn mapSnocMmio(void);
+	virtual void     unmapSnocMmio(void);
+	virtual uint32_t hwReadMmio32(uint32_t offset);
+	virtual void     hwWriteMmio32(uint32_t offset, uint32_t val);
+	virtual IOReturn hwRegisterCeIrq(uint32_t ceIdx);
+	virtual void     hwUnregisterCeIrq(uint32_t ceIdx);
+	virtual IOReturn hwSetCeIrqEnabled(uint32_t ceIdx, bool enable);
+	virtual IOReturn hwAllocMapDma(uint64_t iova, size_t size, IOQcomIcnssDmaBuf *out);
+	virtual void     hwUnmapFreeDma(IOQcomIcnssDmaBuf *buf);
+	virtual bool     hwQuerySmmuCbFsr(uint32_t *fsrOut);
 
 	/* Exposed for host tests to drive async callbacks deterministically. */
 	void handleWlfwServiceEvent(bool arrived, uint32_t service, uint32_t instance,
@@ -256,6 +372,7 @@ public:
 	    uint32_t node, uint32_t port);
 	void handlePdrIndication(uint32_t srcNode, uint32_t srcPort,
 	    uint16_t msgId, const uint8_t *tlvData, uint32_t tlvLen);
+	void handleCeInterrupt(uint32_t ceIdx);
 
 protected:
 	static bool qrtrMatchedHandler(void *ctx, IOQcomQRTR *qrtr);
@@ -270,6 +387,8 @@ protected:
 	    uint16_t msgId, const uint8_t *tlvData, uint32_t tlvLen);
 	static void pdrIndTrampoline(void *ctx, uint32_t srcNode, uint32_t srcPort,
 	    uint16_t msgId, const uint8_t *tlvData, uint32_t tlvLen);
+	static void ceInterruptTrampoline(OSObject *target, void *refCon,
+	    IOService *nub, int source);
 
 	bool     parseAdtProperties(IOService *provider);
 	void     tryScheduleBindWork(void);
@@ -277,6 +396,8 @@ protected:
 	void     runPdrWork(void);
 	void     runWlfwProbeWork(void);
 	void     wakeIndicationWaiters(void);
+	IOReturn setupCeInterrupts(void);
+	void     teardownCeInterrupts(void);
 	IOReturn powerRailsAndQdss(bool enable);
 	void     revokeMsaRegions(void);
 	void     shutdown(void);
@@ -380,6 +501,28 @@ protected:
 	bool            fFwReadyInd;
 	bool            fMacAddrSent;
 	bool            fW2Ready;
+
+	/* W3a SNOC MMIO, 12 CE IRQs, Stage-1 IOVA DMA pool & WLAN_CFG/MODE state. */
+	IOMemoryMap    *fMmioMap;
+	vm_offset_t     fMmioVirt;
+	bool            fMmioMapped;
+	bool            fCeIrqRegistered[kIOQcomIcnssCeIrqCount];
+	bool            fCeIrqEnabled[kIOQcomIcnssCeIrqCount];
+	IOQcomIcnssCeIrqHandler fCeIrqHandlers[kIOQcomIcnssCeIrqCount];
+	void           *fCeIrqCtxs[kIOQcomIcnssCeIrqCount];
+	uint32_t        fCeIrqCountReg;
+	uint32_t        fCeIrqSpurious;
+	IOQcomIcnssIovaPool fIovaPool;
+	bool            fWlanCfgOk;
+	bool            fWlanModeMission;
+	bool            fWlanModeOffOk;
+	bool            fDmaSelfTestOk;
+	uint32_t        fCeWrapIntrSum;
+	uint32_t        fCe0Ctrl1;
+	uint32_t        fCe1Ctrl1;
+	uint32_t        fSmmuCbFsr;
+	bool            fW3aReady;
+
 	uint32_t        fIndCount;
 	uint32_t        fWrites;
 };

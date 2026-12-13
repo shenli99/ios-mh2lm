@@ -996,6 +996,16 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W2 phase=cal-report result=%d'
             require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W2 phase=fw-ready result=%d'
             require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W2 phase=w2-ready result=0'
+            # 0264: W3a SNOC MMIO, 12 CE GICv3 IRQs, coalescing Stage-1 IOVA DMA pool & QMI WLAN_CFG (0x23) / WLAN_MODE (0x22).
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.h 'class IOQcomIcnssIovaPool'
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.h 'ioQcomWlfwEncodeDefaultWlanCfgReq('
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.h 'ioQcomWlfwEncodeWlanModeReq('
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W3a phase=ce-irq result=%d'
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W3a phase=wlan-cfg result=%d'
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W3a phase=wlan-mode result=%d mode=mission'
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W3a phase=snoc-mmio result=%d'
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W3a phase=dma-probe result=%d'
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W3a phase=w3a-ready result=0'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

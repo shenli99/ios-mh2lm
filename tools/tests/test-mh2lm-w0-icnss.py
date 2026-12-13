@@ -122,11 +122,11 @@ assert "'IOClass'         = IOQcomICNSS;" in kct_cpp
 assert "'IONameMatch'     = 'qcom,sm8150-icnss';" in kct_cpp
 for forbidden in (
     "ml_io_map",
-    "IOMemoryMap",
     "sweet_ufs_ctrl_write",
     "\"ldoc10\"",
 ):
     assert forbidden not in icnss_cpp, f"Forbidden construct {forbidden!r} in IOQcomICNSS.cpp"
+assert "fProvider->mapDeviceMemoryWithIndex(0)" in icnss_cpp, "W3a SNOC MMIO must map via ADT device memory"
 assert "\"ldoc10\"" not in rpmh_cpp, "ldoc10 must NEVER be in SweetRPMh allowlist on LG G8X!"
 assert "SweetRPMh::requestVrmRailByName(" in rpmh_cpp
 assert "SweetRPMh::lookupNamedVrm(" in rpmh_cpp
@@ -499,6 +499,7 @@ public:
     bool autoReply = true;
     bool injectMsaReadyInd = true;
     bool injectFwReadyInd = true;
+    bool failWlanModeMission = false;
     uint64_t mockFwStatus = 0ULL;
     bool sawIndReg = false;
     bool sawHostCap = false;
@@ -508,6 +509,10 @@ public:
     bool sawDynFeat = false;
     bool sawCalReport = false;
     bool sawMacAddr = false;
+    bool sawWlanCfg = false;
+    uint32_t wlanModeMissionCount = 0u;
+    uint32_t wlanModeOffCount = 0u;
+    std::vector<uint32_t> wlanModeSeq;
     uint8_t rxMac[6] = {};
     uint32_t bdfSegCount = 0u;
     bool bdfSawEnd = false;
@@ -680,6 +685,41 @@ public:
                 sawMacAddr = true;
                 w.putResult(0u, 0u);
                 sendReply(42u, hdr.srcPort, qh.txnId, qh.msgId, w.data(), w.length());
+            } else if (qh.msgId == 0x0023u) { /* WLAN_CFG */
+                const uint8_t *t11 = nullptr, *t12 = nullptr, *t13 = nullptr;
+                uint16_t l11 = 0u, l12 = 0u, l13 = 0u;
+                assert(rd.find(0x11u, &t11, &l11) && l11 == 1u + 12u * 20u && t11[0] == 12u);
+                assert(rd.find(0x12u, &t12, &l12) && l12 == 1u + 20u * 12u && t12[0] == 20u);
+                assert(rd.find(0x13u, &t13, &l13) && l13 == 1u + 12u * 4u  && t13[0] == 12u);
+                /* Verify CE0 (pipe 0, OUT=2, 32, 2048, flags=0) and shadow[0] (ce0, 0x3c) + shadow[5] (ce1, 0x40) */
+                uint32_t ce0Pipe = 0, ce0Dir = 0, ce0Ent = 0, ce0Max = 0;
+                memcpy(&ce0Pipe, t11 + 1, 4); memcpy(&ce0Dir, t11 + 5, 4);
+                memcpy(&ce0Ent, t11 + 9, 4);  memcpy(&ce0Max, t11 + 13, 4);
+                assert(ce0Pipe == 0u && ce0Dir == 2u && ce0Ent == 32u && ce0Max == 2048u);
+                uint16_t s0Id = 0, s0Off = 0, s5Id = 0, s5Off = 0;
+                memcpy(&s0Id, t13 + 1, 2); memcpy(&s0Off, t13 + 3, 2);
+                memcpy(&s5Id, t13 + 1 + 5 * 4, 2); memcpy(&s5Off, t13 + 3 + 5 * 4, 2);
+                assert(s0Id == 0u && s0Off == 0x3cu && s5Id == 1u && s5Off == 0x40u);
+                sawWlanCfg = true;
+                w.putResult(0u, 0u);
+                sendReply(42u, hdr.srcPort, qh.txnId, qh.msgId, w.data(), w.length());
+            } else if (qh.msgId == 0x0022u) { /* WLAN_MODE */
+                uint32_t m = 0xffu; uint8_t dbg = 0xffu;
+                assert(rd.readU32(0x01u, &m));
+                assert(rd.readU8(0x10u, &dbg) && dbg == 0u);
+                wlanModeSeq.push_back(m);
+                if (m == 0u) {
+                    wlanModeMissionCount++;
+                    if (failWlanModeMission) {
+                        w.putResult(1u, 3u);
+                        sendReply(42u, hdr.srcPort, qh.txnId, qh.msgId, w.data(), w.length());
+                        return kIOReturnSuccess;
+                    }
+                } else if (m == 4u) {
+                    wlanModeOffCount++;
+                }
+                w.putResult(0u, 0u);
+                sendReply(42u, hdr.srcPort, qh.txnId, qh.msgId, w.data(), w.length());
             }
         }
         return kIOReturnSuccess;
@@ -733,7 +773,14 @@ public:
     std::string failVrmRail;
     bool smmuBound = false;
     bool failBdfLoad = false;
+    bool failCeIrqReg = false;
+    uint32_t mockCbFsr = 0u;
     std::vector<uint8_t> mockBdf;
+    std::map<uint32_t, uint32_t> mockMmio;
+    bool hwIrqReg[12] = {};
+    bool hwIrqEn[12] = {};
+    uint32_t dmaAllocOps = 0u;
+    uint32_t dmaFreeOps = 0u;
 
     bool checkSmmuReadOnly(uint32_t sid, uint32_t sidMask,
         bool *sidFreeOut, uint32_t *freeCbOut, uint32_t *freeSmrOut) override {
@@ -807,6 +854,65 @@ public:
         bool hit = flag ? *flag : false;
         IOLockUnlock(fLock);
         return hit;
+    }
+    IOReturn mapSnocMmio(void) override {
+        fMmioMapped = true;
+        trace.push_back("MMIO:map");
+        return kIOReturnSuccess;
+    }
+    void unmapSnocMmio(void) override {
+        if (fMmioMapped) {
+            fMmioMapped = false;
+            trace.push_back("MMIO:unmap");
+        }
+    }
+    uint32_t hwReadMmio32(uint32_t offset) override {
+        auto it = mockMmio.find(offset);
+        return (it != mockMmio.end()) ? it->second : 0x12340000u + (offset & 0xffffu);
+    }
+    void hwWriteMmio32(uint32_t offset, uint32_t val) override {
+        mockMmio[offset] = val;
+        fWrites++;
+    }
+    IOReturn hwRegisterCeIrq(uint32_t ceIdx) override {
+        if (failCeIrqReg && ceIdx == 5u) return kIOReturnNoResources;
+        assert(ceIdx < 12u && !hwIrqReg[ceIdx]);
+        hwIrqReg[ceIdx] = true;
+        hwIrqEn[ceIdx] = false;
+        return kIOReturnSuccess;
+    }
+    void hwUnregisterCeIrq(uint32_t ceIdx) override {
+        assert(ceIdx < 12u);
+        hwIrqEn[ceIdx] = false;
+        hwIrqReg[ceIdx] = false;
+    }
+    IOReturn hwSetCeIrqEnabled(uint32_t ceIdx, bool enable) override {
+        assert(ceIdx < 12u && hwIrqReg[ceIdx]);
+        hwIrqEn[ceIdx] = enable;
+        return kIOReturnSuccess;
+    }
+    IOReturn hwAllocMapDma(uint64_t iova, size_t size, IOQcomIcnssDmaBuf *out) override {
+        void *mem = calloc(1u, size);
+        if (!mem) return kIOReturnNoMemory;
+        out->va = mem;
+        out->pa = 0x90000000ULL + (iova - fIovaBase);
+        out->iova = iova;
+        out->size = size;
+        out->cookie = mem;
+        out->mapped = true;
+        dmaAllocOps++;
+        return kIOReturnSuccess;
+    }
+    void hwUnmapFreeDma(IOQcomIcnssDmaBuf *buf) override {
+        if (buf && buf->cookie) {
+            ::free(buf->cookie);
+            dmaFreeOps++;
+        }
+        if (buf) memset(buf, 0, sizeof(*buf));
+    }
+    bool hwQuerySmmuCbFsr(uint32_t *fsrOut) override {
+        if (fsrOut) *fsrOut = mockCbFsr;
+        return true;
     }
 };
 
@@ -1190,9 +1296,10 @@ int main(void) {
         assert(!ioQcomPdrDecodeStateInd(pw.data(), pw.length(), "msm/modem/wlan_pd", &st, &txn));
     }
 
-    /* T7: sweeticnss=3 (W2 default full handshake -> 26,328 B chunked BDF -> CAL_REPORT -> FW_READY_IND -> MAC_ADDR) */
+    /* T7: sweeticnss=3 (W2-only mode -> 26,328 B chunked BDF -> CAL_REPORT -> FW_READY_IND -> MAC_ADDR) */
     {
-        gBootArgs.clear(); /* Default mode must be 3 (W2)! */
+        gBootArgs.clear();
+        gBootArgs["sweeticnss"] = 3u;
         std::vector<uint8_t> expectedBdf(26328u);
         for (size_t i = 0; i < expectedBdf.size(); ++i) {
             expectedBdf[i] = (uint8_t)((i * 73u + 0x5au) & 0xffu);
@@ -1213,6 +1320,7 @@ int main(void) {
 
         assert(qrtr->sawIndReg && qrtr->sawHostCap && qrtr->sawMsaInfo && qrtr->sawMsaReady);
         assert(qrtr->sawCap && qrtr->sawDynFeat && qrtr->sawCalReport && qrtr->sawMacAddr);
+        assert(!qrtr->sawWlanCfg && qrtr->wlanModeSeq.empty());
         assert(qrtr->bdfSegCount == 5u && qrtr->bdfSawEnd);
         assert(qrtr->rxBdf == expectedBdf);
         const uint8_t expMac[6] = { 0x98, 0xb8, 0xba, 0x13, 0x5d, 0x44 };
@@ -1220,7 +1328,7 @@ int main(void) {
 
         IOQcomIcnssSnapshot snap;
         assert(icnss->copySnapshot(&snap) == kIOReturnSuccess);
-        assert(snap.mode == 3u && snap.w1Ready && snap.w2Ready);
+        assert(snap.mode == 3u && snap.w1Ready && snap.w2Ready && !snap.w3aReady);
         assert(snap.hostCapOk && snap.dynFeatOk && snap.msaReadyInd);
         assert(snap.bdfLoaded && snap.bdfFromVendor && snap.bdfSize == 26328u && snap.bdfSegs == 5u && snap.bdfDownloaded);
         assert(snap.calReportOk && snap.fwReadyInd && snap.macAddrSent);
@@ -1234,6 +1342,7 @@ int main(void) {
 
         icnss->stop(prov); icnss->release(); prov->release();
         qrtr->stop(qprov); qrtr->release(); qprov->release();
+        gBootArgs.clear();
     }
 
     /* T8: W2 failure rollback (case 0: BDF load failure; case 1: FW_READY_IND timeout) */
@@ -1312,8 +1421,116 @@ int main(void) {
         }
     }
 
+    /* T10: sweeticnss=4 (W3a default full platform bridge + CE IRQs + IOVA pool + MISSION->OFF + shutdown) */
+    {
+        gBootArgs.clear(); /* Default mode must be 4 (W3a)! */
+        auto *qprov = makeQrtrProvider();
+        auto *qrtr = new MockQrtr();
+        assert(qrtr->init() && qrtr->start(qprov));
+        qrtr->handleEdgeState(0u, true);
+        qrtr->injectNewServer(66u, 46081u, 0u, 2u);
+        qrtr->injectNewServer(69u, 0u, 0u, 42u);
+
+        auto *prov = makeValidProvider();
+        auto *icnss = new TestIcnss();
+        icnss->mockBdf.assign(26328u, 0x42u);
+        icnss->mockMmio[kIOQcomWcn3990CeWrapIntrSumOff] = 0x00000000u;
+        icnss->mockMmio[kIOQcomWcn3990Ce0Base + kIOQcomWcn3990CeCtrl1Off] = 0x00080800u;
+        icnss->mockMmio[kIOQcomWcn3990Ce0Base + kIOQcomWcn3990CeStride + kIOQcomWcn3990CeCtrl1Off] = 0x00080801u;
+        assert(icnss->init() && icnss->start(prov));
+        drainThreadCalls();
+
+        assert(qrtr->sawWlanCfg && qrtr->wlanModeSeq.size() == 2u);
+        assert(qrtr->wlanModeSeq[0] == 0u && qrtr->wlanModeSeq[1] == 4u); /* MISSION -> OFF */
+        for (int i = 0; i < 12; ++i) {
+            assert(icnss->hwIrqReg[i] && !icnss->hwIrqEn[i]); /* All 12 registered & masked! */
+        }
+
+        IOQcomIcnssSnapshot snap;
+        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess);
+        assert(snap.mode == 4u && snap.w1Ready && snap.w2Ready && snap.w3aReady);
+        assert(snap.mmioMapped && snap.ceIrqRegistered == 12u && snap.ceIrqSpurious == 0u);
+        assert(snap.wlanCfgOk && !snap.wlanModeMission && snap.wlanModeOffOk);
+        assert(snap.dmaSelfTestOk && snap.dmaLiveCount == 0u && snap.dmaLiveBytes == 0ULL);
+        assert(snap.ce0Ctrl1 == 0x00080800u && snap.ce1Ctrl1 == 0x00080801u && snap.smmuCbFsr == 0u);
+        assert(icnss->dmaAllocOps == 1u && icnss->dmaFreeOps == 1u);
+
+        /* Exercise runtime CE IRQ attach/enable/dispatch + spurious auto-mask guard */
+        uint32_t irqHits = 0u;
+        auto ceCb = [](void *ctx, uint32_t ceIdx) {
+            assert(ceIdx == 2u);
+            (*(uint32_t *)ctx)++;
+        };
+        assert(icnss->enableCeIrq(2u) == kIOReturnNotReady); /* Must attach handler before enable! */
+        assert(icnss->attachCeIrq(2u, ceCb, &irqHits) == kIOReturnSuccess);
+        assert(icnss->attachCeIrq(2u, ceCb, &irqHits) == kIOReturnBusy);
+        icnss->handleCeInterrupt(2u); /* Masked -> spurious guard increments counter, handler NOT called */
+        assert(irqHits == 0u);
+        assert(icnss->enableCeIrq(2u) == kIOReturnSuccess && icnss->hwIrqEn[2]);
+        icnss->handleCeInterrupt(2u);
+        assert(irqHits == 1u);
+        assert(icnss->detachCeIrq(2u) == kIOReturnSuccess && !icnss->hwIrqEn[2]);
+        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess && snap.ceIrqSpurious == 1u);
+
+        /* Exercise runtime MMIO bounds checking & read/write */
+        uint32_t mv = 0u;
+        assert(icnss->readMmio32(0x1u, &mv) == kIOReturnBadArgument); /* Unaligned rejected */
+        assert(icnss->readMmio32(0x800000u, &mv) == kIOReturnBadArgument); /* OOB rejected */
+        assert(icnss->writeMmio32(0x24003cu, 0x7u) == kIOReturnSuccess);
+        assert(icnss->readMmio32(0x24003cu, &mv) == kIOReturnSuccess && mv == 0x7u);
+
+        /* Exercise coalescing Stage-1 IOVA DMA allocator (multi-alloc + middle free + coalesce + zero leaks) */
+        IOQcomIcnssDmaBuf b0, b1, b2, b3;
+        assert(icnss->allocDma(4096u, &b0) == kIOReturnSuccess && b0.iova == 0xa0000000ULL);
+        assert(icnss->allocDma(8192u, &b1) == kIOReturnSuccess && b1.iova == 0xa0001000ULL);
+        assert(icnss->allocDma(4096u, &b2) == kIOReturnSuccess && b2.iova == 0xa0003000ULL);
+        icnss->freeDma(&b1); /* Middle hole [0xa0001000, 0xa0003000) */
+        assert(icnss->allocDma(8192u, &b3) == kIOReturnSuccess && b3.iova == 0xa0001000ULL); /* Recycled! */
+        icnss->freeDma(&b0); icnss->freeDma(&b2); icnss->freeDma(&b3);
+        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess && snap.dmaLiveCount == 0u && snap.dmaLiveBytes == 0ULL);
+
+        /* Put back in MISSION mode & verify sweet_icnss_shutdown() sends WLAN_MODE=OFF before unmap/power-off */
+        assert(icnss->setWlanMode(kIOQcomWlfwModeMission) == kIOReturnSuccess);
+        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess && snap.wlanModeMission);
+        icnss->trace.clear();
+        sweet_icnss_shutdown();
+        assert(qrtr->wlanModeOffCount == 2u);
+        for (int i = 0; i < 12; ++i) assert(!icnss->hwIrqReg[i]);
+        assert(icnss->trace[0] == "MMIO:unmap");
+        assert(icnss->trace[1] == "QDSS:0");
+        assert(icnss->trace.back() == "SMMU:unbind");
+
+        icnss->stop(prov); icnss->release(); prov->release();
+        qrtr->stop(qprov); qrtr->release(); qprov->release();
+    }
+
+    /* T11: W3a failure rollback on WLAN_MODE=MISSION error */
+    {
+        gBootArgs.clear();
+        auto *qprov = makeQrtrProvider();
+        auto *qrtr = new MockQrtr();
+        qrtr->failWlanModeMission = true;
+        assert(qrtr->init() && qrtr->start(qprov));
+        qrtr->handleEdgeState(0u, true);
+        qrtr->injectNewServer(69u, 0u, 0u, 42u);
+
+        auto *prov = makeValidProvider();
+        auto *icnss = new TestIcnss();
+        icnss->mockBdf.assign(26328u, 0x11u);
+        assert(icnss->init() && icnss->start(prov));
+        drainThreadCalls();
+
+        IOQcomIcnssSnapshot snap;
+        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess);
+        assert(snap.w2Ready && !snap.w3aReady && !snap.mmioMapped && snap.ceIrqRegistered == 0u);
+        for (int i = 0; i < 12; ++i) assert(!icnss->hwIrqReg[i]);
+
+        icnss->stop(prov); icnss->release(); prov->release();
+        qrtr->stop(qprov); qrtr->release(); qprov->release();
+    }
+
     assert(gLongestSweetLog <= 254u);
-    printf("PASS: W0+W1+W2 IOQcomICNSS (W0 RO + W1 SMMU/MSA/SCM/4-VRM/QDSS + W2 ext4/HOST_CAP/DYN_FEAT/BDF/CAL/FW_READY/MAC/rollback, longest_log=%u/254)\n",
+    printf("PASS: W0+W1+W2+W3a IOQcomICNSS (W0 RO + W1 + W2 ext4/BDF/FW_READY + W3a MMIO/12-CE-IRQ/IOVA-DMA/WLAN_CFG/MODE/rollback, longest_log=%u/254)\n",
            gLongestSweetLog);
     return 0;
 }
@@ -1423,6 +1640,26 @@ with tempfile.TemporaryDirectory(prefix="w1-icnss-") as tmp:
          icnss_h,
          icnss_cpp.replace("if (icnssLe16(sb + 0x38u) != 0xef53u) return false;",
                            "if (false && icnssLe16(sb + 0x38u) != 0xef53u) return false;")),
+        ("M14_wrong_wlan_cfg_msg_id",
+         icnss_h.replace("kIOQcomWlfwMsgWlanCfg          = 0x0023u,",
+                         "kIOQcomWlfwMsgWlanCfg          = 0x0032u,"),
+         icnss_cpp),
+        ("M15_wrong_wlan_mode_msg_id",
+         icnss_h.replace("kIOQcomWlfwMsgWlanMode         = 0x0022u,",
+                         "kIOQcomWlfwMsgWlanMode         = 0x0020u,"),
+         icnss_cpp),
+        ("M16_wrong_shadow_sr_offset",
+         icnss_h.replace("kIOQcomWcn3990CeSrWrIdxOff     = 0x0000003cu,",
+                         "kIOQcomWcn3990CeSrWrIdxOff     = 0x00000038u,"),
+         icnss_cpp),
+        ("M17_skip_iova_free",
+         icnss_h,
+         icnss_cpp.replace("(void)fIovaPool.free(iova, (uint64_t)size);",
+                           "(void)iova; (void)size;")),
+        ("M18_skip_shutdown_wlan_mode_off",
+         icnss_h,
+         icnss_cpp.replace("\tif (fWlanModeMission) {\n\t\tuint16_t offErr = 0u;\n\t\t(void)setWlanMode(kIOQcomWlfwModeOff, &offErr);\n\t}",
+                           "\tif (false && fWlanModeMission) {}")),
     ]
     for name, mh, mc in mutations:
         assert mh != icnss_h or mc != icnss_cpp, f"Mutation {name} did not apply!"
@@ -1430,4 +1667,4 @@ with tempfile.TemporaryDirectory(prefix="w1-icnss-") as tmp:
         assert mrc != 0, f"SURVIVED mutation: {name}"
         print(f"KILLED mutation: {name} (rc={mrc})")
 
-print("ALL W0+W1+W2 IOQcomICNSS tests + 13/13 mutations PASSED!")
+print("ALL W0+W1+W2+W3a IOQcomICNSS tests + 18/18 mutations PASSED!")
