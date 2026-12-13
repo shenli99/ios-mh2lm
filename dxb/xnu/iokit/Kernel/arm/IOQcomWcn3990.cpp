@@ -3767,6 +3767,35 @@ fail:
 	return rc;
 }
 
+#if !defined(SWEET_ICNSS_HOST_TEST)
+static void
+wcnBridgeRxData(void *ctx, const uint8_t *eth, uint32_t len)
+{
+	(void)ctx;
+	sweet_wifi_net_input(eth, len);
+}
+
+static void
+wcnBridgeLinkEvent(void *ctx, WcnLinkEventType ev, int32_t st)
+{
+	(void)ctx;
+	if (ev == kWcnLinkEvLinkUp) {
+		sweet_wifi_net_set_link(true);
+	} else if (ev == kWcnLinkEvLinkDown) {
+		sweet_wifi_net_set_link(false);
+	}
+	int32_t mapped = st;
+	if (ev == kWcnLinkEvAssocDone) {
+		IOReturn rc = (IOReturn)st;
+		mapped = (rc == kIOReturnSuccess) ? 0
+		       : (rc == kIOReturnTimeout) ? 60      /* ETIMEDOUT */
+		       : (rc == kIOReturnNotPermitted) ? 80 /* EAUTH */
+		       : 5;                                 /* EIO */
+	}
+	sweet_apple80211_on_driver_event((uint8_t)ev, mapped);
+}
+#endif
+
 IOReturn
 IOQcomWcn3990::startRuntime(IOQcomICNSS *icnss)
 {
@@ -3802,14 +3831,8 @@ IOQcomWcn3990::startRuntime(IOQcomICNSS *icnss)
 
 #if !defined(SWEET_ICNSS_HOST_TEST)
 	/* W4b+W5: Register BSD en0 + IO80211Controller/IONetworkInterface + Apple80211 station! */
-	setRxDataCallback([](void * /*ctx*/, const uint8_t *eth, uint32_t len) {
-		sweet_wifi_net_input(eth, len);
-	}, NULL);
-	setLinkCallback([](void * /*ctx*/, WcnLinkEventType ev, int32_t st) {
-		if (ev == kWcnLinkEvLinkUp) sweet_wifi_net_set_link(true);
-		else if (ev == kWcnLinkEvLinkDown) sweet_wifi_net_set_link(false);
-		sweet_apple80211_on_driver_event((uint8_t)ev, st);
-	}, NULL);
+	setRxDataCallback(wcnBridgeRxData, NULL);
+	setLinkCallback(wcnBridgeLinkEvent, NULL);
 	(void)sweet_wifi_net_attach(fWlanMac);
 
 	/* Optional boot-arg test join: sweetwifi_join=<SSID> [sweetwifi_psk=<PASSPHRASE>]. */

@@ -28,6 +28,7 @@
 #include <sys/sockio.h>
 #include <sys/systm.h>
 #include "sweet_log_level.h"
+extern kern_return_t thread_terminate(thread_t);
 #else
 #include <errno.h>
 #include <stdlib.h>
@@ -387,13 +388,11 @@ static const char kSweetWifiIfName[16] = "en0";
 static LCK_GRP_DECLARE(g_a80211_lck_grp, "sweet-apple80211");
 static LCK_MTX_DECLARE(g_a80211_lock, &g_a80211_lck_grp);
 
-enum {
-	kStaWorkPower = (1u << 0),
-	kStaWorkLeave = (1u << 1),
-	kStaWorkJoin  = (1u << 2),
-	kStaWorkScan  = (1u << 3),
-	kStaWorkStop  = (1u << 4),
-};
+#define kStaWorkPower (1u << 0)
+#define kStaWorkLeave (1u << 1)
+#define kStaWorkJoin  (1u << 2)
+#define kStaWorkScan  (1u << 3)
+#define kStaWorkStop  (1u << 4)
 
 static uint32_t g_a80211_result_next = 0u;
 static uint32_t g_a80211_join_result = 0u;
@@ -440,12 +439,8 @@ sweet_apple80211_on_driver_event(uint8_t evType, int32_t statusOrReason)
 		lck_mtx_unlock(&g_a80211_lock);
 		a80211_post_event(kSweetA80211EvScanDone, NULL, 0u);
 	} else if (evType == kSweetWifiLinkEvAssocDone) {
-		int mappedErr = (statusOrReason == 0) ? 0
-		              : (statusOrReason == -5 /* kIOReturnTimeout */) ? ETIMEDOUT
-		              : (statusOrReason == -13 /* kIOReturnNotPermitted */) ? EAUTH
-		              : EIO;
 		lck_mtx_lock(&g_a80211_lock);
-		g_a80211_join_result = sweet_a80211_map_join_result(mappedErr);
+		g_a80211_join_result = sweet_a80211_map_join_result((int)statusOrReason);
 		lck_mtx_unlock(&g_a80211_lock);
 		a80211_post_event(kSweetA80211EvAssocDone, NULL, 0u);
 	} else if (evType == kSweetWifiLinkEvLinkUp || evType == kSweetWifiLinkEvLinkDown) {

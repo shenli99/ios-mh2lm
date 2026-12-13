@@ -53,7 +53,7 @@ SweetWLANInterface::newUserClient(task_t owningTask, void *securityID,
 	(void)owningTask;
 	(void)securityID;
 	(void)properties;
-	(void)handler;
+	if (handler) *handler = NULL;
 	static uint32_t gUserClientProbes = 0u;
 	uint32_t cnt = __atomic_fetch_add(&gUserClientProbes, 1u, __ATOMIC_RELAXED);
 	if (cnt < 8u) {

@@ -172,7 +172,7 @@ sweet_wifi_net_ioctl(ifnet_t ifp, u_long command, void *data)
 		break;
 	}
 	case SIOCGIFDEVMTU:
-		ifr->ifr_devmtu.ifdm_current = ifnet_mtu(ifp);
+		ifr->ifr_devmtu.ifdm_current = (int)ifnet_mtu(ifp);
 		ifr->ifr_devmtu.ifdm_max     = ETHERMTU;
 		ifr->ifr_devmtu.ifdm_min     = IF_MINMTU;
 		break;
