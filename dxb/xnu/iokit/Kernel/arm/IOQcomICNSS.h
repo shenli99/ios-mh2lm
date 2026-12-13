@@ -1,20 +1,21 @@
 /*
- * Qualcomm SM8150 WCN3990 Integrated Wi-Fi Platform Driver (IOQcomICNSS) — W0 Reconnaissance.
+ * Qualcomm SM8150 WCN3990 Integrated Wi-Fi Platform Driver (IOQcomICNSS) — W0 + W1 Bring-Up.
  *
  * ADT-matched singleton (/arm-io/icnss, "qcom,sm8150-icnss"):
  *   - Hardware geometry from LG G8X sm8150.dtsi:
- *       * SNOC MMIO: 0x18800000 / 0x800000 (8 MiB, NOT mapped/written in W0)
+ *       * SNOC MMIO: 0x18800000 / 0x800000 (8 MiB, NOT mapped in W0/W1)
  *       * 12 Copy-Engine GIC SPIs: SPI 414..425 -> INTID 446..457 (level-high, flags=4)
  *       * apps_smmu Stream ID: 0x0640 / mask 0x1, Stage-1 IOVA 0xA0000000 / 256 MiB
  *       * LG G8X pil_wlan_fw_mem MSA region: 0x8BC00000 / 0x180000 (1.5 MiB)
- *   - W0 Contract (strictly zero-write):
- *       * 0 MMIO writes, 0 SMMU writes, 0 RPMh writes, 0 SCM writes.
- *       * Validates ADT ABI, reg, 12 CE IRQ specifiers, SID/MSA/IOVA bounds.
- *       * Queries IOQcomSMMU read-only to confirm SID 0x0640/0x1 is unallocated.
- *       * Binds asynchronously to IOQcomQRTR and watches WLFW (service 69 / 0x45).
- *       * Upon WLFW arrival, runs a single read-only WLFW_IND_REGISTER_REQ (0x0020)
- *         from a thread_call work item (never inside a QRTR callback or under fLock).
- *       * Boot-arg `sweeticnss=0` cleanly disables the driver with 0 side effects.
+ *       * LG G8X 4-rail PMIC VRM supplies: ldoa1 (752 mV), ldoa7 (1800 mV),
+ *         ldoc2 (1304 mV), ldoc11 (3104 mV) via single-writer SweetRPMh (NO ldoc10!).
+ *       * AOSS QMP clock: {class: clock, res: qdss, val: 1/0}.
+ *   - Boot-arg `sweeticnss`:
+ *       * 0: disabled (0 writes)
+ *       * 1: W0 zero-write reconnaissance only (ADT/SMMU check, FTM MAC, PDR, WLFW 0x0020)
+ *       * 2: W1 live bring-up (default): SMMU Stage-1 -> WLFW IND_REGISTER (0x20) ->
+ *            MSA_INFO (0x2d) -> SCM assignMem -> MSA_READY (0x2e) -> CAP_REQ (0x24) ->
+ *            4-rail VRM + QDSS power-on, with symmetric teardown on shutdown/reboot.
  */
 #ifndef IOQCOM_ICNSS_H
 #define IOQCOM_ICNSS_H
@@ -31,6 +32,11 @@
 #include <kern/thread_call.h>
 #include "IOQcomQRTR.h"
 #include "IOQcomQMI.h"
+#if !defined(SWEET_ICNSS_HOST_TEST)
+#include "IOQcomIommuDomain.h"
+#endif
+
+class SweetRPMh;
 
 enum : uint32_t {
 	kIOQcomIcnssAbiVersion         = 1u,
@@ -45,17 +51,55 @@ enum : uint32_t {
 	kIOQcomIcnssDefaultMsaSize     = 0x00180000u,
 	kIOQcomIcnssDefaultIovaBase    = 0xa0000000u,
 	kIOQcomIcnssDefaultIovaSize    = 0x10000000u,
+	kIOQcomIcnssMaxMsaRegions      = 2u,
+	kIOQcomIcnssVrmRailCount       = 4u,   /* LG G8X: ldoa1, ldoa7, ldoc2, ldoc11 (NO ldoc10!) */
+	kIOQcomIcnssFtmMacOffset       = 0x6000u, /* LGFTM_WLAN_MAC_ADDR item 6 in LUN 0 ftm */
 
-	/* WLFW QMI service & message IDs (drivers/net/wireless/ath/ath10k/qmi_wlfw_v01.h). */
-	kIOQcomIcnssQmiSvcWlfw         = 69u,          /* 0x45 */
+	/* QMI Services & Message IDs. */
+	kIOQcomIcnssQmiSvcServregNotif = 66u,          /* 0x42 SERVREG_NOTIF */
+	kIOQcomIcnssServregWlanInst    = 46081u,       /* (180 << 8) | 1 */
+	kIOQcomPdrMsgRegister          = 0x0020u,
+	kIOQcomPdrMsgStateInd          = 0x0022u,
+	kIOQcomPdrMsgStateAck          = 0x0023u,
+
+	kIOQcomIcnssQmiSvcWlfw         = 69u,          /* 0x45 WLFW */
 	kIOQcomWlfwMsgIndRegister      = 0x0020u,
 	kIOQcomWlfwIndFwReady          = 0x0021u,
+	kIOQcomWlfwMsgCap              = 0x0024u,
 	kIOQcomWlfwIndMsaReady         = 0x0025u,
 	kIOQcomWlfwIndPinConnect       = 0x0029u,
+	kIOQcomWlfwMsgMsaInfo          = 0x002du,
+	kIOQcomWlfwMsgMsaReady         = 0x002eu,
 	kIOQcomWlfwIndFwInitDone       = 0x0038u,
 	kIOQcomWlfwIndFatal            = 0x0039u,
 	kIOQcomWlfwIndClientId         = 0x4b4e454cu,  /* "KNEL" */
-	kIOQcomWlfwProbeTimeoutMs      = 2500u,
+	kIOQcomWlfwProbeTimeoutMs      = 3000u,
+};
+
+struct IOQcomWlfwMsaRegion {
+	uint64_t addr;
+	uint32_t size;
+	uint8_t  secureFlag; /* 0: HLOS -> MSS|WLAN|WLAN_CE, 1: HLOS -> MSS|WLAN */
+	uint32_t assignedOwnersMask;
+};
+
+struct IOQcomWlfwCapInfo {
+	bool     hasChipInfo;
+	uint32_t chipId;
+	uint32_t chipFamily;
+	bool     hasBoardInfo;
+	uint32_t boardId;
+	bool     hasSocInfo;
+	uint32_t socId;
+	bool     hasFwVersion;
+	uint32_t fwVersion;
+	char     fwTimestamp[36];
+};
+
+struct IOQcomIcnssVrmRailSpec {
+	const char *name;
+	uint32_t    voltageMv;
+	uint32_t    mode;
 };
 
 struct IOQcomIcnssSnapshot {
@@ -76,8 +120,16 @@ struct IOQcomIcnssSnapshot {
 	bool     smmuSidFree;
 	uint32_t smmuFreeCb;
 	uint32_t smmuFreeSmr;
+	bool     smmuActive;
+	uint32_t smmuCb;
+	uint32_t smmuSmr;
 	bool     qrtrBound;
 	uint32_t qrtrWatchId;
+	bool     pdrSubscribed;
+	uint32_t pdrState;
+	uint32_t pdrAcks;
+	bool     macValid;
+	uint8_t  mac[6];
 	bool     wlfwArrived;
 	uint32_t wlfwInstance;
 	uint32_t wlfwNode;
@@ -87,14 +139,35 @@ struct IOQcomIcnssSnapshot {
 	uint16_t indRegQmiErr;
 	bool     hasFwStatus;
 	uint64_t fwStatus;
+	uint32_t msaRegionCount;
+	bool     msaAssigned;
+	bool     msaReadySent;
+	bool     capOk;
+	IOQcomWlfwCapInfo cap;
+	bool     vrmPowered;
+	bool     qdssOn;
+	bool     w1Ready;
 	uint32_t indCount;
 	uint32_t writes;
 };
 
-/* Standalone WLFW_IND_REGISTER_REQ (0x0020) TLV codec (host-testable, zero HW access). */
+/* Standalone WLFW / PDR / MAC codecs (host-testable, zero hardware access). */
+bool ioQcomIcnssValidateMac(const uint8_t mac[6]);
 bool ioQcomWlfwEncodeIndRegisterReq(uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 bool ioQcomWlfwDecodeIndRegisterResp(const void *tlvData, uint32_t tlvLen,
     uint16_t *qmiErrOut, bool *hasFwStatusOut, uint64_t *fwStatusOut);
+bool ioQcomWlfwEncodeMsaInfoReq(uint64_t msaBase, uint32_t msaSize,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut);
+bool ioQcomWlfwDecodeMsaInfoResp(const void *tlvData, uint32_t tlvLen,
+    uint64_t msaBase, uint64_t msaSize,
+    IOQcomWlfwMsaRegion *regionsOut, uint32_t *countOut, uint16_t *qmiErrOut);
+bool ioQcomWlfwDecodeCapResp(const void *tlvData, uint32_t tlvLen,
+    IOQcomWlfwCapInfo *capOut, uint16_t *qmiErrOut);
+bool ioQcomPdrEncodeRegisterReq(const char *domain, uint8_t *buf, uint32_t cap, uint32_t *lenOut);
+bool ioQcomPdrDecodeStateInd(const void *tlvData, uint32_t tlvLen, const char *expectedDomain,
+    uint32_t *stateOut, uint16_t *txnIdOut);
+bool ioQcomPdrEncodeAckReq(const char *domain, uint16_t txnId,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 
 class IOQcomICNSS : public IOService
 {
@@ -102,6 +175,7 @@ class IOQcomICNSS : public IOService
 
 public:
 	static IOQcomICNSS *copyController(void);
+	static const IOQcomIcnssVrmRailSpec *vrmRailTable(uint32_t *countOut = NULL);
 
 	bool init(OSDictionary *dictionary = NULL) override;
 	bool start(IOService *provider) override;
@@ -110,17 +184,34 @@ public:
 	void free(void) override;
 
 	IOReturn copySnapshot(IOQcomIcnssSnapshot *out);
+	bool     copyWlanMac(uint8_t out[6]);
+	void     shutdownNow(void);
 
-	/* Virtual hooks for host ASan/UBSan & mutation tests (strictly zero-write in W0). */
+	/* Virtual platform hooks for host ASan/UBSan & mutation tests. */
 	virtual bool     checkSmmuReadOnly(uint32_t sid, uint32_t sidMask,
 	    bool *sidFreeOut, uint32_t *freeCbOut, uint32_t *freeSmrOut);
+	virtual bool     readFtmWlanMac(uint8_t macOut[6]);
+	virtual IOReturn setupSmmuStage1(uint32_t *cbOut, uint32_t *smrOut);
+	virtual void     teardownSmmuStage1(void);
+	virtual IOReturn scmAssignMsaRegion(uint64_t physAddr, uint32_t sizeBytes,
+	    uint32_t srcVmMask, uint32_t dstVmMask, uint32_t perm);
+	virtual IOReturn setVrmRail(const char *railName, uint32_t voltageMv,
+	    uint32_t mode, bool enable);
+	virtual IOReturn setQdssClock(bool enable);
 	virtual IOReturn probeWlfwIndRegister(uint32_t node, uint32_t port,
 	    uint16_t *qmiErrOut, bool *hasFwStatusOut, uint64_t *fwStatusOut);
+	virtual IOReturn sendWlfwSync(uint32_t node, uint32_t port, uint16_t msgId,
+	    const void *reqTlv, uint32_t reqLen,
+	    void *respTlv, uint32_t respCap, uint32_t *respLenOut);
 
 	/* Exposed for host tests to drive async callbacks deterministically. */
 	void handleWlfwServiceEvent(bool arrived, uint32_t service, uint32_t instance,
 	    uint32_t node, uint32_t port);
 	void handleWlfwIndication(uint32_t srcNode, uint32_t srcPort,
+	    uint16_t msgId, const uint8_t *tlvData, uint32_t tlvLen);
+	void handlePdrServiceEvent(bool arrived, uint32_t service, uint32_t instance,
+	    uint32_t node, uint32_t port);
+	void handlePdrIndication(uint32_t srcNode, uint32_t srcPort,
 	    uint16_t msgId, const uint8_t *tlvData, uint32_t tlvLen);
 
 protected:
@@ -128,25 +219,37 @@ protected:
 	    IOService *newService, IONotifier *notifier);
 	static void bindWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 	static void probeWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
+	static void pdrWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 	static void wlfwWatcherTrampoline(void *ctx, bool arrived, uint32_t service,
+	    uint32_t instance, uint32_t node, uint32_t port);
+	static void pdrWatcherTrampoline(void *ctx, bool arrived, uint32_t service,
 	    uint32_t instance, uint32_t node, uint32_t port);
 	static void wlfwIndTrampoline(void *ctx, uint32_t srcNode, uint32_t srcPort,
 	    uint16_t msgId, const uint8_t *tlvData, uint32_t tlvLen);
+	static void pdrIndTrampoline(void *ctx, uint32_t srcNode, uint32_t srcPort,
+	    uint16_t msgId, const uint8_t *tlvData, uint32_t tlvLen);
 
-	bool parseAdtProperties(IOService *provider);
-	void tryScheduleBindWork(void);
-	void runBindWork(void);
-	void runWlfwProbeWork(void);
-	void shutdown(void);
-	void releaseResources(void);
+	bool     parseAdtProperties(IOService *provider);
+	void     tryScheduleBindWork(void);
+	void     runBindWork(void);
+	void     runPdrWork(void);
+	void     runWlfwProbeWork(void);
+	IOReturn powerRailsAndQdss(bool enable);
+	void     revokeMsaRegions(void);
+	void     shutdown(void);
+	void     releaseResources(void);
 
 	IOLock         *fLock;
 	IOService      *fProvider;
 	IOQcomQRTR     *fQrtr;
 	IONotifier     *fQrtrNotifier;
+	SweetRPMh      *fRpmh;
+	uint64_t        fRpmhClient;
 	thread_call_t   fBindCall;
 	thread_call_t   fProbeCall;
+	thread_call_t   fPdrCall;
 	IOQcomQmiClient fWlfwClient;
+	IOQcomQmiClient fPdrClient;
 
 	uint32_t        fMode;
 	bool            fReady;
@@ -154,8 +257,9 @@ protected:
 	bool            fSuperStarted;
 	bool            fBindScheduled;
 	bool            fProbeScheduled;
+	bool            fPdrScheduled;
 
-	/* Validated ADT hardware description (read-only in W0). */
+	/* Validated ADT hardware description. */
 	uint64_t        fMmioBase;
 	uint64_t        fMmioSize;
 	uint32_t        fCeIrqCount;
@@ -167,13 +271,36 @@ protected:
 	uint64_t        fIovaBase;
 	uint64_t        fIovaSize;
 
-	/* Read-only SMMU reconnaissance state. */
+	/* SMMU state. */
 	bool            fSmmuChecked;
 	bool            fSmmuSidFree;
 	uint32_t        fSmmuFreeCb;
 	uint32_t        fSmmuFreeSmr;
+	bool            fSmmuActive;
+	uint32_t        fSmmuCb;
+	uint64_t        fSmmuCbToken;
+	uint32_t        fSmmuSmr;
+	uint64_t        fSmmuSmrToken;
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	IOQcomIommuDomain fIommuDomain;
+#endif
 
-	/* QRTR WLFW watcher & QMI IND_REGISTER reconnaissance state. */
+	/* Factory Wi-Fi MAC (LUN 0 ftm@0x6000, DMS fallback). */
+	bool            fMacValid;
+	uint8_t         fMac[6];
+
+	/* QRTR PDR (SERVREG_NOTIF 66:46081) state. */
+	uint32_t        fPdrWatchId;
+	bool            fPdrArrived;
+	uint32_t        fPdrNode;
+	uint32_t        fPdrPort;
+	bool            fPdrSubscribed;
+	uint32_t        fPdrState;
+	uint32_t        fPdrAcks;
+	bool            fPdrAckPending;
+	uint16_t        fPdrAckTxnId;
+
+	/* QRTR WLFW (69) + W1 bring-up state. */
 	bool            fQrtrBound;
 	uint32_t        fQrtrWatchId;
 	bool            fWlfwArrived;
@@ -185,11 +312,31 @@ protected:
 	uint16_t        fIndRegQmiErr;
 	bool            fHasFwStatus;
 	uint64_t        fFwStatus;
+	uint32_t        fMsaRegionCount;
+	IOQcomWlfwMsaRegion fMsaRegions[kIOQcomIcnssMaxMsaRegions];
+	bool            fMsaAssigned;
+	bool            fMsaReadySent;
+	bool            fCapOk;
+	IOQcomWlfwCapInfo fCap;
+	bool            fVrmTouched;
+	bool            fVrmPowered;
+	bool            fQdssOn;
+	bool            fW1Ready;
 	uint32_t        fIndCount;
 	uint32_t        fWrites;
 };
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */
 #endif /* __cplusplus */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+void sweet_icnss_shutdown(void);
+#endif
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* IOQCOM_ICNSS_H */

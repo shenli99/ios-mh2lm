@@ -164,6 +164,8 @@ public:
 	    uint32_t *startClusterOut = NULL, bool *isDirOut = NULL) const;
 	IOReturn readFile(const char *path, void *dst, uint32_t dstCap,
 	    uint32_t *actualOut = NULL) const;
+	IOReturn readFileRange(const char *path, uint64_t offset, void *dst, uint32_t len,
+	    uint32_t *actualOut = NULL) const;
 	IOReturn countDirFiles(const char *dirPath, uint32_t *countOut) const;
 	IOReturn forEachDirFile(const char *dirPath, IOQcomPilDirEnumFn cb, void *ctx) const;
 
@@ -232,6 +234,8 @@ public:
 	/* Read-only modem_a FAT access for P3 host services (PD-Mapper .jsn & TFTP). */
 	IOReturn statModemFile(const char *relPath, uint32_t *sizeOut);
 	IOReturn readModemFile(const char *relPath, void *dst, uint32_t dstCap,
+	    uint32_t *actualOut = NULL);
+	IOReturn readModemFileRange(const char *relPath, uint64_t offset, void *dst, uint32_t len,
 	    uint32_t *actualOut = NULL);
 	IOReturn forEachModemDirFile(const char *dirPath, IOQcomPilDirEnumFn cb, void *ctx);
 

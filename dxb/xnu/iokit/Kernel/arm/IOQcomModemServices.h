@@ -140,6 +140,8 @@ public:
 	virtual IOReturn statModemFile(const char *relPath, uint32_t *sizeOut);
 	virtual IOReturn readModemFile(const char *relPath, void *dst, uint32_t dstCap,
 	    uint32_t *actualOut);
+	virtual IOReturn readModemFileRange(const char *relPath, uint64_t offset, void *dst,
+	    uint32_t len, uint32_t *actualOut);
 	virtual IOReturn forEachModemDirFile(const char *dirPath,
 	    void (*cb)(void *ctx, const char *name, uint32_t size), void *ctx);
 	virtual uint64_t nowUs(void) const;
@@ -272,6 +274,7 @@ protected:
 	uint32_t           fTftpWrites;
 	uint32_t           fTftpErrors;
 	uint32_t           fTftpRejectLogged;
+	uint32_t           fTftpRrqLogged;
 	TftpScratchFile    fTftpScratch[kIOQcomTftpScratchCount];
 	TftpSession        fTftpSessions[kIOQcomTftpMaxSessions];
 	TftpSlotTag        fTftpTags[kIOQcomTftpMaxSessions];

@@ -890,6 +890,29 @@ int main() {
         assert(qerr == 0x5eu);
     }
 
+    /* ---- T3c: W1 FAT16 IOQcomFatVolume::readFileRange across cluster boundaries ---- */
+    {
+        auto readFatImg = [](void *ctx, uint64_t off, void *buf, uint32_t len) -> IOReturn {
+            auto *v = (const std::vector<uint8_t> *)ctx;
+            if (off + len > v->size()) return kIOReturnIOError;
+            memcpy(buf, v->data() + off, len);
+            return kIOReturnSuccess;
+        };
+        IOQcomFatVolume fv;
+        assert(fv.mount(readFatImg, &fat.img) == kIOReturnSuccess);
+        /* adsp.b01 is 5000 bytes (spans 3 x 2048B clusters): test cross-cluster, tail, OOB */
+        uint8_t slice[128] = {};
+        uint32_t got = 0u;
+        assert(fv.readFileRange("image/adsp.b01", 2000ULL, slice, 100u, &got) == kIOReturnSuccess);
+        assert(got == 100u && memcmp(slice, adspB01.data() + 2000u, 100u) == 0);
+        assert(fv.readFileRange("image/adsp.b01", 4050ULL, slice, 100u, &got) == kIOReturnSuccess);
+        assert(got == 100u && memcmp(slice, adspB01.data() + 4050u, 100u) == 0);
+        assert(fv.readFileRange("image/adsp.b01", 4950ULL, slice, 50u, &got) == kIOReturnSuccess);
+        assert(got == 50u && memcmp(slice, adspB01.data() + 4950u, 50u) == 0);
+        assert(fv.readFileRange("image/adsp.b01", 4950ULL, slice, 51u, &got) == kIOReturnBadArgument);
+        assert(fv.readFileRange("image/adsp.b01", 5001ULL, slice, 1u, &got) == kIOReturnBadArgument);
+    }
+
     /* ---- T4: P0 Dry-Run (mode=1) + P1 Live ADSP Proxy/HANDOVER/FATAL/Shutdown Lifecycle ---- */
     {
         gBootArgs.clear(); gLogs.clear(); gTrace.clear(); gUfsActive = false;

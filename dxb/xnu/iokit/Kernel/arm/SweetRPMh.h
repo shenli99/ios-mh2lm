@@ -221,7 +221,9 @@ enum SweetAppsRequestKind : unsigned { SweetAppsRequestNone,
  /* Single-writer CX-only ARC proxy floor (used by IOQcomPIL for DSP boot). */
  SweetAppsRequestCxFloor,
  /* Single-writer named ARC floor (e.g. mss.lvl) independent of xo.lvl clock-held state. */
- SweetAppsRequestArcNamedFloor };
+ SweetAppsRequestArcNamedFloor,
+ /* Single-writer named VRM rail vote (W1 LG G8X WCN3990 4-rail allowlist: ldoa1/a7/c2/c11). */
+ SweetAppsRequestVrmNamedRail };
 
 class SweetRPMh : public IOService {
  friend bool sweet_rpmh_irq(unsigned int);
@@ -385,6 +387,7 @@ class SweetRPMh : public IOService {
  IOReturn launchDisplayPower(const SweetAppsRequest &);
  IOReturn launchCxFloor(const SweetAppsRequest &);
  IOReturn launchArcNamedFloor(const SweetAppsRequest &);
+ IOReturn launchVrmNamedRail(const SweetAppsRequest &);
  IOReturn launchRegisterBandwidth(const SweetAppsRequest &);
  unsigned fSelfStores;
  uint32_t fIdentityId, fIdentitySolver, fIdentityConfig;
@@ -487,6 +490,9 @@ class SweetRPMh : public IOService {
   * mutually exclusive and the completion rows can say which one landed. */
  bool fClockWithdraw;
  bool fNamedArcRequest;
+ bool fNamedVrmRequest;
+ unsigned fNamedVrmMode;
+ bool fNamedVrmEnable;
  /* C4-05: the last state a clock command of this page carried and the array
   * acknowledged, as a transport fact rather than a demand. The key is four
   * words - this channel's own DRV identity, the command address, the context
@@ -557,6 +563,8 @@ class SweetRPMh : public IOService {
  IOReturn beginDisplayPower(unsigned,SweetDisplayCorner);
  IOReturn beginCxFloor(unsigned,unsigned);
  IOReturn beginArcNamedFloor(unsigned,uint32_t,unsigned);
+ IOReturn lookupNamedVrm(const char *,uint32_t *,unsigned *,unsigned *);
+ IOReturn beginVrmNamedRail(unsigned,uint32_t,unsigned,unsigned,bool);
  IOReturn selectArcTCS(unsigned *);
  IOReturn queueArcStage(void);
  void completeTransaction(void);
@@ -669,6 +677,10 @@ public:
   * ACTIVE clock-vote TCS without touching the display CX/MX/MMCX chain. */
  IOReturn requestArcFloorByName(uint64_t id,const char *name,unsigned minRawLevel,
      uint64_t *token,bool *cached=NULL);
+ /* Single-writer named VRM rail vote for LG G8X WCN3990 (strictly allowlisted to
+  * ldoa1/ldoa7/ldoc2/ldoc11; ldoc10 and display rails are explicitly refused). */
+ IOReturn requestVrmRailByName(uint64_t id,const char *name,unsigned voltageMv,
+     unsigned mode,bool enable,uint64_t *token);
  /* CN0 config path uses apps RSC; pixel data must use display RSC instead.
   * Same client/gate/completion engine. Bytes/sec, no raw BCM bitfields. */
  IOReturn requestRegisterBandwidth(uint64_t,uint64_t,uint64_t *);

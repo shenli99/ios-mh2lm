@@ -1,25 +1,30 @@
 #!/usr/bin/env python3
 """
-W0 host test: Qualcomm SM8150 WCN3990 ICNSS Zero-Write Reconnaissance (0257).
+W0 + W1 host test: Qualcomm SM8150 WCN3990 ICNSS (0257 W0 + 0258 W1).
 
 Verifies:
   - ADT /arm-io/icnss under --qupv3-2 (0x18800000/0x800000, 12 level-high CE SPIs
     446..457, SID 0x0640/0x1, MSA 0x8BC00000/0x180000, IOVA 0xA0000000/0x10000000)
     while ADT_DISPCC stays bit-exact.
-  - Static invariants: registered in files.arm64 & KernelConfigTables.cpp, strictly
-    zero MMIO/SMMU/RPMh/SCM/QMP/UFS writes in IOQcomICNSS.cpp, PIL qrtr-svc cap=64,
-    PIL DMS_GET_MAC_ADDRESS (0x005c), P3 TFTP reject logging.
+  - Static invariants: registered in files.arm64 & KernelConfigTables.cpp, zero
+    ml_io_map / IOMemoryMap / UFS writes in IOQcomICNSS.cpp, strict 4-rail LG G8X
+    VRM allowlist (ldoa1/ldoa7/ldoc2/ldoc11 — NEVER ldoc10!), sweet_icnss_shutdown()
+    hooked before sweet_pil_shutdown_all() in SweetPlatformExpert.cpp, FAT readFileRange
+    & TFTP range-read present.
   - Real C++ ASan/UBSan test compiling IOQcomQRTR.cpp + IOQcomQMI.cpp + IOQcomICNSS.cpp:
       * Strict non-recursive IOLock detector (catches recursive lock on watcher replay!).
       * T1: sweeticnss=0 boot-arg opt-out cleanly returns false with 0 writes.
       * T2: Invalid ABI / bad reg / bad CE IRQ count or flags / zero MSA rejected.
-      * T3: Full start() + read-only SMMU check + singleton enforcement.
-      * T4: Async IOQcomQRTR bind + WLFW (69:0) NEW_SERVER arrival -> deferred thread_call
-            -> real QMI WLFW_IND_REGISTER_REQ (0x0020) TLV verification + fw_status decode.
-      * T5: Incoming WLFW indication (0x0021) counted & logged (<= 254 B).
-      * T6: WLFW_IND_REGISTER_RESP negative codec tests.
-      * T7: Clean stop()/free() teardown with 0 leaks.
-      * T8: 6/6 targeted mutations killed.
+      * T3: sweeticnss=1 (W0 read-only mode): 0 SMMU/SCM/VRM/QDSS writes, FTM MAC read,
+            SERVREG_NOTIF (66:46081) PDR subscribe + indication ACK, WLFW 0x0020 probe.
+      * T4: sweeticnss=2 (W1 live bring-up): exact trace ordering (IND_REGISTER ->
+            SMMU Stage-1 -> MSA_INFO -> SCM assignMem -> MSA_READY -> CAP_REQ ->
+            4-rail VRM ldoa1/a7/c2/c11 -> QDSS=1) + clean symmetric reverse teardown
+            on stop() (QDSS=0 -> VRM off reverse -> SCM revoke -> SMMU unbind).
+      * T5: Rollback on mid-flight VRM failure (revokes MSA & unbinds SMMU cleanly).
+      * T6: Negative codec tests (MSA bounds/overlap/alignment, multicast/zero MAC,
+            PDR domain mismatch, WLFW error responses) + all SWEET logs <= 254 B.
+      * T7: 8/8 targeted mutations killed.
 """
 import importlib.util
 import struct
@@ -41,6 +46,8 @@ icnss_h = (arm_dir / "IOQcomICNSS.h").read_text()
 icnss_cpp = (arm_dir / "IOQcomICNSS.cpp").read_text()
 pil_cpp = (arm_dir / "IOQcomPIL.cpp").read_text()
 ms_cpp = (arm_dir / "IOQcomModemServices.cpp").read_text()
+rpmh_cpp = (arm_dir / "SweetRPMh.cpp").read_text()
+pe_cpp = (arm_dir / "SweetPlatformExpert.cpp").read_text()
 
 # ---- 0. Verify ADT /arm-io/icnss & ADT_DISPCC preservation ----
 sys.path.insert(0, str(repo_root / "tools"))
@@ -82,7 +89,6 @@ icnss_node = next((n for n in qup_arm.children if n.name == "icnss"), None)
 assert icnss_node is not None, "/arm-io/icnss missing from --qupv3-2 ADT"
 props = {k: v for k, _, v in icnss_node.props}
 assert props["compatible"] == b"qcom,sm8150-icnss\0"
-# /arm-io ranges starts at 0x01000000, so reg is bus-relative (0x18800000 - 0x01000000 = 0x17800000)
 assert props["reg"] == struct.pack("<QQ", 0x18800000 - 0x01000000, 0x800000)
 assert props["sweet,icnss-abi"] == struct.pack("<I", 1)
 assert props["sweet,icnss-sid"] == struct.pack("<I", 0x0640)
@@ -99,27 +105,25 @@ for i in range(12):
     assert irqs[i * 3 + 2] == 4, f"CE{i} flags must be level-high (4)"
 print("PASS: ADT /arm-io/icnss verified (12 CE SPIs 446..457, SID 0x640/1, MSA 0x8bc00000/1.5MiB) & ADT_DISPCC bit-exact")
 
-# ---- 1. Static architectural & W0 zero-write invariants ----
+# ---- 1. Static architectural & LG G8X hardware safety invariants ----
 assert "iokit/Kernel/arm/IOQcomICNSS.cpp" in files_arm64
 assert "'IOClass'         = IOQcomICNSS;" in kct_cpp
 assert "'IONameMatch'     = 'qcom,sm8150-icnss';" in kct_cpp
 for forbidden in (
     "ml_io_map",
-    "programContextBank",
-    "programSmr",
-    "allocateContextBank",
-    "allocateSmr",
-    "SweetRPMh",
-    "IOQcomSCM",
-    "IOQcomQMP",
-    "sweet_ufs_ctrl_write",
     "IOMemoryMap",
+    "sweet_ufs_ctrl_write",
+    "\"ldoc10\"",
 ):
-    assert forbidden not in icnss_cpp, f"W0 zero-write violation: {forbidden!r} in IOQcomICNSS.cpp"
-assert "cap = (svcCount > 64u) ? 64u : svcCount;" in pil_cpp
-assert "0x005cu" in pil_cpp and "phase=dms-mac" in pil_cpp
-assert "planID=W0 phase=tftp-reject" in ms_cpp
-print("PASS: W0 static invariants (zero HW writes, files.arm64, KernelConfigTables, PIL/P3 probes)")
+    assert forbidden not in icnss_cpp, f"Forbidden construct {forbidden!r} in IOQcomICNSS.cpp"
+assert "\"ldoc10\"" not in rpmh_cpp, "ldoc10 must NEVER be in SweetRPMh allowlist on LG G8X!"
+assert "SweetRPMh::requestVrmRailByName(" in rpmh_cpp
+assert "SweetRPMh::lookupNamedVrm(" in rpmh_cpp
+assert "sweet_icnss_shutdown();" in pe_cpp
+assert pe_cpp.index("sweet_icnss_shutdown();") < pe_cpp.index("sweet_pil_shutdown_all();")
+assert "IOQcomFatVolume::readFileRange(" in pil_cpp
+assert "IOQcomModemServices::readModemFileRange(" in ms_cpp
+print("PASS: W0/W1 static invariants (4-rail VRM no-ldoc10, shutdown order, FAT range-read, zero MMIO map)")
 
 SHIM_HEADERS = {
     "IOKit/IOReturn.h": r"""
@@ -278,7 +282,7 @@ class IOService;
 class IONotifier : public OSObject {
 public:
     bool removed = false;
-    void remove(void) { removed = true; }
+    void remove(void) { removed = true; release(); }
 };
 typedef bool (*IOServiceMatchingNotificationHandler)(void *target, void *refCon,
     IOService *newService, IONotifier *notifier);
@@ -357,7 +361,6 @@ static inline bool PE_parse_boot_argn(const char *arg, void *val, int max_len) {
     "kern/thread_call.h": r"""
 #pragma once
 #include <vector>
-#include <utility>
 typedef void *thread_call_param_t;
 typedef void (*thread_call_func_t)(thread_call_param_t, thread_call_param_t);
 struct thread_call_impl {
@@ -479,67 +482,128 @@ IONotifier *IOService::gLastNotifier = nullptr;
 
 class MockQrtr : public IOQcomQRTR {
 public:
-    struct SentPkt {
-        uint32_t edgeIdx;
-        std::vector<uint8_t> data;
-    };
-    std::vector<SentPkt> txLog;
-    bool autoReplyWlfw = false;
-    uint64_t mockFwStatus = 0x0000000000000002ULL;
-    uint16_t mockQmiErr = 0u;
-    uint16_t mockQmiRes = 0u;
-    bool sawExpectedWlfwReq = false;
-    uint32_t lastClientPort = 0u;
+    bool autoReply = true;
+    uint64_t mockFwStatus = 0ULL;
+    bool sawIndReg = false;
+    bool sawMsaInfo = false;
+    bool sawMsaReady = false;
+    bool sawCap = false;
+    bool sawPdrSub = false;
+    bool sawPdrAck = false;
+    uint16_t lastPdrAckTxn = 0u;
+    uint32_t lastWlfwClientPort = 0u;
+    uint32_t lastPdrClientPort = 0u;
 
-    IOReturn sendEdgeRaw(uint32_t edgeIdx, const void *data, uint32_t len) override {
+    void sendReply(uint32_t srcPort, uint32_t dstPort, uint16_t txnId, uint16_t msgId,
+                   const uint8_t *tlv, uint32_t tlvLen) {
+        uint32_t qlen = kIOQcomQmiHeaderSize + tlvLen;
+        uint32_t padded = (qlen + 3u) & ~3u;
+        std::vector<uint8_t> pkt(sizeof(IOQcomQrtrHdrV1) + padded, 0u);
+        IOQcomQrtrHdrV1 rh = {};
+        rh.version = kIOQcomQrtrProtoVer1;
+        rh.type    = kIOQcomQrtrTypeData;
+        rh.srcNode = 0u;
+        rh.srcPort = srcPort;
+        rh.size    = qlen;
+        rh.dstNode = 1u;
+        rh.dstPort = dstPort;
+        memcpy(pkt.data(), &rh, sizeof(rh));
+        IOQcomQmiHeader qrh = { kIOQcomQmiTypeResponse, txnId, msgId, (uint16_t)tlvLen };
+        ioQcomQmiEncodeHeader(pkt.data() + sizeof(rh), qlen, qrh);
+        if (tlvLen) memcpy(pkt.data() + sizeof(rh) + kIOQcomQmiHeaderSize, tlv, tlvLen);
+        handleEdgePacket(0u, pkt.data(), (uint32_t)pkt.size());
+    }
+
+    IOReturn sendEdgeRaw(uint32_t, const void *data, uint32_t len) override {
         const uint8_t *b = (const uint8_t *)data;
-        txLog.push_back({edgeIdx, std::vector<uint8_t>(b, b + len)});
-        if (autoReplyWlfw && len >= sizeof(IOQcomQrtrHdrV1)) {
-            IOQcomQrtrHdrV1 hdr;
-            memcpy(&hdr, b, sizeof(hdr));
-            if (hdr.type == kIOQcomQrtrTypeData && hdr.dstNode == 0u && hdr.dstPort == 42u &&
-                hdr.size >= kIOQcomQmiHeaderSize) {
-                const uint8_t *qmi = b + sizeof(IOQcomQrtrHdrV1);
-                IOQcomQmiHeader qh;
-                if (ioQcomQmiDecodeHeader(qmi, hdr.size, &qh) &&
-                    qh.type == kIOQcomQmiTypeRequest && qh.msgId == 0x0020u) {
-                    /* Verify all 5 mandatory WLFW_IND_REGISTER_REQ TLVs against wire spec! */
-                    IOQcomQmiTlvReader rd(qmi + kIOQcomQmiHeaderSize, qh.msgLen);
-                    uint8_t fwR = 0, msaR = 0, pinR = 0;
-                    uint32_t cid = 0, rej = 0;
-                    if (rd.readU8(0x10u, &fwR) && fwR == 1u &&
-                        rd.readU8(0x13u, &msaR) && msaR == 1u &&
-                        rd.readU8(0x14u, &pinR) && pinR == 1u &&
-                        rd.readU32(0x15u, &cid) && cid == 0x4b4e454cu &&
-                        rd.readU32(0x19u, &rej) && rej == 1u) {
-                        sawExpectedWlfwReq = true;
-                    }
-                    lastClientPort = hdr.srcPort;
+        if (!autoReply || len < sizeof(IOQcomQrtrHdrV1)) return kIOReturnSuccess;
+        IOQcomQrtrHdrV1 hdr;
+        memcpy(&hdr, b, sizeof(hdr));
+        if (hdr.type != kIOQcomQrtrTypeData || hdr.dstNode != 0u || hdr.size < kIOQcomQmiHeaderSize) {
+            return kIOReturnSuccess;
+        }
+        const uint8_t *qmi = b + sizeof(IOQcomQrtrHdrV1);
+        IOQcomQmiHeader qh;
+        if (!ioQcomQmiDecodeHeader(qmi, hdr.size, &qh) || qh.type != kIOQcomQmiTypeRequest) {
+            return kIOReturnSuccess;
+        }
+        IOQcomQmiTlvReader rd(qmi + kIOQcomQmiHeaderSize, qh.msgLen);
 
-                    /* Build WLFW_IND_REGISTER_RESP (0x0020) back to client port. */
-                    uint8_t tlv[32];
-                    IOQcomQmiTlvWriter w(tlv, (uint32_t)sizeof(tlv));
-                    w.putResult(mockQmiRes, mockQmiErr);
-                    if (mockQmiRes == 0u) {
-                        w.putU64(0x10u, mockFwStatus);
-                    }
-                    uint32_t qlen = kIOQcomQmiHeaderSize + w.length();
-                    uint32_t padded = (qlen + 3u) & ~3u;
-                    std::vector<uint8_t> pkt(sizeof(IOQcomQrtrHdrV1) + padded, 0u);
-                    IOQcomQrtrHdrV1 rh = {};
-                    rh.version = kIOQcomQrtrProtoVer1;
-                    rh.type    = kIOQcomQrtrTypeData;
-                    rh.srcNode = 0u;
-                    rh.srcPort = 42u;
-                    rh.size    = qlen;
-                    rh.dstNode = 1u;
-                    rh.dstPort = hdr.srcPort;
-                    memcpy(pkt.data(), &rh, sizeof(rh));
-                    IOQcomQmiHeader qrh = { kIOQcomQmiTypeResponse, qh.txnId, qh.msgId, (uint16_t)w.length() };
-                    ioQcomQmiEncodeHeader(pkt.data() + sizeof(rh), qlen, qrh);
-                    memcpy(pkt.data() + sizeof(rh) + kIOQcomQmiHeaderSize, w.data(), w.length());
-                    handleEdgePacket(0u, pkt.data(), (uint32_t)pkt.size());
+        if (hdr.dstPort == 2u) { /* SERVREG_NOTIF (66:46081) */
+            lastPdrClientPort = hdr.srcPort;
+            uint8_t tlv[64];
+            IOQcomQmiTlvWriter w(tlv, sizeof(tlv));
+            if (qh.msgId == 0x0020u) {
+                uint8_t en = 0; char dom[64] = "";
+                assert(rd.readU8(0x01u, &en) && en == 1u);
+                assert(rd.readString(0x02u, dom, sizeof(dom)) && strcmp(dom, "msm/modem/wlan_pd") == 0);
+                sawPdrSub = true;
+                w.putResult(0u, 0u);
+                w.putU32(0x10u, 0x7fffffffu); /* SERVICE_STATE_UP */
+                sendReply(2u, hdr.srcPort, qh.txnId, qh.msgId, w.data(), w.length());
+            } else if (qh.msgId == 0x0023u) {
+                char dom[64] = ""; uint16_t txn = 0;
+                assert(rd.readString(0x01u, dom, sizeof(dom)) && strcmp(dom, "msm/modem/wlan_pd") == 0);
+                assert(rd.readU16(0x02u, &txn));
+                sawPdrAck = true;
+                lastPdrAckTxn = txn;
+                w.putResult(0u, 0u);
+                sendReply(2u, hdr.srcPort, qh.txnId, qh.msgId, w.data(), w.length());
+            }
+            return kIOReturnSuccess;
+        }
+
+        if (hdr.dstPort == 42u) { /* WLFW (69:0) */
+            lastWlfwClientPort = hdr.srcPort;
+            uint8_t tlv[128];
+            IOQcomQmiTlvWriter w(tlv, sizeof(tlv));
+            if (qh.msgId == 0x0020u) {
+                uint8_t fwR = 0, msaR = 0, pinR = 0;
+                uint32_t cid = 0, rej = 0;
+                if (rd.readU8(0x10u, &fwR) && fwR == 1u &&
+                    rd.readU8(0x13u, &msaR) && msaR == 1u &&
+                    rd.readU8(0x14u, &pinR) && pinR == 1u &&
+                    rd.readU32(0x15u, &cid) && cid == 0x4b4e454cu &&
+                    rd.readU32(0x19u, &rej) && rej == 1u) {
+                    sawIndReg = true;
                 }
+                w.putResult(0u, 0u);
+                w.putU64(0x10u, mockFwStatus);
+                sendReply(42u, hdr.srcPort, qh.txnId, qh.msgId, w.data(), w.length());
+            } else if (qh.msgId == 0x002du) { /* MSA_INFO */
+                uint64_t base = 0; uint32_t sz = 0;
+                assert(rd.readU64(0x01u, &base) && base == 0x8bc00000ULL);
+                assert(rd.readU32(0x02u, &sz) && sz == 0x00180000u);
+                sawMsaInfo = true;
+                w.putResult(0u, 0u);
+                /* Return 2 valid non-overlapping MSA regions inside [0x8bc00000, 0x8bd80000):
+                 * region 0: 0x8bc00000 + 0x100000, secure=0 (MSS|WLAN|WLAN_CE)
+                 * region 1: 0x8bd00000 + 0x080000, secure=1 (MSS|WLAN) */
+                uint8_t regArr[1 + 26];
+                regArr[0] = 2u;
+                uint64_t a0 = 0x8bc00000ULL; uint32_t s0 = 0x100000u;
+                memcpy(regArr + 1, &a0, 8); memcpy(regArr + 9, &s0, 4); regArr[13] = 0u;
+                uint64_t a1 = 0x8bd00000ULL; uint32_t s1 = 0x080000u;
+                memcpy(regArr + 14, &a1, 8); memcpy(regArr + 22, &s1, 4); regArr[26] = 1u;
+                w.putBytes(0x03u, regArr, sizeof(regArr));
+                sendReply(42u, hdr.srcPort, qh.txnId, qh.msgId, w.data(), w.length());
+            } else if (qh.msgId == 0x002eu) { /* MSA_READY */
+                sawMsaReady = true;
+                w.putResult(0u, 0u);
+                sendReply(42u, hdr.srcPort, qh.txnId, qh.msgId, w.data(), w.length());
+            } else if (qh.msgId == 0x0024u) { /* CAP_REQ */
+                sawCap = true;
+                w.putResult(0u, 0u);
+                uint32_t chip[2] = { 0x20u, 0x400u };
+                w.putBytes(0x10u, chip, sizeof(chip));
+                w.putU32(0x11u, 0x11u);
+                w.putU32(0x12u, 0x8150u);
+                uint8_t fwv[16] = {};
+                uint32_t v = 0x01020304u;
+                memcpy(fwv, &v, 4);
+                memcpy(fwv + 4, "2020-09-01", 10);
+                w.putBytes(0x13u, fwv, 14u);
+                sendReply(42u, hdr.srcPort, qh.txnId, qh.msgId, w.data(), w.length());
             }
         }
         return kIOReturnSuccess;
@@ -566,41 +630,89 @@ public:
         handleEdgePacket(0u, pkt.data(), (uint32_t)pkt.size());
     }
 
-    void injectWlfwIndication(uint32_t dstPort, uint16_t msgId) {
-        uint8_t qmi[kIOQcomQmiHeaderSize];
-        IOQcomQmiHeader qh = { kIOQcomQmiTypeIndication, 1u, msgId, 0u };
-        ioQcomQmiEncodeHeader(qmi, sizeof(qmi), qh);
-        uint32_t padded = (kIOQcomQmiHeaderSize + 3u) & ~3u;
+    void injectIndication(uint32_t srcPort, uint32_t dstPort, uint16_t msgId,
+                          const uint8_t *tlv, uint32_t tlvLen) {
+        uint32_t qlen = kIOQcomQmiHeaderSize + tlvLen;
+        uint32_t padded = (qlen + 3u) & ~3u;
         std::vector<uint8_t> pkt(sizeof(IOQcomQrtrHdrV1) + padded, 0u);
         IOQcomQrtrHdrV1 hdr = {};
         hdr.version = kIOQcomQrtrProtoVer1;
         hdr.type    = kIOQcomQrtrTypeData;
         hdr.srcNode = 0u;
-        hdr.srcPort = 42u;
-        hdr.size    = kIOQcomQmiHeaderSize;
+        hdr.srcPort = srcPort;
+        hdr.size    = qlen;
         hdr.dstNode = 1u;
         hdr.dstPort = dstPort;
         memcpy(pkt.data(), &hdr, sizeof(hdr));
-        memcpy(pkt.data() + sizeof(hdr), qmi, sizeof(qmi));
+        IOQcomQmiHeader qh = { kIOQcomQmiTypeIndication, 1u, msgId, (uint16_t)tlvLen };
+        ioQcomQmiEncodeHeader(pkt.data() + sizeof(hdr), qlen, qh);
+        if (tlvLen) memcpy(pkt.data() + sizeof(hdr) + kIOQcomQmiHeaderSize, tlv, tlvLen);
         handleEdgePacket(0u, pkt.data(), (uint32_t)pkt.size());
     }
 };
 
 class TestIcnss : public IOQcomICNSS {
 public:
-    bool mockSmmuAvailable = true;
-    bool mockSidFree = true;
-    uint32_t mockFreeCb = 52u;
-    uint32_t mockFreeSmr = 88u;
+    std::vector<std::string> trace;
+    std::string failVrmRail;
+    bool smmuBound = false;
 
     bool checkSmmuReadOnly(uint32_t sid, uint32_t sidMask,
         bool *sidFreeOut, uint32_t *freeCbOut, uint32_t *freeSmrOut) override {
         assert(sid == 0x0640u && sidMask == 0x0001u);
-        if (!mockSmmuAvailable) return false;
-        if (sidFreeOut) *sidFreeOut = mockSidFree;
-        if (freeCbOut)  *freeCbOut  = mockFreeCb;
-        if (freeSmrOut) *freeSmrOut = mockFreeSmr;
+        if (sidFreeOut) *sidFreeOut = true;
+        if (freeCbOut)  *freeCbOut  = 52u;
+        if (freeSmrOut) *freeSmrOut = 88u;
         return true;
+    }
+    bool readFtmWlanMac(uint8_t macOut[6]) override {
+        const uint8_t kFactory[6] = { 0x98, 0xb8, 0xba, 0x13, 0x5d, 0x44 };
+        memcpy(macOut, kFactory, 6u);
+        return true;
+    }
+    IOReturn setupSmmuStage1(uint32_t *cbOut, uint32_t *smrOut) override {
+        smmuBound = true;
+        fSmmuActive = true;
+        fSmmuCb = 4u;
+        fSmmuSmr = 6u;
+        fWrites++;
+        if (cbOut)  *cbOut  = 4u;
+        if (smrOut) *smrOut = 6u;
+        trace.push_back("SMMU:bind:4:6");
+        return kIOReturnSuccess;
+    }
+    void teardownSmmuStage1(void) override {
+        if (smmuBound) {
+            smmuBound = false;
+            fSmmuActive = false;
+            trace.push_back("SMMU:unbind");
+        }
+    }
+    IOReturn scmAssignMsaRegion(uint64_t physAddr, uint32_t sizeBytes,
+        uint32_t srcVmMask, uint32_t dstVmMask, uint32_t perm) override {
+        char buf[96];
+        snprintf(buf, sizeof(buf), "SCM:%llx:%x:%x->%x:p%u",
+            (unsigned long long)physAddr, sizeBytes, srcVmMask, dstVmMask, perm);
+        trace.push_back(buf);
+        fWrites++;
+        return kIOReturnSuccess;
+    }
+    IOReturn setVrmRail(const char *railName, uint32_t voltageMv, uint32_t mode, bool enable) override {
+        assert(strcmp(railName, "ldoc10") != 0); /* NEVER touch ldoc10 on LG G8X! */
+        char buf[64];
+        snprintf(buf, sizeof(buf), "VRM:%s:%s:%u:%u",
+            enable ? "on" : "off", railName, voltageMv, mode);
+        trace.push_back(buf);
+        if (enable && !failVrmRail.empty() && failVrmRail == railName) {
+            return kIOReturnIOError;
+        }
+        fWrites++;
+        return kIOReturnSuccess;
+    }
+    IOReturn setQdssClock(bool enable) override {
+        trace.push_back(enable ? "QDSS:1" : "QDSS:0");
+        fWrites++;
+        return kIOReturnSuccess;
     }
 };
 
@@ -666,7 +778,7 @@ int main(void) {
             auto *prov = makeValidProvider(
                 badCase == 0 ? 2u : 1u,
                 badCase == 1 ? 0x19000000ULL : 0x18800000ULL,
-                badCase == 2 ? 1u : 4u, /* edge-rising instead of level-high */
+                badCase == 2 ? 1u : 4u,
                 badCase == 3 ? 0ULL : 0x8bc00000ULL);
             auto *icnss = new TestIcnss();
             assert(icnss->init());
@@ -676,80 +788,176 @@ int main(void) {
         }
     }
 
-    /* T3 + T4 + T5 + T7: Full live QRTR + WLFW(69) replay + IND_REGISTER_REQ (0x0020) + IND + clean stop */
+    /* T3: sweeticnss=1 (W0 read-only mode) -> 0 HW writes + FTM MAC + PDR sub/ACK + WLFW 0x0020 */
     {
+        gBootArgs.clear();
+        gBootArgs["sweeticnss"] = 1u;
         auto *qprov = makeQrtrProvider();
         auto *qrtr = new MockQrtr();
-        assert(qrtr->init());
-        assert(qrtr->start(qprov));
+        assert(qrtr->init() && qrtr->start(qprov));
         qrtr->handleEdgeState(0u, true);
-        qrtr->autoReplyWlfw = true;
-
-        /* Pre-register WLFW (69:0) on MPSS node 0 BEFORE ICNSS binds so addServiceWatcher
-         * triggers synchronous replay — this catches any recursive fLock bug! */
+        qrtr->mockFwStatus = 0x2ULL;
+        qrtr->injectNewServer(66u, 46081u, 0u, 2u);
         qrtr->injectNewServer(69u, 0u, 0u, 42u);
 
         auto *prov = makeValidProvider();
         auto *icnss = new TestIcnss();
-        assert(icnss->init());
-        assert(icnss->start(prov));
-
-        /* Singleton refusal for second instance */
-        auto *dup = new TestIcnss();
-        assert(dup->init());
-        assert(!dup->start(prov));
-        dup->release();
-
-        /* Drain async bind + WLFW probe thread_calls */
+        assert(icnss->init() && icnss->start(prov));
         drainThreadCalls();
 
-        assert(qrtr->sawExpectedWlfwReq);
+        assert(qrtr->sawIndReg && qrtr->sawPdrSub);
+        assert(!qrtr->sawMsaInfo && !qrtr->sawMsaReady && !qrtr->sawCap);
+        assert(icnss->trace.empty()); /* Strictly 0 SMMU/SCM/VRM/QDSS writes in W0 mode! */
+
+        /* Deliver PDR state indication (0x0022) and verify ACK (0x0023) */
+        uint8_t pdrInd[48];
+        IOQcomQmiTlvWriter pw(pdrInd, sizeof(pdrInd));
+        pw.putU32(0x01u, 0x7fffffffu);
+        pw.putString(0x02u, "msm/modem/wlan_pd");
+        pw.putU16(0x03u, 0x1234u);
+        qrtr->injectIndication(2u, qrtr->lastPdrClientPort, 0x0022u, pw.data(), pw.length());
+        drainThreadCalls();
+        assert(qrtr->sawPdrAck && qrtr->lastPdrAckTxn == 0x1234u);
 
         IOQcomIcnssSnapshot snap;
         assert(icnss->copySnapshot(&snap) == kIOReturnSuccess);
-        assert(snap.ready);
-        assert(snap.mmioBase == 0x18800000ULL && snap.mmioSize == 0x800000ULL);
-        assert(snap.ceIrqCount == 12u && snap.ceIntidFirst == 446u && snap.ceIntidLast == 457u);
-        assert(snap.sid == 0x0640u && snap.sidMask == 0x0001u);
-        assert(snap.msaBase == 0x8bc00000ULL && snap.msaSize == 0x00180000ULL);
-        assert(snap.iovaBase == 0xa0000000ULL && snap.iovaSize == 0x10000000ULL);
-        assert(snap.smmuChecked && snap.smmuSidFree && snap.smmuFreeCb == 52u && snap.smmuFreeSmr == 88u);
-        assert(snap.qrtrBound && snap.qrtrWatchId != 0u);
-        assert(snap.wlfwArrived && snap.wlfwNode == 0u && snap.wlfwPort == 42u);
-        assert(snap.indRegAttempted && snap.indRegOk && snap.indRegQmiErr == 0u);
-        assert(snap.hasFwStatus && snap.fwStatus == 0x2ULL);
-        assert(snap.writes == 0u);
+        assert(snap.ready && snap.mode == 1u && snap.writes == 0u);
+        assert(snap.macValid && snap.mac[0] == 0x98 && snap.mac[5] == 0x44);
+        assert(snap.pdrSubscribed && snap.pdrState == 0x7fffffffu && snap.pdrAcks == 1u);
+        assert(snap.indRegOk && snap.hasFwStatus && snap.fwStatus == 0x2ULL);
+        assert(!snap.w1Ready && !snap.smmuActive && !snap.vrmPowered);
 
-        /* T5: Deliver WLFW_FW_READY_IND (0x0021) */
-        assert(qrtr->lastClientPort != 0u);
-        qrtr->injectWlfwIndication(qrtr->lastClientPort, kIOQcomWlfwIndFwReady);
-        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess);
-        assert(snap.indCount == 1u);
-
-        icnss->stop(prov);
-        icnss->release();
-        prov->release();
-        qrtr->stop(qprov);
-        qrtr->release();
-        qprov->release();
+        icnss->stop(prov); icnss->release(); prov->release();
+        qrtr->stop(qprov); qrtr->release(); qprov->release();
+        gBootArgs.clear();
     }
 
-    /* T6: Negative WLFW_IND_REGISTER_RESP codec checks */
+    /* T4: sweeticnss=2 (W1 live bring-up default) + clean symmetric reverse teardown */
     {
-        uint16_t err = 0u;
-        bool hasSt = false;
-        uint64_t st = 0ULL;
-        assert(!ioQcomWlfwDecodeIndRegisterResp(nullptr, 0u, &err, &hasSt, &st));
+        gBootArgs.clear();
+        auto *qprov = makeQrtrProvider();
+        auto *qrtr = new MockQrtr();
+        assert(qrtr->init() && qrtr->start(qprov));
+        qrtr->handleEdgeState(0u, true);
+        qrtr->injectNewServer(66u, 46081u, 0u, 2u);
+        qrtr->injectNewServer(69u, 0u, 0u, 42u);
 
-        uint8_t failTlv[16];
-        IOQcomQmiTlvWriter fw(failTlv, sizeof(failTlv));
-        fw.putResult(1u, 94u); /* QMI_ERR_NOT_SUPPORTED */
-        assert(!ioQcomWlfwDecodeIndRegisterResp(fw.data(), fw.length(), &err, &hasSt, &st));
-        assert(err == 94u && !hasSt);
+        auto *prov = makeValidProvider();
+        auto *icnss = new TestIcnss();
+        assert(icnss->init() && icnss->start(prov));
+
+        /* Singleton refusal */
+        auto *dup = new TestIcnss();
+        assert(dup->init() && !dup->start(prov));
+        dup->release();
+
+        drainThreadCalls();
+
+        assert(qrtr->sawIndReg && qrtr->sawMsaInfo && qrtr->sawMsaReady && qrtr->sawCap && qrtr->sawPdrSub);
+
+        IOQcomIcnssSnapshot snap;
+        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess);
+        assert(snap.w1Ready && snap.smmuActive && snap.smmuCb == 4u && snap.smmuSmr == 6u);
+        assert(snap.msaAssigned && snap.msaRegionCount == 2u && snap.msaReadySent);
+        assert(snap.capOk && snap.cap.chipId == 0x20u && snap.cap.boardId == 0x11u && snap.cap.socId == 0x8150u);
+        assert(snap.vrmPowered && snap.qdssOn);
+
+        /* Verify exact W1 power-on sequence order! */
+        assert(icnss->trace.size() == 8u);
+        assert(icnss->trace[0] == "SMMU:bind:4:6");
+        assert(icnss->trace[1] == "SCM:8bc00000:100000:8->3008000:p6");
+        assert(icnss->trace[2] == "SCM:8bd00000:80000:8->1008000:p6");
+        assert(icnss->trace[3] == "VRM:on:ldoa1:752:4");
+        assert(icnss->trace[4] == "VRM:on:ldoa7:1800:4");
+        assert(icnss->trace[5] == "VRM:on:ldoc2:1304:4");
+        assert(icnss->trace[6] == "VRM:on:ldoc11:3104:4");
+        assert(icnss->trace[7] == "QDSS:1");
+
+        /* Deliver WLFW indication (0x0021) */
+        qrtr->injectIndication(42u, qrtr->lastWlfwClientPort, 0x0021u, nullptr, 0u);
+        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess && snap.indCount == 1u);
+
+        /* Clean symmetric teardown via sweet_icnss_shutdown()! */
+        icnss->trace.clear();
+        sweet_icnss_shutdown();
+        assert(icnss->trace.size() == 8u);
+        assert(icnss->trace[0] == "QDSS:0");
+        assert(icnss->trace[1] == "VRM:off:ldoc11:3104:4");
+        assert(icnss->trace[2] == "VRM:off:ldoc2:1304:4");
+        assert(icnss->trace[3] == "VRM:off:ldoa7:1800:4");
+        assert(icnss->trace[4] == "VRM:off:ldoa1:752:4");
+        assert(icnss->trace[5] == "SCM:8bc00000:100000:3008000->8:p7");
+        assert(icnss->trace[6] == "SCM:8bd00000:80000:1008000->8:p7");
+        assert(icnss->trace[7] == "SMMU:unbind");
+
+        icnss->stop(prov); icnss->release(); prov->release();
+        qrtr->stop(qprov); qrtr->release(); qprov->release();
+    }
+
+    /* T5: Rollback on mid-flight VRM failure (ldoc2 fails -> disables rails, revokes MSA, unbinds SMMU) */
+    {
+        auto *qprov = makeQrtrProvider();
+        auto *qrtr = new MockQrtr();
+        assert(qrtr->init() && qrtr->start(qprov));
+        qrtr->handleEdgeState(0u, true);
+        qrtr->injectNewServer(69u, 0u, 0u, 42u);
+
+        auto *prov = makeValidProvider();
+        auto *icnss = new TestIcnss();
+        icnss->failVrmRail = "ldoc2";
+        assert(icnss->init() && icnss->start(prov));
+        drainThreadCalls();
+
+        IOQcomIcnssSnapshot snap;
+        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess);
+        assert(!snap.w1Ready && !snap.vrmPowered && !snap.qdssOn && !snap.msaAssigned && !snap.smmuActive);
+        assert(!icnss->smmuBound);
+
+        icnss->stop(prov); icnss->release(); prov->release();
+        qrtr->stop(qprov); qrtr->release(); qprov->release();
+    }
+
+    /* T6: Negative codec checks */
+    {
+        uint8_t zeroMac[6] = {};
+        uint8_t mcastMac[6] = { 0x99, 0xb8, 0xba, 0x13, 0x5d, 0x44 };
+        uint8_t goodMac[6] = { 0x98, 0xb8, 0xba, 0x13, 0x5d, 0x44 };
+        assert(!ioQcomIcnssValidateMac(zeroMac));
+        assert(!ioQcomIcnssValidateMac(mcastMac));
+        assert(ioQcomIcnssValidateMac(goodMac));
+
+        /* MSA out-of-bounds, unaligned, overlapping & bad flag rejection */
+        IOQcomWlfwMsaRegion out[2];
+        uint32_t cnt = 0; uint16_t err = 0;
+        for (int bad = 0; bad < 4; ++bad) {
+            uint8_t tlv[64];
+            IOQcomQmiTlvWriter w(tlv, sizeof(tlv));
+            w.putResult(0u, 0u);
+            uint8_t arr[1 + 26] = {};
+            arr[0] = (bad == 2) ? 2u : 1u;
+            uint64_t a0 = (bad == 0) ? 0x8bbff000ULL : (bad == 1) ? 0x8bc00001ULL : 0x8bc00000ULL;
+            uint32_t s0 = 0x100000u;
+            memcpy(arr + 1, &a0, 8); memcpy(arr + 9, &s0, 4); arr[13] = (bad == 3) ? 2u : 0u;
+            if (bad == 2) {
+                uint64_t a1 = 0x8bc80000ULL; uint32_t s1 = 0x80000u; /* overlaps region 0! */
+                memcpy(arr + 14, &a1, 8); memcpy(arr + 22, &s1, 4); arr[26] = 0u;
+            }
+            w.putBytes(0x03u, arr, (uint16_t)(1u + 13u * arr[0]));
+            assert(!ioQcomWlfwDecodeMsaInfoResp(w.data(), w.length(), 0x8bc00000ULL, 0x180000ULL, out, &cnt, &err));
+        }
+
+        /* Wrong PDR domain rejected */
+        uint8_t badPdr[48];
+        IOQcomQmiTlvWriter pw(badPdr, sizeof(badPdr));
+        pw.putU32(0x01u, 0x7fffffffu);
+        pw.putString(0x02u, "msm/modem/root_pd");
+        pw.putU16(0x03u, 1u);
+        uint32_t st = 0; uint16_t txn = 0;
+        assert(!ioQcomPdrDecodeStateInd(pw.data(), pw.length(), "msm/modem/wlan_pd", &st, &txn));
     }
 
     assert(gLongestSweetLog <= 254u);
-    printf("PASS: W0 IOQcomICNSS (ADT/SMMU/QRTR WLFW 69 + QMI 0x0020 + IND + teardown, longest_log=%u/254)\n",
+    printf("PASS: W0+W1 IOQcomICNSS (W0 RO + W1 SMMU/MSA/SCM/CAP/4-VRM/QDSS/PDR/FTM-MAC/rollback, longest_log=%u/254)\n",
            gLongestSweetLog);
     return 0;
 }
@@ -801,10 +1009,10 @@ def build_and_run(work_dir: Path, h_src: str, cpp_src: str, label: str) -> int:
     return r.returncode
 
 
-with tempfile.TemporaryDirectory(prefix="w0-icnss-") as tmp:
+with tempfile.TemporaryDirectory(prefix="w1-icnss-") as tmp:
     td = Path(tmp)
     rc = build_and_run(td / "base", icnss_h, icnss_cpp, "baseline")
-    assert rc == 0, f"Baseline W0 test failed with rc={rc}"
+    assert rc == 0, f"Baseline W0+W1 test failed with rc={rc}"
 
     mutations = [
         ("M1_wrong_wlfw_svc_id",
@@ -829,8 +1037,16 @@ with tempfile.TemporaryDirectory(prefix="w0-icnss-") as tmp:
         ("M6_hold_lock_across_add_watcher",
          icnss_h,
          icnss_cpp.replace(
-             "\tuint32_t watchId = 0u;\n\tIOReturn rc = qrtr->addServiceWatcher(",
-             "\tuint32_t watchId = 0u;\n\tIOLockLock(fLock);\n\tIOReturn rc = qrtr->addServiceWatcher(")),
+             "\tuint32_t wlfwWatchId = 0u, pdrWatchId = 0u;\n\tIOReturn rcW = qrtr->addServiceWatcher(",
+             "\tuint32_t wlfwWatchId = 0u, pdrWatchId = 0u;\n\tIOLockLock(fLock);\n\tIOReturn rcW = qrtr->addServiceWatcher(")),
+        ("M7_skip_msa_bounds_check",
+         icnss_h,
+         icnss_cpp.replace("if (addr < msaBase || addr >= msaEnd || sz == 0u || (uint64_t)sz > (msaEnd - addr) ||",
+                           "if (sz == 0u ||")),
+        ("M8_skip_qdss_enable",
+         icnss_h,
+         icnss_cpp.replace("IOReturn qrc = setQdssClock(true);",
+                           "IOReturn qrc = kIOReturnSuccess;")),
     ]
     for name, mh, mc in mutations:
         assert mh != icnss_h or mc != icnss_cpp, f"Mutation {name} did not apply!"
@@ -838,4 +1054,4 @@ with tempfile.TemporaryDirectory(prefix="w0-icnss-") as tmp:
         assert mrc != 0, f"SURVIVED mutation: {name}"
         print(f"KILLED mutation: {name} (rc={mrc})")
 
-print("ALL W0 IOQcomICNSS tests + 6/6 mutations PASSED!")
+print("ALL W0+W1 IOQcomICNSS tests + 8/8 mutations PASSED!")

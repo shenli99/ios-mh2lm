@@ -285,6 +285,7 @@ class IOQcomPIL {
 public:
     IOReturn statModemFile(const char *, uint32_t *) { return kIOReturnNotFound; }
     IOReturn readModemFile(const char *, void *, uint32_t, uint32_t *) { return kIOReturnNotFound; }
+    IOReturn readModemFileRange(const char *, uint64_t, void *, uint32_t, uint32_t *) { return kIOReturnUnsupported; }
     IOReturn forEachModemDirFile(const char *, void (*)(void *, const char *, uint32_t), void *) { return kIOReturnUnsupported; }
 };
 """,

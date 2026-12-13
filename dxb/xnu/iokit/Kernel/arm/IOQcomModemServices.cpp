@@ -350,6 +350,7 @@ IOQcomModemServices::init(void)
 	fTftpWrites = 0u;
 	fTftpErrors = 0u;
 	fTftpRejectLogged = 0u;
+	fTftpRrqLogged = 0u;
 	memset(fTftpScratch, 0, sizeof(fTftpScratch));
 	fTftpScratch[0].path = "readwrite/server_check.txt";
 	fTftpScratch[1].path = "readwrite/mcfg.tmp";
@@ -534,6 +535,37 @@ IOQcomModemServices::readModemFile(const char *relPath, void *dst, uint32_t dstC
 {
 	if (!fPil || !relPath || !dst) return kIOReturnNotReady;
 	return fPil->readModemFile(relPath, dst, dstCap, actualOut);
+}
+
+IOReturn
+IOQcomModemServices::readModemFileRange(const char *relPath, uint64_t offset, void *dst,
+    uint32_t len, uint32_t *actualOut)
+{
+	if (actualOut) *actualOut = 0u;
+	if (!relPath || (!dst && len > 0u)) return kIOReturnBadArgument;
+	if (fPil) {
+		return fPil->readModemFileRange(relPath, offset, dst, len, actualOut);
+	}
+	/* Fallback for host tests that override statModemFile/readModemFile without a PIL instance. */
+	uint32_t fsz = 0u;
+	IOReturn rc = statModemFile(relPath, &fsz);
+	if (rc != kIOReturnSuccess) return rc;
+	if (offset > (uint64_t)fsz || (uint64_t)len > ((uint64_t)fsz - offset)) {
+		return kIOReturnBadArgument;
+	}
+	if (len == 0u) return kIOReturnSuccess;
+	uint8_t *tmp = (uint8_t *)IOMallocData(fsz);
+	if (!tmp) return kIOReturnNoMemory;
+	uint32_t got = 0u;
+	rc = readModemFile(relPath, tmp, fsz, &got);
+	if (rc == kIOReturnSuccess && got == fsz) {
+		memcpy(dst, tmp + offset, len);
+		if (actualOut) *actualOut = len;
+	} else {
+		rc = (rc == kIOReturnSuccess) ? kIOReturnIOError : rc;
+	}
+	IOFreeData(tmp, fsz);
+	return rc;
 }
 
 IOReturn
@@ -1470,9 +1502,17 @@ IOQcomModemServices::handleTftpSessionPacket(uint32_t slotIdx, uint32_t srcNode,
 		return;
 	}
 	if (s.lastSent && ackNum == s.sent) {
+		uint64_t doneBytes = s.size;
+		bool wasModemFile = (s.scratch == NULL);
 		fTftpReads++;
+		uint32_t totalReads = fTftpReads;
 		detachTftpSessionLocked(slotIdx, &detached);
 		IOLockUnlock(fLock);
+		if (wasModemFile && totalReads <= 16u) {
+			SWEET_LOG_INFO(
+			    "SWEET P3: planID=W1 phase=tftp-rrq-done node=%u bytes=%llu reads=%u\n",
+			    srcNode, (unsigned long long)doneBytes, totalReads);
+		}
 		finishDetachedSession(detached);
 		return;
 	}
@@ -1508,6 +1548,7 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 	char *fieldsBuf = (char *)IOMallocData(kMaxFields * kFieldCap);
 	if (!fieldsBuf) {
 		IOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);
+		logTftpReject(srcNode, op, 0u, "oom-fields", "");
 		sendTftpError(fTftpListenPort, srcNode, srcPort, 0u);
 		return;
 	}
@@ -1680,22 +1721,34 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 		return;
 	}
 
-	/* Read LUN 4 modem_a file outside fLock so UFS I/O never stalls other services. */
+	/* Read ONLY the requested [seek, seek + xferSize) range from LUN 4 modem_a outside fLock
+	 * so segmented ELF fetches (e.g. wlanmdsp.mbn) never allocate 4 MiB or scan 248 clusters per RRQ. */
 	if (!scratch) {
-		loadedCap = (uint32_t)fileSize;
+		loadedCap = (uint32_t)(xferSize ? xferSize : 1u);
 		loadedFile = (uint8_t *)IOMallocData(loadedCap);
 		if (!loadedFile) {
 			IOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);
+			logTftpReject(srcNode, op, 0u, "oom-file", reqPath);
 			sendTftpError(fTftpListenPort, srcNode, srcPort, 0u);
 			return;
 		}
-		uint32_t got = 0u;
-		if (readModemFile(fatPath, loadedFile, loadedCap, &got) != kIOReturnSuccess ||
-		    got != loadedCap) {
-			IOFreeData(loadedFile, loadedCap);
-			IOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);
-			sendTftpError(fTftpListenPort, srcNode, srcPort, 1u);
-			return;
+		if (xferSize > 0ULL) {
+			uint32_t got = 0u;
+			IOReturn rrc = readModemFileRange(fatPath, seek, loadedFile, (uint32_t)xferSize, &got);
+			if (rrc != kIOReturnSuccess || got != (uint32_t)xferSize) {
+				IOFreeData(loadedFile, loadedCap);
+				IOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);
+				logTftpReject(srcNode, op, 1u, "read-fail", reqPath);
+				sendTftpError(fTftpListenPort, srcNode, srcPort, 1u);
+				return;
+			}
+		}
+		uint32_t ridx = __atomic_fetch_add(&fTftpRrqLogged, 1u, __ATOMIC_RELAXED);
+		if (ridx < 16u) {
+			SWEET_LOG_INFO(
+			    "SWEET P3: planID=W1 phase=tftp-rrq idx=%u node=%u path=\"%s\" seek=%llu xfer=%llu blk=%u win=%u\n",
+			    ridx + 1u, srcNode, reqPath, (unsigned long long)seek,
+			    (unsigned long long)xferSize, blockSize, window);
 		}
 	} else {
 		loadedCap = writing ? (uint32_t)(kIOQcomTftpScratchCapacity - seek)
@@ -1704,6 +1757,7 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 		loadedFile = (uint8_t *)IOMallocData(loadedCap);
 		if (!loadedFile) {
 			IOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);
+			logTftpReject(srcNode, op, 0u, "oom-scratch", reqPath);
 			sendTftpError(fTftpListenPort, srcNode, srcPort, 0u);
 			return;
 		}
@@ -1735,6 +1789,7 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 		IOLockUnlock(fLock);
 		for (uint32_t i = 0u; i < detachedCount; ++i) finishDetachedSession(detached[i]);
 		IOFreeData(loadedFile, loadedCap);
+		logTftpReject(srcNode, op, 0u, "slot-busy", reqPath);
 		sendTftpError(fTftpListenPort, srcNode, srcPort, 0u);
 		return;
 	}
@@ -1756,7 +1811,7 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 	s.peerPort   = srcPort;
 	s.blockSize  = blockSize;
 	s.window     = window;
-	s.offset     = (scratch && !writing) ? 0ULL : seek;
+	s.offset     = writing ? seek : 0ULL; /* RRQ buffer already begins at `seek`! */
 	s.size       = writing ? 0ULL : xferSize;
 	s.deadlineUs = now + kIOQcomTftpSessionTimeoutUs;
 	s.buf        = loadedFile;

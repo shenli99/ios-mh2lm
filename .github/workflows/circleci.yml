@@ -957,6 +957,20 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W0 phase=wlfw-ind-reg result=%d'
             require_marker xnu/iokit/Kernel/arm/IOQcomPIL.cpp 'SWEET PIL: planID=W0 phase=dms-mac result=%d'
             require_marker xnu/iokit/Kernel/arm/IOQcomModemServices.cpp 'SWEET P3: planID=W0 phase=tftp-reject idx=%u'
+            # 0258: W1 WCN3990 TFTP range-read, wlan_pd PDR, FTM@0x6000 MAC, SweetRPMh 4-rail VRM & ICNSS SMMU/MSA/SCM/CAP/QDSS.
+            require_marker xnu/iokit/Kernel/arm/IOQcomPIL.cpp 'IOQcomFatVolume::readFileRange('
+            require_marker xnu/iokit/Kernel/arm/IOQcomModemServices.cpp 'IOQcomModemServices::readModemFileRange('
+            require_marker xnu/iokit/Kernel/arm/IOQcomModemServices.cpp 'SWEET P3: planID=W1 phase=tftp-rrq idx=%u'
+            require_marker xnu/iokit/Kernel/arm/SweetRPMh.h 'IOReturn requestVrmRailByName('
+            require_marker xnu/iokit/Kernel/arm/SweetRPMh.cpp 'SweetRPMh::lookupNamedVrm('
+            require_marker xnu/iokit/Kernel/arm/SweetRPMh.cpp 'SweetRPMh::launchVrmNamedRail('
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W1 phase=ftm-mac result=0'
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W1 phase=pdr-sub result=%d'
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W1 phase=smmu-bind result=%d'
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W1 phase=msa-assign idx=%u'
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W1 phase=wlfw-cap result=0'
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W1 phase=w1-ready result=0'
+            require_marker xnu/iokit/Kernel/arm/SweetPlatformExpert.cpp 'sweet_icnss_shutdown();'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

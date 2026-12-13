@@ -1,9 +1,9 @@
 # MH2LM 原生 Wi-Fi（WCN3990 SNOC / ICNSS / QMI WLFW / `ath10k` / iOS 16 `en0` + `wifid`）总计划
 
-> **状态**：🚀 **活跃推进中（启动 `W0`：`0257` 实机只读侦察）**
+> **状态**：🚀 **活跃推进中（`W0` `0257` 实机 100% 闭环；推进 `W1` `0258` 实机验证）**
 > **制定日期**：2026-12-13
-> **前置基线**：`0256`（`ecf45fe`，[sweetlog-0256-0.bin](../../logs/sweetlog-0256-0.bin)）已 100% 实机闭环 Track U（`U0–U4` 统一 `IOQcomUFS` 2-lane 11.6 Gbps `QD=32`）、Track H（`H0–H5` SCM/SMEM/APCS/QMP/SMP2P/GLINK/QRTR/QMI）与 Track P（`P0`/`P1` ADSP/`P3` PD-Mapper+RMTFS+TFTP/`P4` MPSS `PAS 4` 44 QMI 服务 + `DMS`）。
-> **硬件与软件参考**：LG G8X 原厂 `sm8150.dtsi` + 本机 `lgg8x_backup/{vendor_a,modem_a}.bin` 真值、Linux 7.0 `ath10k` (SNOC)、`ref/hackios-raphael`（SM8150 + iOS 16.5 `IO80211`/`wifid`/`configd` 实证路线）。
+> **前置基线**：`0257`（`57175f1`，[sweetlog-0257-0.bin](../../logs/sweetlog-0257-0.bin)）已 100% 实机闭环 Track U（`U0–U4`）、Track H（`H0–H5`）、Track P（`P0/P1/P3/P4`）及 **`W0`**（`/arm-io/icnss` 零写只读就绪 + 44 MPSS QMI 服务全量枚举 + TFTP 13 条未记日志根因定位 + `ftm@0x6000` 原厂 WLAN MAC 真值实锤）。
+> **硬件与软件参考**：LG G8X 原厂 `sm8150.dtsi` + 本机 `lgg8x_backup/{vendor_a,modem_a,ftm}.bin` 真值、Linux 7.0 `ath10k` (SNOC)、`ref/hackios-raphael`（SM8150 + iOS 16.5 `IO80211`/`wifid`/`configd` 实证路线）。
 
 ---
 
@@ -22,7 +22,7 @@
 | **时钟** | 无 DT `clocks`；上电期经 `IOQcomQMP` 启停 `{class: clock, res: qdss, val: 1/0}` | 复用现有 `IOQcomQMP`（`0x0c300000`, SPI 389） |
 | **SMP2P 崩溃监听** | MPSS edge (`kIOQcomSmp2pEdgeMpss=0`), entry `"wlan"` bit 0/1 | 复用现有 `IOQcomSMP2P`（`435/428`, SPI 451） |
 | **固件与 BDF 真源** | `LUN 4 modem_a`: `image/wlanmdsp.mbn` (`4,057,088 B`) + `image/bdwlan.bin` (`26,328 B`, 通用回退)<br>`LUN 0 vendor_a` (ext4 4K): `/etc/wifi/GLOBAL/bdwlan.bin` (`26,328 B`, `sha256=79f9e452…`, == `CN/bdwlan.bin`, LG G8X 原厂调优 BDF！) | 零外部 RAM 盘依赖！`W2` 实现轻量只读 ext4 读取 `vendor_a`（`modem_a` 自动回退），并支持覆盖测试 |
-| **WLAN MAC 来源** | 优先 QMI `DMS` (`0x005c`, device=0) 直接从本机 MPSS+RMTFS 获取 | `W0` 实机验证 |
+| **WLAN MAC 来源** | **LG G8X 实锤**：`DMS 0x005c` 返回 `qmi-err=16` (`NOT_PROVISIONED`)；反汇编原厂 `vendor_a/bin/wififtmd` 并核实 `ftm.bin` 确认原厂 WLAN MAC（`LGFTM_WLAN_MAC_ADDR`）位于 **UFS LUN 0 `ftm` 分区偏移 `0x6000`（6 字节，`98:b8:ba:13:5d:44`）** | `W1` 只读 `ftm@0x6000`（`DMS` 作回退），零写入 LUN 0 |
 
 ---
 
@@ -39,8 +39,8 @@
 
 | 里程碑 | 目标与交付内容 | 实机验收标准 | 状态 |
 |---|---|---|---|
-| **`W0`：WLFW / TFTP / DMS MAC 全量只读侦察 + `/arm-io/icnss` ADT** | ① 解除 `IOQcomPIL` `qrtr-svc` 32 条打印上限（改 64 条看全 MPSS 44 服务，确认 `WLFW 69:0`）；<br>② 在 `IOQcomModemServices` 限频打印被拒 TFTP 路径，查清 `0256` 中 `tftp-err=9` 真相；<br>③ 增强 `queryModemDms()`（超时重试 `rev`/`mfr` + 新增 `DMS_GET_MAC_ADDRESS 0x005c` 读原厂 WLAN MAC）；<br>④ 在 `mk-mh2lm-mdss-adt.py` 添加 `/arm-io/icnss`（`0x18800000/0x800000` + 12 路 level-high CE SPI `446..457`），新增零写只读版 `IOQcomICNSS.{h,cpp}` 监听 QRTR `WLFW (69)` 并校验 `IOQcomSMMU` 与 12 路中断描述。 | 日志实锤 `WLFW (69)` 节点/端口、9 条被拒 TFTP 路径、本机真实 WLAN MAC、`IOQcomICNSS` 0 写就绪且 `0 [ERROR]`。 | 🔄 进行中（`0257`） |
-| **`W1`：`SweetRPMh` 4 路 WCN3990 VRM + `IOQcomICNSS` 供电/QDSS/SMMU/SCM** | 在单写者 `SweetRPMh` 扩展 `ldoa1`/`ldoa7`/`ldoc2`/`ldoc11`（带 BT 共享仲裁）；在 `IOQcomICNSS` 实现 `IOQcomSMMU` `0x0640/0x1` CB 分配 + `0x8BC00000/1.5 MiB` 恒等映射 + `QMP qdss=1/0` + `SCM assignMem` 授权/回收 + `SMP2P "wlan"` 监听 + 关机钩子。 | 4 路 VRM `ACTIVE ACK`、`SMMU 0x0640/0x1` 回读无错、`QMP qdss=1` 成功、0 真错。 | ⬜ 待启动 |
+| **`W0`：WLFW / TFTP / DMS MAC 全量只读侦察 + `/arm-io/icnss` ADT** | ① 解除 `IOQcomPIL` `qrtr-svc` 32 条打印上限（改 64 条看全 MPSS 44 服务，确认 `SERVREG_NOTIF 66:46081@0:2` 在线、`WLFW 69` 尚未发布）；<br>② 在 `IOQcomModemServices` 限频打印被拒 TFTP 路径，查清 `0257` `tftp-err=19`（6 条预期 `/readwrite/*` + **13 条 `wlanmdsp.mbn` 4 MiB 整文件加载路径失败**）；<br>③ 增强 `queryModemDms()`（超时重试 `mfr="QUALCOMM INCORPORATED"`；实锤 `DMS 0x005c` 为 `NOT_PROVISIONED`，反汇编 `wififtmd` 定位 `LUN 0 ftm@0x6000`）；<br>④ 在 `mk-mh2lm-mdss-adt.py` 添加 `/arm-io/icnss`（`0x18800000/0x800000` + 12 路 level-high CE SPI `446..457`），新增零写只读版 `IOQcomICNSS.{h,cpp}`。 | `0257`（`57175f1`）实机 `sweetlog-0257-0.bin` 5,163 行、0 真错、`IOQcomICNSS` 0 写就绪（`SID 0x640/1 free=1 free-cb=52 free-smr=88`）。 | ✅ 实机闭环（`0257`） |
+| **`W1`：TFTP 范围读取唤醒 `wlan_pd`/`WLFW (69)` + `SweetRPMh` 4 路 VRM + `IOQcomICNSS` SMMU/MSA/SCM/CAP/QDSS/PDR** | ① 新增 `IOQcomFatVolume::readFileRange` + `IOQcomModemServices::readModemFileRange`（按 TFTP `rsize` 仅读所需簇与区间，补齐全部失败日志）让 `wlan_pd` 顺利加载 `wlanmdsp.mbn` 并发布 `WLFW (69)`；<br>② 在单写者 `SweetRPMh` 扩展 `requestVrmRailByName`（严格白名单 `ldoa1`/`ldoa7`/`ldoc2`/`ldoc11`，硬拒绝 `ldoc10`）；<br>③ `IOQcomICNSS`（`sweeticnss=2` 默认）实现 `LUN 0 ftm@0x6000` 只读 MAC、`SERVREG_NOTIF (66:46081)` `"msm/modem/wlan_pd"` PDR 订阅与 ACK、`IOQcomSMMU` `0x0640/0x1` CB+SMR 绑定、`WLFW` `0x20/0x2d/SCM assignMem/0x2e/0x24`、4 路 VRM + `QMP qdss=1/0` 上电与对称回滚/关机回收（`sweet_icnss_shutdown()`）。 | 实机 `tftp-rrq` 成功加载 `wlanmdsp.mbn` → `WLFW (69)` 上线 → `ftm-mac` 读出原厂 MAC + `pdr-sub` + `smmu-bind` + `msa-assign` + `wlfw-cap` + 4 路 VRM `ACTIVE ACK` + `QMP qdss=1` 全通、0 真错。 | 🔄 进行中（`0258`） |
 | **`W2`：QMI `WLFW (0x45)` 握手 + 只读 ext4 `vendor_a` BDF → `FW_READY_IND`** | 实现轻量只读 ext4 单文件读取器从 LUN 0 `vendor_a:/etc/wifi/GLOBAL/bdwlan.bin` 加载 LG G8X 原厂 26,328 B BDF（`modem_a:/image/bdwlan.bin` 回退）；跑通完整 WLFW 握手（`0x20`/`0x2d`/`0x2e`/`0x24`/上电/`0x3b`/`0x25` 分块 BDF/`0x26`/`0x33` MAC）直到收到 **`FW_READY_IND (0x21)`**。 | 实机收到 WCN3990 **`FW_READY_IND (0x21)`**，打印真实芯片版本、`board_id` 与 MAC；关机干净下电与 MSA 回收。 | ⬜ 待启动 |
 | **`W3`：`ath10k`（SNOC）+ 精简 LinuxKPI 桥接 `IOQcomICNSS`（12 路真中断 + 首次扫网）** | 接入上游 Linux `ath10k` (SNOC) + 精简 LinuxKPI 桥接 `IOQcomICNSS`（12 路 GICv3 level-high SPI `446..457` + 有界可释放 WCOMB DMA 池 + `IOQcomSMMU` IOVA `0xa0000000` + `IOQcomQMI`），完成 `WLAN_CFG`/`WLAN_MODE=MISSION` + HTC/WMI-TLV/HTT 初始化与被动/主动扫网。 | 真机 12 路 CE 硬中断零杂散跑通，**首次实机扫出真实 2.4G/5G Wi-Fi SSID 与 RSSI 列表**！ | ⬜ 待启动 |
 | **`W4`：802.11 STA（Open / WPA2-PSK / WPA3-SAE / PMF）+ BSD `en0`** | 接入 802.11 STA 状态机与加密握手（修补 `RX_FLAG_DECRYPTED` 与组播重放检查，支持 Open + WPA2-PSK + WPA3-SAE + PMF/IGTK）+ BSD `ifnet` `en0`（`IFM_IEEE80211` / BPF / `KEV_DL_LINK_ON`），通过测试配置验证真机关联 AP、4-way 握手与收发 IP 包。 | `en0` 实机成功连上路由器、稳定收发数据包、0 SMMU fault。 | ⬜ 待启动 |

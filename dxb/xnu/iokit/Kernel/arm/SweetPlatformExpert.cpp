@@ -12,6 +12,7 @@
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 #include "IOQcomRTC.h"
 #include "IOQcomPIL.h"
+#include "IOQcomICNSS.h"
 #endif
 
 class SweetPlatformExpert : public IODTPlatformExpert {
@@ -67,6 +68,9 @@ SweetPlatformExpert::haltRestart(unsigned int type)
 	if (type == kPEHaltCPU || type == kPERestartCPU) {
 		const bool off = (type == kPEHaltCPU);
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
+		/* Cleanly power down WCN3990 (QDSS off -> 4-rail VRM disable -> SCM MSA
+		 * revoke -> SMMU unbind) BEFORE stopping MPSS/ADSP. */
+		sweet_icnss_shutdown();
 		/* Cleanly stop any live DSP/Modem subsystem (SMP2P DSP_STOP -> STOP_ACK
 		 * -> GLINK reset -> SCM pasShutdown -> QMP load_state=off) before PSCI. */
 		sweet_pil_shutdown_all();

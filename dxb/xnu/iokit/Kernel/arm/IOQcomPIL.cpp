@@ -485,6 +485,65 @@ IOQcomFatVolume::readFile(const char *path, void *dst, uint32_t dstCap, uint32_t
 }
 
 IOReturn
+IOQcomFatVolume::readFileRange(const char *path, uint64_t offset, void *dst, uint32_t len,
+    uint32_t *actualOut) const
+{
+	if (actualOut) *actualOut = 0u;
+	if (!fMounted || !path || (!dst && len > 0u)) return kIOReturnBadArgument;
+	uint32_t fileSize = 0u, startCluster = 0u;
+	bool isDir = false;
+	IOReturn rc = statFile(path, &fileSize, &startCluster, &isDir);
+	if (rc != kIOReturnSuccess) return rc;
+	if (isDir) return kIOReturnBadArgument;
+	if (offset > (uint64_t)fileSize || (uint64_t)len > ((uint64_t)fileSize - offset)) {
+		return kIOReturnBadArgument;
+	}
+	if (len == 0u) return kIOReturnSuccess;
+
+	uint8_t *out = (uint8_t *)dst;
+	uint64_t skipClusters = offset / (uint64_t)fClusterBytes;
+	uint32_t firstSkip    = (uint32_t)(offset % (uint64_t)fClusterBytes);
+	uint32_t remaining    = len;
+	uint32_t cur          = startCluster;
+	uint32_t maxHops      = (fileSize / fClusterBytes) + 4u;
+
+	/* Advance cluster chain to the cluster containing `offset` without reading data blocks. */
+	for (uint64_t h = 0ULL; h < skipClusters; ++h) {
+		if (cur < 2u || cur >= (fTotalClusters + 2u)) return kIOReturnIOError;
+		uint32_t nxt = 0u;
+		bool eoc = false;
+		rc = nextCluster(cur, &nxt, &eoc);
+		if (rc != kIOReturnSuccess) return rc;
+		if (eoc) return kIOReturnIOError;
+		cur = nxt;
+	}
+
+	/* Read ONLY clusters overlapping [offset, offset + len). */
+	for (uint32_t hop = 0u; remaining > 0u && hop < maxHops; ++hop) {
+		if (cur < 2u || cur >= (fTotalClusters + 2u)) return kIOReturnIOError;
+		uint32_t availInClus = fClusterBytes - firstSkip;
+		uint32_t take = (remaining < availInClus) ? remaining : availInClus;
+		rc = readAt(clusterToByteOffset(cur) + (uint64_t)firstSkip, out, take);
+		if (rc != kIOReturnSuccess) return rc;
+		out += take;
+		remaining -= take;
+		firstSkip = 0u;
+		if (remaining == 0u) break;
+
+		uint32_t nxt = 0u;
+		bool eoc = false;
+		rc = nextCluster(cur, &nxt, &eoc);
+		if (rc != kIOReturnSuccess) return rc;
+		if (eoc) return kIOReturnIOError;
+		cur = nxt;
+	}
+
+	if (remaining != 0u) return kIOReturnIOError;
+	if (actualOut) *actualOut = len;
+	return kIOReturnSuccess;
+}
+
+IOReturn
 IOQcomFatVolume::countDirFiles(const char *dirPath, uint32_t *countOut) const
 {
 	if (!fMounted || !countOut) return kIOReturnBadArgument;
@@ -1599,6 +1658,22 @@ IOQcomPIL::readModemFile(const char *relPath, void *dst, uint32_t dstCap, uint32
 	IOLockUnlock(fLock);
 	if (rc != kIOReturnSuccess) return rc;
 	return fFat.readFile(relPath, dst, dstCap, actualOut);
+}
+
+IOReturn
+IOQcomPIL::readModemFileRange(const char *relPath, uint64_t offset, void *dst, uint32_t len,
+    uint32_t *actualOut)
+{
+	if (!relPath || (!dst && len > 0u) || !fLock) return kIOReturnBadArgument;
+	IOLockLock(fLock);
+	if (!fReady || fStopping) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotReady;
+	}
+	IOReturn rc = ensureFatMountedLocked();
+	IOLockUnlock(fLock);
+	if (rc != kIOReturnSuccess) return rc;
+	return fFat.readFileRange(relPath, offset, dst, len, actualOut);
 }
 
 IOReturn
