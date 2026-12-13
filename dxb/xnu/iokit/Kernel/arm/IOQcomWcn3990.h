@@ -49,7 +49,7 @@ enum : uint32_t {
 	kWcnHttMsgAggrCfg           = 5u,    /* HTT_H2T_MSG_TYPE_AGGR_CFG */
 	kWcnHttMsgFragDescBankCfg   = 6u,    /* HTT_H2T_MSG_TYPE_FRAG_DESC_BANK_CFG */
 	kWcnHttT2hVerConf           = 0u,    /* HTT_T2H_MSG_TYPE_VERSION_CONF */
-	kWcnHttRxFlagsNormalSta     = 0x0ff2u, /* qcacld-3.0 htt_h2t.c normal STA RXDMA */
+	kWcnHttRxFlagsScan          = 0x2ff3u, /* MAC80211_HDR+MSDU+MPDU+ATTN+FRAG+UCAST+MCAST+MGMT_RX */
 	kWcnMaxHostMemChunks        = 16u,
 	kWcnMaxHostMemChunkBytes    = 131072u, /* 128 KiB contiguous chunk cap */
 	kWcnMaxScanBss              = 64u,
@@ -104,6 +104,8 @@ enum : uint32_t {
 	kWcnWmiCmdPdevSetParam      = 0x4003u,
 	kWcnWmiCmdVdevCreate        = 0x5001u,
 	kWcnWmiCmdVdevDelete        = 0x5002u,
+	kWcnWmiCmdVdevSetParam      = 0x5008u,
+	kWcnWmiCmdStaPsParam        = 0x9002u,
 
 	kWcnWmiEvServiceReady       = 0x0001u,
 	kWcnWmiEvReady              = 0x0002u,
@@ -135,13 +137,18 @@ enum : uint32_t {
 	kWcnWmiTagPdevSetParamCmd   = 82u,
 	kWcnWmiTagVdevCreateCmd     = 86u,
 	kWcnWmiTagVdevDeleteCmd     = 87u,
+	kWcnWmiTagVdevSetParamCmd   = 95u,
+	kWcnWmiTagStaPsParamCmd     = 109u,
 
-	/* WMI-TLV PDEV parameter IDs (LG SM8150 ath10k/wmi-tlv.h:397-436). */
+	/* WMI-TLV PDEV & VDEV parameter IDs (verified from LG SM8150 ath10k/wmi-tlv.h). */
 	kWcnWmiPdevParamTxChainMask = 0x01u,
 	kWcnWmiPdevParamRxChainMask = 0x02u,
 	kWcnWmiPdevParamDynamicBw   = 0x0au,
 	kWcnWmiPdevParamPmfQos      = 0x22u,
+	kWcnWmiPdevParamArpAcOvr    = 0x23u,
 	kWcnWmiPdevParamAniEnable   = 0x25u,
+	kWcnWmiVdevParamNss         = 0x22u,
+	kWcnWmiVdevParamTxEncapType = 0x30u,
 
 	/* WMI-TLV ABI & target resource constants (wmi-tlv.c / hw.h). */
 	kWcnWmiAbiVer0              = 0x01000000u,
@@ -218,6 +225,7 @@ struct WcnWmiSvcReadyInfo {
 	uint32_t minTxPower;
 	uint32_t maxTxPower;
 	uint32_t eepromRd;
+	uint32_t svcBitmap[4];
 	uint32_t numMemReqs;
 	bool     hasRxFullReorder;
 	WcnWmiHostMemReq memReqs[8];
@@ -295,6 +303,10 @@ bool ioQcomWcnEncodeWmiPdevSetRegdomain(uint32_t regd, uint32_t ctl2g, uint32_t 
 bool ioQcomWcnEncodeWmiVdevCreate(uint32_t vdevId, const uint8_t mac[6],
     uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 bool ioQcomWcnEncodeWmiVdevDelete(uint32_t vdevId, uint8_t *buf, uint32_t cap, uint32_t *lenOut);
+bool ioQcomWcnEncodeWmiVdevSetParam(uint32_t vdevId, uint32_t paramId, uint32_t paramValue,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut);
+bool ioQcomWcnEncodeWmiStaPsParam(uint32_t vdevId, uint32_t paramId, uint32_t paramValue,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 bool ioQcomWcnEncodeWmiScanChanList(const uint16_t *freqsMhz, uint32_t count,
     uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 bool ioQcomWcnEncodeWmiStartScan(uint32_t vdevId, uint32_t scanId,
@@ -436,6 +448,9 @@ private:
 	uint32_t       fChanInfoSumTxFrm;
 	uint32_t       fWmiEvOtherCnt;
 	uint32_t       fWmiLastOtherEvId;
+	uint32_t       fWmiOtherEvIds[4];
+	uint32_t       fWmiOtherEvUnique;
+	uint32_t       fPostScanWrapIs;
 	uint32_t       fBssCount;
 	WcnScanBss     fBssList[kWcnMaxScanBss];
 };

@@ -513,7 +513,7 @@ static void runT1Codecs(void)
 	assert(outLen == 48u && buf[0] == kWcnHttMsgRxRingCfg && buf[1] == 1u);
 	assert(rdLe32(buf + 4) == 0xa0060000u && rdLe32(buf + 12) == 0xa0070000u);
 	assert(rdLe16(buf + 20) == 128u && rdLe16(buf + 22) == 1920u);
-	assert(rdLe16(buf + 24) == kWcnHttRxFlagsNormalSta && rdLe16(buf + 26) == 127u);
+	assert(rdLe16(buf + 24) == kWcnHttRxFlagsScan && rdLe16(buf + 26) == 127u);
 	assert(rdLe16(buf + 28) == 74u && rdLe16(buf + 30) == 90u && rdLe16(buf + 32) == 27u && rdLe16(buf + 34) == 37u);
 	assert(rdLe16(buf + 36) == 4u && rdLe16(buf + 38) == 26u && rdLe16(buf + 40) == 7u && rdLe16(buf + 42) == 12u);
 	assert(rdLe16(buf + 44) == 1u && rdLe16(buf + 46) == 2u);
@@ -692,6 +692,8 @@ public:
 	uint32_t sawRxChainMask = 0;
 	bool sawPdevRd = false;
 	bool sawVdevCreate = false;
+	uint32_t vdevParamCount = 0;
+	uint32_t staPsCount = 0;
 	bool sawScanChanList = false;
 	bool sawStartScan = false;
 	bool sawVdevDelete = false;
@@ -827,6 +829,7 @@ public:
 				wrLe32(fixed + 72, 2u);         /* num_mem_reqs */
 				putTlv(tlv, kWcnWmiTagSvcReadyEv, fixed, sizeof(fixed));
 				uint8_t halReg[40] = {};
+				wrLe32(halReg + 0, 0x819au); /* COUNTRY_ERD_FLAG | 410 (KR, real LG G8X EEPROM) */
 				putTlv(tlv, kWcnWmiTagHalRegCaps, halReg, sizeof(halReg));
 				uint8_t svcMap[16] = {};
 				svcMap[8] = 0x02u; /* bit 65 = WMI_TLV_SERVICE_RX_FULL_REORDER */
@@ -838,6 +841,9 @@ public:
 				putTlv(reqs, kWcnWmiTagHostMemReq, r0, 16);
 				putTlv(reqs, kWcnWmiTagHostMemReq, r1, 16);
 				putTlv(tlv, kWcnWmiTagArrayStruct, reqs.data(), (uint16_t)reqs.size());
+				/* Real WCN3990 appends wlan_dbs_hw_mode_list as a 2nd ARRAY_UINT32! */
+				uint8_t dbsList[16] = {};
+				putTlv(tlv, kWcnWmiTagArrayU32, dbsList, sizeof(dbsList));
 				injectWmiEvent(kWcnWmiEvServiceReady, tlv, false);
 			}
 		} else if (ceIdx == 3u && eid == 1u && payLen >= 4u) {
@@ -854,6 +860,9 @@ public:
 				initChunkCount = rdLe32(tlv + 28);
 				assert(initChunkCount == 2u);
 				assert(rdLe16(tlv + 32) == 176u && rdLe16(tlv + 34) == kWcnWmiTagResourceCfg);
+				/* Verify RX_FULL_REORDER survived trailing wlan_dbs_hw_mode_list ARRAY_UINT32! */
+				assert(rdLe32(tlv + 36 + 8) == kWcnTargetNumVdevs);
+				assert(rdLe32(tlv + 36 + 12) == kWcnTargetNumVdevs);
 				/* Verify allocated host chunks have 32-bit IOVA in [0xa0000000, 0xb0000000) */
 				uint32_t aOff = 32u + 4u + 176u + 4u;
 				for (uint32_t c = 0; c < initChunkCount; ++c) {
@@ -887,6 +896,14 @@ public:
 				assert(tlv[16] == 0x98 && tlv[21] == 0x44);
 				/* Return credit via bodyLen=0 credit-only HTC packet! */
 				injectCreditOnly(1u, 1u);
+			} else if (cmdId == kWcnWmiCmdVdevSetParam) {
+				assert(tlvLen == 16u && rdLe16(tlv + 0) == 12u && rdLe16(tlv + 2) == kWcnWmiTagVdevSetParamCmd);
+				vdevParamCount++;
+				if (wantCreditUpdate) injectCreditOnly(1u, 1u);
+			} else if (cmdId == kWcnWmiCmdStaPsParam) {
+				assert(tlvLen == 16u && rdLe16(tlv + 0) == 12u && rdLe16(tlv + 2) == kWcnWmiTagStaPsParamCmd);
+				staPsCount++;
+				if (wantCreditUpdate) injectCreditOnly(1u, 1u);
 			} else if (cmdId == kWcnWmiCmdScanChanList) {
 				sawScanChanList = true;
 				assert(rdLe16(tlv + 0) == 4u && rdLe16(tlv + 2) == kWcnWmiTagScanChanListCmd);
@@ -959,7 +976,7 @@ public:
 			} else if (msgType == kWcnHttMsgRxRingCfg) {
 				assert(payLen == 48u && pay[1] == 1u);
 				assert(rdLe16(pay + 20) == kWcnHttRxRingEntries && rdLe16(pay + 22) == kWcnHttRxBufSize);
-				assert(rdLe16(pay + 24) == kWcnHttRxFlagsNormalSta && rdLe16(pay + 26) == kWcnHttRxFillLevel);
+				assert(rdLe16(pay + 24) == kWcnHttRxFlagsScan && rdLe16(pay + 26) == kWcnHttRxFillLevel);
 				assert(rdLe16(pay + 30) == 90u && rdLe16(pay + 44) == 1u);
 				sawHttRxCfg = true;
 			} else if (msgType == kWcnHttMsgAggrCfg) {
@@ -1000,8 +1017,9 @@ static void runT2EndToEndScan(void)
 	assert(drv.sawHttConn && drv.sawWmiConn && drv.sawSetupComplete);
 	assert(drv.sawInit && drv.initChunkCount == 2u);
 	assert(drv.sawHttVerReq && drv.sawHttFragCfg && drv.sawHttRxCfg && drv.sawHttAggrCfg);
-	assert(drv.pdevParamCount == 5u && drv.sawTxChainMask == 0x3u && drv.sawRxChainMask == 0x3u && drv.sawPdevRd);
-	assert(drv.sawVdevCreate && drv.sawScanChanList && drv.sawStartScan && drv.sawVdevDelete);
+	assert(drv.pdevParamCount == 6u && drv.sawTxChainMask == 0x3u && drv.sawRxChainMask == 0x3u && drv.sawPdevRd);
+	assert(drv.sawVdevCreate && drv.vdevParamCount == 2u && drv.staPsCount == 1u);
+	assert(drv.sawScanChanList && drv.sawStartScan && drv.sawVdevDelete);
 
 	Wcn3990Snapshot snap;
 	drv.copySnapshot(&snap);
@@ -1191,6 +1209,12 @@ MUTATIONS = [
     ("M18_wrong_htt_ce_pipe",
      "htcSend(fHttEid, 4u, msg, mlen)",
      "htcSend(fHttEid, 3u, msg, mlen)"),
+    ("M19_overwrite_svc_bitmap_by_dbs_list",
+     "tag == kWcnWmiTagArrayU32 && !gotSvcBitmap && len >= 12u",
+     "tag == kWcnWmiTagArrayU32 && len >= 12u"),
+    ("M20_pass_country_erd_to_regd",
+     "(fSvcInfo.eepromRd != 0u && (fSvcInfo.eepromRd & 0x8000u) == 0u)",
+     "(fSvcInfo.eepromRd != 0u)"),
 ]
 
 killed = 0

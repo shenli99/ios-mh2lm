@@ -1050,6 +1050,10 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'SWEET WIFI: planID=W3b phase=htt-rx-cfg result=0'
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'SWEET WIFI: planID=W3b phase=w3b-rf-stats'
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'freeHttResources();'
+            # 0272: Fix WMI_SVC_READY ARRAY_UINT32 overwrite (preserve RX_FULL_REORDER), WORLD regd pair for COUNTRY_ERD_FLAG, VDEV/STA_PS setup, HTT MGMT_RX flag + wrap-is/other-ids diagnostics.
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'tag == kWcnWmiTagArrayU32 && !gotSvcBitmap && len >= 12u'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'ioQcomWcnEncodeWmiVdevSetParam('
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'ioQcomWcnEncodeWmiStaPsParam('
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1
