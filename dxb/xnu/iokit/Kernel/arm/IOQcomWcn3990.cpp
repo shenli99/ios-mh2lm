@@ -1,7 +1,8 @@
 /*
- * Qualcomm SM8150 WCN3990 Native SNOC Wi-Fi Driver (IOQcomWcn3990) — W3b Bring-Up.
+ * Qualcomm SM8150 WCN3990 Native SNOC Wi-Fi Driver (IOQcomWcn3990) — W3b/W4a Runtime.
  */
 #include "IOQcomWcn3990.h"
+#include "IOQcomWpaCrypto.h"
 
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 
@@ -9,6 +10,10 @@
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <string.h>
+#if !defined(SWEET_ICNSS_HOST_TEST)
+#include <pexpert/pexpert.h>
+extern "C" void read_random(void *buffer, unsigned int numBytes);
+#endif
 #define SWEET_LOG_SINK IOLog
 #include "../../../bsd/dev/sweet_log_level.h"
 
@@ -18,9 +23,38 @@ static const uint16_t kDefaultScanFreqsMhz[kWcnScanChanCount] = {
 	/* 2.4 GHz channels 1..13 */
 	2412u, 2417u, 2422u, 2427u, 2432u, 2437u, 2442u,
 	2447u, 2452u, 2457u, 2462u, 2467u, 2472u,
-	/* 5 GHz non-DFS channels 36,40,44,48,149,153,157,161,165 */
-	5180u, 5200u, 5220u, 5240u, 5745u, 5765u, 5785u, 5805u, 5825u,
+	/* 5 GHz channels 36,40,44,48,52,56,60,64,149,153,157,161,165 */
+	5180u, 5200u, 5220u, 5240u, 5260u, 5280u, 5300u, 5320u,
+	5745u, 5765u, 5785u, 5805u, 5825u,
 };
+
+static inline uint64_t
+wcnLe64(const uint8_t *p)
+{
+	return (uint64_t)p[0] | ((uint64_t)p[1] << 8) |
+	       ((uint64_t)p[2] << 16) | ((uint64_t)p[3] << 24) |
+	       ((uint64_t)p[4] << 32) | ((uint64_t)p[5] << 40) |
+	       ((uint64_t)p[6] << 48) | ((uint64_t)p[7] << 56);
+}
+
+static inline uint16_t
+wcnBe16(const uint8_t *p)
+{
+	return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+static inline void
+wcnPutBe16(uint8_t *p, uint16_t v)
+{
+	p[0] = (uint8_t)((v >> 8) & 0xffu);
+	p[1] = (uint8_t)(v & 0xffu);
+}
+
+static inline uint32_t
+wcnRoundUp4(uint32_t n)
+{
+	return (n + 3u) & ~3u;
+}
 
 static inline uint16_t
 wcnLe16(const uint8_t *p)
@@ -93,6 +127,7 @@ wcnDmaReadBarrier(void)
 }
 
 static IOQcomWcn3990 *gActiveWcn3990 = NULL;
+static bool gActiveWcn3990Owned = false;
 
 } /* namespace */
 
@@ -157,11 +192,18 @@ ioQcomWcnParseBeaconOrProbe(const uint8_t *frame, uint32_t frameLen,
 
 	memset(out, 0, sizeof(*out));
 	memcpy(out->bssid, frame + 16u, 6u);
-	out->freqMhz = freqMhz;
-	out->channel = ioQcomWcnFreqToChannel(freqMhz);
-	out->rssiDbm = rssiDbm;
-
-	uint16_t capab = wcnLe16(frame + 34u);
+	out->freqMhz        = freqMhz;
+	out->channel        = ioQcomWcnFreqToChannel(freqMhz);
+	out->rssiDbm        = rssiDbm;
+	out->beaconInterval = wcnLe16(frame + 32u);
+	uint16_t capab      = wcnLe16(frame + 34u);
+	out->capInfo        = capab;
+	uint32_t rawIeLen   = frameLen - 36u;
+	if (rawIeLen > sizeof(out->ies)) rawIeLen = (uint32_t)sizeof(out->ies);
+	if (rawIeLen > 0u) {
+		memcpy(out->ies, frame + 36u, rawIeLen);
+		out->ieLen = (uint16_t)rawIeLen;
+	}
 	bool privacy = (capab & 0x0010u) != 0u;
 	bool hasRsn = false, hasWpa = false, hasPsk = false, hasSae = false;
 
@@ -176,16 +218,26 @@ ioQcomWcnParseBeaconOrProbe(const uint8_t *frame, uint32_t frameLen,
 		if (ieId == 0u) { /* SSID */
 			uint32_t n = (ieLen > 32u) ? 32u : (uint32_t)ieLen;
 			out->ssidLen = (uint8_t)n;
+			if (n > 0u) memcpy(out->ssidRaw, val, n);
 			for (uint32_t i = 0u; i < n; ++i) {
 				uint8_t c = val[i];
 				out->ssid[i] = (c >= 0x20u && c <= 0x7eu && c != '"') ? (char)c : '?';
 			}
 			out->ssid[n] = '\0';
-		} else if (ieId == 3u && ieLen == 1u && out->channel == 0u) { /* DS Parameter Set */
-			out->channel = val[0];
+		} else if (ieId == 3u && ieLen == 1u && val[0] >= 1u && val[0] <= 14u) {
+			/* Prefer Beacon DS Parameter Set IE for 2.4 GHz to avoid adjacent-channel bleed. */
+			if (out->channel == 0u || out->freqMhz < 5000u) {
+				out->channel = val[0];
+				out->freqMhz = ioQcomWcnChannelToFreq(val[0]);
+			}
 		} else if (ieId == 48u && ieLen >= 8u) { /* RSN IE (0x30) */
 			hasRsn = true;
-			/* version(2) + group(4) + pairwise_cnt(2) + pairwise(4*p) + akm_cnt(2) + akm(4*a) */
+			uint32_t totalRsn = 2u + (uint32_t)ieLen;
+			if (totalRsn <= sizeof(out->rsnIe)) {
+				memcpy(out->rsnIe, frame + pos - 2u, totalRsn);
+				out->rsnIeLen = (uint8_t)totalRsn;
+			}
+			/* version(2) + group(4) + pairwise_cnt(2) + pairwise(4*p) + akm_cnt(2) + akm(4*a) + caps(2) */
 			uint32_t rpos = 6u;
 			if (rpos + 2u <= ieLen) {
 				uint16_t pcnt = wcnLe16(val + rpos);
@@ -197,8 +249,14 @@ ioQcomWcnParseBeaconOrProbe(const uint8_t *frame, uint32_t frameLen,
 						if (val[rpos] == 0x00u && val[rpos + 1u] == 0x0fu && val[rpos + 2u] == 0xacu) {
 							uint8_t suite = val[rpos + 3u];
 							if (suite == 8u) hasSae = true;
-							else if (suite == 2u || suite == 6u || suite == 1u) hasPsk = true;
+							else if (suite == 6u) { hasPsk = true; out->hasSha256Akm = true; }
+							else if (suite == 2u || suite == 1u) hasPsk = true;
 						}
+					}
+					if (rpos + 2u <= ieLen) {
+						uint16_t rsnCaps = wcnLe16(val + rpos);
+						out->hasPmfRequired = (rsnCaps & (1u << 6)) != 0u;
+						out->hasPmfCapable  = (rsnCaps & (1u << 7)) != 0u;
 					}
 				}
 			}
@@ -270,9 +328,15 @@ ioQcomWcnDecodeWmiSvcReady(const uint8_t *tlvBuf, uint32_t tlvLen, WcnWmiSvcRead
 			}
 			out->svcBitmapWords = words;
 			/* WMI_TLV_SERVICE_RX_FULL_REORDER = id 65 -> word 16, bit 1 (4-bit/word);
-			 * short legacy 4-word vectors fall back to packed bit 65 (word 2, bit 1). */
+			 * MGMT_TX_HTT = id 75 (word 18, bit 3), MGMT_TX_WMI = id 76 (word 19, bit 0),
+			 * PEER_ASSOC_CONF = id 79 (word 19, bit 3). */
 			if (words > 16u) {
 				out->hasRxFullReorder = ((out->svcBitmap[16] & (1u << 1)) != 0u);
+				if (words > 18u) out->hasMgmtTxHtt     = ((out->svcBitmap[18] & (1u << 3)) != 0u);
+				if (words > 19u) {
+					out->hasMgmtTxWmi     = ((out->svcBitmap[19] & (1u << 0)) != 0u);
+					out->hasPeerAssocConf = ((out->svcBitmap[19] & (1u << 3)) != 0u);
+				}
 			} else {
 				out->hasRxFullReorder = ((out->svcBitmap[2] & (1u << 1)) != 0u);
 			}
@@ -853,6 +917,607 @@ ioQcomWcnEncodeHttAggrCfg(uint8_t maxAmpdu, uint8_t maxAmsdu,
 	return true;
 }
 
+/* ---- W4a Pure WMI-TLV STA Codecs, 802.11 Mgmt Codecs & 64-bit HTT Codecs ---- */
+
+bool
+ioQcomWcnEncodeWmiVdevStart(uint32_t vdevId, uint16_t freqMhz, uint16_t bcnInterval,
+    uint8_t dtimPeriod, const uint8_t *ssid, uint32_t ssidLen,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut)
+{
+	if (!buf || !lenOut || freqMhz < 2412u || ssidLen > 32u || (ssidLen > 0u && !ssid)) {
+		return false;
+	}
+	/* TLV1: wmi_tlv_vdev_start_cmd (72 B) + TLV2: wmi_channel (24 B) + TLV3: empty ARRAY_STRUCT (0 B). */
+	const uint32_t total = (4u + 72u) + (4u + 24u) + 4u;
+	if (total > cap) return false;
+	memset(buf, 0, total);
+
+	uint32_t pos = 0u;
+	wcnPutTlvHdr(buf + pos, kWcnWmiTagVdevStartCmd, 72u);
+	pos += 4u;
+	uint8_t *c = buf + pos;
+	wcnPutLe32(c +  0u, vdevId);
+	wcnPutLe32(c +  4u, 0u); /* requestor_id */
+	wcnPutLe32(c +  8u, bcnInterval ? (uint32_t)bcnInterval : 100u);
+	wcnPutLe32(c + 12u, dtimPeriod ? (uint32_t)dtimPeriod : 1u);
+	wcnPutLe32(c + 16u, 0u); /* flags */
+	wcnPutLe32(c + 20u, ssidLen);
+	if (ssidLen > 0u) memcpy(c + 24u, ssid, ssidLen);
+	/* bcn_tx_rate(56), bcn_tx_power(60), num_noa_descr(64), disable_hw_ack(68) = 0 */
+	pos += 72u;
+
+	bool is5g = (freqMhz >= 5000u);
+	/* MODE_11A=0 / MODE_11G=1 | ALLOW_HT(1<<11) | ALLOW_VHT(1<<12) */
+	uint32_t chFlags = (is5g ? 0u : 1u) | (1u << 11) | (1u << 12);
+	wcnPutTlvHdr(buf + pos, kWcnWmiTagChannel, 24u);
+	pos += 4u;
+	wcnPutLe32(buf + pos +  0u, (uint32_t)freqMhz);
+	wcnPutLe32(buf + pos +  4u, (uint32_t)freqMhz);
+	wcnPutLe32(buf + pos +  8u, 0u);
+	wcnPutLe32(buf + pos + 12u, chFlags);
+	buf[pos + 17u] = 40u; /* max_power (20 dBm) */
+	buf[pos + 18u] = 40u; /* reg_power */
+	buf[pos + 21u] = 40u; /* max_tx_power */
+	pos += 24u;
+
+	wcnPutTlvHdr(buf + pos, kWcnWmiTagArrayStruct, 0u);
+	pos += 4u;
+
+	*lenOut = pos;
+	return true;
+}
+
+bool
+ioQcomWcnEncodeWmiVdevUp(uint32_t vdevId, uint32_t assocId, const uint8_t bssid[6],
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut)
+{
+	if (!bssid || !buf || !lenOut || cap < 20u) return false;
+	memset(buf, 0, 20u);
+	wcnPutTlvHdr(buf, kWcnWmiTagVdevUpCmd, 16u);
+	wcnPutLe32(buf + 4u, vdevId);
+	wcnPutLe32(buf + 8u, assocId);
+	memcpy(buf + 12u, bssid, 6u);
+	*lenOut = 20u;
+	return true;
+}
+
+bool
+ioQcomWcnEncodeWmiVdevDown(uint32_t vdevId, uint8_t *buf, uint32_t cap, uint32_t *lenOut)
+{
+	if (!buf || !lenOut || cap < 8u) return false;
+	wcnPutTlvHdr(buf, kWcnWmiTagVdevDownCmd, 4u);
+	wcnPutLe32(buf + 4u, vdevId);
+	*lenOut = 8u;
+	return true;
+}
+
+bool
+ioQcomWcnEncodeWmiVdevStop(uint32_t vdevId, uint8_t *buf, uint32_t cap, uint32_t *lenOut)
+{
+	if (!buf || !lenOut || cap < 8u) return false;
+	wcnPutTlvHdr(buf, kWcnWmiTagVdevStopCmd, 4u);
+	wcnPutLe32(buf + 4u, vdevId);
+	*lenOut = 8u;
+	return true;
+}
+
+bool
+ioQcomWcnEncodeWmiPeerCreate(uint32_t vdevId, const uint8_t peerMac[6], uint32_t peerType,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut)
+{
+	if (!peerMac || !buf || !lenOut || cap < 20u) return false;
+	memset(buf, 0, 20u);
+	wcnPutTlvHdr(buf, kWcnWmiTagPeerCreateCmd, 16u);
+	wcnPutLe32(buf + 4u, vdevId);
+	memcpy(buf + 8u, peerMac, 6u);
+	wcnPutLe32(buf + 16u, peerType);
+	*lenOut = 20u;
+	return true;
+}
+
+bool
+ioQcomWcnEncodeWmiPeerDelete(uint32_t vdevId, const uint8_t peerMac[6],
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut)
+{
+	if (!peerMac || !buf || !lenOut || cap < 16u) return false;
+	memset(buf, 0, 16u);
+	wcnPutTlvHdr(buf, kWcnWmiTagPeerDeleteCmd, 12u);
+	wcnPutLe32(buf + 4u, vdevId);
+	memcpy(buf + 8u, peerMac, 6u);
+	*lenOut = 16u;
+	return true;
+}
+
+bool
+ioQcomWcnEncodeWmiPeerSetParam(uint32_t vdevId, const uint8_t peerMac[6],
+    uint32_t paramId, uint32_t paramValue, uint8_t *buf, uint32_t cap, uint32_t *lenOut)
+{
+	if (!peerMac || !buf || !lenOut || cap < 24u) return false;
+	memset(buf, 0, 24u);
+	wcnPutTlvHdr(buf, kWcnWmiTagPeerSetParamCmd, 20u);
+	wcnPutLe32(buf + 4u, vdevId);
+	memcpy(buf + 8u, peerMac, 6u);
+	wcnPutLe32(buf + 16u, paramId);
+	wcnPutLe32(buf + 20u, paramValue);
+	*lenOut = 24u;
+	return true;
+}
+
+bool
+ioQcomWcnEncodeWmiPeerAssoc(const WcnWmiPeerAssocParams &p,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut)
+{
+	if (!buf || !lenOut || p.numLegacyRates > 16u || p.numHtRates > 16u) return false;
+	uint32_t legPad = wcnRoundUp4(p.numLegacyRates);
+	uint32_t htPad  = wcnRoundUp4(p.numHtRates);
+	/* TLV1: wmi_tlv_peer_assoc_cmd (76 B) + TLV2: legacy rates + TLV3: HT rates + TLV4: wmi_vht_rate_set (16 B). */
+	uint32_t total  = (4u + 76u) + (4u + legPad) + (4u + htPad) + (4u + 16u);
+	if (total > cap) return false;
+	memset(buf, 0, total);
+
+	uint32_t pos = 0u;
+	wcnPutTlvHdr(buf + pos, kWcnWmiTagPeerAssocCmd, 76u);
+	pos += 4u;
+	uint8_t *c = buf + pos;
+	memcpy(c + 0u, p.bssid, 6u);
+	wcnPutLe32(c +  8u, p.vdevId);
+	wcnPutLe32(c + 12u, 1u); /* new_assoc */
+	wcnPutLe32(c + 16u, p.assocId);
+	wcnPutLe32(c + 20u, p.flags);
+	wcnPutLe32(c + 24u, p.caps);
+	wcnPutLe32(c + 28u, p.listenIntval ? p.listenIntval : 10u);
+	wcnPutLe32(c + 32u, p.htCaps);
+	wcnPutLe32(c + 36u, 65535u); /* max_mpdu */
+	wcnPutLe32(c + 40u, 0u);     /* mpdu_density */
+	wcnPutLe32(c + 44u, 0u);     /* rate_caps */
+	wcnPutLe32(c + 48u, p.nss ? p.nss : 1u);
+	wcnPutLe32(c + 52u, p.vhtCaps);
+	wcnPutLe32(c + 56u, p.phyMode);
+	/* ht_info[2] at +60, +64 = 0 */
+	wcnPutLe32(c + 68u, p.numLegacyRates);
+	wcnPutLe32(c + 72u, p.numHtRates);
+	pos += 76u;
+
+	wcnPutTlvHdr(buf + pos, kWcnWmiTagArrayByte, (uint16_t)legPad);
+	pos += 4u;
+	if (p.numLegacyRates > 0u) memcpy(buf + pos, p.legacyRates, p.numLegacyRates);
+	pos += legPad;
+
+	wcnPutTlvHdr(buf + pos, kWcnWmiTagArrayByte, (uint16_t)htPad);
+	pos += 4u;
+	if (p.numHtRates > 0u) memcpy(buf + pos, p.htRates, p.numHtRates);
+	pos += htPad;
+
+	wcnPutTlvHdr(buf + pos, kWcnWmiTagVhtRateSet, 16u);
+	pos += 4u;
+	wcnPutLe32(buf + pos +  0u, 0u);
+	wcnPutLe32(buf + pos +  4u, p.vhtRxMcsMap);
+	wcnPutLe32(buf + pos +  8u, 0u);
+	wcnPutLe32(buf + pos + 12u, p.vhtTxMcsMap);
+	pos += 16u;
+
+	*lenOut = pos;
+	return true;
+}
+
+bool
+ioQcomWcnEncodeWmiVdevInstallKey(uint32_t vdevId, const uint8_t peerMac[6],
+    uint32_t keyIdx, uint32_t keyFlags, uint32_t cipher,
+    const uint8_t *keyData, uint32_t keyLen,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut)
+{
+	if (!peerMac || !buf || !lenOut || keyLen > 64u || (keyLen > 0u && !keyData)) {
+		return false;
+	}
+	/* struct wmi_vdev_install_key_cmd (92 B) + ARRAY_BYTE TLV of roundup(keyLen, 4). */
+	uint32_t keyPad = wcnRoundUp4(keyLen);
+	uint32_t total  = (4u + 92u) + (4u + keyPad);
+	if (total > cap) return false;
+	memset(buf, 0, total);
+
+	uint32_t pos = 0u;
+	wcnPutTlvHdr(buf + pos, kWcnWmiTagVdevInstallKeyCmd, 92u);
+	pos += 4u;
+	uint8_t *c = buf + pos;
+	wcnPutLe32(c +  0u, vdevId);
+	memcpy(c + 4u, peerMac, 6u);
+	wcnPutLe32(c + 12u, keyIdx);
+	wcnPutLe32(c + 16u, keyFlags);
+	wcnPutLe32(c + 20u, cipher);
+	/* rsc(24..31), global_rsc(32..39), tsc(40..47), wpi_rsc(48..63), wpi_tsc(64..79) = 0 */
+	wcnPutLe32(c + 80u, keyLen);
+	wcnPutLe32(c + 84u, 0u); /* key_txmic_len */
+	wcnPutLe32(c + 88u, 0u); /* key_rxmic_len */
+	pos += 92u;
+
+	wcnPutTlvHdr(buf + pos, kWcnWmiTagArrayByte, (uint16_t)keyPad);
+	pos += 4u;
+	if (keyLen > 0u) memcpy(buf + pos, keyData, keyLen);
+	pos += keyPad;
+
+	*lenOut = pos;
+	return true;
+}
+
+bool
+ioQcomWcnEncodeWmiMgmtTxSend(uint32_t vdevId, uint32_t descId, uint16_t chanFreqMhz,
+    uint64_t framePaddr, const uint8_t *frame, uint32_t frameLen,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut)
+{
+	if (!frame || frameLen < 24u || frameLen > 1536u || !buf || !lenOut) return false;
+	uint32_t copyLen = (frameLen < 64u) ? frameLen : 64u;
+	uint32_t bufLen  = wcnRoundUp4(copyLen);
+	/* TLV1: wmi_tlv_mgmt_tx_cmd (28 B) + TLV2: ARRAY_BYTE (bufLen). */
+	uint32_t total = (4u + 28u) + (4u + bufLen);
+	if (total > cap) return false;
+	memset(buf, 0, total);
+
+	uint32_t pos = 0u;
+	wcnPutTlvHdr(buf + pos, kWcnWmiTagMgmtTxCmd, 28u);
+	pos += 4u;
+	uint8_t *c = buf + pos;
+	wcnPutLe32(c +  0u, vdevId);
+	wcnPutLe32(c +  4u, descId);
+	wcnPutLe32(c +  8u, (uint32_t)chanFreqMhz);
+	wcnPutLe64(c + 12u, framePaddr);
+	wcnPutLe32(c + 20u, frameLen);
+	wcnPutLe32(c + 24u, bufLen);
+	pos += 28u;
+
+	wcnPutTlvHdr(buf + pos, kWcnWmiTagArrayByte, (uint16_t)bufLen);
+	pos += 4u;
+	memcpy(buf + pos, frame, copyLen);
+	pos += bufLen;
+
+	*lenOut = pos;
+	return true;
+}
+
+bool
+ioQcomWcnDecodeWmiVdevStartResp(const uint8_t *tlvBuf, uint32_t tlvLen,
+    uint32_t *vdevIdOut, uint32_t *statusOut)
+{
+	if (!tlvBuf || tlvLen < 20u || !vdevIdOut || !statusOut) return false;
+	uint16_t len = wcnLe16(tlvBuf + 0u);
+	uint16_t tag = wcnLe16(tlvBuf + 2u);
+	if (tag != kWcnWmiTagVdevStartRespEv || len < 16u || 4u + (uint32_t)len > tlvLen) {
+		return false;
+	}
+	*vdevIdOut = wcnLe32(tlvBuf + 4u);
+	*statusOut = wcnLe32(tlvBuf + 16u);
+	return true;
+}
+
+bool
+ioQcomWcnDecodeWmiPeerKickout(const uint8_t *tlvBuf, uint32_t tlvLen, uint8_t peerMacOut[6])
+{
+	if (!tlvBuf || tlvLen < 12u || !peerMacOut) return false;
+	uint16_t len = wcnLe16(tlvBuf + 0u);
+	uint16_t tag = wcnLe16(tlvBuf + 2u);
+	if (tag != kWcnWmiTagPeerKickoutEv || len < 8u || 4u + (uint32_t)len > tlvLen) {
+		return false;
+	}
+	memcpy(peerMacOut, tlvBuf + 4u, 6u);
+	return true;
+}
+
+bool
+ioQcomWcnDecodeWmiMgmtTxCompl(const uint8_t *tlvBuf, uint32_t tlvLen,
+    uint32_t *descIdOut, uint32_t *statusOut)
+{
+	if (!tlvBuf || tlvLen < 16u || !descIdOut || !statusOut) return false;
+	uint16_t len = wcnLe16(tlvBuf + 0u);
+	uint16_t tag = wcnLe16(tlvBuf + 2u);
+	if (tag != kWcnWmiTagMgmtTxComplEv || len < 12u || 4u + (uint32_t)len > tlvLen) {
+		return false;
+	}
+	*descIdOut = wcnLe32(tlvBuf + 4u);
+	*statusOut = wcnLe32(tlvBuf + 12u);
+	return true;
+}
+
+bool
+ioQcomWcnBuildAuthReq(const uint8_t da[6], const uint8_t sa[6], uint16_t seqNum,
+    uint8_t *out, uint32_t cap, uint32_t *lenOut)
+{
+	if (!da || !sa || !out || !lenOut || cap < 30u) return false;
+	memset(out, 0, 30u);
+	/* 802.11 Authentication frame (subtype 11 = 0xb0): Open System, seq 1, status 0. */
+	out[0] = 0xb0u;
+	out[1] = 0x00u;
+	memcpy(out +  4u, da, 6u);
+	memcpy(out + 10u, sa, 6u);
+	memcpy(out + 16u, da, 6u);
+	wcnPutLe16(out + 22u, (uint16_t)((seqNum & 0x0fffu) << 4));
+	wcnPutLe16(out + 24u, 0u); /* Open System */
+	wcnPutLe16(out + 26u, 1u); /* Auth seq 1 */
+	wcnPutLe16(out + 28u, 0u); /* Status 0 */
+	*lenOut = 30u;
+	return true;
+}
+
+bool
+ioQcomWcnParseAuthResp(const uint8_t *frame, uint32_t frameLen,
+    const uint8_t expectBssid[6], uint16_t *authSeqOut, uint16_t *statusOut)
+{
+	if (!frame || frameLen < 30u || !authSeqOut || !statusOut) return false;
+	uint8_t fc0 = frame[0];
+	if (((fc0 >> 2) & 0x3u) != 0u || ((fc0 >> 4) & 0xfu) != 11u) return false;
+	if (expectBssid && memcmp(frame + 16u, expectBssid, 6u) != 0) return false;
+	*authSeqOut = wcnLe16(frame + 26u);
+	*statusOut  = wcnLe16(frame + 28u);
+	return true;
+}
+
+bool
+ioQcomWcnBuildAssocReq(const uint8_t da[6], const uint8_t sa[6], uint16_t seqNum,
+    const uint8_t *ssid, uint32_t ssidLen, bool is5g,
+    const uint8_t *rsnIe, uint32_t rsnIeLen,
+    uint8_t *out, uint32_t cap, uint32_t *lenOut)
+{
+	if (!da || !sa || !out || !lenOut || ssidLen > 32u || (ssidLen > 0u && !ssid) ||
+	    (rsnIeLen > 0u && !rsnIe) || rsnIeLen > 64u) {
+		return false;
+	}
+	uint32_t pos = 0u;
+	if (cap < 128u + rsnIeLen) return false;
+	memset(out, 0, 28u);
+	/* 802.11 Association Request (subtype 0 = 0x00). */
+	out[0] = 0x00u;
+	out[1] = 0x00u;
+	memcpy(out +  4u, da, 6u);
+	memcpy(out + 10u, sa, 6u);
+	memcpy(out + 16u, da, 6u);
+	wcnPutLe16(out + 22u, (uint16_t)((seqNum & 0x0fffu) << 4));
+	/* Capability: ESS(0x0001) | ShortPreamble(0x0020) | ShortSlot(0x0400) | optional Privacy(0x0010). */
+	uint16_t caps = 0x0421u | (rsnIeLen > 0u ? 0x0010u : 0x0000u);
+	wcnPutLe16(out + 24u, caps);
+	wcnPutLe16(out + 26u, 10u); /* Listen interval */
+	pos = 28u;
+
+	/* IE 0: SSID */
+	out[pos++] = 0u;
+	out[pos++] = (uint8_t)ssidLen;
+	if (ssidLen > 0u) {
+		memcpy(out + pos, ssid, ssidLen);
+		pos += ssidLen;
+	}
+
+	/* IE 1 (+ IE 50 on 2.4G): Supported / Extended Rates */
+	if (is5g) {
+		static const uint8_t kRates5g[8] = { 0x8cu, 0x12u, 0x98u, 0x24u, 0xb0u, 0x48u, 0x60u, 0x6cu };
+		out[pos++] = 1u;
+		out[pos++] = 8u;
+		memcpy(out + pos, kRates5g, 8u);
+		pos += 8u;
+	} else {
+		static const uint8_t kRates2g[8] = { 0x82u, 0x84u, 0x8bu, 0x96u, 0x24u, 0x30u, 0x48u, 0x6cu };
+		static const uint8_t kExt2g[4]   = { 0x0cu, 0x12u, 0x18u, 0x60u };
+		out[pos++] = 1u;
+		out[pos++] = 8u;
+		memcpy(out + pos, kRates2g, 8u);
+		pos += 8u;
+		out[pos++] = 50u;
+		out[pos++] = 4u;
+		memcpy(out + pos, kExt2g, 4u);
+		pos += 4u;
+	}
+
+	/* IE 48: RSN IE (if WPA2/3) */
+	if (rsnIeLen > 0u) {
+		memcpy(out + pos, rsnIe, rsnIeLen);
+		pos += rsnIeLen;
+	}
+
+	/* IE 45: HT Capabilities (26 bytes: 20/40 MHz, SGI-20, 2x2 MCS 0..15) */
+	out[pos++] = 45u;
+	out[pos++] = 26u;
+	memset(out + pos, 0, 26u);
+	wcnPutLe16(out + pos + 0u, 0x016eu); /* HT cap info: LDPC|40MHz|SMPS-off|SGI20|SGI40|RX-STBC1 */
+	out[pos + 2u] = 0x1bu;               /* A-MPDU params: max 64K, 8us */
+	out[pos + 3u] = 0xffu;               /* MCS 0..7 */
+	out[pos + 4u] = 0xffu;               /* MCS 8..15 */
+	pos += 26u;
+
+	/* IE 221: WMM Info Element (7 bytes) */
+	static const uint8_t kWmmIe[9] = {
+		221u, 7u, 0x00u, 0x50u, 0xf2u, 0x02u, 0x00u, 0x01u, 0x00u
+	};
+	memcpy(out + pos, kWmmIe, sizeof(kWmmIe));
+	pos += (uint32_t)sizeof(kWmmIe);
+
+	*lenOut = pos;
+	return true;
+}
+
+bool
+ioQcomWcnParseAssocResp(const uint8_t *frame, uint32_t frameLen,
+    const uint8_t expectBssid[6], uint16_t *statusOut, uint16_t *aidOut)
+{
+	if (!frame || frameLen < 30u || !statusOut || !aidOut) return false;
+	uint8_t fc0 = frame[0];
+	uint8_t sub = (uint8_t)((fc0 >> 4) & 0xfu);
+	if (((fc0 >> 2) & 0x3u) != 0u || (sub != 1u && sub != 3u)) return false;
+	if (expectBssid && memcmp(frame + 16u, expectBssid, 6u) != 0) return false;
+	*statusOut = wcnLe16(frame + 26u);
+	*aidOut    = (uint16_t)(wcnLe16(frame + 28u) & 0x3fffu);
+	return true;
+}
+
+bool
+ioQcomWcnBuildDeauthFrame(const uint8_t da[6], const uint8_t sa[6], uint16_t seqNum,
+    uint16_t reasonCode, uint8_t *out, uint32_t cap, uint32_t *lenOut)
+{
+	if (!da || !sa || !out || !lenOut || cap < 26u) return false;
+	memset(out, 0, 26u);
+	out[0] = 0xc0u; /* Deauthentication (subtype 12) */
+	out[1] = 0x00u;
+	memcpy(out +  4u, da, 6u);
+	memcpy(out + 10u, sa, 6u);
+	memcpy(out + 16u, da, 6u);
+	wcnPutLe16(out + 22u, (uint16_t)((seqNum & 0x0fffu) << 4));
+	wcnPutLe16(out + 24u, reasonCode);
+	*lenOut = 26u;
+	return true;
+}
+
+bool
+ioQcomWcnEncodeHttTxFrm64(uint8_t vdevId, uint8_t pktType, uint8_t extTid,
+    bool noEncrypt, uint16_t msduId, uint64_t fragDescOrBufPaddr, uint16_t peerId,
+    uint16_t offchanFreq, const uint8_t *frame, uint32_t frameLen,
+    uint8_t *outHttPayload, uint32_t cap, uint32_t *lenOut)
+{
+	if (!frame || frameLen == 0u || frameLen > 1600u || !outHttPayload || !lenOut) {
+		return false;
+	}
+	uint32_t prefRaw = (frameLen < kWcnHttTxPrefetchMax) ? frameLen : kWcnHttTxPrefetchMax;
+	uint32_t prefLen = wcnRoundUp4(prefRaw);
+	/* 1B htt_cmd_hdr + 19B htt_data_tx_desc_64 + prefLen prefetch bytes. */
+	uint32_t total = 20u + prefLen;
+	if (total > cap) return false;
+	memset(outHttPayload, 0, total);
+
+	uint8_t flags0 = (uint8_t)((pktType & 0x7u) << 5);
+	if (pktType != kWcnHttTxPktTypeEth) flags0 |= kWcnHttTxFlags0MacHdr;
+	if (noEncrypt) flags0 |= kWcnHttTxFlags0NoEncrypt;
+	if (pktType == kWcnHttTxPktTypeMgmt) flags0 |= kWcnHttTxFlags0NoAggr;
+
+	uint16_t flags1 = (uint16_t)((vdevId & 0x3fu) |
+	    (((uint16_t)(extTid & 0x1fu)) << 6) | kWcnHttTxFlags1Postponed);
+
+	outHttPayload[0] = (uint8_t)kWcnHttMsgTxFrm;
+	outHttPayload[1] = flags0;
+	wcnPutLe16(outHttPayload +  2u, flags1);
+	wcnPutLe16(outHttPayload +  4u, (uint16_t)frameLen);
+	wcnPutLe16(outHttPayload +  6u, msduId);
+	wcnPutLe64(outHttPayload +  8u, fragDescOrBufPaddr);
+	if (offchanFreq != 0u) {
+		wcnPutLe16(outHttPayload + 16u, peerId);
+		wcnPutLe16(outHttPayload + 18u, offchanFreq);
+	} else {
+		wcnPutLe32(outHttPayload + 16u, 0xffffffffu);
+	}
+	memcpy(outHttPayload + 20u, frame, prefRaw);
+	*lenOut = total;
+	return true;
+}
+
+bool
+ioQcomWcnDecodeHttTxCompl(const uint8_t *httPayload, uint32_t len,
+    uint8_t *statusOut, uint16_t *msduIdsOut, uint32_t maxIds, uint32_t *countOut)
+{
+	if (!httPayload || len < 4u || httPayload[0] != kWcnHttT2hTxCompl ||
+	    !statusOut || !msduIdsOut || !countOut) {
+		return false;
+	}
+	*statusOut = (uint8_t)(httPayload[1] & 0x07u);
+	uint32_t n = (uint32_t)httPayload[2];
+	if (4u + n * 2u > len) {
+		n = (len - 4u) / 2u;
+	}
+	if (n > maxIds) n = maxIds;
+	for (uint32_t i = 0u; i < n; ++i) {
+		msduIdsOut[i] = wcnLe16(httPayload + 4u + i * 2u);
+	}
+	*countOut = n;
+	return true;
+}
+
+bool
+ioQcomWcnDecodeHttPeerMap(const uint8_t *httPayload, uint32_t len,
+    uint8_t *vdevIdOut, uint16_t *peerIdOut, uint8_t macOut[6])
+{
+	if (!httPayload || len < 10u || httPayload[0] != kWcnHttT2hPeerMap ||
+	    !vdevIdOut || !peerIdOut || !macOut) {
+		return false;
+	}
+	*vdevIdOut = httPayload[1];
+	*peerIdOut = wcnLe16(httPayload + 2u);
+	memcpy(macOut, httPayload + 4u, 6u);
+	return true;
+}
+
+bool
+ioQcomWcnDecodeHttPeerUnmap(const uint8_t *httPayload, uint32_t len, uint16_t *peerIdOut)
+{
+	if (!httPayload || len < 4u || httPayload[0] != kWcnHttT2hPeerUnmap || !peerIdOut) {
+		return false;
+	}
+	*peerIdOut = wcnLe16(httPayload + 2u);
+	return true;
+}
+
+bool
+ioQcomWcnDecodeHttSecInd(const uint8_t *httPayload, uint32_t len,
+    uint8_t *secTypeOut, bool *isUnicastOut, uint16_t *peerIdOut)
+{
+	if (!httPayload || len < 4u || httPayload[0] != kWcnHttT2hSecInd ||
+	    !secTypeOut || !isUnicastOut || !peerIdOut) {
+		return false;
+	}
+	*secTypeOut   = (uint8_t)(httPayload[1] & 0x7fu);
+	*isUnicastOut = (httPayload[1] & 0x80u) != 0u;
+	*peerIdOut    = wcnLe16(httPayload + 2u);
+	return true;
+}
+
+bool
+ioQcomWcnConvertRxToEthernet(const uint8_t *msduPayload, uint32_t msduLen, uint8_t decapFmt,
+    uint8_t *outEth, uint32_t outCap, uint32_t *outLen)
+{
+	if (!msduPayload || !outEth || !outLen || msduLen < 14u) return false;
+	if (decapFmt == kWcnHttRxDecapEth2) {
+		if (msduLen > outCap) return false;
+		memcpy(outEth, msduPayload, msduLen);
+		*outLen = msduLen;
+		return true;
+	}
+	if (decapFmt == kWcnHttRxDecap8023Snap) {
+		/* 802.3 header (14B: dst[6], src[6], len[2]) + LLC/SNAP (8B: aa aa 03 00 00 00 ethType[2]). */
+		if (msduLen < 22u) return false;
+		if (msduPayload[14] != 0xaau || msduPayload[15] != 0xaau || msduPayload[16] != 0x03u) {
+			return false;
+		}
+		uint32_t payLen = msduLen - 22u;
+		if (14u + payLen > outCap) return false;
+		memcpy(outEth + 0u, msduPayload + 0u, 12u);
+		outEth[12] = msduPayload[20];
+		outEth[13] = msduPayload[21];
+		if (payLen > 0u) memcpy(outEth + 14u, msduPayload + 22u, payLen);
+		*outLen = 14u + payLen;
+		return true;
+	}
+	/* RAW or NATIVE_WIFI: 802.11 data header + optional QoS + optional CCMP IV + LLC/SNAP. */
+	if (msduLen < 32u) return false;
+	uint8_t fc0 = msduPayload[0];
+	uint8_t fc1 = msduPayload[1];
+	if (((fc0 >> 2) & 0x3u) != 2u) return false; /* Must be Data frame */
+	uint32_t hdrLen = 24u;
+	if ((fc1 & 0x03u) == 0x03u) hdrLen += 6u; /* 4-addr */
+	if ((fc0 & 0x80u) != 0u) hdrLen += 2u;    /* QoS */
+	if (hdrLen + 8u > msduLen) return false;
+	/* Skip 8-byte CCMP IV if Protected bit set and LLC/SNAP is not already at hdrLen. */
+	if ((fc1 & 0x40u) != 0u &&
+	    !(msduPayload[hdrLen] == 0xaau && msduPayload[hdrLen + 1u] == 0xaau && msduPayload[hdrLen + 2u] == 0x03u)) {
+		hdrLen += 8u;
+	}
+	if (hdrLen + 8u > msduLen) return false;
+	if (msduPayload[hdrLen] != 0xaau || msduPayload[hdrLen + 1u] != 0xaau || msduPayload[hdrLen + 2u] != 0x03u) {
+		return false;
+	}
+	const uint8_t *dst = msduPayload + 4u;  /* Addr1 */
+	const uint8_t *src = ((fc1 & 0x02u) != 0u) ? (msduPayload + 16u) : (msduPayload + 10u); /* FromDS ? Addr3 : Addr2 */
+	uint32_t payLen = msduLen - (hdrLen + 8u);
+	if (14u + payLen > outCap) return false;
+	memcpy(outEth + 0u, dst, 6u);
+	memcpy(outEth + 6u, src, 6u);
+	outEth[12] = msduPayload[hdrLen + 6u];
+	outEth[13] = msduPayload[hdrLen + 7u];
+	if (payLen > 0u) memcpy(outEth + 14u, msduPayload + hdrLen + 8u, payLen);
+	*outLen = 14u + payLen;
+	return true;
+}
+
 /* ---- IOQcomWcn3990 Driver Implementation ---- */
 
 IOQcomWcn3990::IOQcomWcn3990(void)
@@ -865,6 +1530,12 @@ IOQcomWcn3990::IOQcomWcn3990(void)
       fCePendingMask(0u),
       fStopping(false),
       fHostChunkCount(0u),
+      fHttRxWriteIdx(0u),
+      fHttTxInFlightMask(0ULL),
+      fMgmtTxNextSlot(0u),
+      fMgmtSeqNum(1u),
+      fScanNextId(1u),
+      fRuntimeActive(false),
       fCeReady(false),
       fHtcReady(false),
       fHtcCredits(0u),
@@ -935,7 +1606,45 @@ IOQcomWcn3990::IOQcomWcn3990(void)
       fRegCcSeen(false),
       fPassiveScanTried(false),
       fPdevStatsReady(false),
-      fBssCount(0u)
+      fBssCount(0u),
+      fStaState(kWcnStaInit),
+      fVdevStarted(false),
+      fVdevStartRespOk(false),
+      fVdevStartRespSeen(false),
+      fVdevStoppedSeen(false),
+      fPeerCreated(false),
+      fPeerMapSeen(false),
+      fPeerUnmapSeen(false),
+      fApPeerId(0xffffu),
+      fAuthRespSeen(false),
+      fAuthRespStatus(0xffffu),
+      fAssocRespSeen(false),
+      fAssocRespStatus(0xffffu),
+      fAssocAid(0u),
+      fSecIndSeen(false),
+      fSecIndCount(0u),
+      fJoinFreqMhz(0u),
+      fJoinSecured(false),
+      fJoinUseSha256(false),
+      fJoinRsnIeLen(0u),
+      fJoinPtkReady(false),
+      fJoinGtkLen(0u),
+      fJoinGtkIdx(0u),
+      fJoinGtkReady(false),
+      fJoinM4Sent(false),
+      fJoinKeyDescVer(kWpaKeyInfoVerHmacSha1),
+      fKeysInstalled(false),
+      fDataTxSubmitted(0u),
+      fDataTxCompleted(0u),
+      fDataTxErrors(0u),
+      fDataRxDelivered(0u),
+      fDataRxDropped(0u),
+      fEapolRxCount(0u),
+      fEapolTxCount(0u),
+      fRxDataCb(NULL),
+      fRxDataCtx(NULL),
+      fLinkCb(NULL),
+      fLinkCtx(NULL)
 {
 	memset(&fRriDma, 0, sizeof(fRriDma));
 	memset(fPipes, 0, sizeof(fPipes));
@@ -944,8 +1653,11 @@ IOQcomWcn3990::IOQcomWcn3990(void)
 	memset(&fHttRxIdxDma, 0, sizeof(fHttRxIdxDma));
 	memset(fHttRxBufChunks, 0, sizeof(fHttRxBufChunks));
 	memset(&fHttFragDescDma, 0, sizeof(fHttFragDescDma));
+	memset(&fHttTxBufDma, 0, sizeof(fHttTxBufDma));
+	memset(&fMgmtTxBufDma, 0, sizeof(fMgmtTxBufDma));
 	memset(fHostChunksDma, 0, sizeof(fHostChunksDma));
 	memset(fHostChunks, 0, sizeof(fHostChunks));
+	memset(fWlanMac, 0, sizeof(fWlanMac));
 	memset(fHtcSeq, 0, sizeof(fHtcSeq));
 	memset(&fSvcInfo, 0, sizeof(fSvcInfo));
 	memset(&fReadyInfo, 0, sizeof(fReadyInfo));
@@ -953,6 +1665,13 @@ IOQcomWcn3990::IOQcomWcn3990(void)
 	memset(fWmiOtherEvIds, 0, sizeof(fWmiOtherEvIds));
 	memset(&fPdevStats, 0, sizeof(fPdevStats));
 	memset(fBssList, 0, sizeof(fBssList));
+	memset(&fJoinedBss, 0, sizeof(fJoinedBss));
+	memset(fJoinBssid, 0, sizeof(fJoinBssid));
+	memset(fJoinPmk, 0, sizeof(fJoinPmk));
+	memset(fJoinRsnIe, 0, sizeof(fJoinRsnIe));
+	memset(fJoinSnonce, 0, sizeof(fJoinSnonce));
+	memset(fJoinPtk, 0, sizeof(fJoinPtk));
+	memset(fJoinGtk, 0, sizeof(fJoinGtk));
 }
 
 IOQcomWcn3990::~IOQcomWcn3990(void)
@@ -1432,9 +2151,283 @@ IOQcomWcn3990::handleRxPacket(uint32_t ceId, const uint8_t *data, uint32_t len)
 }
 
 void
+IOQcomWcn3990::emitLinkEvent(WcnLinkEventType ev, int32_t statusOrReason)
+{
+	WcnLinkEventFn cb = NULL;
+	void *ctx = NULL;
+	if (fLock) {
+		IOLockLock(fLock);
+		cb  = fLinkCb;
+		ctx = fLinkCtx;
+		IOLockUnlock(fLock);
+	}
+	if (cb) cb(ctx, ev, statusOrReason);
+}
+
+bool
+IOQcomWcn3990::lookupHttRxBuf(uint64_t paddr, uint8_t **vaOut)
+{
+	if (!vaOut) return false;
+	for (uint32_t c = 0u; c < kWcnHttRxBufChunkCount; ++c) {
+		const IOQcomIcnssDmaBuf &dm = fHttRxBufChunks[c];
+		if (!dm.va || dm.size == 0u) continue;
+		if (paddr >= dm.iova && paddr < dm.iova + dm.size) {
+			uint64_t off = paddr - dm.iova;
+			if ((off % kWcnCeBufSize) != 0u) return false;
+			*vaOut = (uint8_t *)dm.va + off;
+			return true;
+		}
+	}
+	return false;
+}
+
+void
+IOQcomWcn3990::replenishHttRxSlot(uint64_t paddr, uint8_t *slotVa)
+{
+	if (!fHttRxRingDma.va || !fHttRxIdxDma.va || !slotVa) return;
+	/* Clear attention.flags before handing buffer back to WCN3990 MAC RXDMA. */
+	wcnPutLe32(slotVa + kWcnHttRxAttnOff, 0u);
+	wcnPutLe32(slotVa + 0u, 0u);
+	uint32_t idx = fHttRxWriteIdx & (kWcnHttRxRingEntries - 1u);
+	uint64_t *paddrs = (uint64_t *)fHttRxRingDma.va;
+	paddrs[idx] = paddr;
+	fHttRxWriteIdx = (idx + 1u) & (kWcnHttRxRingEntries - 1u);
+	wcnDmaWriteBarrier();
+	wcnPutLe32((uint8_t *)fHttRxIdxDma.va, fHttRxWriteIdx);
+	wcnDmaWriteBarrier();
+}
+
+void
+IOQcomWcn3990::handleEapolRx(const uint8_t *ethFrame, uint32_t ethLen)
+{
+	if (!ethFrame || ethLen < 14u + kWpaEapolKeyFixedLen) return;
+	__atomic_fetch_add(&fEapolRxCount, 1u, __ATOMIC_RELAXED);
+
+	const uint8_t *eapol = ethFrame + 14u;
+	uint32_t eapolLen = ethLen - 14u;
+	WcnEapolKeyMsg msg;
+	if (!ioQcomWpaParseEapolKey(eapol, eapolLen, &msg)) return;
+
+	bool isPairwise = (msg.keyInfo & kWpaKeyInfoPairwise) != 0u;
+	bool isAck      = (msg.keyInfo & kWpaKeyInfoAck) != 0u;
+	bool isMic      = (msg.keyInfo & kWpaKeyInfoMic) != 0u;
+	bool isInstall  = (msg.keyInfo & kWpaKeyInfoInstall) != 0u;
+	bool isSecure   = (msg.keyInfo & kWpaKeyInfoSecure) != 0u;
+	bool isEncKd    = (msg.keyInfo & kWpaKeyInfoEncKeyData) != 0u;
+	uint16_t kVer   = (uint16_t)(msg.keyInfo & kWpaKeyInfoVerMask);
+
+	if (isPairwise && isAck && !isMic) {
+		/* EAPOL-Key M1: derive PTK and transmit signed M2 (unencrypted). */
+		uint8_t ptk[48], bssid[6], mac[6], rsnIe[32], snonce[32];
+		uint32_t rsnLen = 0u;
+		bool useSha256 = false;
+		uint8_t pmk[32];
+		IOLockLock(fLock);
+		bool validState = fJoinSecured &&
+		    (fStaState == kWcnStaAssoc || fStaState == kWcnStaHandshake || fStaState == kWcnStaRun);
+		memcpy(pmk, fJoinPmk, 32u);
+		memcpy(bssid, fJoinBssid, 6u);
+		memcpy(mac, fWlanMac, 6u);
+		memcpy(snonce, fJoinSnonce, 32u);
+		rsnLen = fJoinRsnIeLen;
+		if (rsnLen > sizeof(rsnIe)) rsnLen = (uint32_t)sizeof(rsnIe);
+		if (rsnLen > 0u) memcpy(rsnIe, fJoinRsnIe, rsnLen);
+		useSha256 = fJoinUseSha256 || (kVer == kWpaKeyInfoVerAesCmac);
+		IOLockUnlock(fLock);
+		if (!validState || rsnLen == 0u) return;
+
+		if (!ioQcomWpaDerivePtk(pmk, bssid, mac, msg.nonce, snonce, useSha256, ptk)) return;
+
+		uint8_t m2Frame[256];
+		memcpy(m2Frame + 0u, bssid, 6u);
+		memcpy(m2Frame + 6u, mac, 6u);
+		wcnPutBe16(m2Frame + 12u, kWpaEtherTypeEapol);
+		uint32_t m2PayLen = 0u;
+		if (!ioQcomWpaBuildEapolM2(msg.replayCounter, snonce, rsnIe, rsnLen,
+		    ptk, kVer, m2Frame + 14u, (uint32_t)sizeof(m2Frame) - 14u, &m2PayLen)) {
+			return;
+		}
+		IOLockLock(fLock);
+		memcpy(fJoinPtk, ptk, 48u);
+		fJoinPtkReady   = true;
+		fJoinKeyDescVer = kVer;
+		IOLockUnlock(fLock);
+
+		if (sendEthernetFrame(m2Frame, 14u + m2PayLen, true) == kIOReturnSuccess) {
+			__atomic_fetch_add(&fEapolTxCount, 1u, __ATOMIC_RELAXED);
+		}
+	} else if (isPairwise && isAck && isMic && isInstall) {
+		/* EAPOL-Key M3: verify MIC, unwrap GTK KDE if encrypted, transmit signed M4. */
+		uint8_t ptk[48], bssid[6], mac[6];
+		bool ptkReady = false;
+		IOLockLock(fLock);
+		ptkReady = fJoinPtkReady;
+		memcpy(ptk, fJoinPtk, 48u);
+		memcpy(bssid, fJoinBssid, 6u);
+		memcpy(mac, fWlanMac, 6u);
+		IOLockUnlock(fLock);
+		if (!ptkReady) return;
+		if (!ioQcomWpaVerifyEapolMic(eapol, eapolLen, ptk, kVer)) return;
+
+		uint8_t gtk[32];
+		uint32_t gtkLen = 0u;
+		uint8_t gtkIdx = 0u;
+		bool gotGtk = false;
+		if (msg.keyData && msg.keyDataLen > 0u) {
+			if (isEncKd) {
+				uint8_t plain[512];
+				uint32_t plainLen = 0u;
+				if (ioQcomWpaAesKeyUnwrap(ptk + 16u, msg.keyData, msg.keyDataLen,
+				    plain, (uint32_t)sizeof(plain), &plainLen)) {
+					gotGtk = ioQcomWpaExtractGtkKde(plain, plainLen,
+					    gtk, (uint32_t)sizeof(gtk), &gtkLen, &gtkIdx);
+				}
+			} else {
+				gotGtk = ioQcomWpaExtractGtkKde(msg.keyData, msg.keyDataLen,
+				    gtk, (uint32_t)sizeof(gtk), &gtkLen, &gtkIdx);
+			}
+		}
+
+		uint8_t m4Frame[160];
+		memcpy(m4Frame + 0u, bssid, 6u);
+		memcpy(m4Frame + 6u, mac, 6u);
+		wcnPutBe16(m4Frame + 12u, kWpaEtherTypeEapol);
+		uint32_t m4PayLen = 0u;
+		if (!ioQcomWpaBuildEapolM4(msg.replayCounter, ptk, kVer,
+		    m4Frame + 14u, (uint32_t)sizeof(m4Frame) - 14u, &m4PayLen)) {
+			return;
+		}
+		bool noEnc = !fKeysInstalled;
+		if (sendEthernetFrame(m4Frame, 14u + m4PayLen, noEnc) == kIOReturnSuccess) {
+			__atomic_fetch_add(&fEapolTxCount, 1u, __ATOMIC_RELAXED);
+			IOLockLock(fLock);
+			if (gotGtk) {
+				memcpy(fJoinGtk, gtk, gtkLen);
+				fJoinGtkLen   = gtkLen;
+				fJoinGtkIdx   = gtkIdx;
+				fJoinGtkReady = true;
+			}
+			fJoinM4Sent = true;
+			IOLockUnlock(fLock);
+			wakeWaiters();
+		}
+	} else if (!isPairwise && isAck && isMic && isSecure && isEncKd) {
+		/* Group Key Message 1 (GTK rekey): verify MIC, unwrap GTK, send Group M2. */
+		uint8_t ptk[48], bssid[6], mac[6];
+		bool ptkReady = false;
+		IOLockLock(fLock);
+		ptkReady = fJoinPtkReady && fKeysInstalled;
+		memcpy(ptk, fJoinPtk, 48u);
+		memcpy(bssid, fJoinBssid, 6u);
+		memcpy(mac, fWlanMac, 6u);
+		IOLockUnlock(fLock);
+		if (!ptkReady || !ioQcomWpaVerifyEapolMic(eapol, eapolLen, ptk, kVer)) return;
+		uint8_t plain[512], gtk[32];
+		uint32_t plainLen = 0u, gtkLen = 0u;
+		uint8_t gtkIdx = 0u;
+		if (msg.keyData && msg.keyDataLen >= 24u &&
+		    ioQcomWpaAesKeyUnwrap(ptk + 16u, msg.keyData, msg.keyDataLen,
+		        plain, (uint32_t)sizeof(plain), &plainLen) &&
+		    ioQcomWpaExtractGtkKde(plain, plainLen, gtk, (uint32_t)sizeof(gtk), &gtkLen, &gtkIdx)) {
+			uint8_t keyTlv[192];
+			uint32_t keyTlvLen = 0u;
+			if (ioQcomWcnEncodeWmiVdevInstallKey(0u, bssid, gtkIdx, kWcnWmiKeyFlagGroup,
+			    kWcnWmiCipherAesCcm, gtk, gtkLen, keyTlv, (uint32_t)sizeof(keyTlv), &keyTlvLen)) {
+				(void)wmiSendCmd(kWcnWmiCmdVdevInstallKey, keyTlv, keyTlvLen);
+			}
+			uint8_t g2Frame[160];
+			memcpy(g2Frame + 0u, bssid, 6u);
+			memcpy(g2Frame + 6u, mac, 6u);
+			wcnPutBe16(g2Frame + 12u, kWpaEtherTypeEapol);
+			uint32_t g2Len = 0u;
+			if (ioQcomWpaBuildEapolM4(msg.replayCounter, ptk, kVer,
+			    g2Frame + 14u, (uint32_t)sizeof(g2Frame) - 14u, &g2Len)) {
+				/* Clear Pairwise bit for Group Key M2 and recompute MIC? Build M4 has pairwise bit,
+				 * so clear pairwise bit for Group M2 explicitly using kVer. */
+				g2Frame[14u + 6u] &= (uint8_t)(~kWpaKeyInfoPairwise);
+				memset(g2Frame + 14u + 81u, 0, 16u);
+				if (kVer == kWpaKeyInfoVerHmacSha1) {
+					uint8_t d[20];
+					ioQcomWpaHmacSha1(ptk, 16u, g2Frame + 14u, g2Len, d);
+					memcpy(g2Frame + 14u + 81u, d, 16u);
+				} else if (kVer == kWpaKeyInfoVerAesCmac) {
+					uint8_t d[16];
+					if (ioQcomWpaAesCmac128(ptk, g2Frame + 14u, g2Len, d)) {
+						memcpy(g2Frame + 14u + 81u, d, 16u);
+					}
+				}
+				if (sendEthernetFrame(g2Frame, 14u + g2Len, false) == kIOReturnSuccess) {
+					__atomic_fetch_add(&fEapolTxCount, 1u, __ATOMIC_RELAXED);
+				}
+			}
+		}
+	}
+}
+
+void
+IOQcomWcn3990::handleHttRxInOrdPaddr(const uint8_t *payload, uint32_t len)
+{
+	/* htt_rx_in_ord_ind header: [0]=0x12, [1]=info, [2..3]=peer_id, [4]=vdev_id,
+	 * [5]=rsvd, [6..7]=msdu_count, [8..]=msdu_count * 12B htt_rx_in_ord_msdu_desc_ext. */
+	if (!payload || len < 8u) return;
+	uint16_t msduCount = wcnLe16(payload + 6u);
+	uint32_t avail = (len - 8u) / 12u;
+	if ((uint32_t)msduCount > avail) msduCount = (uint16_t)avail;
+
+	wcnDmaReadBarrier();
+	for (uint16_t i = 0u; i < msduCount; ++i) {
+		const uint8_t *desc = payload + 8u + (uint32_t)i * 12u;
+		uint64_t paddr   = wcnLe64(desc + 0u);
+		uint16_t msduLen = wcnLe16(desc + 8u);
+
+		uint8_t *slotVa = NULL;
+		if (!lookupHttRxBuf(paddr, &slotVa)) {
+			__atomic_fetch_add(&fDataRxDropped, 1u, __ATOMIC_RELAXED);
+			continue;
+		}
+		uint32_t attn = wcnLe32(slotVa + kWcnHttRxAttnOff);
+		bool ok = ((attn & kWcnHttRxAttnMsduDone) != 0u) &&
+		          ((attn & (kWcnHttRxAttnFcsErr | kWcnHttRxAttnDecryptErr | kWcnHttRxAttnTkipMicErr)) == 0u) &&
+		          (msduLen >= 14u) &&
+		          ((uint32_t)kWcnHttRxDescSize + (uint32_t)msduLen <= kWcnCeBufSize);
+		uint8_t ethBuf[1600];
+		uint32_t ethLen = 0u;
+		if (ok) {
+			uint32_t msduInfo1 = wcnLe32(slotVa + kWcnHttRxMsduStartInfo1Off);
+			uint8_t decapFmt   = (uint8_t)((msduInfo1 >> 8) & 0x3u);
+			ok = ioQcomWcnConvertRxToEthernet(slotVa + kWcnHttRxDescSize, msduLen,
+			    decapFmt, ethBuf, (uint32_t)sizeof(ethBuf), &ethLen);
+		}
+		/* Immediately replenish the RX ring slot before invoking upper-layer callbacks. */
+		replenishHttRxSlot(paddr, slotVa);
+
+		if (!ok || ethLen < 14u) {
+			__atomic_fetch_add(&fDataRxDropped, 1u, __ATOMIC_RELAXED);
+			continue;
+		}
+		uint16_t ethType = wcnBe16(ethBuf + 12u);
+		if (ethType == kWpaEtherTypeEapol) {
+			handleEapolRx(ethBuf, ethLen);
+			continue;
+		}
+		__atomic_fetch_add(&fDataRxDelivered, 1u, __ATOMIC_RELAXED);
+		WcnRxDataFn cb = NULL;
+		void *ctx = NULL;
+		IOLockLock(fLock);
+		cb  = fRxDataCb;
+		ctx = fRxDataCtx;
+		IOLockUnlock(fLock);
+		if (cb) cb(ctx, ethBuf, ethLen);
+	}
+}
+
+void
 IOQcomWcn3990::handleHttRx(const uint8_t *payload, uint32_t len)
 {
 	if (!payload || len < 1u) return;
+	/* CE4 has CE_ATTR_DIS_INTR: poll TX completions on every HTT RX (matches ath10k snoc.c:626). */
+	if (fPipes[4].initialized) serviceCePipe(4u);
+
 	uint8_t msgType = payload[0];
 	__atomic_fetch_add(&fHttT2hCount, 1u, __ATOMIC_RELAXED);
 	__atomic_store_n(&fHttLastT2hType, msgType, __ATOMIC_RELAXED);
@@ -1445,6 +2438,58 @@ IOQcomWcn3990::handleHttRx(const uint8_t *payload, uint32_t len)
 		fHttVerReady = true;
 		IOLockUnlock(fLock);
 		wakeWaiters();
+	} else if (msgType == kWcnHttT2hPeerMap) {
+		uint8_t vdevId = 0u;
+		uint16_t peerId = 0u;
+		uint8_t mac[6];
+		if (ioQcomWcnDecodeHttPeerMap(payload, len, &vdevId, &peerId, mac)) {
+			IOLockLock(fLock);
+			if (memcmp(mac, fJoinBssid, 6u) == 0 || !fPeerMapSeen) {
+				fApPeerId    = peerId;
+				fPeerMapSeen = true;
+			}
+			IOLockUnlock(fLock);
+			wakeWaiters();
+		}
+	} else if (msgType == kWcnHttT2hPeerUnmap) {
+		uint16_t peerId = 0u;
+		if (ioQcomWcnDecodeHttPeerUnmap(payload, len, &peerId)) {
+			IOLockLock(fLock);
+			if (peerId == fApPeerId) {
+				fApPeerId      = 0xffffu;
+				fPeerUnmapSeen = true;
+			}
+			IOLockUnlock(fLock);
+			wakeWaiters();
+		}
+	} else if (msgType == kWcnHttT2hTxCompl) {
+		uint8_t status = 0u;
+		uint16_t ids[64];
+		uint32_t cnt = 0u;
+		if (ioQcomWcnDecodeHttTxCompl(payload, len, &status, ids, 64u, &cnt)) {
+			IOLockLock(fLock);
+			for (uint32_t i = 0u; i < cnt; ++i) {
+				if (ids[i] < kWcnHttTxSlots) {
+					fHttTxInFlightMask &= ~(1ULL << ids[i]);
+				}
+				fDataTxCompleted++;
+				if (status != 0u) fDataTxErrors++;
+			}
+			IOLockUnlock(fLock);
+		}
+	} else if (msgType == kWcnHttT2hSecInd) {
+		uint8_t secType = 0u;
+		bool isUnicast = false;
+		uint16_t peerId = 0u;
+		if (ioQcomWcnDecodeHttSecInd(payload, len, &secType, &isUnicast, &peerId)) {
+			IOLockLock(fLock);
+			fSecIndCount++;
+			fSecIndSeen = true;
+			IOLockUnlock(fLock);
+			wakeWaiters();
+		}
+	} else if (msgType == kWcnHttT2hRxInOrdPaddr) {
+		handleHttRxInOrdPaddr(payload, len);
 	}
 }
 
@@ -1544,16 +2589,98 @@ IOQcomWcn3990::handleWmiEventRx(const uint8_t *payload, uint32_t len)
 			__atomic_fetch_add(&fMgmtRxCount, 1u, __ATOMIC_RELAXED);
 			int16_t rssiDbm = (int16_t)((int32_t)meta.snr - 95);
 			uint16_t freqMhz = ioQcomWcnChannelToFreq(meta.channelMhz);
-			WcnScanBss bss;
-			if (ioQcomWcnParseBeaconOrProbe(meta.frame, meta.bufLen,
-			    freqMhz, rssiDbm, &bss)) {
-				recordScanBss(bss);
+			uint8_t ftype = (meta.bufLen >= 2u) ? (uint8_t)((meta.frame[0] >> 2) & 0x3u) : 0xffu;
+			uint8_t fsub  = (meta.bufLen >= 2u) ? (uint8_t)((meta.frame[0] >> 4) & 0xfu) : 0xffu;
+			if (ftype == 0u && (fsub == 8u || fsub == 5u)) {
+				WcnScanBss bss;
+				if (ioQcomWcnParseBeaconOrProbe(meta.frame, meta.bufLen,
+				    freqMhz, rssiDbm, &bss)) {
+					recordScanBss(bss);
+				} else {
+					__atomic_fetch_add(&fMgmtParseFail, 1u, __ATOMIC_RELAXED);
+				}
+			} else if (ftype == 0u && fsub == 11u) {
+				uint16_t authSeq = 0u, st = 0xffffu;
+				uint8_t bssid[6];
+				IOLockLock(fLock);
+				memcpy(bssid, fJoinBssid, 6u);
+				IOLockUnlock(fLock);
+				if (ioQcomWcnParseAuthResp(meta.frame, meta.bufLen, bssid, &authSeq, &st) &&
+				    authSeq == 2u) {
+					IOLockLock(fLock);
+					fAuthRespStatus = st;
+					fAuthRespSeen   = true;
+					IOLockUnlock(fLock);
+					wakeWaiters();
+				}
+			} else if (ftype == 0u && (fsub == 1u || fsub == 3u)) {
+				uint16_t st = 0xffffu, aid = 0u;
+				uint8_t bssid[6];
+				IOLockLock(fLock);
+				memcpy(bssid, fJoinBssid, 6u);
+				IOLockUnlock(fLock);
+				if (ioQcomWcnParseAssocResp(meta.frame, meta.bufLen, bssid, &st, &aid)) {
+					IOLockLock(fLock);
+					fAssocRespStatus = st;
+					fAssocAid        = aid;
+					fAssocRespSeen   = true;
+					IOLockUnlock(fLock);
+					wakeWaiters();
+				}
+			} else if (ftype == 0u && (fsub == 10u || fsub == 12u) && meta.bufLen >= 26u) {
+				bool matched = false;
+				uint16_t reason = wcnLe16(meta.frame + 24u);
+				IOLockLock(fLock);
+				if (fStaState >= kWcnStaAuth && memcmp(meta.frame + 16u, fJoinBssid, 6u) == 0) {
+					fStaState = kWcnStaInit;
+					matched = true;
+				}
+				IOLockUnlock(fLock);
+				if (matched) {
+					SWEET_LOG_INFO("SWEET WIFI: planID=W4a phase=ap-deauth sub=%u reason=%u\n",
+					    (unsigned)fsub, (unsigned)reason);
+					emitLinkEvent(kWcnLinkEvLinkDown, (int32_t)reason);
+					wakeWaiters();
+				}
 			} else {
 				__atomic_fetch_add(&fMgmtParseFail, 1u, __ATOMIC_RELAXED);
 			}
 		} else {
 			__atomic_fetch_add(&fMgmtDecodeFail, 1u, __ATOMIC_RELAXED);
 		}
+	} else if (evId == kWcnWmiEvVdevStartResp) {
+		uint32_t vid = 0u, st = 0xffffffffu;
+		if (ioQcomWcnDecodeWmiVdevStartResp(tlv, tlvLen, &vid, &st)) {
+			IOLockLock(fLock);
+			fVdevStartRespOk   = (st == 0u);
+			fVdevStartRespSeen = true;
+			IOLockUnlock(fLock);
+			wakeWaiters();
+		}
+	} else if (evId == kWcnWmiEvVdevStopped) {
+		IOLockLock(fLock);
+		fVdevStoppedSeen = true;
+		IOLockUnlock(fLock);
+		wakeWaiters();
+	} else if (evId == kWcnWmiEvPeerStaKickout) {
+		uint8_t kmac[6];
+		if (ioQcomWcnDecodeWmiPeerKickout(tlv, tlvLen, kmac)) {
+			bool matched = false;
+			IOLockLock(fLock);
+			if (fStaState >= kWcnStaAssoc && memcmp(kmac, fJoinBssid, 6u) == 0) {
+				fStaState = kWcnStaInit;
+				matched = true;
+			}
+			IOLockUnlock(fLock);
+			if (matched) {
+				SWEET_LOG_INFO("SWEET WIFI: planID=W4a phase=peer-kickout\n");
+				emitLinkEvent(kWcnLinkEvLinkDown, 4);
+				wakeWaiters();
+			}
+		}
+	} else if (evId == kWcnWmiEvMgmtTxCompl) {
+		uint32_t descId = 0u, st = 0u;
+		(void)ioQcomWcnDecodeWmiMgmtTxCompl(tlv, tlvLen, &descId, &st);
 	} else if (evId == kWcnWmiEvScan) {
 		__atomic_fetch_add(&fWmiEvScanCnt, 1u, __ATOMIC_RELAXED);
 		uint32_t evType = 0u, reason = 0u, freq = 0u;
@@ -1725,12 +2852,16 @@ void
 IOQcomWcn3990::freeHttResources(void)
 {
 	if (!fIcnss) return;
+	if (fMgmtTxBufDma.size   != 0u) fIcnss->freeDma(&fMgmtTxBufDma);
+	if (fHttTxBufDma.size    != 0u) fIcnss->freeDma(&fHttTxBufDma);
 	if (fHttFragDescDma.size != 0u) fIcnss->freeDma(&fHttFragDescDma);
 	for (uint32_t c = 0u; c < kWcnHttRxBufChunkCount; ++c) {
 		if (fHttRxBufChunks[c].size != 0u) fIcnss->freeDma(&fHttRxBufChunks[c]);
 	}
 	if (fHttRxIdxDma.size    != 0u) fIcnss->freeDma(&fHttRxIdxDma);
 	if (fHttRxRingDma.size   != 0u) fIcnss->freeDma(&fHttRxRingDma);
+	fHttTxInFlightMask = 0ULL;
+	fHttRxWriteIdx = 0u;
 }
 
 IOReturn
@@ -1740,8 +2871,9 @@ IOQcomWcn3990::setupHtt(void)
 
 	/* 1. Allocate 64-bit HTT RX ring (2048 entries = 16 KiB, matching ath10k WCN3990
 	 *    HTT_RX_RING_SIZE_MAX / HTT_RX_RING_FILL_LEVEL_DUAL_MAC = 2047), shadow alloc_idx,
-	 *    16 x 256 KiB RX buffer chunks (4 MiB total, <=256 KiB contiguous each), and
-	 *    20 KiB continuous 64-bit frag_desc bank (all freed after WLAN_MODE=OFF). */
+	 *    16 x 256 KiB RX buffer chunks (4 MiB total, <=256 KiB contiguous each),
+	 *    20 KiB continuous 64-bit frag_desc bank, 128 KiB HTT TX pool (64 x 2 KiB),
+	 *    and 32 KiB MGMT TX pool (16 x 2 KiB). */
 	IOReturn rc = fIcnss->allocDma((size_t)kWcnHttRxRingEntries * sizeof(uint64_t), &fHttRxRingDma);
 	if (rc != kIOReturnSuccess) goto fail;
 	rc = fIcnss->allocDma(4096u, &fHttRxIdxDma);
@@ -1753,10 +2885,16 @@ IOQcomWcn3990::setupHtt(void)
 	}
 	rc = fIcnss->allocDma(20480u, &fHttFragDescDma);
 	if (rc != kIOReturnSuccess) goto fail;
+	rc = fIcnss->allocDma((size_t)kWcnHttTxSlots * kWcnCeBufSize, &fHttTxBufDma);
+	if (rc != kIOReturnSuccess) goto fail;
+	rc = fIcnss->allocDma((size_t)kWcnMgmtTxSlots * kWcnCeBufSize, &fMgmtTxBufDma);
+	if (rc != kIOReturnSuccess) goto fail;
 
 	memset(fHttRxRingDma.va, 0, fHttRxRingDma.size);
 	memset(fHttRxIdxDma.va, 0, fHttRxIdxDma.size);
 	memset(fHttFragDescDma.va, 0, fHttFragDescDma.size);
+	memset(fHttTxBufDma.va, 0, fHttTxBufDma.size);
+	memset(fMgmtTxBufDma.va, 0, fMgmtTxBufDma.size);
 
 	{
 		uint64_t *paddrs = (uint64_t *)fHttRxRingDma.va;
@@ -1765,7 +2903,8 @@ IOQcomWcn3990::setupHtt(void)
 			uint32_t slot  = i % kWcnHttRxBufsPerChunk;
 			paddrs[i] = fHttRxBufChunks[chunk].iova + (uint64_t)slot * kWcnCeBufSize;
 		}
-		wcnPutLe32((uint8_t *)fHttRxIdxDma.va, kWcnHttRxFillLevel);
+		fHttRxWriteIdx = kWcnHttRxFillLevel;
+		wcnPutLe32((uint8_t *)fHttRxIdxDma.va, fHttRxWriteIdx);
 		wcnDmaWriteBarrier();
 	}
 
@@ -1882,7 +3021,99 @@ IOQcomWcn3990::freeHostMemChunks(void)
 }
 
 IOReturn
-IOQcomWcn3990::runBringupAndScan(IOQcomICNSS *icnss)
+IOQcomWcn3990::sendHttTxFrame(const uint8_t *frame, uint32_t len, uint8_t pktType,
+    uint8_t extTid, bool noEncrypt, uint16_t offchanFreq)
+{
+	if (!frame || len == 0u || len > 1600u || !fHttTxBufDma.va || !fHttFragDescDma.va ||
+	    fHttEid == 0u || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		return kIOReturnNotReady;
+	}
+	if (fPipes[4].initialized) serviceCePipe(4u);
+
+	uint32_t slot = kWcnHttTxSlots;
+	IOLockLock(fLock);
+	for (uint32_t i = 0u; i < kWcnHttTxSlots; ++i) {
+		if ((fHttTxInFlightMask & (1ULL << i)) == 0ULL) {
+			fHttTxInFlightMask |= (1ULL << i);
+			slot = i;
+			break;
+		}
+	}
+	IOLockUnlock(fLock);
+	if (slot >= kWcnHttTxSlots) return kIOReturnNoSpace;
+
+	uint8_t *bufVa = (uint8_t *)fHttTxBufDma.va + (size_t)slot * kWcnCeBufSize;
+	uint64_t bufIova = fHttTxBufDma.iova + (uint64_t)slot * kWcnCeBufSize;
+	memcpy(bufVa, frame, len);
+
+	uint64_t fragOrBufPaddr = bufIova;
+	if (pktType != kWcnHttTxPktTypeMgmt) {
+		uint8_t *ext = (uint8_t *)fHttFragDescDma.va + (size_t)slot * kWcnHttFragDescSize64;
+		memset(ext, 0, kWcnHttFragDescSize64);
+		/* struct htt_msdu_ext_desc_64: frags[0] starts at byte 24 (tword_addr: paddr_lo, paddr_hi, len_16). */
+		wcnPutLe32(ext + 24u, (uint32_t)(bufIova & 0xffffffffULL));
+		wcnPutLe16(ext + 28u, (uint16_t)((bufIova >> 32) & 0xffffULL));
+		wcnPutLe16(ext + 30u, (uint16_t)len);
+		fragOrBufPaddr = fHttFragDescDma.iova + (uint64_t)slot * kWcnHttFragDescSize64;
+	}
+	wcnDmaWriteBarrier();
+
+	uint8_t httPayload[128];
+	uint32_t httLen = 0u;
+	if (!ioQcomWcnEncodeHttTxFrm64(0u, pktType, extTid, noEncrypt, (uint16_t)slot,
+	    fragOrBufPaddr, 0xffffu, offchanFreq, frame, len,
+	    httPayload, (uint32_t)sizeof(httPayload), &httLen)) {
+		IOLockLock(fLock);
+		fHttTxInFlightMask &= ~(1ULL << slot);
+		IOLockUnlock(fLock);
+		return kIOReturnBadArgument;
+	}
+	IOReturn rc = htcSend(fHttEid, 4u, httPayload, httLen);
+	if (rc != kIOReturnSuccess) {
+		IOLockLock(fLock);
+		fHttTxInFlightMask &= ~(1ULL << slot);
+		IOLockUnlock(fLock);
+		return rc;
+	}
+	__atomic_fetch_add(&fDataTxSubmitted, 1u, __ATOMIC_RELAXED);
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IOQcomWcn3990::sendEthernetFrame(const uint8_t *ethFrame, uint32_t len, bool noEncrypt)
+{
+	if (!ethFrame || len < 14u || len > 1522u) return kIOReturnBadArgument;
+	return sendHttTxFrame(ethFrame, len, kWcnHttTxPktTypeEth, kWcnHttTxExtTidNonQos, noEncrypt, 0u);
+}
+
+IOReturn
+IOQcomWcn3990::sendMgmtFrame(const uint8_t *frame, uint32_t len, uint16_t freqMhz)
+{
+	if (!frame || len < 24u || len > 1536u || !fMgmtTxBufDma.va ||
+	    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		return kIOReturnNotReady;
+	}
+	if (fSvcInfo.hasMgmtTxWmi) {
+		uint32_t descId = __atomic_fetch_add(&fMgmtTxNextSlot, 1u, __ATOMIC_RELAXED);
+		uint32_t slot = descId % kWcnMgmtTxSlots;
+		uint8_t *va = (uint8_t *)fMgmtTxBufDma.va + (size_t)slot * kWcnCeBufSize;
+		uint64_t iova = fMgmtTxBufDma.iova + (uint64_t)slot * kWcnCeBufSize;
+		memcpy(va, frame, len);
+		wcnDmaWriteBarrier();
+
+		uint8_t tlv[128];
+		uint32_t tlvLen = 0u;
+		if (!ioQcomWcnEncodeWmiMgmtTxSend(0u, descId, freqMhz, iova, frame, len,
+		    tlv, (uint32_t)sizeof(tlv), &tlvLen)) {
+			return kIOReturnBadArgument;
+		}
+		return wmiSendCmd(kWcnWmiCmdMgmtTxSend, tlv, tlvLen);
+	}
+	return sendHttTxFrame(frame, len, kWcnHttTxPktTypeMgmt, kWcnHttTxExtTidMgmt, true, freqMhz);
+}
+
+IOReturn
+IOQcomWcn3990::bringupCore(IOQcomICNSS *icnss)
 {
 	if (!icnss || !fLock || !fWaitLock || !fCeWorkCall) return kIOReturnBadArgument;
 	fIcnss = icnss;
@@ -1890,8 +3121,9 @@ IOQcomWcn3990::runBringupAndScan(IOQcomICNSS *icnss)
 
 	uint8_t mac[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
 	(void)icnss->copyWlanMac(mac);
+	memcpy(fWlanMac, mac, 6u);
 
-	/* 1. Initialize WCN3990 Copy Engines (RRI + CE0..CE4 + GICv3 IRQs 446..450). */
+	/* 1. Initialize WCN3990 Copy Engines (RRI + CE0..CE4, CE8..CE11 + GICv3 IRQs). */
 	IOReturn rc = initCopyEngines();
 	SWEET_LOG_INFO("SWEET WIFI: planID=W3b phase=ce-init result=%d rri-iova=%#llx pipes=%u\n",
 	    rc, (unsigned long long)fRriDma.iova, kWcnCeActivePipeCount);
@@ -1964,16 +3196,12 @@ IOQcomWcn3990::runBringupAndScan(IOQcomICNSS *icnss)
 	/* 5. Wait for WMI_TLV_SERVICE_READY_EVENTID (0x0001). */
 	bool gotSvc = waitFlag(&fWmiSvcReady, 5000u);
 	SWEET_LOG_INFO(
-	    "SWEET WIFI: planID=W3b phase=wmi-svc-ready result=%d fw=%#x chains=%u mem-reqs=%u reorder=%u svc=%#x/%#x/%#x tlvs=%u:%u,%u:%u,%u:%u,%u:%u,%u:%u\n",
+	    "SWEET WIFI: planID=W3b phase=wmi-svc-ready result=%d fw=%#x chains=%u mem-reqs=%u reorder=%u mgmt=%u/%u svc=%#x/%#x/%#x\n",
 	    gotSvc ? kIOReturnSuccess : kIOReturnTimeout,
 	    fSvcInfo.fwBuildVers, fSvcInfo.numRfChains, fSvcInfo.numMemReqs,
 	    fSvcInfo.hasRxFullReorder ? 1u : 0u,
-	    fSvcInfo.svcBitmap[0], fSvcInfo.svcBitmap[1], fSvcInfo.svcBitmap[2],
-	    (unsigned)fSvcInfo.tlvTags[0], (unsigned)fSvcInfo.tlvLens[0],
-	    (unsigned)fSvcInfo.tlvTags[1], (unsigned)fSvcInfo.tlvLens[1],
-	    (unsigned)fSvcInfo.tlvTags[2], (unsigned)fSvcInfo.tlvLens[2],
-	    (unsigned)fSvcInfo.tlvTags[3], (unsigned)fSvcInfo.tlvLens[3],
-	    (unsigned)fSvcInfo.tlvTags[4], (unsigned)fSvcInfo.tlvLens[4]);
+	    fSvcInfo.hasMgmtTxWmi ? 1u : 0u, fSvcInfo.hasMgmtTxHtt ? 1u : 0u,
+	    fSvcInfo.svcBitmap[0], fSvcInfo.svcBitmap[1], fSvcInfo.svcBitmap[2]);
 	if (!gotSvc) {
 		stop();
 		return kIOReturnTimeout;
@@ -2013,15 +3241,14 @@ IOQcomWcn3990::runBringupAndScan(IOQcomICNSS *icnss)
 		return gotReady ? kIOReturnError : kIOReturnTimeout;
 	}
 
-	/* 6a. Initialize 64-bit HTT (VERSION_REQ -> FRAG_DESC_BANK_CFG -> RX_RING_CFG -> AGGR_CFG)
-	 *     on CE4/CE1 so WCN3990 MAC RXDMA is armed before PDEV/VDEV/scan (matches ath10k_core_start). */
+	/* 6a. Initialize 64-bit HTT (VERSION_REQ -> FRAG_DESC_BANK_CFG -> RX_RING_CFG -> AGGR_CFG). */
 	rc = setupHtt();
 	if (rc != kIOReturnSuccess) {
 		stop();
 		return rc;
 	}
 
-	/* 6b. Configure PDEV RF chains, PMF/BW/ANI/TXPWR + ath10k_regd_update (SCAN_CHAN_LIST BEFORE SET_REGDOMAIN). */
+	/* 6b. Configure PDEV RF chains, PMF/BW/ANI/TXPWR + ath10k_regd_update. */
 	auto sendPdevParam = [&](uint32_t pid, uint32_t pval) -> IOReturn {
 		uint8_t pt[16];
 		uint32_t pl = 0u;
@@ -2050,8 +3277,6 @@ IOQcomWcn3990::runBringupAndScan(IOQcomICNSS *icnss)
 		return (rc != kIOReturnSuccess) ? rc : kIOReturnBadArgument;
 	}
 	{
-		/* Use WORLD regdomain pair (0x0060, NO_CTL=0xff) when EEPROM stores a COUNTRY_ERD_FLAG
-		 * country code (e.g. 0x819a = KR) or 0, matching ath10k_regd_update() + regd_common.h:282. */
 		uint32_t rd = (fSvcInfo.eepromRd != 0u && (fSvcInfo.eepromRd & 0x8000u) == 0u)
 		    ? (fSvcInfo.eepromRd & 0xfffu) : 0x0060u;
 		uint32_t ctl = (rd == 0x0060u) ? 0xffu : 0x10u;
@@ -2065,7 +3290,7 @@ IOQcomWcn3990::runBringupAndScan(IOQcomICNSS *icnss)
 		    (pdevOk == 10u) ? kIOReturnSuccess : kIOReturnTimeout, chainMask, rd, ctl, fSvcInfo.eepromRd, pdevOk);
 	}
 
-	/* 7. Create STA VDEV 0 + ath10k_add_interface params (TX_ENCAP/NSS/STA_PS/RTS) + start live scan! */
+	/* 7. Create STA VDEV 0 + ath10k_add_interface params (TX_ENCAP/NSS/STA_PS/RTS). */
 	uint8_t vdevTlv[32];
 	uint32_t vdevLen = 0u;
 	if (!ioQcomWcnEncodeWmiVdevCreate(0u, mac, vdevTlv, (uint32_t)sizeof(vdevTlv), &vdevLen) ||
@@ -2097,16 +3322,490 @@ IOQcomWcn3990::runBringupAndScan(IOQcomICNSS *icnss)
 			(void)wmiSendCmd(kWcnWmiCmdVdevSetParam, vp, vpl);
 		}
 	}
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IOQcomWcn3990::triggerScan(const uint16_t *freqsMhz, uint32_t count,
+    const uint8_t *ssid, uint32_t ssidLen)
+{
+	(void)ssid;
+	(void)ssidLen;
+	if (!fVdevCreated || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
+	const uint16_t *useFreqs = (freqsMhz && count > 0u) ? freqsMhz : kDefaultScanFreqsMhz;
+	uint32_t useCount = (freqsMhz && count > 0u) ? count : kWcnScanChanCount;
+	if (useCount > 64u) useCount = 64u;
+
+	uint32_t scanId = __atomic_fetch_add(&fScanNextId, 1u, __ATOMIC_RELAXED);
+	IOLockLock(fLock);
+	fScanStarted   = false;
+	fScanCompleted = false;
+	fScanReason    = 0u;
+	if (fStaState == kWcnStaInit) fStaState = kWcnStaScan;
+	IOLockUnlock(fLock);
 
 	uint8_t scanTlv[512];
 	uint32_t scanLen = 0u;
-	if (!ioQcomWcnEncodeWmiStartScan(0u, 1u, kDefaultScanFreqsMhz, kWcnScanChanCount, mac,
+	IOReturn rc = kIOReturnBadArgument;
+	if (!ioQcomWcnEncodeWmiStartScan(0u, scanId, useFreqs, useCount, fWlanMac,
+	    scanTlv, (uint32_t)sizeof(scanTlv), &scanLen, false) ||
+	    (rc = wmiSendCmd(kWcnWmiCmdStartScan, scanTlv, scanLen)) != kIOReturnSuccess) {
+		IOLockLock(fLock);
+		if (fStaState == kWcnStaScan) fStaState = kWcnStaInit;
+		IOLockUnlock(fLock);
+		return rc;
+	}
+	SWEET_LOG_INFO("SWEET WIFI: planID=W3b phase=scan-start result=0 chans=%u (13x2.4G+%ux5G)\n",
+	    useCount, (useCount > 13u) ? (useCount - 13u) : 0u);
+
+	bool scanDone = waitFlag(&fScanCompleted, 9000u);
+	if (!scanDone) {
+		uint8_t stopTlv[24];
+		uint32_t stopLen = 0u;
+		if (ioQcomWcnEncodeWmiStopScan(0u, scanId, stopTlv, (uint32_t)sizeof(stopTlv), &stopLen)) {
+			(void)wmiSendCmd(kWcnWmiCmdStopScan, stopTlv, stopLen);
+		}
+	}
+	IOLockLock(fLock);
+	if (fStaState == kWcnStaScan) fStaState = kWcnStaInit;
+	uint32_t bssCount = fBssCount;
+	fW3bReady = scanDone || (bssCount > 0u);
+	IOLockUnlock(fLock);
+
+	emitLinkEvent(kWcnLinkEvScanDone, scanDone ? 0 : kIOReturnTimeout);
+	return (scanDone || bssCount > 0u) ? kIOReturnSuccess : kIOReturnTimeout;
+}
+
+IOReturn
+IOQcomWcn3990::leaveNetwork(void)
+{
+	if (!fVdevCreated) return kIOReturnSuccess;
+	uint8_t bssid[6];
+	bool hadPeer = false, hadVdevStart = false;
+	uint16_t freq = 0u;
+	IOLockLock(fLock);
+	hadPeer      = fPeerCreated;
+	hadVdevStart = fVdevStarted;
+	memcpy(bssid, fJoinBssid, 6u);
+	freq = fJoinFreqMhz;
+	fVdevStoppedSeen = false;
+	fPeerUnmapSeen   = false;
+	IOLockUnlock(fLock);
+
+	if (hadPeer && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		uint8_t deauth[32];
+		uint32_t dlen = 0u;
+		if (ioQcomWcnBuildDeauthFrame(bssid, fWlanMac, fMgmtSeqNum++, 3u /* DEAUTH_LEAVING */,
+		    deauth, (uint32_t)sizeof(deauth), &dlen)) {
+			(void)sendMgmtFrame(deauth, dlen, freq);
+		}
+	}
+	if (hadVdevStart) {
+		uint8_t tlv[16];
+		uint32_t tlen = 0u;
+		if (ioQcomWcnEncodeWmiVdevDown(0u, tlv, (uint32_t)sizeof(tlv), &tlen)) {
+			(void)wmiSendCmd(kWcnWmiCmdVdevDown, tlv, tlen);
+		}
+		if (ioQcomWcnEncodeWmiVdevStop(0u, tlv, (uint32_t)sizeof(tlv), &tlen) &&
+		    wmiSendCmd(kWcnWmiCmdVdevStop, tlv, tlen) == kIOReturnSuccess) {
+			(void)waitFlag(&fVdevStoppedSeen, 1500u);
+		}
+	}
+	if (hadPeer) {
+		uint8_t tlv[24];
+		uint32_t tlen = 0u;
+		if (ioQcomWcnEncodeWmiPeerDelete(0u, bssid, tlv, (uint32_t)sizeof(tlv), &tlen) &&
+		    wmiSendCmd(kWcnWmiCmdPeerDelete, tlv, tlen) == kIOReturnSuccess) {
+			(void)waitFlag(&fPeerUnmapSeen, 1500u);
+		}
+	}
+
+	IOLockLock(fLock);
+	fStaState      = kWcnStaInit;
+	fVdevStarted   = false;
+	fPeerCreated   = false;
+	fPeerMapSeen   = false;
+	fApPeerId      = 0xffffu;
+	fJoinSecured   = false;
+	fJoinPtkReady  = false;
+	fJoinGtkReady  = false;
+	fJoinM4Sent    = false;
+	fKeysInstalled = false;
+	memset(&fJoinedBss, 0, sizeof(fJoinedBss));
+	memset(fJoinBssid, 0, sizeof(fJoinBssid));
+	memset(fJoinPmk, 0, sizeof(fJoinPmk));
+	memset(fJoinPtk, 0, sizeof(fJoinPtk));
+	memset(fJoinGtk, 0, sizeof(fJoinGtk));
+	IOLockUnlock(fLock);
+
+	if (hadPeer || hadVdevStart) {
+		emitLinkEvent(kWcnLinkEvLinkDown, 0);
+	}
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IOQcomWcn3990::joinNetwork(const WcnJoinConfig &cfg)
+{
+	if (!fVdevCreated || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
+	if (!cfg.hasBssid && cfg.ssidLen == 0u) return kIOReturnBadArgument;
+
+	/* Cleanly leave any prior association first. */
+	(void)leaveNetwork();
+
+	/* Resolve target BSS from scan cache (or build minimal descriptor if caller supplied BSSID+freq). */
+	WcnScanBss target;
+	bool found = false;
+	memset(&target, 0, sizeof(target));
+	IOLockLock(fLock);
+	for (uint32_t i = 0u; i < fBssCount; ++i) {
+		const WcnScanBss &b = fBssList[i];
+		if (cfg.hasBssid && memcmp(b.bssid, cfg.bssid, 6u) == 0) {
+			target = b;
+			found = true;
+			break;
+		}
+		if (!cfg.hasBssid && b.ssidLen == cfg.ssidLen &&
+		    memcmp(b.ssidRaw, cfg.ssid, cfg.ssidLen) == 0) {
+			if (!found || b.rssiDbm > target.rssiDbm) {
+				target = b;
+				found = true;
+			}
+		}
+	}
+	IOLockUnlock(fLock);
+
+	if (!found) {
+		if (!cfg.hasBssid || cfg.freqMhz < 2412u) return kIOReturnNotFound;
+		memcpy(target.bssid, cfg.bssid, 6u);
+		target.freqMhz        = cfg.freqMhz;
+		target.channel        = ioQcomWcnFreqToChannel(cfg.freqMhz);
+		target.security       = cfg.security;
+		target.ssidLen        = cfg.ssidLen;
+		target.beaconInterval = 100u;
+		if (cfg.ssidLen > 0u) {
+			memcpy(target.ssidRaw, cfg.ssid, cfg.ssidLen);
+			memcpy(target.ssid, cfg.ssid, cfg.ssidLen);
+			target.ssid[cfg.ssidLen] = '\0';
+		}
+	}
+
+	bool secured = (target.security == kWcnSecWpa2 || target.security == kWcnSecWpa23 ||
+	    cfg.hasPmk || cfg.passphraseLen > 0u);
+	uint8_t pmk[32];
+	memset(pmk, 0, sizeof(pmk));
+	uint8_t rsnIe[32];
+	uint32_t rsnIeLen = 0u;
+	bool useSha256 = cfg.useSha256Akm || target.hasSha256Akm;
+	if (secured) {
+		if (cfg.hasPmk) {
+			memcpy(pmk, cfg.pmk, 32u);
+		} else {
+			if (!ioQcomWpaPbkdf2Sha1(cfg.passphrase, cfg.passphraseLen,
+			    target.ssidRaw, target.ssidLen, pmk)) {
+				return kIOReturnBadArgument;
+			}
+		}
+		if (!ioQcomWpaBuildRsnIe(useSha256, target.hasPmfCapable, rsnIe, (uint32_t)sizeof(rsnIe), &rsnIeLen)) {
+			return kIOReturnBadArgument;
+		}
+	}
+
+	uint8_t snonce[32];
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	read_random(snonce, (unsigned int)sizeof(snonce));
+#else
+	for (uint32_t i = 0u; i < 32u; ++i) snonce[i] = (uint8_t)(0x41u + i);
+#endif
+
+	IOLockLock(fLock);
+	fStaState          = kWcnStaAuth;
+	fJoinedBss         = target;
+	memcpy(fJoinBssid, target.bssid, 6u);
+	fJoinFreqMhz       = target.freqMhz;
+	fJoinSecured       = secured;
+	fJoinUseSha256     = useSha256;
+	memcpy(fJoinPmk, pmk, 32u);
+	fJoinRsnIeLen      = rsnIeLen;
+	if (rsnIeLen > 0u) memcpy(fJoinRsnIe, rsnIe, rsnIeLen);
+	memcpy(fJoinSnonce, snonce, 32u);
+	fVdevStartRespSeen = false;
+	fVdevStartRespOk   = false;
+	fPeerMapSeen       = false;
+	fAuthRespSeen      = false;
+	fAuthRespStatus    = 0xffffu;
+	fAssocRespSeen     = false;
+	fAssocRespStatus   = 0xffffu;
+	fAssocAid          = 0u;
+	fJoinPtkReady      = false;
+	fJoinGtkReady      = false;
+	fJoinM4Sent        = false;
+	fKeysInstalled     = false;
+	fSecIndSeen        = false;
+	IOLockUnlock(fLock);
+
+	uint8_t tlv[256];
+	uint32_t tlen = 0u;
+	IOReturn rc = kIOReturnError;
+
+	/* 1. WMI_PEER_CREATE for AP BSSID -> wait HTT PEER_MAP. */
+	if (!ioQcomWcnEncodeWmiPeerCreate(0u, target.bssid, 0u, tlv, (uint32_t)sizeof(tlv), &tlen) ||
+	    (rc = wmiSendCmd(kWcnWmiCmdPeerCreate, tlv, tlen)) != kIOReturnSuccess) {
+		goto fail;
+	}
+	fPeerCreated = true;
+	if (!waitFlag(&fPeerMapSeen, 2000u)) { rc = kIOReturnTimeout; goto fail; }
+
+	/* 2. WMI_VDEV_START_REQUEST on target channel -> wait WMI_VDEV_START_RESP. */
+	if (!ioQcomWcnEncodeWmiVdevStart(0u, target.freqMhz, target.beaconInterval, 1u,
+	    target.ssidRaw, target.ssidLen, tlv, (uint32_t)sizeof(tlv), &tlen) ||
+	    (rc = wmiSendCmd(kWcnWmiCmdVdevStartRequest, tlv, tlen)) != kIOReturnSuccess) {
+		goto fail;
+	}
+	if (!waitFlag(&fVdevStartRespSeen, 2000u) || !fVdevStartRespOk) {
+		rc = fVdevStartRespSeen ? kIOReturnError : kIOReturnTimeout;
+		goto fail;
+	}
+	fVdevStarted = true;
+
+	/* 3. 802.11 Open System Authentication Req -> wait Auth Resp (seq 2, status 0). */
+	{
+		uint8_t authReq[64];
+		uint32_t alen = 0u;
+		if (!ioQcomWcnBuildAuthReq(target.bssid, fWlanMac, fMgmtSeqNum++,
+		    authReq, (uint32_t)sizeof(authReq), &alen) ||
+		    (rc = sendMgmtFrame(authReq, alen, target.freqMhz)) != kIOReturnSuccess) {
+			goto fail;
+		}
+		if (!waitFlag(&fAuthRespSeen, 2000u) || fAuthRespStatus != 0u) {
+			rc = fAuthRespSeen ? kIOReturnNotPermitted : kIOReturnTimeout;
+			goto fail;
+		}
+	}
+
+	/* 4. 802.11 Association Request -> wait Assoc Resp (status 0, AID). */
+	IOLockLock(fLock);
+	fStaState = kWcnStaAssoc;
+	IOLockUnlock(fLock);
+	{
+		uint8_t assocReq[256];
+		uint32_t alen = 0u;
+		bool is5g = (target.freqMhz >= 5000u);
+		if (!ioQcomWcnBuildAssocReq(target.bssid, fWlanMac, fMgmtSeqNum++,
+		    target.ssidRaw, target.ssidLen, is5g,
+		    secured ? rsnIe : NULL, secured ? rsnIeLen : 0u,
+		    assocReq, (uint32_t)sizeof(assocReq), &alen) ||
+		    (rc = sendMgmtFrame(assocReq, alen, target.freqMhz)) != kIOReturnSuccess) {
+			goto fail;
+		}
+		if (!waitFlag(&fAssocRespSeen, 2000u) || fAssocRespStatus != 0u) {
+			rc = fAssocRespSeen ? kIOReturnNotPermitted : kIOReturnTimeout;
+			goto fail;
+		}
+	}
+
+	/* 5. WMI_PEER_ASSOC + WMI_VDEV_UP + WMI_PEER_DUMMY_VAR=1 (ath10k mac.c:2845-2931).
+	 *    Transition to HANDSHAKE before VDEV_UP so an immediate AP EAPOL M1 is never dropped! */
+	if (secured) {
+		IOLockLock(fLock);
+		fStaState = kWcnStaHandshake;
+		IOLockUnlock(fLock);
+	}
+	{
+		WcnWmiPeerAssocParams pa;
+		memset(&pa, 0, sizeof(pa));
+		memcpy(pa.bssid, target.bssid, 6u);
+		pa.vdevId       = 0u;
+		pa.assocId      = fAssocAid ? fAssocAid : 1u;
+		pa.flags        = kWcnWmiPeerFlagAuth | kWcnWmiPeerFlagQos | kWcnWmiPeerFlagHt |
+		                  (secured ? (kWcnWmiPeerFlagNeedPtk4Way | kWcnWmiPeerFlagNeedGtk2Way) : 0u);
+		pa.caps         = target.capInfo ? target.capInfo : 0x0421u;
+		pa.listenIntval = 10u;
+		pa.htCaps       = 0x016eu;
+		pa.nss          = (fSvcInfo.numRfChains >= 1u && fSvcInfo.numRfChains <= 2u) ? fSvcInfo.numRfChains : 2u;
+		bool is5g       = (target.freqMhz >= 5000u);
+		pa.phyMode      = is5g ? 5u /* 11NA_HT20 */ : 4u /* 11NG_HT20 */;
+		if (is5g) {
+			static const uint8_t kLeg5g[8] = { 12, 18, 24, 36, 48, 72, 96, 108 };
+			memcpy(pa.legacyRates, kLeg5g, 8u);
+			pa.numLegacyRates = 8u;
+		} else {
+			static const uint8_t kLeg2g[12] = { 2, 4, 11, 22, 12, 18, 24, 36, 48, 72, 96, 108 };
+			memcpy(pa.legacyRates, kLeg2g, 12u);
+			pa.numLegacyRates = 12u;
+		}
+		uint32_t mcsCnt = (pa.nss >= 2u) ? 16u : 8u;
+		for (uint32_t i = 0u; i < mcsCnt; ++i) pa.htRates[i] = (uint8_t)i;
+		pa.numHtRates = mcsCnt;
+
+		if (!ioQcomWcnEncodeWmiPeerAssoc(pa, tlv, (uint32_t)sizeof(tlv), &tlen) ||
+		    (rc = wmiSendCmd(kWcnWmiCmdPeerAssoc, tlv, tlen)) != kIOReturnSuccess) {
+			goto fail;
+		}
+		if (!ioQcomWcnEncodeWmiVdevUp(0u, pa.assocId, target.bssid, tlv, (uint32_t)sizeof(tlv), &tlen) ||
+		    (rc = wmiSendCmd(kWcnWmiCmdVdevUp, tlv, tlen)) != kIOReturnSuccess) {
+			goto fail;
+		}
+		if (ioQcomWcnEncodeWmiPeerSetParam(0u, target.bssid, kWcnWmiPeerParamDummyVar, 1u,
+		    tlv, (uint32_t)sizeof(tlv), &tlen)) {
+			(void)wmiSendCmd(kWcnWmiCmdPeerSetParam, tlv, tlen);
+		}
+	}
+
+	/* 6. If WPA2-PSK: wait for EAPOL 4-way handshake (M1->M2->M3->M4), pause 30 ms, install PTK+GTK. */
+	if (secured) {
+		IOLockLock(fLock);
+		fStaState = kWcnStaHandshake;
+		IOLockUnlock(fLock);
+		if (!waitFlag(&fJoinM4Sent, 5000u)) {
+			rc = kIOReturnTimeout;
+			goto fail;
+		}
+#if !defined(SWEET_ICNSS_HOST_TEST)
+		/* Critical WCN3990 quirk (hackios-raphael lx_80211.c:2130): let unencrypted M4 drain
+		 * over the air before firmware installs PTK (event-driven scheduler sleep, zero polling). */
+		bool m4DrainNever = false;
+		(void)waitFlag(&m4DrainNever, 30u);
+#endif
+		uint8_t tk[16], gtk[32];
+		uint32_t gtkLen = 0u;
+		uint8_t gtkIdx = 0u;
+		bool hasGtk = false;
+		IOLockLock(fLock);
+		memcpy(tk, fJoinPtk + 32u, 16u);
+		hasGtk = fJoinGtkReady;
+		gtkLen = fJoinGtkLen;
+		gtkIdx = fJoinGtkIdx;
+		if (hasGtk && gtkLen <= sizeof(gtk)) memcpy(gtk, fJoinGtk, gtkLen);
+		fSecIndSeen = false;
+		IOLockUnlock(fLock);
+
+		if (!ioQcomWcnEncodeWmiVdevInstallKey(0u, target.bssid, 0u, kWcnWmiKeyFlagPairwise,
+		    kWcnWmiCipherAesCcm, tk, 16u, tlv, (uint32_t)sizeof(tlv), &tlen) ||
+		    (rc = wmiSendCmd(kWcnWmiCmdVdevInstallKey, tlv, tlen)) != kIOReturnSuccess) {
+			goto fail;
+		}
+		(void)waitFlag(&fSecIndSeen, 1000u);
+
+		if (hasGtk && gtkLen > 0u) {
+			IOLockLock(fLock);
+			fSecIndSeen = false;
+			IOLockUnlock(fLock);
+			/* STA GTK uses peer_macaddr = AP BSSID (ath10k mac.c:5826). */
+			if (ioQcomWcnEncodeWmiVdevInstallKey(0u, target.bssid, gtkIdx, kWcnWmiKeyFlagGroup,
+			    kWcnWmiCipherAesCcm, gtk, gtkLen, tlv, (uint32_t)sizeof(tlv), &tlen) &&
+			    wmiSendCmd(kWcnWmiCmdVdevInstallKey, tlv, tlen) == kIOReturnSuccess) {
+				(void)waitFlag(&fSecIndSeen, 1000u);
+			}
+		}
+		IOLockLock(fLock);
+		fKeysInstalled = true;
+		IOLockUnlock(fLock);
+	}
+
+	if (ioQcomWcnEncodeWmiPeerSetParam(0u, target.bssid, kWcnWmiPeerParamAuthorize, 1u,
+	    tlv, (uint32_t)sizeof(tlv), &tlen)) {
+		(void)wmiSendCmd(kWcnWmiCmdPeerSetParam, tlv, tlen);
+	}
+
+	IOLockLock(fLock);
+	fStaState = kWcnStaRun;
+	IOLockUnlock(fLock);
+
+	SWEET_LOG_INFO(
+	    "SWEET WIFI: planID=W4a phase=sta-join result=0 ch=%u(%uMHz) aid=%u peer=%u sec=%s keys=%u bssid=%02x:%02x:%02x:%02x:%02x:%02x\n",
+	    (unsigned)target.channel, (unsigned)target.freqMhz, (unsigned)fAssocAid,
+	    (unsigned)fApPeerId, ioQcomWcnSecurityName(target.security),
+	    fKeysInstalled ? 1u : 0u,
+	    target.bssid[0], target.bssid[1], target.bssid[2],
+	    target.bssid[3], target.bssid[4], target.bssid[5]);
+	emitLinkEvent(kWcnLinkEvAssocDone, 0);
+	emitLinkEvent(kWcnLinkEvLinkUp, 0);
+	return kIOReturnSuccess;
+
+fail:
+	SWEET_LOG_INFO("SWEET WIFI: planID=W4a phase=sta-join result=%d state=%u auth=%u assoc=%u m4=%u\n",
+	    rc, (unsigned)fStaState, (unsigned)fAuthRespStatus,
+	    (unsigned)fAssocRespStatus, fJoinM4Sent ? 1u : 0u);
+	(void)leaveNetwork();
+	emitLinkEvent(kWcnLinkEvAssocDone, rc);
+	return rc;
+}
+
+IOReturn
+IOQcomWcn3990::startRuntime(IOQcomICNSS *icnss)
+{
+	IOReturn rc = bringupCore(icnss);
+	if (rc != kIOReturnSuccess) return rc;
+
+	IOLockLock(fLock);
+	fRuntimeActive = true;
+	IOLockUnlock(fLock);
+
+	/* Run initial 2.4G/5G scan while keeping WCN3990 alive in MISSION mode. */
+	IOReturn scanRc = triggerScan(kDefaultScanFreqsMhz, kWcnScanChanCount);
+	IOLockLock(fLock);
+	uint32_t bssCount = fBssCount;
+	IOLockUnlock(fLock);
+
+	SWEET_LOG_INFO(
+	    "SWEET WIFI: planID=W3b phase=w3b-scan-done result=%d completed=%u reason=%u aps=%u mgmt-rx=%u ce-irqs=%u rx=%u tx=%u pas=0\n",
+	    scanRc, fScanCompleted ? 1u : 0u, fScanReason, bssCount,
+	    __atomic_load_n(&fMgmtRxCount, __ATOMIC_RELAXED),
+	    __atomic_load_n(&fCeIrqs, __ATOMIC_RELAXED),
+	    fCeRxFrames, fCeTxFrames);
+	SWEET_LOG_INFO(
+	    "SWEET WIFI: planID=W3b phase=w3b-rf-bands 2g=%d/%u/%u/%u 5g=%d/%u/%u/%u clk=%u ce=%u,%u,%u,%u,%u,%u\n",
+	    fChan2gNf, fChan2gMaxClr, fChan2gSumRxFrm, fChan2gSumTxFrm,
+	    fChan5gNf, fChan5gMaxClr, fChan5gSumRxFrm, fChan5gSumTxFrm,
+	    fChanMacClkMhz,
+	    fCeRxByPipe[1], fCeRxByPipe[2], fCeRxByPipe[8],
+	    fCeRxByPipe[9], fCeRxByPipe[10], fCeRxByPipe[11]);
+	SWEET_LOG_INFO(
+	    "SWEET WIFI: planID=W4a phase=w4a-ready result=0 live=1 aps=%u tx-slots=%u rx-ring=%u mgmt-wmi=%u\n",
+	    bssCount, kWcnHttTxSlots, kWcnHttRxRingEntries, fSvcInfo.hasMgmtTxWmi ? 1u : 0u);
+
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	/* Optional boot-arg test join: sweetwifi_join=<SSID> [sweetwifi_psk=<PASSPHRASE>]. */
+	char joinSsid[36];
+	memset(joinSsid, 0, sizeof(joinSsid));
+	if (PE_parse_boot_argn("sweetwifi_join", joinSsid, sizeof(joinSsid) - 1u) && joinSsid[0] != '\0') {
+		WcnJoinConfig jcfg;
+		memset(&jcfg, 0, sizeof(jcfg));
+		size_t slen = strlen(joinSsid);
+		if (slen > 32u) slen = 32u;
+		memcpy(jcfg.ssid, joinSsid, slen);
+		jcfg.ssidLen = (uint8_t)slen;
+		char joinPsk[68];
+		memset(joinPsk, 0, sizeof(joinPsk));
+		if (PE_parse_boot_argn("sweetwifi_psk", joinPsk, sizeof(joinPsk) - 1u) && joinPsk[0] != '\0') {
+			size_t plen = strlen(joinPsk);
+			if (plen > 63u) plen = 63u;
+			memcpy(jcfg.passphrase, joinPsk, plen);
+			jcfg.passphraseLen = (uint8_t)plen;
+			jcfg.security = kWcnSecWpa2;
+		}
+		(void)joinNetwork(jcfg);
+	}
+#endif
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IOQcomWcn3990::runBringupAndScan(IOQcomICNSS *icnss)
+{
+	IOReturn rc = bringupCore(icnss);
+	if (rc != kIOReturnSuccess) return rc;
+
+	uint8_t scanTlv[512];
+	uint32_t scanLen = 0u;
+	if (!ioQcomWcnEncodeWmiStartScan(0u, 1u, kDefaultScanFreqsMhz, kWcnScanChanCount, fWlanMac,
 	    scanTlv, (uint32_t)sizeof(scanTlv), &scanLen, false) ||
 	    (rc = wmiSendCmd(kWcnWmiCmdStartScan, scanTlv, scanLen)) != kIOReturnSuccess) {
 		stop();
 		return (rc != kIOReturnSuccess) ? rc : kIOReturnBadArgument;
 	}
-	SWEET_LOG_INFO("SWEET WIFI: planID=W3b phase=scan-start result=0 chans=%u (13x2.4G+9x5G)\n",
+	SWEET_LOG_INFO("SWEET WIFI: planID=W3b phase=scan-start result=0 chans=%u (13x2.4G+13x5G)\n",
 	    kWcnScanChanCount);
 
 	bool scanDone = waitFlag(&fScanCompleted, 8000u);
@@ -2121,14 +3820,13 @@ IOQcomWcn3990::runBringupAndScan(IOQcomICNSS *icnss)
 		uint32_t activeBss = fBssCount;
 		IOLockUnlock(fLock);
 		if (activeBss == 0u) {
-			/* Fallback A/B: run a quick 5-ch passive scan matching hackios-raphael lx_station_scan! */
 			static const uint16_t kPassiveFreqs[5] = { 2412u, 2437u, 2462u, 5180u, 5745u };
 			IOLockLock(fLock);
 			fScanCompleted = false;
 			fPassiveScanTried = true;
 			IOLockUnlock(fLock);
 			uint32_t plen = 0u;
-			if (ioQcomWcnEncodeWmiStartScan(0u, 2u, kPassiveFreqs, 5u, mac,
+			if (ioQcomWcnEncodeWmiStartScan(0u, 2u, kPassiveFreqs, 5u, fWlanMac,
 			    scanTlv, (uint32_t)sizeof(scanTlv), &plen, true) &&
 			    wmiSendCmd(kWcnWmiCmdStartScan, scanTlv, plen) == kIOReturnSuccess) {
 				if (!waitFlag(&fScanCompleted, 3000u)) {
@@ -2265,7 +3963,20 @@ IOQcomWcn3990::runBringupAndScan(IOQcomICNSS *icnss)
 void
 IOQcomWcn3990::stop(void)
 {
+	/* Best-effort STA leave & VDEV delete while CE/WMI are still alive. */
+	if (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) && fIcnss && fVdevCreated) {
+		if (fPeerCreated || fVdevStarted) {
+			(void)leaveNetwork();
+		}
+		uint8_t delTlv[16];
+		uint32_t delLen = 0u;
+		if (ioQcomWcnEncodeWmiVdevDelete(0u, delTlv, (uint32_t)sizeof(delTlv), &delLen)) {
+			(void)wmiSendCmd(kWcnWmiCmdVdevDelete, delTlv, delLen);
+		}
+		fVdevCreated = false;
+	}
 	if (__atomic_exchange_n(&fStopping, true, __ATOMIC_ACQ_REL)) return;
+	fRuntimeActive = false;
 	wakeWaiters();
 	/* 1. Mask & detach GIC CE0..CE3 IRQs, drain pending thread_call, and mask
 	 *    hardware HOST_IE / clear HOST_IS WHILE WLAN_MODE=MISSION (SNOC clocks ON).
@@ -2333,9 +4044,64 @@ IOQcomWcn3990::copySnapshot(Wcn3990Snapshot *out)
 	out->ceRxFrames    = fCeRxFrames;
 	out->ceTxFrames    = fCeTxFrames;
 	out->mgmtRxCount   = __atomic_load_n(&fMgmtRxCount, __ATOMIC_RELAXED);
-	out->bssCount      = fBssCount;
-	out->w3bReady      = fW3bReady;
+	out->bssCount        = fBssCount;
+	out->w3bReady        = fW3bReady;
+	out->runtimeActive   = fRuntimeActive;
+	out->staState        = (uint8_t)fStaState;
+	out->dataTxSubmitted = __atomic_load_n(&fDataTxSubmitted, __ATOMIC_RELAXED);
+	out->dataTxCompleted = fDataTxCompleted;
+	out->dataRxDelivered = __atomic_load_n(&fDataRxDelivered, __ATOMIC_RELAXED);
+	out->eapolRxCount    = __atomic_load_n(&fEapolRxCount, __ATOMIC_RELAXED);
+	out->eapolTxCount    = __atomic_load_n(&fEapolTxCount, __ATOMIC_RELAXED);
 	IOLockUnlock(fLock);
+}
+
+void
+IOQcomWcn3990::setRxDataCallback(WcnRxDataFn fn, void *ctx)
+{
+	if (!fLock) return;
+	IOLockLock(fLock);
+	fRxDataCb  = fn;
+	fRxDataCtx = ctx;
+	IOLockUnlock(fLock);
+}
+
+void
+IOQcomWcn3990::setLinkCallback(WcnLinkEventFn fn, void *ctx)
+{
+	if (!fLock) return;
+	IOLockLock(fLock);
+	fLinkCb  = fn;
+	fLinkCtx = ctx;
+	IOLockUnlock(fLock);
+}
+
+WcnStaState
+IOQcomWcn3990::getStaState(void)
+{
+	if (!fLock) return kWcnStaInit;
+	IOLockLock(fLock);
+	WcnStaState s = fStaState;
+	IOLockUnlock(fLock);
+	return s;
+}
+
+bool
+IOQcomWcn3990::copyJoinedBss(WcnScanBss *out)
+{
+	if (!out || !fLock) return false;
+	IOLockLock(fLock);
+	bool ok = (fStaState >= kWcnStaAssoc);
+	if (ok) *out = fJoinedBss;
+	IOLockUnlock(fLock);
+	return ok;
+}
+
+void
+IOQcomWcn3990::copyWlanMac(uint8_t out[6])
+{
+	if (!out) return;
+	memcpy(out, fWlanMac, 6u);
 }
 
 uint32_t
@@ -2355,6 +4121,7 @@ sweet_wcn3990_run_scan(IOQcomICNSS *icnss)
 	if (!icnss) return kIOReturnBadArgument;
 	IOQcomWcn3990 *drv = new IOQcomWcn3990();
 	if (!drv) return kIOReturnNoMemory;
+	__atomic_store_n(&gActiveWcn3990Owned, false, __ATOMIC_RELEASE);
 	__atomic_store_n(&gActiveWcn3990, drv, __ATOMIC_RELEASE);
 	IOReturn rc = drv->runBringupAndScan(icnss);
 	__atomic_store_n(&gActiveWcn3990, (IOQcomWcn3990 *)NULL, __ATOMIC_RELEASE);
@@ -2362,11 +4129,45 @@ sweet_wcn3990_run_scan(IOQcomICNSS *icnss)
 	return rc;
 }
 
+IOReturn
+sweet_wcn3990_start_runtime(IOQcomICNSS *icnss)
+{
+	if (!icnss) return kIOReturnBadArgument;
+	if (__atomic_load_n(&gActiveWcn3990, __ATOMIC_ACQUIRE) != NULL) return kIOReturnSuccess;
+	IOQcomWcn3990 *drv = new IOQcomWcn3990();
+	if (!drv) return kIOReturnNoMemory;
+	__atomic_store_n(&gActiveWcn3990Owned, true, __ATOMIC_RELEASE);
+	__atomic_store_n(&gActiveWcn3990, drv, __ATOMIC_RELEASE);
+	IOReturn rc = drv->startRuntime(icnss);
+	if (rc != kIOReturnSuccess) {
+		__atomic_store_n(&gActiveWcn3990, (IOQcomWcn3990 *)NULL, __ATOMIC_RELEASE);
+		__atomic_store_n(&gActiveWcn3990Owned, false, __ATOMIC_RELEASE);
+		delete drv;
+	}
+	return rc;
+}
+
+IOQcomWcn3990 *
+sweet_wcn3990_get_active(void)
+{
+	return __atomic_load_n(&gActiveWcn3990, __ATOMIC_ACQUIRE);
+}
+
 void
 sweet_wcn3990_stop(void)
 {
-	IOQcomWcn3990 *drv = __atomic_load_n(&gActiveWcn3990, __ATOMIC_ACQUIRE);
-	if (drv) drv->stop();
+	bool owned = __atomic_load_n(&gActiveWcn3990Owned, __ATOMIC_ACQUIRE);
+	if (owned) {
+		IOQcomWcn3990 *drv = __atomic_exchange_n(&gActiveWcn3990, (IOQcomWcn3990 *)NULL, __ATOMIC_ACQ_REL);
+		__atomic_store_n(&gActiveWcn3990Owned, false, __ATOMIC_RELEASE);
+		if (drv) {
+			drv->stop();
+			delete drv;
+		}
+	} else {
+		IOQcomWcn3990 *drv = __atomic_load_n(&gActiveWcn3990, __ATOMIC_ACQUIRE);
+		if (drv) drv->stop();
+	}
 }
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

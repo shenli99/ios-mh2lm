@@ -3029,24 +3029,34 @@ IOQcomICNSS::runWlfwProbeWork(void)
 		return;
 	}
 
+	bool keepMissionLive = false;
 #if !defined(SWEET_ICNSS_HOST_TEST)
-	/* Step 17b (W3b): Native WCN3990 CE64 + HTC + WMI-TLV bring-up & 2.4G/5G Wi-Fi scan! */
-	uint32_t wifiMode = 1u; /* 0 = skip W3b scan, 1 = run W3b CE/HTC/WMI scan */
+	/* Step 17b (W3b/W4a): Native WCN3990 CE64 + HTC + HTT64 + WMI-TLV runtime!
+	 *   sweetwifi=0 : skip WCN3990 (W3a probe only, return to WLAN_MODE=OFF)
+	 *   sweetwifi=1 : persistent W4a runtime (stays live in MISSION mode until shutdown)
+	 *   sweetwifi=2 : legacy W3b one-shot scan + WLAN_MODE=OFF */
+	uint32_t wifiMode = 1u;
 	(void)PE_parse_boot_argn("sweetwifi", &wifiMode, sizeof(wifiMode));
-	if (wifiMode != 0u && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+	if (wifiMode == 1u && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		IOReturn w4aRc = sweet_wcn3990_start_runtime(this);
+		SWEET_LOG_INFO("SWEET ICNSS: planID=W4a phase=wcn3990-runtime result=%d\n", w4aRc);
+		if (w4aRc == kIOReturnSuccess) {
+			keepMissionLive = true;
+		}
+	} else if (wifiMode == 2u && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
 		IOReturn w3bRc = sweet_wcn3990_run_scan(this);
 		SWEET_LOG_INFO("SWEET ICNSS: planID=W3b phase=wcn3990-scan result=%d\n", w3bRc);
 	}
 #endif
 
-	/* Step 18 (W3a): Ensure WCN3990 is cleanly in WLAN_MODE=OFF after scan/probe.
-	 * When W3b ran, IOQcomWcn3990::stop() already called disableWlanForTeardown()
-	 * BEFORE freeing CE rings/DMA (matches ath10k_snoc_hif_power_down). */
-	uint16_t modeOffErr = 0u;
-	IOReturn modeOffRc = disableWlanForTeardown(&modeOffErr);
-	if (modeOffRc != kIOReturnSuccess) {
-		rollbackW3a();
-		return;
+	/* Step 18 (W3a): Return to WLAN_MODE=OFF unless W4a persistent runtime owns MISSION mode. */
+	if (!keepMissionLive) {
+		uint16_t modeOffErr = 0u;
+		IOReturn modeOffRc = disableWlanForTeardown(&modeOffErr);
+		if (modeOffRc != kIOReturnSuccess) {
+			rollbackW3a();
+			return;
+		}
 	}
 
 	IOLockLock(fLock);
@@ -3054,8 +3064,9 @@ IOQcomICNSS::runWlfwProbeWork(void)
 	IOLockUnlock(fLock);
 
 	SWEET_LOG_INFO(
-	    "SWEET ICNSS: planID=W3a phase=w3a-ready result=0 mmio=1 ce-irq=%u spurious=%u dma-ok=1 mode-rt=1 cb-fsr=%#x\n",
-	    fCeIrqCountReg, __atomic_load_n(&fCeIrqSpurious, __ATOMIC_RELAXED), cbFsr);
+	    "SWEET ICNSS: planID=W3a phase=w3a-ready result=0 mmio=1 ce-irq=%u spurious=%u dma-ok=1 mode-rt=%u live=%u cb-fsr=%#x\n",
+	    fCeIrqCountReg, __atomic_load_n(&fCeIrqSpurious, __ATOMIC_RELAXED),
+	    keepMissionLive ? 0u : 1u, keepMissionLive ? 1u : 0u, cbFsr);
 }
 
 void

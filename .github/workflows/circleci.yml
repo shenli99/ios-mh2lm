@@ -1067,6 +1067,17 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'SWEET WIFI: planID=W3b phase=w3b-pdev-stats'
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'SWEET WIFI: planID=W3b phase=w3b-xray'
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'SWEET WIFI: planID=W3b phase=w3b-xray2'
+            # 0277: W4a persistent WCN3990 runtime + 64-bit HTT data plane + WMI-TLV STA control plane + BearSSL WPA2-PSK 4-way handshake.
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomWpaCrypto.cpp'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWpaCrypto.h 'ioQcomWpaDerivePtk('
+            require_marker xnu/iokit/Kernel/arm/IOQcomWpaCrypto.h 'ioQcomWpaAesKeyUnwrap('
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'sweet_wcn3990_start_runtime(this)'
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W4a phase=wcn3990-runtime result=%d'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'ioQcomWcnEncodeWmiPeerAssoc('
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'ioQcomWcnEncodeWmiVdevInstallKey('
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'ioQcomWcnEncodeHttTxFrm64('
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'SWEET WIFI: planID=W4a phase=w4a-ready result=0'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'SWEET WIFI: planID=W4a phase=sta-join result=0'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

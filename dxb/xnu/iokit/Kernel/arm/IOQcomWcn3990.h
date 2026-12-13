@@ -1,18 +1,17 @@
 /*
- * Qualcomm SM8150 WCN3990 Native SNOC Wi-Fi Driver (IOQcomWcn3990) — W3b Bring-Up.
+ * Qualcomm SM8150 WCN3990 Native SNOC Wi-Fi Driver (IOQcomWcn3990) — W3b/W4a Runtime.
  *
  * Self-contained XNU C++ driver layered strictly on top of single-writer IOQcomICNSS:
- *   - Copy Engine (CE0 TX HTC, CE1 RX HTT+HTC, CE2 RX WMI, CE3 TX WMI) with
- *     64-bit WCN3990 descriptors, DDR RRI, contiguous Stage-1 IOVA DMA pools
- *     (zero per-packet map/unmap, zero leaks), and level-high GICv3 CE IRQs
- *     (mask-in-ISR -> thread_call drain -> clear HOST_IS -> unmask).
- *   - HTC handshake: READY (1) -> CONNECT_SERVICE (2) for HTT (0x0300) &
- *     WMI_CONTROL (0x0100) -> SETUP_COMPLETE_EX (5).
- *   - WMI-TLV handshake & live 2.4G/5G scan:
- *     SERVICE_READY (0x0001) -> host_memory_chunk alloc -> INIT (0x0001) ->
- *     READY (0x0002) -> VDEV_CREATE (0x5001, STA) -> SCAN_CHAN_LIST (0x3003) ->
- *     START_SCAN (0x3001) -> live MGMT_RX (0x7001) Beacon/ProbeResp parsing ->
- *     SCAN_EVENT COMPLETED (0x3001) -> clean teardown.
+ *   - Copy Engine (CE0..CE4, CE8..CE11) with 64-bit WCN3990 descriptors, DDR RRI,
+ *     contiguous Stage-1 IOVA DMA pools (zero per-packet map/unmap, zero leaks),
+ *     and level-high GICv3 CE IRQs (mask-in-ISR -> thread_call drain -> unmask).
+ *   - HTC handshake + 2-credit WMI flow control + creditless HTT CE4/CE1 data pipes.
+ *   - 64-bit HTT data plane (TX_FRM / TX_COMPL_IND / PEER_MAP / PEER_UNMAP /
+ *     SEC_IND / RX_IN_ORD_PADDR_IND with O(1) RX buffer lookup & ring replenish).
+ *   - WMI-TLV control plane (INIT / PDEV / REGDOMAIN / VDEV / SCAN / PEER_CREATE /
+ *     VDEV_START / MGMT_TX_SEND / PEER_ASSOC / VDEV_UP / VDEV_INSTALL_KEY /
+ *     PEER_SET_PARAM / VDEV_DOWN / VDEV_STOP / PEER_DELETE).
+ *   - 802.11 STA Auth/Assoc + Open & WPA2-PSK (4-way EAPOL via IOQcomWpaCrypto).
  */
 #ifndef IOQCOM_WCN3990_H
 #define IOQCOM_WCN3990_H
@@ -48,18 +47,53 @@ enum : uint32_t {
 	kWcnHttRxBufSize            = 1920u, /* HTT_RX_BUF_SIZE (multiple of 128B) */
 	kWcnHttFragDescCount        = 256u,  /* 256 * 72B = 18432B in 20KiB DMA */
 	kWcnHttFragDescSize64       = 72u,   /* sizeof(struct htt_msdu_ext_desc_64) */
+	kWcnHttTxSlots              = 64u,   /* 64 * 2048B = 128KiB contiguous DMA */
+	kWcnMgmtTxSlots             = 16u,   /* 16 * 2048B = 32KiB contiguous DMA */
+	kWcnHttRxDescSize           = 360u,  /* sizeof(struct htt_rx_desc) on WCN3990 (0x168) */
+	kWcnHttRxAttnOff            = 4u,    /* offsetof(htt_rx_desc, attention.flags) */
+	kWcnHttRxMsduStartInfo1Off  = 0x24u, /* offsetof(htt_rx_desc, msdu_start.common.info1) */
+	kWcnHttRxAttnMsduDone       = 0x80000000u,
+	kWcnHttRxAttnFcsErr         = 0x40000000u,
+	kWcnHttRxAttnDecryptErr     = 0x20000000u,
+	kWcnHttRxAttnTkipMicErr     = 0x10000000u,
+	kWcnHttRxDecapRaw           = 0u,
+	kWcnHttRxDecapNwifi         = 1u,
+	kWcnHttRxDecapEth2          = 2u,
+	kWcnHttRxDecap8023Snap      = 3u,
+
+	/* HTT H2T & T2H message types (LG SM8150 ath10k/htt.h). */
 	kWcnHttMsgVerReq            = 0u,    /* HTT_H2T_MSG_TYPE_VERSION_REQ */
+	kWcnHttMsgTxFrm             = 1u,    /* HTT_H2T_MSG_TYPE_TX_FRM */
 	kWcnHttMsgRxRingCfg         = 2u,    /* HTT_H2T_MSG_TYPE_RX_RING_CFG */
 	kWcnHttMsgAggrCfg           = 5u,    /* HTT_H2T_MSG_TYPE_AGGR_CFG */
 	kWcnHttMsgFragDescBankCfg   = 6u,    /* HTT_H2T_MSG_TYPE_FRAG_DESC_BANK_CFG */
 	kWcnHttT2hVerConf           = 0u,    /* HTT_T2H_MSG_TYPE_VERSION_CONF */
+	kWcnHttT2hPeerMap           = 3u,    /* HTT_T2H_MSG_TYPE_PEER_MAP */
+	kWcnHttT2hPeerUnmap         = 4u,    /* HTT_T2H_MSG_TYPE_PEER_UNMAP */
+	kWcnHttT2hTxCompl           = 7u,    /* HTT_T2H_MSG_TYPE_TX_COMPL_IND */
+	kWcnHttT2hSecInd            = 0x0bu, /* HTT_T2H_MSG_TYPE_SEC_IND */
+	kWcnHttT2hRxInOrdPaddr      = 0x12u, /* HTT_TLV_T2H_MSG_TYPE_RX_IN_ORD_PADDR_IND */
+
+	/* HTT_DATA_TX_DESC_FLAGS0 / FLAGS1 bits (ath10k/htt.h:143-165). */
+	kWcnHttTxFlags0MacHdr       = (1u << 0),
+	kWcnHttTxFlags0NoAggr       = (1u << 1),
+	kWcnHttTxFlags0NoEncrypt    = (1u << 2),
+	kWcnHttTxFlags0NoClassify   = (1u << 3),
+	kWcnHttTxPktTypeRaw         = 0u,
+	kWcnHttTxPktTypeNwifi       = 1u,
+	kWcnHttTxPktTypeEth         = 2u,
+	kWcnHttTxPktTypeMgmt        = 3u,
+	kWcnHttTxFlags1Postponed    = (1u << 11),
+	kWcnHttTxExtTidNonQos       = 16u,
+	kWcnHttTxExtTidMgmt         = 17u,
+	kWcnHttTxPrefetchMax        = 50u,
 	/* Normal STA/scan RX ring flags (LG G8X qcacld-3.0 htt_h2t.c:520-571):
 	 * MGMT_RX=0 so WCN3990 delivers Beacons/ProbeResps via WMI_MGMT_RX_EVENTID. */
 	kWcnHttRxFlagsScan          = 0x0fc2u,
 	kWcnMaxHostMemChunks        = 16u,
 	kWcnMaxHostMemChunkBytes    = 131072u, /* 128 KiB contiguous chunk cap */
 	kWcnMaxScanBss              = 64u,
-	kWcnScanChanCount           = 22u,   /* 13x 2.4 GHz + 9x 5 GHz non-DFS */
+	kWcnScanChanCount           = 26u,   /* 13x 2.4 GHz + 13x 5 GHz (36..64, 149..165) */
 
 	/* WCN3990 CE per-pipe register offsets (LG SM8150 ath10k/hw.c). */
 	kWcnCeRegSrBaseLo           = 0x00u,
@@ -110,7 +144,18 @@ enum : uint32_t {
 	kWcnWmiCmdPdevSetParam      = 0x4003u,
 	kWcnWmiCmdVdevCreate        = 0x5001u,
 	kWcnWmiCmdVdevDelete        = 0x5002u,
+	kWcnWmiCmdVdevStartRequest  = 0x5003u,
+	kWcnWmiCmdVdevUp            = 0x5005u,
+	kWcnWmiCmdVdevStop          = 0x5006u,
+	kWcnWmiCmdVdevDown          = 0x5007u,
 	kWcnWmiCmdVdevSetParam      = 0x5008u,
+	kWcnWmiCmdVdevInstallKey    = 0x5009u,
+	kWcnWmiCmdPeerCreate        = 0x6001u,
+	kWcnWmiCmdPeerDelete        = 0x6002u,
+	kWcnWmiCmdPeerSetParam      = 0x6004u,
+	kWcnWmiCmdPeerAssoc         = 0x6005u,
+	kWcnWmiCmdMgmtTx            = 0x7006u,
+	kWcnWmiCmdMgmtTxSend        = 0x7008u,
 	kWcnWmiCmdStaPsParam        = 0x9002u,
 	kWcnWmiCmdRequestStats      = 0x16001u,
 
@@ -121,7 +166,12 @@ enum : uint32_t {
 	kWcnWmiEvChanInfo           = 0x4002u,
 	kWcnWmiEvPhyErr             = 0x4003u,
 	kWcnWmiEvSvcReadyExt        = 0x4009u,
+	kWcnWmiEvVdevStartResp      = 0x5001u,
+	kWcnWmiEvVdevStopped        = 0x5002u,
+	kWcnWmiEvPeerStaKickout     = 0x6001u,
+	kWcnWmiEvPeerAssocConf      = 0x6006u,
 	kWcnWmiEvMgmtRx             = 0x7001u,
+	kWcnWmiEvMgmtTxCompl        = 0x7006u,
 	kWcnWmiEvUpdateStats        = 0x1d004u,
 	kWcnWmiEvRegChanListCc      = 0x3a001u,
 
@@ -136,6 +186,9 @@ enum : uint32_t {
 	kWcnWmiTagReadyEv           = 35u,
 	kWcnWmiTagScanEv            = 36u,
 	kWcnWmiTagChanInfoEv        = 38u,
+	kWcnWmiTagVdevStartRespEv   = 40u,
+	kWcnWmiTagVdevStoppedEv     = 41u,
+	kWcnWmiTagPeerKickoutEv     = 43u,
 	kWcnWmiTagMgmtRxHdr         = 44u,
 	kWcnWmiTagStatsEv           = 70u,
 	kWcnWmiTagInitCmd           = 74u,
@@ -149,11 +202,41 @@ enum : uint32_t {
 	kWcnWmiTagPdevSetParamCmd   = 82u,
 	kWcnWmiTagVdevCreateCmd     = 86u,
 	kWcnWmiTagVdevDeleteCmd     = 87u,
+	kWcnWmiTagVdevStartCmd      = 88u,
+	kWcnWmiTagVdevUpCmd         = 92u,
+	kWcnWmiTagVdevStopCmd       = 93u,
+	kWcnWmiTagVdevDownCmd       = 94u,
 	kWcnWmiTagVdevSetParamCmd   = 95u,
+	kWcnWmiTagVdevInstallKeyCmd = 96u,
+	kWcnWmiTagPeerCreateCmd     = 97u,
+	kWcnWmiTagPeerDeleteCmd     = 98u,
+	kWcnWmiTagPeerSetParamCmd   = 100u,
+	kWcnWmiTagPeerAssocCmd      = 101u,
+	kWcnWmiTagVhtRateSet        = 102u,
 	kWcnWmiTagStaPsParamCmd     = 109u,
 	kWcnWmiTagRequestStatsCmd   = 143u,
+	kWcnWmiTagMgmtTxCmd         = 422u,
+	kWcnWmiTagMgmtTxComplEv     = 423u,
 	kWcnWmiStatPdev             = (1u << 2),
 	kWcnWmiStatMib              = (1u << 7),
+
+	/* WMI-TLV STA peer/cipher/key constants (ath10k/wmi.h & wmi-tlv.h). */
+	kWcnWmiPeerParamAuthorize   = 0x03u,
+	kWcnWmiPeerParamDummyVar    = 0xffu,
+	kWcnWmiPeerFlagAuth         = 0x00000001u,
+	kWcnWmiPeerFlagQos          = 0x00000002u,
+	kWcnWmiPeerFlagNeedPtk4Way  = 0x00000004u,
+	kWcnWmiPeerFlagNeedGtk2Way  = 0x00000010u,
+	kWcnWmiPeerFlagPmf          = 0x00000100u,
+	kWcnWmiPeerFlagHt           = 0x00001000u,
+	kWcnWmiPeerFlagVht          = 0x00004000u,
+	kWcnWmiKeyFlagPairwise      = 0x00u,
+	kWcnWmiKeyFlagGroup         = 0x01u,
+	kWcnWmiKeyFlagTxUsage       = 0x02u,
+	kWcnWmiCipherNone           = 0u,
+	kWcnWmiCipherTkip           = 2u,
+	kWcnWmiCipherAesCcm         = 4u,
+	kWcnWmiCipherAesGcm         = 9u,
 
 	/* WMI-TLV PDEV & VDEV parameter IDs (verified from LG SM8150 ath10k/wmi-tlv.h). */
 	kWcnWmiPdevParamTxChainMask = 0x01u,
@@ -230,7 +313,69 @@ struct WcnScanBss {
 	uint8_t  security;
 	uint8_t  ssidLen;
 	char     ssid[33];
+	uint8_t  ssidRaw[32];
+	uint16_t beaconInterval;
+	uint16_t capInfo;
+	uint16_t ieLen;
+	uint8_t  ies[512];
+	uint8_t  rsnIeLen;
+	uint8_t  rsnIe[64];
+	bool     hasPmfCapable;
+	bool     hasPmfRequired;
+	bool     hasSha256Akm;
 	uint32_t seenCount;
+};
+
+enum WcnStaState : uint8_t {
+	kWcnStaInit      = 0u,
+	kWcnStaScan      = 1u,
+	kWcnStaAuth      = 2u,
+	kWcnStaAssoc     = 3u,
+	kWcnStaHandshake = 4u,
+	kWcnStaRun       = 5u,
+};
+
+enum WcnLinkEventType : uint8_t {
+	kWcnLinkEvScanDone  = 1u,
+	kWcnLinkEvAssocDone = 2u,
+	kWcnLinkEvLinkUp    = 3u,
+	kWcnLinkEvLinkDown  = 4u,
+};
+
+typedef void (*WcnRxDataFn)(void *ctx, const uint8_t *ethFrame, uint32_t len);
+typedef void (*WcnLinkEventFn)(void *ctx, WcnLinkEventType ev, int32_t statusOrReason);
+
+struct WcnJoinConfig {
+	uint8_t  bssid[6];
+	bool     hasBssid;
+	uint8_t  ssid[32];
+	uint8_t  ssidLen;
+	uint16_t freqMhz;
+	uint8_t  security; /* WcnBssSecurity */
+	uint8_t  passphrase[64];
+	uint8_t  passphraseLen;
+	uint8_t  pmk[32];
+	bool     hasPmk;
+	bool     useSha256Akm;
+};
+
+struct WcnWmiPeerAssocParams {
+	uint8_t  bssid[6];
+	uint32_t vdevId;
+	uint32_t assocId;
+	uint32_t flags;
+	uint32_t caps;
+	uint32_t listenIntval;
+	uint32_t htCaps;
+	uint32_t vhtCaps;
+	uint32_t nss;
+	uint32_t phyMode;
+	uint8_t  legacyRates[16];
+	uint32_t numLegacyRates;
+	uint8_t  htRates[16];
+	uint32_t numHtRates;
+	uint32_t vhtRxMcsMap;
+	uint32_t vhtTxMcsMap;
 };
 
 struct WcnWmiHostMemReq {
@@ -255,6 +400,9 @@ struct WcnWmiSvcReadyInfo {
 	uint32_t svcBitmapWords;
 	uint32_t numMemReqs;
 	bool     hasRxFullReorder;
+	bool     hasMgmtTxWmi;
+	bool     hasMgmtTxHtt;
+	bool     hasPeerAssocConf;
 	uint32_t tlvCount;
 	uint16_t tlvTags[6];
 	uint16_t tlvLens[6];
@@ -333,6 +481,13 @@ struct Wcn3990Snapshot {
 	uint32_t mgmtRxCount;
 	uint32_t bssCount;
 	bool     w3bReady;
+	bool     runtimeActive;
+	uint8_t  staState;
+	uint32_t dataTxSubmitted;
+	uint32_t dataTxCompleted;
+	uint32_t dataRxDelivered;
+	uint32_t eapolRxCount;
+	uint32_t eapolTxCount;
 };
 
 /* Standalone WMI-TLV & 802.11 Beacon/ProbeResp codecs (pure, host-testable). */
@@ -380,15 +535,84 @@ bool ioQcomWcnEncodeHttRxRingCfg64(uint64_t idxShadowIova, uint64_t ringBaseIova
 bool ioQcomWcnEncodeHttAggrCfg(uint8_t maxAmpdu, uint8_t maxAmsdu,
     uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 
+/* W4a WMI-TLV STA codecs & 802.11 management frame builders/parsers (pure, host-testable). */
+bool ioQcomWcnEncodeWmiVdevStart(uint32_t vdevId, uint16_t freqMhz, uint16_t bcnInterval,
+    uint8_t dtimPeriod, const uint8_t *ssid, uint32_t ssidLen,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut);
+bool ioQcomWcnEncodeWmiVdevUp(uint32_t vdevId, uint32_t assocId, const uint8_t bssid[6],
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut);
+bool ioQcomWcnEncodeWmiVdevDown(uint32_t vdevId, uint8_t *buf, uint32_t cap, uint32_t *lenOut);
+bool ioQcomWcnEncodeWmiVdevStop(uint32_t vdevId, uint8_t *buf, uint32_t cap, uint32_t *lenOut);
+bool ioQcomWcnEncodeWmiPeerCreate(uint32_t vdevId, const uint8_t peerMac[6], uint32_t peerType,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut);
+bool ioQcomWcnEncodeWmiPeerDelete(uint32_t vdevId, const uint8_t peerMac[6],
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut);
+bool ioQcomWcnEncodeWmiPeerSetParam(uint32_t vdevId, const uint8_t peerMac[6],
+    uint32_t paramId, uint32_t paramValue, uint8_t *buf, uint32_t cap, uint32_t *lenOut);
+bool ioQcomWcnEncodeWmiPeerAssoc(const WcnWmiPeerAssocParams &p,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut);
+bool ioQcomWcnEncodeWmiVdevInstallKey(uint32_t vdevId, const uint8_t peerMac[6],
+    uint32_t keyIdx, uint32_t keyFlags, uint32_t cipher,
+    const uint8_t *keyData, uint32_t keyLen,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut);
+bool ioQcomWcnEncodeWmiMgmtTxSend(uint32_t vdevId, uint32_t descId, uint16_t chanFreqMhz,
+    uint64_t framePaddr, const uint8_t *frame, uint32_t frameLen,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut);
+
+bool ioQcomWcnDecodeWmiVdevStartResp(const uint8_t *tlvBuf, uint32_t tlvLen,
+    uint32_t *vdevIdOut, uint32_t *statusOut);
+bool ioQcomWcnDecodeWmiPeerKickout(const uint8_t *tlvBuf, uint32_t tlvLen, uint8_t peerMacOut[6]);
+bool ioQcomWcnDecodeWmiMgmtTxCompl(const uint8_t *tlvBuf, uint32_t tlvLen,
+    uint32_t *descIdOut, uint32_t *statusOut);
+
+bool ioQcomWcnBuildAuthReq(const uint8_t da[6], const uint8_t sa[6], uint16_t seqNum,
+    uint8_t *out, uint32_t cap, uint32_t *lenOut);
+bool ioQcomWcnParseAuthResp(const uint8_t *frame, uint32_t frameLen,
+    const uint8_t expectBssid[6], uint16_t *authSeqOut, uint16_t *statusOut);
+bool ioQcomWcnBuildAssocReq(const uint8_t da[6], const uint8_t sa[6], uint16_t seqNum,
+    const uint8_t *ssid, uint32_t ssidLen, bool is5g,
+    const uint8_t *rsnIe, uint32_t rsnIeLen,
+    uint8_t *out, uint32_t cap, uint32_t *lenOut);
+bool ioQcomWcnParseAssocResp(const uint8_t *frame, uint32_t frameLen,
+    const uint8_t expectBssid[6], uint16_t *statusOut, uint16_t *aidOut);
+bool ioQcomWcnBuildDeauthFrame(const uint8_t da[6], const uint8_t sa[6], uint16_t seqNum,
+    uint16_t reasonCode, uint8_t *out, uint32_t cap, uint32_t *lenOut);
+
+/* W4a 64-bit HTT data plane codecs (pure, host-testable). */
+bool ioQcomWcnEncodeHttTxFrm64(uint8_t vdevId, uint8_t pktType, uint8_t extTid,
+    bool noEncrypt, uint16_t msduId, uint64_t fragDescOrBufPaddr, uint16_t peerId,
+    uint16_t offchanFreq, const uint8_t *frame, uint32_t frameLen,
+    uint8_t *outHttPayload, uint32_t cap, uint32_t *lenOut);
+bool ioQcomWcnDecodeHttTxCompl(const uint8_t *httPayload, uint32_t len,
+    uint8_t *statusOut, uint16_t *msduIdsOut, uint32_t maxIds, uint32_t *countOut);
+bool ioQcomWcnDecodeHttPeerMap(const uint8_t *httPayload, uint32_t len,
+    uint8_t *vdevIdOut, uint16_t *peerIdOut, uint8_t macOut[6]);
+bool ioQcomWcnDecodeHttPeerUnmap(const uint8_t *httPayload, uint32_t len, uint16_t *peerIdOut);
+bool ioQcomWcnDecodeHttSecInd(const uint8_t *httPayload, uint32_t len,
+    uint8_t *secTypeOut, bool *isUnicastOut, uint16_t *peerIdOut);
+bool ioQcomWcnConvertRxToEthernet(const uint8_t *msduPayload, uint32_t msduLen, uint8_t decapFmt,
+    uint8_t *outEth, uint32_t outCap, uint32_t *outLen);
+
 class IOQcomWcn3990 {
 public:
 	IOQcomWcn3990(void);
 	virtual ~IOQcomWcn3990(void);
 
 	IOReturn runBringupAndScan(IOQcomICNSS *icnss);
+	IOReturn startRuntime(IOQcomICNSS *icnss);
 	void     stop(void);
 	void     copySnapshot(Wcn3990Snapshot *out);
 	uint32_t copyScanResults(WcnScanBss *out, uint32_t maxCount);
+	IOReturn triggerScan(const uint16_t *freqsMhz, uint32_t count,
+	    const uint8_t *ssid = NULL, uint32_t ssidLen = 0u);
+	IOReturn joinNetwork(const WcnJoinConfig &cfg);
+	IOReturn leaveNetwork(void);
+	IOReturn sendEthernetFrame(const uint8_t *ethFrame, uint32_t len, bool noEncrypt = false);
+	void     setRxDataCallback(WcnRxDataFn fn, void *ctx);
+	void     setLinkCallback(WcnLinkEventFn fn, void *ctx);
+	WcnStaState getStaState(void);
+	bool     copyJoinedBss(WcnScanBss *out);
+	void     copyWlanMac(uint8_t out[6]);
 
 	/* Virtual hooks for deterministic single-threaded host tests. */
 	virtual bool waitFlag(const bool *flag, uint32_t timeoutMs);
@@ -435,6 +659,15 @@ private:
 	IOReturn wmiSendCmd(uint32_t cmdId, const void *tlv, uint32_t tlvLen);
 	IOReturn setupHtt(void);
 	void     freeHttResources(void);
+	IOReturn bringupCore(IOQcomICNSS *icnss);
+	IOReturn sendMgmtFrame(const uint8_t *frame, uint32_t len, uint16_t freqMhz);
+	IOReturn sendHttTxFrame(const uint8_t *frame, uint32_t len, uint8_t pktType,
+	    uint8_t extTid, bool noEncrypt, uint16_t offchanFreq = 0u);
+	void     handleHttRxInOrdPaddr(const uint8_t *payload, uint32_t len);
+	void     replenishHttRxSlot(uint64_t paddr, uint8_t *slotVa);
+	bool     lookupHttRxBuf(uint64_t paddr, uint8_t **vaOut);
+	void     handleEapolRx(const uint8_t *ethFrame, uint32_t ethLen);
+	void     emitLinkEvent(WcnLinkEventType ev, int32_t statusOrReason);
 	IOReturn allocHostMemChunks(const WcnWmiSvcReadyInfo &svc);
 	void     freeHostMemChunks(void);
 	void     wakeWaiters(void);
@@ -454,9 +687,18 @@ private:
 	IOQcomIcnssDmaBuf fHttRxIdxDma;
 	IOQcomIcnssDmaBuf fHttRxBufChunks[kWcnHttRxBufChunkCount];
 	IOQcomIcnssDmaBuf fHttFragDescDma;
+	IOQcomIcnssDmaBuf fHttTxBufDma;
+	IOQcomIcnssDmaBuf fMgmtTxBufDma;
 	IOQcomIcnssDmaBuf fHostChunksDma[kWcnMaxHostMemChunks];
 	WcnWmiHostMemChunk fHostChunks[kWcnMaxHostMemChunks];
 	uint32_t          fHostChunkCount;
+	uint32_t          fHttRxWriteIdx;
+	uint64_t          fHttTxInFlightMask;
+	uint32_t          fMgmtTxNextSlot;
+	uint16_t          fMgmtSeqNum;
+	uint32_t          fScanNextId;
+	uint8_t           fWlanMac[6];
+	bool              fRuntimeActive;
 
 	bool           fCeReady;
 	bool           fHtcReady;
@@ -539,10 +781,59 @@ private:
 	WcnWmiPdevStats fPdevStats;
 	uint32_t       fBssCount;
 	WcnScanBss     fBssList[kWcnMaxScanBss];
+
+	/* W4a STA / HTT / WPA2 4-way handshake state. */
+	WcnStaState    fStaState;
+	WcnScanBss     fJoinedBss;
+	bool           fVdevStarted;
+	bool           fVdevStartRespOk;
+	bool           fVdevStartRespSeen;
+	bool           fVdevStoppedSeen;
+	bool           fPeerCreated;
+	bool           fPeerMapSeen;
+	bool           fPeerUnmapSeen;
+	uint16_t       fApPeerId;
+	bool           fAuthRespSeen;
+	uint16_t       fAuthRespStatus;
+	bool           fAssocRespSeen;
+	uint16_t       fAssocRespStatus;
+	uint16_t       fAssocAid;
+	bool           fSecIndSeen;
+	uint32_t       fSecIndCount;
+	uint8_t        fJoinBssid[6];
+	uint16_t       fJoinFreqMhz;
+	bool           fJoinSecured;
+	bool           fJoinUseSha256;
+	uint8_t        fJoinPmk[32];
+	uint8_t        fJoinRsnIe[32];
+	uint32_t       fJoinRsnIeLen;
+	uint8_t        fJoinSnonce[32];
+	uint8_t        fJoinPtk[48];
+	bool           fJoinPtkReady;
+	uint8_t        fJoinGtk[32];
+	uint32_t       fJoinGtkLen;
+	uint8_t        fJoinGtkIdx;
+	bool           fJoinGtkReady;
+	bool           fJoinM4Sent;
+	uint16_t       fJoinKeyDescVer;
+	bool           fKeysInstalled;
+	uint32_t       fDataTxSubmitted;
+	uint32_t       fDataTxCompleted;
+	uint32_t       fDataTxErrors;
+	uint32_t       fDataRxDelivered;
+	uint32_t       fDataRxDropped;
+	uint32_t       fEapolRxCount;
+	uint32_t       fEapolTxCount;
+	WcnRxDataFn    fRxDataCb;
+	void          *fRxDataCtx;
+	WcnLinkEventFn fLinkCb;
+	void          *fLinkCtx;
 };
 
-IOReturn sweet_wcn3990_run_scan(IOQcomICNSS *icnss);
-void     sweet_wcn3990_stop(void);
+IOReturn      sweet_wcn3990_run_scan(IOQcomICNSS *icnss);
+IOReturn      sweet_wcn3990_start_runtime(IOQcomICNSS *icnss);
+IOQcomWcn3990 *sweet_wcn3990_get_active(void);
+void          sweet_wcn3990_stop(void);
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */
 #endif /* __cplusplus */

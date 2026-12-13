@@ -40,6 +40,8 @@ wcn_cpp = (arm_dir / "IOQcomWcn3990.cpp").read_text()
 
 # ---- 1. Static architectural invariants ----
 assert "iokit/Kernel/arm/IOQcomWcn3990.cpp" in files_arm64
+assert "iokit/Kernel/arm/IOQcomWpaCrypto.cpp" in files_arm64
+assert "sweet_wcn3990_start_runtime(this)" in icnss_cpp
 assert "sweet_wcn3990_run_scan(this)" in icnss_cpp
 assert "sweet_wcn3990_stop();" in icnss_cpp
 assert "IOSleep(" not in wcn_cpp, "IOQcomWcn3990.cpp must not poll with IOSleep()"
@@ -73,6 +75,7 @@ typedef uintptr_t vm_offset_t;
 #define kIOReturnNoResources  (-10)
 #define kIOReturnAborted      (-11)
 #define kIOReturnIOError      (-12)
+#define kIOReturnNotPermitted (-13)
 struct MockLock { int locked; };
 typedef MockLock IOLock;
 typedef MockLock IOSimpleLock;
@@ -302,9 +305,12 @@ public:
 
 HARNESS_CPP = r"""
 #include "IOQcomWcn3990.h"
+#include "IOQcomWpaCrypto.h"
 #include "IOQcomICNSS.h"
 #include "IOQcomQRTR.h"
 #include "IOQcomQMI.h"
+#include "bearssl_hash.h"
+#include "bearssl_block.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -313,6 +319,111 @@ HARNESS_CPP = r"""
 #include <vector>
 #include <string>
 #include <map>
+
+/* Host-only FIPS 180-4 SHA-256 provider for BearSSL's br_sha256_* prototype
+ * (matches kernel osfmk/corecrypto/ccsha256_ltc_di.c). */
+static const uint32_t kHostSha256K[64] = {
+	0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+	0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+	0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+	0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+	0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+	0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+	0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+	0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+};
+static inline uint32_t hostRotr32(uint32_t x, unsigned n) { return (x >> n) | (x << (32u - n)); }
+static void hostSha256Compress(uint32_t h[8], const uint8_t b[64]) {
+	uint32_t w[64];
+	for (int i = 0; i < 16; ++i)
+		w[i] = ((uint32_t)b[i*4]<<24)|((uint32_t)b[i*4+1]<<16)|((uint32_t)b[i*4+2]<<8)|b[i*4+3];
+	for (int i = 16; i < 64; ++i) {
+		uint32_t s0 = hostRotr32(w[i-15],7)^hostRotr32(w[i-15],18)^(w[i-15]>>3);
+		uint32_t s1 = hostRotr32(w[i-2],17)^hostRotr32(w[i-2],19)^(w[i-2]>>10);
+		w[i] = w[i-16] + s0 + w[i-7] + s1;
+	}
+	uint32_t a=h[0],bb=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];
+	for (int i = 0; i < 64; ++i) {
+		uint32_t S1 = hostRotr32(e,6)^hostRotr32(e,11)^hostRotr32(e,25);
+		uint32_t ch = (e & f) ^ ((~e) & g);
+		uint32_t t1 = hh + S1 + ch + kHostSha256K[i] + w[i];
+		uint32_t S0 = hostRotr32(a,2)^hostRotr32(a,13)^hostRotr32(a,22);
+		uint32_t maj = (a & bb) ^ (a & c) ^ (bb & c);
+		uint32_t t2 = S0 + maj;
+		hh=g; g=f; f=e; e=d+t1; d=c; c=bb; bb=a; a=t1+t2;
+	}
+	h[0]+=a; h[1]+=bb; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+}
+extern "C" void br_sha256_init(br_sha256_context *cc) {
+	static const uint32_t iv[8] = {
+		0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
+		0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u
+	};
+	memcpy(cc->val, iv, sizeof(iv));
+	cc->count = 0;
+}
+extern "C" void br_sha256_update(br_sha256_context *cc, const void *data, size_t len) {
+	const uint8_t *p = (const uint8_t *)data;
+	size_t idx = (size_t)(cc->count & 63u);
+	cc->count += len;
+	if (idx > 0 && idx + len >= 64u) {
+		memcpy(cc->buf + idx, p, 64u - idx);
+		hostSha256Compress(cc->val, cc->buf);
+		p += 64u - idx; len -= 64u - idx; idx = 0;
+	}
+	while (len >= 64u) { hostSha256Compress(cc->val, p); p += 64u; len -= 64u; }
+	if (len > 0) memcpy(cc->buf + idx, p, len);
+}
+extern "C" void br_sha256_out(const br_sha256_context *cc, void *dst) {
+	br_sha256_context tmp = *cc;
+	uint64_t bits = tmp.count * 8u;
+	uint8_t pad = 0x80u;
+	br_sha256_update(&tmp, &pad, 1);
+	uint8_t z = 0;
+	while ((tmp.count & 63u) != 56u) br_sha256_update(&tmp, &z, 1);
+	uint8_t be[8];
+	for (int i = 0; i < 8; ++i) be[i] = (uint8_t)(bits >> (56 - i * 8));
+	br_sha256_update(&tmp, be, 8);
+	uint8_t *o = (uint8_t *)dst;
+	for (int i = 0; i < 8; ++i) {
+		o[i*4]=(uint8_t)(tmp.val[i]>>24); o[i*4+1]=(uint8_t)(tmp.val[i]>>16);
+		o[i*4+2]=(uint8_t)(tmp.val[i]>>8); o[i*4+3]=(uint8_t)tmp.val[i];
+	}
+}
+
+/* Host RFC 3394 AES-128 Key Wrap helper for simulated AP EAPOL M3 testing. */
+static void hostAes128EcbEnc(const uint8_t key[16], const uint8_t in[16], uint8_t out[16]) {
+	br_aes_ct_cbcenc_keys cx;
+	uint8_t iv[16] = {};
+	memcpy(out, in, 16);
+	br_aes_ct_cbcenc_init(&cx, key, 16);
+	br_aes_ct_cbcenc_run(&cx, iv, out, 16);
+}
+static std::vector<uint8_t> hostAesKeyWrap(const uint8_t kek[16], const uint8_t *plain, uint32_t plainLen) {
+	assert(plainLen >= 16 && (plainLen % 8) == 0);
+	uint32_t n = plainLen / 8;
+	uint8_t a[8] = { 0xa6,0xa6,0xa6,0xa6,0xa6,0xa6,0xa6,0xa6 };
+	std::vector<uint8_t> r(plain, plain + plainLen);
+	uint8_t in[16], out[16];
+	for (uint32_t j = 0; j < 6; ++j) {
+		for (uint32_t i = 1; i <= n; ++i) {
+			memcpy(in, a, 8);
+			memcpy(in + 8, r.data() + (i - 1) * 8, 8);
+			hostAes128EcbEnc(kek, in, out);
+			uint32_t t = n * j + i;
+			memcpy(a, out, 8);
+			a[4] ^= (uint8_t)((t >> 24) & 0xffu);
+			a[5] ^= (uint8_t)((t >> 16) & 0xffu);
+			a[6] ^= (uint8_t)((t >> 8) & 0xffu);
+			a[7] ^= (uint8_t)(t & 0xffu);
+			memcpy(r.data() + (i - 1) * 8, out + 8, 8);
+		}
+	}
+	std::vector<uint8_t> res(8 + plainLen);
+	memcpy(res.data(), a, 8);
+	memcpy(res.data() + 8, r.data(), plainLen);
+	return res;
+}
 
 int gMockRecursiveLockFaults = 0;
 int gMockDeferThreadCalls = 0;
@@ -598,6 +709,63 @@ static void runT1Codecs(void)
 	assert(ioQcomWcnEncodeHttAggrCfg(64u, 3u, buf, sizeof(buf), &outLen));
 	assert(outLen == 4u && buf[0] == kWcnHttMsgAggrCfg && buf[1] == 64u && buf[2] == 3u && buf[3] == 0u);
 	assert(!ioQcomWcnEncodeHttAggrCfg(0u, 3u, buf, sizeof(buf), &outLen));
+
+	/* W4a WMI-TLV STA codecs & HTT64 data plane codecs */
+	{
+		const uint8_t bssid[6] = { 0x10, 0x20, 0x30, 0x40, 0x50, 0x01 };
+		const uint8_t sta[6]   = { 0x98, 0xb8, 0xba, 0x13, 0x5d, 0x44 };
+		assert(ioQcomWcnEncodeWmiVdevStart(0u, 2437u, 100u, 1u, (const uint8_t *)"HomeNet", 7u, buf, sizeof(buf), &outLen));
+		assert(outLen == 108u && rdLe16(buf + 0) == 72u && rdLe16(buf + 2) == kWcnWmiTagVdevStartCmd);
+		assert(rdLe16(buf + 76) == 24u && rdLe16(buf + 78) == kWcnWmiTagChannel && rdLe32(buf + 80) == 2437u);
+
+		assert(ioQcomWcnEncodeWmiPeerCreate(0u, bssid, 0u, buf, sizeof(buf), &outLen));
+		assert(outLen == 20u && rdLe16(buf + 0) == 16u && rdLe16(buf + 2) == kWcnWmiTagPeerCreateCmd);
+
+		WcnWmiPeerAssocParams pa = {};
+		memcpy(pa.bssid, bssid, 6);
+		pa.vdevId = 0u; pa.assocId = 5u; pa.flags = kWcnWmiPeerFlagAuth | kWcnWmiPeerFlagNeedPtk4Way;
+		pa.numLegacyRates = 4u; pa.numHtRates = 8u;
+		assert(ioQcomWcnEncodeWmiPeerAssoc(pa, buf, sizeof(buf), &outLen));
+		assert(rdLe16(buf + 0) == 76u && rdLe16(buf + 2) == kWcnWmiTagPeerAssocCmd);
+		assert(rdLe16(buf + outLen - 20u) == 16u && rdLe16(buf + outLen - 18u) == kWcnWmiTagVhtRateSet);
+
+		uint8_t tk[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+		assert(ioQcomWcnEncodeWmiVdevInstallKey(0u, bssid, 0u, kWcnWmiKeyFlagPairwise, kWcnWmiCipherAesCcm, tk, 16u, buf, sizeof(buf), &outLen));
+		assert(outLen == 116u && rdLe16(buf + 0) == 92u && rdLe16(buf + 2) == kWcnWmiTagVdevInstallKeyCmd);
+		assert(rdLe32(buf + 4 + 20) == kWcnWmiCipherAesCcm && rdLe32(buf + 4 + 80) == 16u);
+		assert(rdLe16(buf + 96) == 16u && rdLe16(buf + 98) == kWcnWmiTagArrayByte && buf[100] == 1 && buf[115] == 16);
+
+		uint8_t auth[64]; uint32_t authLen = 0;
+		assert(ioQcomWcnBuildAuthReq(bssid, sta, 7u, auth, sizeof(auth), &authLen));
+		assert(authLen == 30u && auth[0] == 0xb0u);
+		assert(ioQcomWcnEncodeWmiMgmtTxSend(0u, 3u, 2437u, 0xa0100000ULL, auth, authLen, buf, sizeof(buf), &outLen));
+		assert(rdLe16(buf + 0) == 28u && rdLe16(buf + 2) == kWcnWmiTagMgmtTxCmd);
+		assert(rdLe32(buf + 4 + 12) == 0xa0100000u && rdLe32(buf + 4 + 20) == 30u && rdLe32(buf + 4 + 24) == 32u);
+
+		uint8_t ethSample[42] = {};
+		memcpy(ethSample, bssid, 6); memcpy(ethSample + 6, sta, 6); ethSample[12] = 0x08; ethSample[13] = 0x06;
+		assert(ioQcomWcnEncodeHttTxFrm64(0u, kWcnHttTxPktTypeEth, kWcnHttTxExtTidNonQos, true, 9u,
+		    0x00000001a0200000ULL, 0xffffu, 0u, ethSample, 42u, buf, sizeof(buf), &outLen));
+		assert(outLen == 20u + 44u && buf[0] == kWcnHttMsgTxFrm);
+		assert(buf[1] == ((kWcnHttTxPktTypeEth << 5) | kWcnHttTxFlags0NoEncrypt));
+		assert(rdLe16(buf + 4) == 42u && rdLe16(buf + 6) == 9u);
+		assert(rdLe32(buf + 8) == 0xa0200000u && rdLe32(buf + 12) == 0x1u);
+
+		/* Convert 802.11 QoS + Protected CCMP IV + LLC/SNAP -> Ethernet II */
+		uint8_t wifiRx[24 + 2 + 8 + 8 + 4] = {};
+		wifiRx[0] = 0x88u; /* QoS Data */
+		wifiRx[1] = 0x42u; /* FromDS | Protected */
+		memcpy(wifiRx + 4, sta, 6);
+		memcpy(wifiRx + 16, bssid, 6);
+		uint32_t llc = 24 + 2 + 8;
+		wifiRx[llc + 0] = 0xaa; wifiRx[llc + 1] = 0xaa; wifiRx[llc + 2] = 0x03;
+		wifiRx[llc + 6] = 0x88; wifiRx[llc + 7] = 0x8e;
+		wifiRx[llc + 8] = 0xde; wifiRx[llc + 9] = 0xad;
+		uint8_t ethOut[64]; uint32_t ethOutLen = 0;
+		assert(ioQcomWcnConvertRxToEthernet(wifiRx, sizeof(wifiRx), kWcnHttRxDecapNwifi, ethOut, sizeof(ethOut), &ethOutLen));
+		assert(ethOutLen == 18u && memcmp(ethOut, sta, 6) == 0 && memcmp(ethOut + 6, bssid, 6) == 0);
+		assert(ethOut[12] == 0x88u && ethOut[13] == 0x8eu && ethOut[14] == 0xdeu && ethOut[15] == 0xadu);
+	}
 	assert(!ioQcomWcnEncodeHttAggrCfg(64u, 32u, buf, sizeof(buf), &outLen));
 }
 
@@ -719,6 +887,18 @@ public:
 		else    ceDisableCalls[ceIdx]++;
 		return kIOReturnSuccess;
 	}
+	struct DmaMapEntry { uint64_t iova; void *va; size_t size; };
+	std::vector<DmaMapEntry> dmaMap;
+
+	void *resolveIova(uint64_t iova, size_t need = 1u) {
+		for (const auto &e : dmaMap) {
+			if (iova >= e.iova && iova + need <= e.iova + e.size) {
+				return (uint8_t *)e.va + (iova - e.iova);
+			}
+		}
+		return nullptr;
+	}
+
 	IOReturn hwAllocMapDma(uint64_t iova, size_t size, IOQcomIcnssDmaBuf *out) override {
 		void *mem = nullptr;
 		if (posix_memalign(&mem, 4096, size) != 0 || !mem) return kIOReturnNoMemory;
@@ -729,9 +909,15 @@ public:
 		out->size = size;
 		out->cookie = mem;
 		out->mapped = true;
+		dmaMap.push_back({ iova, mem, size });
 		return kIOReturnSuccess;
 	}
 	void hwUnmapFreeDma(IOQcomIcnssDmaBuf *buf) override {
+		if (buf && buf->iova != 0ULL) {
+			for (size_t i = 0; i < dmaMap.size(); ++i) {
+				if (dmaMap[i].iova == buf->iova) { dmaMap.erase(dmaMap.begin() + (ptrdiff_t)i); break; }
+			}
+		}
 		if (buf && buf->cookie) ::free(buf->cookie);
 		if (buf) memset(buf, 0, sizeof(*buf));
 	}
@@ -779,6 +965,56 @@ public:
 	bool sawVdevDelete = false;
 	uint32_t initChunkCount = 0;
 
+	/* W4a simulated AP / HTT64 state */
+	uint64_t httRxRingIova = 0ULL;
+	uint64_t httRxIdxIova = 0ULL;
+	uint64_t httFragBankIova = 0ULL;
+	uint32_t httRxReadIdx = 0u;
+	bool sawPeerCreate = false;
+	bool sawVdevStart = false;
+	bool sawAuthTx = false;
+	bool sawAssocTx = false;
+	bool sawPeerAssoc = false;
+	bool sawVdevUp = false;
+	bool sawPtkInstall = false;
+	bool sawGtkInstall = false;
+	bool sawPeerAuthorize = false;
+	bool sawDeauthTx = false;
+	bool sawVdevDown = false;
+	bool sawVdevStop = false;
+	bool sawPeerDelete = false;
+	uint32_t httDataTxCount = 0u;
+	uint8_t apBssid[6] = { 0x10, 0x20, 0x30, 0x40, 0x50, 0x01 };
+	uint8_t staMac[6]  = { 0x98, 0xb8, 0xba, 0x13, 0x5d, 0x44 };
+	uint8_t apAnonce[32] = {};
+	uint8_t apPmk[32] = {};
+	uint8_t apPtk[48] = {};
+	uint8_t apGtk[16] = { 0x91,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0x9b,0x9c,0x9d,0x9e,0x9f,0xa0 };
+
+	void injectHttRxEthernet(const uint8_t *ethFrame, uint32_t ethLen, bool setMsduDone = true)
+	{
+		uint64_t *ring = (uint64_t *)sim->resolveIova(httRxRingIova, kWcnHttRxRingEntries * 8u);
+		assert(ring != nullptr);
+		uint32_t idx = httRxReadIdx & (kWcnHttRxRingEntries - 1u);
+		uint64_t paddr = ring[idx];
+		httRxReadIdx = (idx + 1u) & (kWcnHttRxRingEntries - 1u);
+		uint8_t *slot = (uint8_t *)sim->resolveIova(paddr, kWcnCeBufSize);
+		assert(slot != nullptr);
+		memset(slot, 0, kWcnHttRxDescSize);
+		wrLe32(slot + kWcnHttRxAttnOff, setMsduDone ? kWcnHttRxAttnMsduDone : 0u);
+		wrLe32(slot + kWcnHttRxMsduStartInfo1Off, (kWcnHttRxDecapEth2 << 8));
+		memcpy(slot + kWcnHttRxDescSize, ethFrame, ethLen);
+
+		uint8_t ind[8 + 12] = {};
+		ind[0] = (uint8_t)kWcnHttT2hRxInOrdPaddr;
+		wrLe16(ind + 2, 7u); /* peer_id */
+		wrLe16(ind + 6, 1u); /* msdu_count = 1 */
+		wrLe32(ind + 8, (uint32_t)(paddr & 0xffffffffULL));
+		wrLe32(ind + 12, (uint32_t)(paddr >> 32));
+		wrLe16(ind + 16, (uint16_t)ethLen);
+		injectCe1Rx(2u, ind, sizeof(ind));
+	}
+
 	void injectCeRx(uint32_t ceId, uint32_t &rxIdx, uint8_t eid,
 	    const uint8_t *body, uint32_t bodyLen,
 	    const uint8_t *trailer = nullptr, uint32_t trailerLen = 0)
@@ -805,6 +1041,12 @@ public:
 		ring[slot].nbytes = (uint16_t)totalLen;
 		rxIdx = (rxIdx + 1u) & (nentries - 1u);
 
+		/* If CE IRQ is currently masked (nested TX->RX response inside an active drainCePipes),
+		 * the descriptor is already in the ring and the outer serviceCePipe loop will drain it
+		 * (matching real GICv3 level-high masked-in-ISR behavior!). */
+		if (!sim->ceEnabled[ceId]) {
+			return;
+		}
 		/* Fire real GICv3 level-high CE IRQ path & verify mask-in-ISR before drain! */
 		gMockDeferThreadCalls = 1;
 		sim->handleCeInterrupt(ceId);
@@ -916,7 +1158,8 @@ public:
 				uint8_t svcMap[128] = {};
 				svcMap[0]  = 0x0du;
 				svcMap[4]  = 0x07u;
-				svcMap[64] = 0x02u; /* id 65 -> svcBitmap[16] & BIT(1) */
+				svcMap[64] = 0x02u; /* id 65 -> RX_FULL_REORDER */
+				svcMap[76] = 0x01u; /* id 76 -> MGMT_TX_WMI (word 19, bit 0) */
 				putTlv(tlv, kWcnWmiTagArrayU32, svcMap, sizeof(svcMap));
 				std::vector<uint8_t> reqs;
 				uint8_t r0[16] = {}, r1[16] = {};
@@ -1075,8 +1318,119 @@ public:
 				wrLe32(pdev + 240 + 24, 9u);
 				putTlv(stEv, kWcnWmiTagArrayByte, pdev, sizeof(pdev));
 				injectWmiEvent(kWcnWmiEvUpdateStats, stEv, true);
+			} else if (cmdId == kWcnWmiCmdPeerCreate) {
+				sawPeerCreate = true;
+				assert(tlvLen == 20u && rdLe16(tlv + 0) == 16u && rdLe16(tlv + 2) == kWcnWmiTagPeerCreateCmd);
+				uint8_t pm[12] = {};
+				pm[0] = (uint8_t)kWcnHttT2hPeerMap;
+				pm[1] = 0u; /* vdev_id */
+				wrLe16(pm + 2, 7u); /* peer_id */
+				memcpy(pm + 4, tlv + 8, 6);
+				injectCe1Rx(2u, pm, sizeof(pm));
+				if (wantCreditUpdate) injectCreditOnly(1u, 1u);
+			} else if (cmdId == kWcnWmiCmdVdevStartRequest) {
+				sawVdevStart = true;
+				assert(tlvLen == 108u && rdLe16(tlv + 0) == 72u && rdLe16(tlv + 2) == kWcnWmiTagVdevStartCmd);
+				std::vector<uint8_t> sr;
+				uint8_t sb[16] = {};
+				putTlv(sr, kWcnWmiTagVdevStartRespEv, sb, sizeof(sb));
+				injectWmiEvent(kWcnWmiEvVdevStartResp, sr, wantCreditUpdate);
+			} else if (cmdId == kWcnWmiCmdMgmtTxSend) {
+				assert(rdLe16(tlv + 0) == 28u && rdLe16(tlv + 2) == kWcnWmiTagMgmtTxCmd);
+				uint64_t paddr = (uint64_t)rdLe32(tlv + 16) | ((uint64_t)rdLe32(tlv + 20) << 32);
+				uint32_t flen  = rdLe32(tlv + 24);
+				const uint8_t *frm = (const uint8_t *)sim->resolveIova(paddr, flen);
+				assert(frm != nullptr && flen >= 24u);
+				uint8_t sub = (uint8_t)((frm[0] >> 4) & 0xfu);
+				auto sendMgmtEv = [&](const uint8_t *rf, uint32_t rlen) {
+					std::vector<uint8_t> mt;
+					uint8_t mh[24] = {};
+					wrLe32(mh + 0, 2437u);
+					wrLe32(mh + 4, 50u);
+					wrLe32(mh + 16, rlen);
+					putTlv(mt, kWcnWmiTagMgmtRxHdr, mh, sizeof(mh));
+					putTlv(mt, kWcnWmiTagArrayByte, rf, (uint16_t)rlen);
+					injectWmiEvent(kWcnWmiEvMgmtRx, mt, false);
+				};
+				if (sub == 11u) { /* Auth Req -> send Auth Resp seq 2 status 0 */
+					sawAuthTx = true;
+					uint8_t resp[30] = {};
+					resp[0] = 0xb0u;
+					memcpy(resp + 4, staMac, 6); memcpy(resp + 10, apBssid, 6); memcpy(resp + 16, apBssid, 6);
+					wrLe16(resp + 26, 2u); wrLe16(resp + 28, 0u);
+					sendMgmtEv(resp, sizeof(resp));
+				} else if (sub == 0u) { /* Assoc Req -> send Assoc Resp status 0 AID 5 */
+					sawAssocTx = true;
+					uint8_t resp[30] = {};
+					resp[0] = 0x10u;
+					memcpy(resp + 4, staMac, 6); memcpy(resp + 10, apBssid, 6); memcpy(resp + 16, apBssid, 6);
+					wrLe16(resp + 26, 0u); wrLe16(resp + 28, 0xc005u);
+					sendMgmtEv(resp, sizeof(resp));
+				} else if (sub == 12u) {
+					sawDeauthTx = true;
+				}
+				if (wantCreditUpdate) injectCreditOnly(1u, 1u);
+			} else if (cmdId == kWcnWmiCmdPeerAssoc) {
+				sawPeerAssoc = true;
+				assert(rdLe16(tlv + 0) == 76u && rdLe16(tlv + 2) == kWcnWmiTagPeerAssocCmd);
+				assert((rdLe32(tlv + 4 + 20) & kWcnWmiPeerFlagNeedPtk4Way) != 0u);
+				if (wantCreditUpdate) injectCreditOnly(1u, 1u);
+			} else if (cmdId == kWcnWmiCmdVdevUp) {
+				sawVdevUp = true;
+				assert(tlvLen == 20u && rdLe16(tlv + 0) == 16u && rdLe16(tlv + 2) == kWcnWmiTagVdevUpCmd);
+				if (wantCreditUpdate) injectCreditOnly(1u, 1u);
+				/* AP immediately sends EAPOL-Key M1 over HTT RX_IN_ORD_PADDR_IND! */
+				uint8_t m1[14 + kWpaEapolKeyFixedLen] = {};
+				memcpy(m1 + 0, staMac, 6); memcpy(m1 + 6, apBssid, 6);
+				m1[12] = 0x88; m1[13] = 0x8e;
+				m1[14 + 0] = 0x02; m1[14 + 1] = 0x03; m1[14 + 2] = 0x00; m1[14 + 3] = 95;
+				m1[14 + 4] = 0x02;
+				/* KeyInfo = ver(2) | Pairwise | Ack = 0x008a */
+				m1[14 + 5] = 0x00; m1[14 + 6] = 0x8a;
+				m1[14 + 7] = 0x00; m1[14 + 8] = 16;
+				m1[14 + 16] = 1; /* replay_counter = 1 */
+				for (uint32_t i = 0; i < 32; ++i) apAnonce[i] = (uint8_t)(0x10u + i);
+				memcpy(m1 + 14 + 17, apAnonce, 32);
+				injectHttRxEthernet(m1, sizeof(m1));
+			} else if (cmdId == kWcnWmiCmdVdevInstallKey) {
+				assert(rdLe16(tlv + 0) == 92u && rdLe16(tlv + 2) == kWcnWmiTagVdevInstallKeyCmd);
+				uint32_t kIdx   = rdLe32(tlv + 4 + 12);
+				uint32_t kFlags = rdLe32(tlv + 4 + 16);
+				uint32_t kLen   = rdLe32(tlv + 4 + 80);
+				assert(kLen == 16u && rdLe32(tlv + 4 + 20) == kWcnWmiCipherAesCcm);
+				if (kFlags == kWcnWmiKeyFlagPairwise) {
+					assert(kIdx == 0u && memcmp(tlv + 100, apPtk + 32, 16) == 0);
+					sawPtkInstall = true;
+				} else if (kFlags == kWcnWmiKeyFlagGroup) {
+					assert(kIdx == 1u && memcmp(tlv + 8, apBssid, 6) == 0 && memcmp(tlv + 100, apGtk, 16) == 0);
+					sawGtkInstall = true;
+				}
+				uint8_t sec[8] = { (uint8_t)kWcnHttT2hSecInd, (uint8_t)(6u | (kFlags == 0u ? 0x80u : 0u)), 7u, 0u, 0,0,0,0 };
+				injectCe1Rx(2u, sec, sizeof(sec));
+				if (wantCreditUpdate) injectCreditOnly(1u, 1u);
+			} else if (cmdId == kWcnWmiCmdPeerSetParam) {
+				assert(tlvLen == 24u && rdLe16(tlv + 0) == 20u && rdLe16(tlv + 2) == kWcnWmiTagPeerSetParamCmd);
+				if (rdLe32(tlv + 4 + 12) == kWcnWmiPeerParamAuthorize && rdLe32(tlv + 4 + 16) == 1u) {
+					sawPeerAuthorize = true;
+				}
+				if (wantCreditUpdate) injectCreditOnly(1u, 1u);
+			} else if (cmdId == kWcnWmiCmdVdevDown) {
+				sawVdevDown = true;
+				if (wantCreditUpdate) injectCreditOnly(1u, 1u);
+			} else if (cmdId == kWcnWmiCmdVdevStop) {
+				sawVdevStop = true;
+				std::vector<uint8_t> st;
+				uint8_t sb[4] = {};
+				putTlv(st, kWcnWmiTagVdevStoppedEv, sb, sizeof(sb));
+				injectWmiEvent(kWcnWmiEvVdevStopped, st, wantCreditUpdate);
+			} else if (cmdId == kWcnWmiCmdPeerDelete) {
+				sawPeerDelete = true;
+				uint8_t pu[4] = { (uint8_t)kWcnHttT2hPeerUnmap, 0u, 7u, 0u };
+				injectCe1Rx(2u, pu, sizeof(pu));
+				if (wantCreditUpdate) injectCreditOnly(1u, 1u);
 			} else if (cmdId == kWcnWmiCmdVdevDelete) {
 				sawVdevDelete = true;
+				if (wantCreditUpdate) injectCreditOnly(1u, 1u);
 			}
 		} else if (ceIdx == 4u && eid == 2u && payLen >= 4u) {
 			uint8_t msgType = pay[0];
@@ -1087,10 +1441,13 @@ public:
 				injectCe1Rx(2u, resp, sizeof(resp));
 			} else if (msgType == kWcnHttMsgFragDescBankCfg) {
 				assert(payLen == 64u && pay[2] == 1u && pay[3] == 72u);
-				assert(rdLe32(pay + 4) >= 0xa0000000u && rdLe32(pay + 4) < 0xb0000000u);
+				httFragBankIova = (uint64_t)rdLe32(pay + 4) | ((uint64_t)rdLe32(pay + 8) << 32);
+				assert(httFragBankIova >= 0xa0000000ULL && httFragBankIova < 0xb0000000ULL);
 				sawHttFragCfg = true;
 			} else if (msgType == kWcnHttMsgRxRingCfg) {
 				assert(payLen == 48u && pay[1] == 1u);
+				httRxIdxIova  = (uint64_t)rdLe32(pay + 4)  | ((uint64_t)rdLe32(pay + 8) << 32);
+				httRxRingIova = (uint64_t)rdLe32(pay + 12) | ((uint64_t)rdLe32(pay + 16) << 32);
 				assert(rdLe16(pay + 20) == kWcnHttRxRingEntries && rdLe16(pay + 22) == kWcnHttRxBufSize);
 				assert(rdLe16(pay + 24) == kWcnHttRxFlagsScan && rdLe16(pay + 26) == kWcnHttRxFillLevel);
 				assert(rdLe16(pay + 30) == 90u && rdLe16(pay + 44) == 1u);
@@ -1098,6 +1455,67 @@ public:
 			} else if (msgType == kWcnHttMsgAggrCfg) {
 				assert(payLen == 4u && pay[1] == 64u && pay[2] == 3u);
 				sawHttAggrCfg = true;
+			} else if (msgType == kWcnHttMsgTxFrm && payLen >= 20u) {
+				uint8_t flags0 = pay[1];
+				uint16_t flen  = rdLe16(pay + 4);
+				uint16_t mid   = rdLe16(pay + 6);
+				uint64_t fp    = (uint64_t)rdLe32(pay + 8) | ((uint64_t)rdLe32(pay + 12) << 32);
+				assert(fp == httFragBankIova + (uint64_t)mid * kWcnHttFragDescSize64);
+				const uint8_t *ext = (const uint8_t *)sim->resolveIova(fp, kWcnHttFragDescSize64);
+				assert(ext != nullptr);
+				uint64_t dataIova = (uint64_t)rdLe32(ext + 24) | ((uint64_t)rdLe16(ext + 28) << 32);
+				assert(rdLe16(ext + 30) == flen);
+				const uint8_t *eth = (const uint8_t *)sim->resolveIova(dataIova, flen);
+				assert(eth != nullptr && flen >= 14u);
+				httDataTxCount++;
+
+				/* Acknowledge TX completion on CE1 */
+				uint8_t tc[6] = { (uint8_t)kWcnHttT2hTxCompl, 0u, 1u, 0u, 0u, 0u };
+				wrLe16(tc + 4, mid);
+				injectCe1Rx(2u, tc, sizeof(tc));
+
+				/* If EAPOL M2: verify NO_ENCRYPT + MIC, then respond with M3 (wrapped GTK)! */
+				if (eth[12] == 0x88u && eth[13] == 0x8eu) {
+					WcnEapolKeyMsg km;
+					assert(ioQcomWpaParseEapolKey(eth + 14, flen - 14u, &km));
+					if ((km.keyInfo & kWpaKeyInfoSecure) == 0u) {
+						/* EAPOL M2 */
+						assert((flags0 & kWcnHttTxFlags0NoEncrypt) != 0u);
+						assert(ioQcomWpaDerivePtk(apPmk, apBssid, staMac, apAnonce, km.nonce, false, apPtk));
+						assert(ioQcomWpaVerifyEapolMic(eth + 14, flen - 14u, apPtk, kWpaKeyInfoVerHmacSha1));
+						/* Build M3 with RFC3394 wrapped GTK KDE (keyIdx=1) */
+						uint8_t kdPlain[24] = {};
+						kdPlain[0] = 0xdd; kdPlain[1] = 22;
+						kdPlain[2] = 0x00; kdPlain[3] = 0x0f; kdPlain[4] = 0xac; kdPlain[5] = 0x01;
+						kdPlain[6] = 0x01; kdPlain[7] = 0x00;
+						memcpy(kdPlain + 8, apGtk, 16);
+						auto wrapped = hostAesKeyWrap(apPtk + 16, kdPlain, sizeof(kdPlain));
+						std::vector<uint8_t> m3(14 + kWpaEapolKeyFixedLen + wrapped.size(), 0u);
+						memcpy(m3.data() + 0, staMac, 6); memcpy(m3.data() + 6, apBssid, 6);
+						m3[12] = 0x88; m3[13] = 0x8e;
+						uint16_t bodyLen = (uint16_t)(95 + wrapped.size());
+						m3[14 + 0] = 0x02; m3[14 + 1] = 0x03;
+						m3[14 + 2] = (uint8_t)(bodyLen >> 8); m3[14 + 3] = (uint8_t)(bodyLen & 0xffu);
+						m3[14 + 4] = 0x02;
+						uint16_t ki = kWpaKeyInfoVerHmacSha1 | kWpaKeyInfoPairwise | kWpaKeyInfoInstall |
+						              kWpaKeyInfoAck | kWpaKeyInfoMic | kWpaKeyInfoSecure | kWpaKeyInfoEncKeyData;
+						m3[14 + 5] = (uint8_t)(ki >> 8); m3[14 + 6] = (uint8_t)(ki & 0xffu);
+						m3[14 + 7] = 0x00; m3[14 + 8] = 16;
+						m3[14 + 16] = 2; /* replay_counter = 2 */
+						memcpy(m3.data() + 14 + 17, apAnonce, 32);
+						m3[14 + 97] = (uint8_t)(wrapped.size() >> 8);
+						m3[14 + 98] = (uint8_t)(wrapped.size() & 0xffu);
+						memcpy(m3.data() + 14 + 99, wrapped.data(), wrapped.size());
+						uint8_t mic20[20];
+						ioQcomWpaHmacSha1(apPtk, 16u, m3.data() + 14, (uint32_t)(m3.size() - 14), mic20);
+						memcpy(m3.data() + 14 + 81, mic20, 16);
+						injectHttRxEthernet(m3.data(), (uint32_t)m3.size());
+					} else {
+						/* EAPOL M4 */
+						assert((flags0 & kWcnHttTxFlags0NoEncrypt) != 0u);
+						assert(ioQcomWpaVerifyEapolMic(eth + 14, flen - 14u, apPtk, kWpaKeyInfoVerHmacSha1));
+					}
+				}
 			}
 		}
 	}
@@ -1192,77 +1610,190 @@ static void runT3TimeoutRollback(void)
 	icnss->release();
 }
 
+static void runT4W4aStaJoinAndDataPlane(void)
+{
+	SimIcnss *icnss = new SimIcnss();
+	assert(icnss->startForSim());
+	icnss->copyWlanMacSim();
+
+	SimWcn3990 drv;
+	drv.sim = icnss;
+	assert(ioQcomWpaPbkdf2Sha1((const uint8_t *)"supersecret", 11u, (const uint8_t *)"HomeNet", 7u, drv.apPmk));
+
+	uint32_t rxDelivered = 0u;
+	uint8_t lastRx[64] = {};
+	uint32_t lastRxLen = 0u;
+	struct RxCtx { uint32_t *cnt; uint8_t *buf; uint32_t *len; } rctx = { &rxDelivered, lastRx, &lastRxLen };
+	drv.setRxDataCallback([](void *c, const uint8_t *eth, uint32_t len) {
+		auto *r = (RxCtx *)c;
+		(*r->cnt)++;
+		*r->len = len;
+		if (len <= 64u) memcpy(r->buf, eth, len);
+	}, &rctx);
+
+	uint32_t linkUps = 0u, linkDowns = 0u, scanDones = 0u, assocDones = 0u;
+	struct LinkCtx { uint32_t *u, *d, *s, *a; } lctx = { &linkUps, &linkDowns, &scanDones, &assocDones };
+	drv.setLinkCallback([](void *c, WcnLinkEventType ev, int32_t st) {
+		auto *l = (LinkCtx *)c;
+		if (ev == kWcnLinkEvLinkUp && st == 0) (*l->u)++;
+		else if (ev == kWcnLinkEvLinkDown) (*l->d)++;
+		else if (ev == kWcnLinkEvScanDone) (*l->s)++;
+		else if (ev == kWcnLinkEvAssocDone && st == 0) (*l->a)++;
+	}, &lctx);
+
+	/* 1. Start persistent W4a runtime (MISSION stays alive after initial scan!) */
+	assert(drv.startRuntime(icnss) == kIOReturnSuccess);
+	assert(scanDones == 1u);
+	Wcn3990Snapshot snap;
+	drv.copySnapshot(&snap);
+	assert(snap.runtimeActive && snap.bssCount == 3u && snap.staState == kWcnStaInit);
+
+	/* 2. Join WPA2-PSK AP "HomeNet" -> Auth -> Assoc -> EAPOL M1/M2/M3/M4 -> PTK+GTK -> Authorize -> RUN! */
+	WcnJoinConfig jcfg = {};
+	memcpy(jcfg.ssid, "HomeNet", 7); jcfg.ssidLen = 7;
+	memcpy(jcfg.passphrase, "supersecret", 11); jcfg.passphraseLen = 11;
+	jcfg.security = kWcnSecWpa2;
+	assert(drv.joinNetwork(jcfg) == kIOReturnSuccess);
+	assert(drv.getStaState() == kWcnStaRun);
+	assert(drv.sawPeerCreate && drv.sawVdevStart && drv.sawAuthTx && drv.sawAssocTx);
+	assert(drv.sawPeerAssoc && drv.sawVdevUp && drv.sawPtkInstall && drv.sawGtkInstall && drv.sawPeerAuthorize);
+	assert(assocDones == 1u && linkUps == 1u);
+
+	/* 3. Transmit an Ethernet ARP frame via HTT64 TX_FRM & verify TX_COMPL_IND! */
+	uint8_t arpReq[42] = {};
+	memset(arpReq + 0, 0xff, 6); memcpy(arpReq + 6, drv.staMac, 6);
+	arpReq[12] = 0x08; arpReq[13] = 0x06; arpReq[14] = 0x00; arpReq[15] = 0x01;
+	assert(drv.sendEthernetFrame(arpReq, sizeof(arpReq), false) == kIOReturnSuccess);
+	drv.copySnapshot(&snap);
+	assert(snap.dataTxSubmitted == 3u && snap.dataTxCompleted == 3u); /* M2 + M4 + ARP */
+	assert(snap.eapolRxCount == 2u && snap.eapolTxCount == 2u);
+
+	/* 4. Receive an Ethernet ARP reply via HTT64 RX_IN_ORD_PADDR_IND + verify bad MSDU_DONE dropped! */
+	uint8_t arpRep[42] = {};
+	memcpy(arpRep + 0, drv.staMac, 6); memcpy(arpRep + 6, drv.apBssid, 6);
+	arpRep[12] = 0x08; arpRep[13] = 0x06; arpRep[41] = 0x77;
+	uint32_t *rxShadow = (uint32_t *)icnss->resolveIova(drv.httRxIdxIova, 4u);
+	assert(rxShadow != nullptr);
+	uint32_t idxBefore = *rxShadow;
+	drv.injectHttRxEthernet(arpRep, sizeof(arpRep), true);
+	assert(rxDelivered == 1u && lastRxLen == 42u && lastRx[41] == 0x77u);
+	assert(*rxShadow == ((idxBefore + 1u) & (kWcnHttRxRingEntries - 1u)));
+	/* Frame without MSDU_DONE MUST be dropped, not delivered! */
+	drv.injectHttRxEthernet(arpRep, sizeof(arpRep), false);
+	assert(rxDelivered == 1u);
+
+	/* 5. Clean leaveNetwork() + stop() -> 0 DMA leaks! */
+	assert(drv.leaveNetwork() == kIOReturnSuccess);
+	assert(drv.sawDeauthTx && drv.sawVdevDown && drv.sawVdevStop && drv.sawPeerDelete);
+	assert(drv.getStaState() == kWcnStaInit && linkDowns == 1u);
+
+	drv.stop();
+	assert(drv.sawVdevDelete);
+	IOQcomIcnssSnapshot isnap;
+	assert(icnss->copySnapshot(&isnap) == kIOReturnSuccess);
+	assert(isnap.dmaLiveCount == 0u && isnap.dmaLiveBytes == 0u);
+
+	icnss->stopForSim();
+	icnss->release();
+}
+
 int main(void)
 {
 	runT1Codecs();
 	runT2EndToEndScan();
 	runT3TimeoutRollback();
+	runT4W4aStaJoinAndDataPlane();
 	assert(gMockRecursiveLockFaults == 0);
 	assert(gLongestLog <= 254u);
-	printf("PASS: W3b IOQcomWcn3990 (codecs + CE64/HTC/2-credit-flow/WMI-TLV/2.4G+5G-scan/dedup/rollback, longest_log=%zu/254)\n",
+	printf("PASS: W3b+W4a IOQcomWcn3990 (codecs + CE64/HTC/WMI-TLV/scan + WPA2-4way/HTT64-TX-RX/leave/rollback, longest_log=%zu/254)\n",
 	    gLongestLog);
 	return 0;
 }
 """
 
+_SHARED_TD = tempfile.TemporaryDirectory(prefix="sweet_w3b_test_")
+_TD_PATH = Path(_SHARED_TD.name)
+_INC_DIR = _TD_PATH / "inc"
+for _rel, _content in MOCK_HEADERS.items():
+    _p = _INC_DIR / _rel
+    _p.parent.mkdir(parents=True, exist_ok=True)
+    _p.write_text(_content)
+
+_DEEP_ARM = _TD_PATH / "dxb/xnu/iokit/Kernel/arm"
+_DEEP_BSD = _TD_PATH / "dxb/xnu/bsd/dev"
+_DEEP_ARM.mkdir(parents=True, exist_ok=True)
+_DEEP_BSD.mkdir(parents=True, exist_ok=True)
+(_DEEP_BSD / "sweet_log_level.h").write_text(MOCK_HEADERS["bsd/dev/sweet_log_level.h"])
+for _name in ("IOQcomQRTR.h", "IOQcomQRTR.cpp", "IOQcomQMI.h", "IOQcomQMI.cpp",
+              "IOQcomICNSS.h", "IOQcomICNSS.cpp", "IOQcomServiceReady.h",
+              "IOQcomWpaCrypto.h", "IOQcomWpaCrypto.cpp",
+              "IOQcomWcn3990.h", "IOQcomWcn3990.cpp"):
+    (_DEEP_ARM / _name).write_text((arm_dir / _name).read_text())
+
+_HARNESS_PATH = _TD_PATH / "harness.cpp"
+_HARNESS_PATH.write_text(HARNESS_CPP)
+_BEARSSL = xnu_root / "libkern/crypto/sweet_bearssl"
+_BASE_FLAGS = [
+    "-std=c++17", "-g", "-O1",
+    "-Wall", "-Wextra", "-Werror", "-Wimplicit-int-conversion",
+    "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+    "-DARM64_BOARD_CONFIG_MH2LM=1",
+    "-DSWEET_QRTR_HOST_TEST=1",
+    "-DSWEET_ICNSS_HOST_TEST=1",
+    "-DSWEET_WCN3990_HOST_TEST=1",
+    f"-I{_INC_DIR}", f"-I{_DEEP_ARM}", f"-I{_BEARSSL / 'inc'}",
+]
+_STATIC_OBJS = []
+for _bi, _cs in enumerate([
+    _BEARSSL / "src/hash/sha1.c",
+    _BEARSSL / "src/symcipher/aes_ct.c",
+    _BEARSSL / "src/symcipher/aes_ct_enc.c",
+    _BEARSSL / "src/symcipher/aes_ct_dec.c",
+    _BEARSSL / "src/symcipher/aes_ct_cbcenc.c",
+    _BEARSSL / "src/symcipher/aes_ct_cbcdec.c",
+    _BEARSSL / "src/codec/enc32be.c",
+    _BEARSSL / "src/codec/dec32be.c",
+    _BEARSSL / "src/codec/enc32le.c",
+    _BEARSSL / "src/codec/dec32le.c",
+    _BEARSSL / "src/codec/enc64be.c",
+    _BEARSSL / "src/codec/dec64be.c",
+]):
+    _bo = _TD_PATH / f"br_{_bi}.o"
+    _cp = subprocess.run(
+        ["clang", "-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+         f"-I{_BEARSSL / 'inc'}", f"-I{_BEARSSL / 'src'}", "-c", str(_cs), "-o", str(_bo)],
+        capture_output=True, text=True,
+    )
+    if _cp.returncode != 0:
+        print(f"BEARSSL_COMPILE_FAIL:\n{_cp.stdout}\n{_cp.stderr}")
+        sys.exit(1)
+    _STATIC_OBJS.append(str(_bo))
+
+for _src in (_DEEP_ARM / "IOQcomQRTR.cpp", _DEEP_ARM / "IOQcomQMI.cpp",
+             _DEEP_ARM / "IOQcomICNSS.cpp", _DEEP_ARM / "IOQcomWpaCrypto.cpp", _HARNESS_PATH):
+    _oo = _TD_PATH / (_src.stem + ".o")
+    _cp = subprocess.run(["clang++", *_BASE_FLAGS, "-c", str(_src), "-o", str(_oo)],
+                         capture_output=True, text=True)
+    if _cp.returncode != 0:
+        print(f"STATIC_COMPILE_FAIL ({_src.name}):\n{_cp.stdout}\n{_cp.stderr}")
+        sys.exit(1)
+    _STATIC_OBJS.append(str(_oo))
+
 def build_and_run(wcn_cpp_override=None):
-    with tempfile.TemporaryDirectory(prefix="sweet_w3b_test_") as td:
-        td_path = Path(td)
-        inc_dir = td_path / "inc"
-        for rel, content in MOCK_HEADERS.items():
-            p = inc_dir / rel
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(content)
-
-        # Copy arm headers & sources into temp dir so relative includes work & we can mutate safely
-        src_dir = td_path / "arm"
-        src_dir.mkdir(parents=True, exist_ok=True)
-        for name in ("IOQcomQRTR.h", "IOQcomQRTR.cpp", "IOQcomQMI.h", "IOQcomQMI.cpp",
-                     "IOQcomICNSS.h", "IOQcomICNSS.cpp", "IOQcomServiceReady.h",
-                     "IOQcomWcn3990.h", "IOQcomWcn3990.cpp"):
-            src = arm_dir / name
-            dst = src_dir / name
-            if name == "IOQcomWcn3990.cpp" and wcn_cpp_override is not None:
-                dst.write_text(wcn_cpp_override)
-            else:
-                dst.write_text(src.read_text())
-
-        # Create relative path ../../../bsd/dev/sweet_log_level.h from td/arm/ -> td/bsd/dev?
-        # IOQcomICNSS.cpp does #include "../../../bsd/dev/sweet_log_level.h"
-        # Put sources at td/dxb/xnu/iokit/Kernel/arm/ so ../../../bsd/dev/ resolves to td/dxb/xnu/bsd/dev/!
-        deep_arm = td_path / "dxb/xnu/iokit/Kernel/arm"
-        deep_bsd = td_path / "dxb/xnu/bsd/dev"
-        deep_arm.mkdir(parents=True, exist_ok=True)
-        deep_bsd.mkdir(parents=True, exist_ok=True)
-        (deep_bsd / "sweet_log_level.h").write_text(MOCK_HEADERS["bsd/dev/sweet_log_level.h"])
-        for f in src_dir.iterdir():
-            (deep_arm / f.name).write_text(f.read_text())
-
-        harness_path = td_path / "harness.cpp"
-        harness_path.write_text(HARNESS_CPP)
-        exe = td_path / "test_w3b"
-
-        cmd = [
-            "clang++", "-std=c++17", "-g", "-O1",
-            "-Wall", "-Wextra", "-Werror", "-Wimplicit-int-conversion",
-            "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-            "-DARM64_BOARD_CONFIG_MH2LM=1",
-            "-DSWEET_QRTR_HOST_TEST=1",
-            "-DSWEET_ICNSS_HOST_TEST=1",
-            "-DSWEET_WCN3990_HOST_TEST=1",
-            f"-I{inc_dir}", f"-I{deep_arm}",
-            str(deep_arm / "IOQcomQRTR.cpp"),
-            str(deep_arm / "IOQcomQMI.cpp"),
-            str(deep_arm / "IOQcomICNSS.cpp"),
-            str(deep_arm / "IOQcomWcn3990.cpp"),
-            str(harness_path),
-            "-o", str(exe),
-        ]
-        cp = subprocess.run(cmd, capture_output=True, text=True)
-        if cp.returncode != 0:
-            return False, f"COMPILE_FAIL:\n{cp.stdout}\n{cp.stderr}"
-        rp = subprocess.run([str(exe)], capture_output=True, text=True)
-        return rp.returncode == 0, rp.stdout + rp.stderr
+    wcn_path = _DEEP_ARM / "IOQcomWcn3990.cpp"
+    wcn_path.write_text(wcn_cpp_override if wcn_cpp_override is not None else wcn_cpp)
+    wcn_obj = _TD_PATH / "IOQcomWcn3990.o"
+    exe = _TD_PATH / "test_w3b"
+    cp = subprocess.run(["clang++", *_BASE_FLAGS, "-c", str(wcn_path), "-o", str(wcn_obj)],
+                        capture_output=True, text=True)
+    if cp.returncode != 0:
+        return False, f"COMPILE_FAIL:\n{cp.stdout}\n{cp.stderr}"
+    lp = subprocess.run(["clang++", "-fsanitize=address,undefined", str(wcn_obj), *_STATIC_OBJS, "-o", str(exe)],
+                        capture_output=True, text=True)
+    if lp.returncode != 0:
+        return False, f"LINK_FAIL:\n{lp.stdout}\n{lp.stderr}"
+    rp = subprocess.run([str(exe)], capture_output=True, text=True)
+    return rp.returncode == 0, rp.stdout + rp.stderr
 
 ok, out = build_and_run()
 if not ok:
@@ -1341,6 +1872,24 @@ MUTATIONS = [
     ("M23_wrong_v2_rx_stats_offset",
      "const uint8_t *rx = elem + (isV2 ? 168u : 120u);",
      "const uint8_t *rx = elem + 120u;"),
+    ("M24_wrong_install_key_struct_len",
+     "wcnPutTlvHdr(buf + pos, kWcnWmiTagVdevInstallKeyCmd, 92u);",
+     "wcnPutTlvHdr(buf + pos, kWcnWmiTagVdevInstallKeyCmd, 84u);"),
+    ("M25_wrong_vht_rate_set_len",
+     "wcnPutTlvHdr(buf + pos, kWcnWmiTagVhtRateSet, 16u);",
+     "wcnPutTlvHdr(buf + pos, kWcnWmiTagVhtRateSet, 20u);"),
+    ("M26_skip_msdu_done_check",
+     "((attn & kWcnHttRxAttnMsduDone) != 0u) &&",
+     "true &&"),
+    ("M27_encrypt_eapol_m2",
+     "if (sendEthernetFrame(m2Frame, 14u + m2PayLen, true) == kIOReturnSuccess)",
+     "if (sendEthernetFrame(m2Frame, 14u + m2PayLen, false) == kIOReturnSuccess)"),
+    ("M28_skip_free_htt_tx_buf",
+     "if (fHttTxBufDma.size    != 0u) fIcnss->freeDma(&fHttTxBufDma);",
+     "/* MUTATED: leak HTT TX buf */"),
+    ("M29_wrong_htt_tx_frag_paddr_off",
+     "wcnPutLe64(outHttPayload +  8u, fragDescOrBufPaddr);",
+     "wcnPutLe64(outHttPayload +  6u, fragDescOrBufPaddr);"),
 ]
 
 killed = 0
