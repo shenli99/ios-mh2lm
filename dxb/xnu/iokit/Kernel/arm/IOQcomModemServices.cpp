@@ -1381,8 +1381,15 @@ IOQcomModemServices::sendStagedTftpWindow(TftpStagedWindow *win)
 				memcpy(pkt + 4u, win->slice + off, take);
 				off += take;
 			}
-			if (fQrtr->send(win->localPort, win->peerNode, win->peerPort,
-			    pkt, take + 4u) != kIOReturnSuccess) {
+			IOReturn src = fQrtr->send(win->localPort, win->peerNode, win->peerPort,
+			    pkt, take + 4u);
+			if (src != kIOReturnSuccess) {
+				static uint32_t gTftpDataFail = 0u;
+				if (__atomic_fetch_add(&gTftpDataFail, 1u, __ATOMIC_RELAXED) < 8u) {
+					SWEET_LOG_WARN(
+					    "SWEET P3: planID=W1 phase=tftp-send-fail stage=data block=%u len=%u rc=%d\n",
+					    block, take + 4u, src);
+				}
 				break;
 			}
 		}
@@ -1746,8 +1753,8 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 		uint32_t ridx = __atomic_fetch_add(&fTftpRrqLogged, 1u, __ATOMIC_RELAXED);
 		if (ridx < 16u) {
 			SWEET_LOG_INFO(
-			    "SWEET P3: planID=W1 phase=tftp-rrq idx=%u node=%u path=\"%s\" seek=%llu xfer=%llu blk=%u win=%u\n",
-			    ridx + 1u, srcNode, reqPath, (unsigned long long)seek,
+			    "SWEET P3: planID=W1 phase=tftp-rrq idx=%u node=%u port=%u path=\"%s\" seek=%llu xfer=%llu blk=%u win=%u\n",
+			    ridx + 1u, srcNode, srcPort, reqPath, (unsigned long long)seek,
 			    (unsigned long long)xferSize, blockSize, window);
 		}
 	} else {
@@ -1867,7 +1874,16 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 			if (n2 < 0 || (size_t)n2 >= sizeof(oack) - used) { oackOk = false; break; }
 			used += (size_t)n2 + 1u;
 		}
-		if (!oackOk || fQrtr->send(xferPort, srcNode, srcPort, oack, (uint32_t)used) != kIOReturnSuccess) {
+		IOReturn orcSend = oackOk
+		    ? fQrtr->send(xferPort, srcNode, srcPort, oack, (uint32_t)used)
+		    : kIOReturnNoSpace;
+		if (orcSend != kIOReturnSuccess) {
+			static uint32_t gTftpOackFail = 0u;
+			if (__atomic_fetch_add(&gTftpOackFail, 1u, __ATOMIC_RELAXED) < 8u) {
+				SWEET_LOG_WARN(
+				    "SWEET P3: planID=W1 phase=tftp-send-fail stage=oack block=0 len=%u rc=%d\n",
+				    (uint32_t)used, orcSend);
+			}
 			IOLockLock(fLock);
 			if (fTftpSessions[slotIdx].active && fTftpSessions[slotIdx].localPort == xferPort) {
 				detachTftpSessionLocked(slotIdx, &failedDetached);

@@ -919,6 +919,18 @@ int main() {
         assert(client.rxPkts.size() == 2 && client.rxPkts[1] == r2);
         assert(adsp.rxDoneNoReuseCount == 1u);
 
+        /* Remote advertises 24 small 512 B intents (> legacy 16-slot limit) + 1 large 8192 B intent at slot 25,
+         * plus re-advertises an existing ID to verify dedup; then verify a 7716 B TFTP DATA packet succeeds directly! */
+        for (uint32_t k = 0u; k < 24u; ++k) {
+            adsp.advertiseRemoteIntent(200u + k, 512u, true);
+        }
+        adsp.advertiseRemoteIntent(200u, 512u, true); /* duplicate ID must reuse slot */
+        adsp.advertiseRemoteIntent(300u, 8192u, true);
+        std::vector<uint8_t> pTftp(7716);
+        for (size_t i = 0; i < pTftp.size(); ++i) pTftp[i] = (uint8_t)((i * 17u + 5u) & 0xFFu);
+        assert(gl->send(kIOQcomGlinkEdgeAdsp, "IPCRTR", pTftp.data(), (uint32_t)pTftp.size()) == kIOReturnSuccess);
+        assert(adsp.receivedFromApps.size() == 3 && adsp.receivedFromApps[2] == pTftp);
+
         /* Remote CLOSE -> GLINK replies CLOSE_ACK & onState(false); local closeChannel -> CLOSE_ACK. */
         adsp.sendCmd(kIOQcomGlinkCmdClose, adsp.myRcid, 0u, nullptr, 0, true);
         assert(client.states.size() == 2 && client.states[1] == false);

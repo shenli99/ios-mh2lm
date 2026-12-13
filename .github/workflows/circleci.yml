@@ -971,6 +971,11 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W1 phase=wlfw-cap result=0'
             require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W1 phase=w1-ready result=0'
             require_marker xnu/iokit/Kernel/arm/SweetPlatformExpert.cpp 'sweet_icnss_shutdown();'
+            # 0259: W1b fix GLINK 64-intent pool (unblocks >16 MPSS IPCRTR intents & 7680B TFTP wlanmdsp.mbn) + inUse intent wait + TFTP send-fail diagnostics.
+            require_marker xnu/iokit/Kernel/arm/IOQcomGLINK.h 'kIOQcomGlinkMaxIntentsPerCh    = 64u,'
+            require_marker xnu/iokit/Kernel/arm/IOQcomGLINK.cpp 'SWEET GLINK: planID=H4 phase=intent-full'
+            require_marker xnu/iokit/Kernel/arm/IOQcomGLINK.cpp 'SWEET GLINK: planID=H4 phase=send-fail'
+            require_marker xnu/iokit/Kernel/arm/IOQcomModemServices.cpp 'SWEET P3: planID=W1 phase=tftp-send-fail'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

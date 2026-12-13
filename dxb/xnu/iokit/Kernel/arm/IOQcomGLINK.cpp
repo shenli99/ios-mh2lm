@@ -815,13 +815,28 @@ IOQcomGLINK::processEdgeRx(uint32_t edgeIdx)
 				rxPeekLocked(edgeIdx, &pair,
 				    (uint32_t)sizeof(msg) + i * (uint32_t)sizeof(pair), sizeof(pair));
 				if (ch) {
+					int32_t slot = -1;
 					for (uint32_t s = 0u; s < kIOQcomGlinkMaxIntentsPerCh; ++s) {
-						if (!ch->riids[s].active) {
-							ch->riids[s].active = true;
-							ch->riids[s].inUse  = false;
-							ch->riids[s].id     = pair.iid;
-							ch->riids[s].size   = pair.size;
+						if (ch->riids[s].active && ch->riids[s].id == pair.iid) {
+							slot = (int32_t)s;
 							break;
+						}
+						if (!ch->riids[s].active && slot < 0) {
+							slot = (int32_t)s;
+						}
+					}
+					if (slot >= 0) {
+						ch->riids[(uint32_t)slot].active = true;
+						ch->riids[(uint32_t)slot].inUse  = false;
+						ch->riids[(uint32_t)slot].id     = pair.iid;
+						ch->riids[(uint32_t)slot].size   = pair.size;
+					} else {
+						e.rxErrors++;
+						static uint32_t gIntentDropLog = 0u;
+						if (__atomic_fetch_add(&gIntentDropLog, 1u, __ATOMIC_RELAXED) < 8u) {
+							SWEET_LOG_WARN(
+							    "SWEET GLINK: planID=H4 phase=intent-full edge=%u ch=%s iid=%u sz=%u cap=%u\n",
+							    edgeIdx, ch->name, pair.iid, pair.size, kIOQcomGlinkMaxIntentsPerCh);
 						}
 					}
 				}
@@ -1431,11 +1446,20 @@ IOQcomGLINK::send(uint32_t edgeIdx, const char *name, const void *data, uint32_t
 			riid = 0u;
 			haveIntent = true;
 		} else {
+			bool fits = false;
+			uint32_t activeRiids = 0u, maxRiidSz = 0u;
+			for (uint32_t i = 0u; i < kIOQcomGlinkMaxIntentsPerCh; ++i) {
+				if (ch->riids[i].active) {
+					activeRiids++;
+					if (ch->riids[i].size > maxRiidSz) maxRiidSz = ch->riids[i].size;
+					if (ch->riids[i].size >= len) fits = true;
+				}
+			}
 			RemoteIntent *ri = claimRemoteIntentLocked(ch, len);
 			if (ri) {
 				riid = ri->id;
 				haveIntent = true;
-			} else if (!requestedIntent) {
+			} else if (!fits && !requestedIntent) {
 				ch->intentReqPending = true;
 				ch->intentReqDone = false;
 				ch->intentReqGranted = false;
@@ -1446,8 +1470,14 @@ IOQcomGLINK::send(uint32_t edgeIdx, const char *name, const void *data, uint32_t
 				if (txSendCmdLocked(edgeIdx, &req, sizeof(req), NULL, 0u, &needRing) == kIOReturnSuccess) {
 					requestedIntent = true;
 				}
-			} else if (ch->intentReqDone && !ch->intentReqGranted) {
+			} else if (!fits && ch->intentReqDone && !ch->intentReqGranted) {
 				IOLockUnlock(e.lock);
+				static uint32_t gNoResLog = 0u;
+				if (__atomic_fetch_add(&gNoResLog, 1u, __ATOMIC_RELAXED) < 8u) {
+					SWEET_LOG_WARN(
+					    "SWEET GLINK: planID=H4 phase=send-fail edge=%u len=%u fits=0 riids=%u max=%u rc=%d\n",
+					    edgeIdx, len, activeRiids, maxRiidSz, kIOReturnNoResources);
+				}
 				return kIOReturnNoResources;
 			}
 		}
@@ -1457,7 +1487,29 @@ IOQcomGLINK::send(uint32_t edgeIdx, const char *name, const void *data, uint32_t
 		if (haveIntent) break;
 
 		processEdgeRx(edgeIdx);
-		if (!waitEdgeEvent(edgeIdx, seen, deadline)) return kIOReturnTimeout;
+		if (!waitEdgeEvent(edgeIdx, seen, deadline)) {
+			uint32_t activeRiids = 0u, maxRiidSz = 0u;
+			bool fitsNow = false;
+			IOLockLock(e.lock);
+			ChannelState *ch2 = findChannelByNameLocked(edgeIdx, name);
+			if (ch2) {
+				for (uint32_t i = 0u; i < kIOQcomGlinkMaxIntentsPerCh; ++i) {
+					if (ch2->riids[i].active) {
+						activeRiids++;
+						if (ch2->riids[i].size > maxRiidSz) maxRiidSz = ch2->riids[i].size;
+						if (ch2->riids[i].size >= len) fitsNow = true;
+					}
+				}
+			}
+			IOLockUnlock(e.lock);
+			static uint32_t gToLog = 0u;
+			if (__atomic_fetch_add(&gToLog, 1u, __ATOMIC_RELAXED) < 8u) {
+				SWEET_LOG_WARN(
+				    "SWEET GLINK: planID=H4 phase=send-fail edge=%u len=%u fits=%u riids=%u max=%u rc=%d\n",
+				    edgeIdx, len, fitsNow ? 1u : 0u, activeRiids, maxRiidSz, kIOReturnTimeout);
+			}
+			return kIOReturnTimeout;
+		}
 	}
 
 	/* Step 2: Fragment payload into TX_DATA + TX_DATA_CONT chunks (<= kIOQcomGlinkMaxChunk). */

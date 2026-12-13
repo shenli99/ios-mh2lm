@@ -78,7 +78,7 @@ enum : uint32_t {
 	/* Channel & intent table limits. */
 	kIOQcomGlinkMaxNameLen         = 32u,
 	kIOQcomGlinkMaxChannels        = 16u,
-	kIOQcomGlinkMaxIntentsPerCh    = 16u,
+	kIOQcomGlinkMaxIntentsPerCh    = 64u,
 	kIOQcomGlinkDefaultRxIntents   = 4u,
 	kIOQcomGlinkDefaultRxIntentSz  = 4096u,
 	kIOQcomGlinkMaxIntentSize      = 65536u,
