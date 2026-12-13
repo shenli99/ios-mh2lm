@@ -25,6 +25,7 @@
 #include "IOQcomQMP.h"
 #include "IOQcomUFS.h"
 #include "IOQcomPIL.h"
+#include "IOQcomWcn3990.h"
 #include "SweetRPMh.h"
 #endif
 #define SWEET_LOG_SINK IOLog
@@ -2949,7 +2950,10 @@ IOQcomICNSS::runWlfwProbeWork(void)
 	IOLockUnlock(fLock);
 	uint32_t cbFsr = 0u;
 	bool fsrQueried = hwQuerySmmuCbFsr(&cbFsr);
-	if (dmaOk && liveCnt == 0u && (!fsrQueried || cbFsr == 0u)) {
+	/* ARM SMMU-500 CB_FSR bits [10:9] (0x400) are RO FORMAT=AArch64, NOT fault bits! */
+	const uint32_t kCbFsrFaultMask = 0xc00001feu;
+	bool cbFault = fsrQueried && ((cbFsr & kCbFsrFaultMask) != 0u);
+	if (dmaOk && liveCnt == 0u && !cbFault) {
 		IOLockLock(fLock);
 		fDmaSelfTestOk = true;
 		fSmmuCbFsr     = cbFsr;
@@ -2959,15 +2963,25 @@ IOQcomICNSS::runWlfwProbeWork(void)
 		if (dmaRc == kIOReturnSuccess) dmaRc = kIOReturnError;
 	}
 	SWEET_LOG_INFO(
-	    "SWEET ICNSS: planID=W3a phase=dma-probe result=%d iova=%#llx pa=%#llx live=%u cb-fsr=%#x\n",
+	    "SWEET ICNSS: planID=W3a phase=dma-probe result=%d iova=%#llx pa=%#llx live=%u cb-fsr=%#x fault=%u\n",
 	    dmaOk ? kIOReturnSuccess : dmaRc,
-	    (unsigned long long)probeIova, (unsigned long long)probePa, liveCnt, cbFsr);
+	    (unsigned long long)probeIova, (unsigned long long)probePa, liveCnt, cbFsr, cbFault ? 1u : 0u);
 	if (!dmaOk || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
 		rollbackW3a();
 		return;
 	}
 
-	/* Step 18 (W3a): Cleanly return WCN3990 to WLAN_MODE=OFF (until W3b ath10k drives HTC/WMI). */
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	/* Step 17b (W3b): Native WCN3990 CE64 + HTC + WMI-TLV bring-up & 2.4G/5G Wi-Fi scan! */
+	uint32_t wifiMode = 1u; /* 0 = skip W3b scan, 1 = run W3b CE/HTC/WMI scan */
+	(void)PE_parse_boot_argn("sweetwifi", &wifiMode, sizeof(wifiMode));
+	if (wifiMode != 0u && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		IOReturn w3bRc = sweet_wcn3990_run_scan(this);
+		SWEET_LOG_INFO("SWEET ICNSS: planID=W3b phase=wcn3990-scan result=%d\n", w3bRc);
+	}
+#endif
+
+	/* Step 18 (W3a): Cleanly return WCN3990 to WLAN_MODE=OFF after scan/probe. */
 	uint16_t modeOffErr = 0u;
 	IOReturn modeOffRc = setWlanMode(kIOQcomWlfwModeOff, &modeOffErr);
 	SWEET_LOG_INFO("SWEET ICNSS: planID=W3a phase=wlan-mode result=%d mode=off qmi-err=%u\n",
@@ -3226,6 +3240,9 @@ IOQcomICNSS::shutdown(void)
 {
 	if (__atomic_exchange_n(&fStopping, true, __ATOMIC_ACQ_REL)) return;
 	wakeIndicationWaiters();
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	sweet_wcn3990_stop();
+#endif
 
 	if (fQrtrNotifier) {
 		fQrtrNotifier->remove();

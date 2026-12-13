@@ -1434,6 +1434,7 @@ int main(void) {
         auto *prov = makeValidProvider();
         auto *icnss = new TestIcnss();
         icnss->mockBdf.assign(26328u, 0x42u);
+        icnss->mockCbFsr = 0x400u; /* Real ARM SMMU-500 CB_FSR RO FORMAT=AArch64 (0 fault bits!) */
         icnss->mockMmio[kIOQcomWcn3990CeWrapIntrSumOff] = 0x00000000u;
         icnss->mockMmio[kIOQcomWcn3990Ce0Base + kIOQcomWcn3990CeCtrl1Off] = 0x00080800u;
         icnss->mockMmio[kIOQcomWcn3990Ce0Base + kIOQcomWcn3990CeStride + kIOQcomWcn3990CeCtrl1Off] = 0x00080801u;
@@ -1452,7 +1453,7 @@ int main(void) {
         assert(snap.mmioMapped && snap.ceIrqRegistered == 12u && snap.ceIrqSpurious == 0u);
         assert(snap.wlanCfgOk && !snap.wlanModeMission && snap.wlanModeOffOk);
         assert(snap.dmaSelfTestOk && snap.dmaLiveCount == 0u && snap.dmaLiveBytes == 0ULL);
-        assert(snap.ce0Ctrl1 == 0x00080800u && snap.ce1Ctrl1 == 0x00080801u && snap.smmuCbFsr == 0u);
+        assert(snap.ce0Ctrl1 == 0x00080800u && snap.ce1Ctrl1 == 0x00080801u && snap.smmuCbFsr == 0x400u);
         assert(icnss->dmaAllocOps == 1u && icnss->dmaFreeOps == 1u);
 
         /* Exercise runtime CE IRQ attach/enable/dispatch + spurious auto-mask guard */

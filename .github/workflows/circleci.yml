@@ -1006,6 +1006,21 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W3a phase=snoc-mmio result=%d'
             require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W3a phase=dma-probe result=%d'
             require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W3a phase=w3a-ready result=0'
+            # 0265: W3b native WCN3990 CE64 + HTC + WMI-TLV bring-up & 2.4G/5G Wi-Fi scan.
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomWcn3990.cpp'
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'const uint32_t kCbFsrFaultMask = 0xc00001feu;'
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'sweet_wcn3990_run_scan(this)'
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'sweet_wcn3990_stop();'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.h 'struct Wcn3990CeDesc64'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.h 'ioQcomWcnParseBeaconOrProbe('
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'SWEET WIFI: planID=W3b phase=ce-init result=%d'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'SWEET WIFI: planID=W3b phase=htc-ready result=%d'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'SWEET WIFI: planID=W3b phase=htc-connect result=%d'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'SWEET WIFI: planID=W3b phase=wmi-svc-ready result=%d'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'SWEET WIFI: planID=W3b phase=wmi-ready result=%d'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'SWEET WIFI: planID=W3b phase=scan-start result=0'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'SWEET WIFI: planID=W3b phase=scan-bss idx=%u'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'SWEET WIFI: planID=W3b phase=w3b-scan-done result=%d'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1
