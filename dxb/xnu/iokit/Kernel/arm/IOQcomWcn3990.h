@@ -33,7 +33,7 @@ enum : uint32_t {
 	/* Copy Engine geometry for W3b (matches LG SM8150 ath10k/snoc.c). */
 	kWcnCeBufSize               = 2048u,
 	kWcnCe4BufSize              = 256u,  /* target_ce_config_wlan[4].nbytes_max */
-	kWcnCe0Entries              = 16u,   /* HTC TX */
+	kWcnCe0Entries              = 32u,   /* HTC TX (matches target_ce_config_wlan[0].nentries) */
 	kWcnCe1Entries              = 32u,   /* HTT+HTC RX */
 	kWcnCe2Entries              = 64u,   /* WMI RX */
 	kWcnCe3Entries              = 32u,   /* WMI TX */
@@ -51,7 +51,9 @@ enum : uint32_t {
 	kWcnHttMsgAggrCfg           = 5u,    /* HTT_H2T_MSG_TYPE_AGGR_CFG */
 	kWcnHttMsgFragDescBankCfg   = 6u,    /* HTT_H2T_MSG_TYPE_FRAG_DESC_BANK_CFG */
 	kWcnHttT2hVerConf           = 0u,    /* HTT_T2H_MSG_TYPE_VERSION_CONF */
-	kWcnHttRxFlagsScan          = 0xffffu, /* All 16 HTT_RX_RING_FLAGS_* (matches ath10k_htt_send_rx_ring_cfg_64) */
+	/* Normal STA/scan RX ring flags (LG G8X qcacld-3.0 htt_h2t.c:520-571):
+	 * MGMT_RX=0 so WCN3990 delivers Beacons/ProbeResps via WMI_MGMT_RX_EVENTID. */
+	kWcnHttRxFlagsScan          = 0x0fc2u,
 	kWcnMaxHostMemChunks        = 16u,
 	kWcnMaxHostMemChunkBytes    = 131072u, /* 128 KiB contiguous chunk cap */
 	kWcnMaxScanBss              = 64u,
@@ -117,6 +119,7 @@ enum : uint32_t {
 	kWcnWmiEvChanInfo           = 0x4002u,
 	kWcnWmiEvMgmtRx             = 0x7001u,
 	kWcnWmiEvUpdateStats        = 0x1d004u,
+	kWcnWmiEvRegChanListCc      = 0x3a001u,
 
 	/* WMI-TLV tag IDs (exact enum values from wmi-tlv.h). */
 	kWcnWmiTagArrayU32          = 16u,
@@ -272,15 +275,22 @@ struct WcnWmiMgmtRxMeta {
 };
 
 struct WcnWmiPdevStats {
+	uint32_t numPdev;
+	uint32_t dataLen;
+	int32_t  chanNf;
+	uint32_t phyErrCnt;
 	uint32_t txLocalEnqued;
 	uint32_t txHwQueued;
 	uint32_t txHwReaped;
+	uint32_t txSeqPosted;
+	uint32_t txSeqDone;
 	uint32_t rxStatusRcvd;
 	uint32_t rxHttMpdus;
 	uint32_t rxLocMpdus;
 	uint32_t rxPhyErrs;
 	uint32_t rxPhyErrDrop;
 	uint32_t rxMpduErrs;
+	uint32_t rxOvflErrs;
 };
 
 struct Wcn3990Snapshot {
@@ -491,12 +501,20 @@ private:
 	uint32_t       fChan5gSumRxFrm;
 	uint32_t       fChan5gSumTxFrm;
 	uint32_t       fChanMacClkMhz;
+	int32_t        fChanChainNf[2];
 	uint32_t       fWmiEvOtherCnt;
 	uint32_t       fWmiLastOtherEvId;
 	uint32_t       fWmiOtherEvIds[4];
 	uint32_t       fWmiOtherEvUnique;
 	uint32_t       fPostScanWrapIs;
 	uint32_t       fPostScanRawIsMask;
+	uint32_t       fHttPostIdx;
+	uint32_t       fHttPostNonZero;
+	uint32_t       fRegCcStatus;
+	uint32_t       fRegCcAlpha2;
+	uint32_t       fRegCcN2g;
+	uint32_t       fRegCcN5g;
+	bool           fRegCcSeen;
 	bool           fPassiveScanTried;
 	bool           fPdevStatsReady;
 	WcnWmiPdevStats fPdevStats;
