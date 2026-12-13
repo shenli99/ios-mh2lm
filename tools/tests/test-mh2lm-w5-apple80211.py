@@ -34,6 +34,10 @@ for fname, text in [
 
 assert 'IO80211InterfaceRole' in wlan_cpp and '"Infrastructure"' in wlan_cpp
 assert 'kIOReturnUnsupported' in wlan_cpp
+assert 'IONetworkStackUserClient' in wlan_cpp and 'IODTFindMatchingEntries' in wlan_cpp
+assert 'phase=dt-wlan-node' in wlan_cpp and 'phase=netstack-ready' in wlan_cpp
+kct = (XNU / "iokit/KernelConfigTables.cpp").read_text()
+assert "'IOClass'         = IONetworkStack;" in kct
 assert 'IFNET_SUBFAMILY_WIFI' in net_c and 'IFM_IEEE80211' in net_c
 assert 'KEV_DL_LINK_ON' in net_c and 'sweet_apple80211_ioctl(' in net_c
 assert 'lck_mtx_sleep(&g_a80211_lock' in a80211_c and 'KEV_IEEE80211_CLASS' in a80211_c

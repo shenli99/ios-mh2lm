@@ -876,7 +876,7 @@ sweet_apple80211_ioctl(unsigned long command, void *data)
 	int err = isSet ? a80211_handle_set(req) : a80211_handle_get(req);
 
 	uint32_t cnt = __atomic_fetch_add(&g_a80211_log_count, 1u, __ATOMIC_RELAXED);
-	if (cnt < 96u || (isSet && cnt < 256u)) {
+	if (cnt < 256u || (isSet && cnt < 512u)) {
 		char who[24];
 		memset(who, 0, sizeof(who));
 		proc_selfname(who, sizeof(who));

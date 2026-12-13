@@ -16,16 +16,134 @@
  */
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
+#include <libkern/c++/OSCollectionIterator.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
 #include <string.h>
+#include <sys/proc.h>
 #define SWEET_LOG_SINK IOLog
 #include "../../../bsd/dev/sweet_log_level.h"
 #include "../../../bsd/dev/sweet_wifi_bridge.h"
+
+/*
+ * Early-boot IOResources service:
+ *   1. Publishes IOService:/IOResources/IONetworkStack + IONetworkStackUserClient so configd's
+ *      InterfaceNamer opens it immediately and posts Plugin:InterfaceNamer = *QUIET* (instead of
+ *      stalling SCNetworkInterfaceCopyAll(), wifid, and DHCP for 5 minutes).
+ *   2. Ensures IODeviceTree:/arm-io/wlan exists BEFORE launchd PID 1 evaluates
+ *      com.apple.wifid.plist's _LimitLoadToDeviceTree = ["wlan", "marconi-wifi"] via
+ *      is_io_device_tree_entry_exists_with_name() (IODTFindMatchingEntries).
+ */
+static void
+sweetEnsureDeviceTreeWlanNode(void)
+{
+	OSCollectionIterator *existing =
+	    IODTFindMatchingEntries(IORegistryEntry::getRegistryRoot(), kIODTRecursive, "wlan");
+	bool found = (existing != NULL && existing->getNextObject() != NULL);
+	OSSafeReleaseNULL(existing);
+
+	if (!found) {
+		IORegistryEntry *parent = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+		if (!parent) {
+			parent = IORegistryEntry::getRegistryRoot();
+			if (parent) parent->retain();
+		}
+		IORegistryEntry *wlanNode = OSTypeAlloc(IORegistryEntry);
+		if (parent && wlanNode && wlanNode->init()) {
+			wlanNode->setName("wlan");
+			wlanNode->setName("wlan", gIODTPlane);
+			OSData *nameData = OSData::withBytes("wlan", 5u);
+			if (nameData) {
+				wlanNode->setProperty("name", nameData);
+				nameData->release();
+			}
+			OSData *compatData = OSData::withBytes("qcom,wcn3990-wifi", 18u);
+			if (compatData) {
+				wlanNode->setProperty("compatible", compatData);
+				compatData->release();
+			}
+			wlanNode->attachToParent(parent, gIODTPlane);
+		}
+		OSSafeReleaseNULL(wlanNode);
+		OSSafeReleaseNULL(parent);
+
+		OSCollectionIterator *verify =
+		    IODTFindMatchingEntries(IORegistryEntry::getRegistryRoot(), kIODTRecursive, "wlan");
+		found = (verify != NULL && verify->getNextObject() != NULL);
+		OSSafeReleaseNULL(verify);
+	}
+
+	SWEET_LOG_INFO("SWEET WIFI: planID=W5 phase=dt-wlan-node result=%d exists=%u\n",
+	    found ? 0 : kIOReturnNotFound, found ? 1u : 0u);
+}
+
+class IONetworkStack : public IOService {
+	OSDeclareDefaultStructors(IONetworkStack);
+
+public:
+	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+};
+OSDefineMetaClassAndStructors(IONetworkStack, IOService);
+
+bool
+IONetworkStack::start(IOService *provider)
+{
+	if (!IOService::start(provider)) {
+		return false;
+	}
+	sweetEnsureDeviceTreeWlanNode();
+	setProperty(kIOUserClientClassKey, "IONetworkStackUserClient");
+	setName("IONetworkStack");
+	registerService();
+	SWEET_LOG_INFO("SWEET WIFI: planID=W5 phase=netstack-ready result=0\n");
+	return true;
+}
+
+class IONetworkStackUserClient : public IOUserClient {
+	OSDeclareDefaultStructors(IONetworkStackUserClient);
+
+public:
+	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
+};
+OSDefineMetaClassAndStructors(IONetworkStackUserClient, IOUserClient);
+
+bool
+IONetworkStackUserClient::start(IOService *provider)
+{
+	if (!IOUserClient::start(provider)) {
+		return false;
+	}
+	char who[32];
+	memset(who, 0, sizeof(who));
+	proc_selfname(who, (int)sizeof(who));
+	SWEET_LOG_INFO("SWEET WIFI: planID=W5 phase=netstack-open proc=%s busy=%u\n",
+	    who, (unsigned)IOService::getServiceRoot()->getBusyState());
+	return true;
+}
+
+IOReturn
+IONetworkStackUserClient::clientClose(void)
+{
+	if (!isInactive()) {
+		terminate();
+	}
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IONetworkStackUserClient::setProperties(OSObject *properties)
+{
+	(void)properties;
+	return kIOReturnUnsupported;
+}
 
 class IO80211Controller : public IOService {
 	OSDeclareDefaultStructors(IO80211Controller);

@@ -310,6 +310,13 @@ const char * gIOKernelConfigTables =
     "     'IOProviderClass' = IOResources;"
     "     'IOMatchCategory' = AppleSmartBatteryManager;"
     "   },"
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+    "   {"
+    "     'IOClass'         = IONetworkStack;"
+    "     'IOProviderClass' = IOResources;"
+    "     'IOMatchCategory' = IONetworkStack;"
+    "   },"
+#endif
 #endif
     "   {"
     "     'IOClass'         = IOPanicPlatform;"
