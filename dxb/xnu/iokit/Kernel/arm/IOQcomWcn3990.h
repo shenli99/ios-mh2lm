@@ -41,8 +41,10 @@ enum : uint32_t {
 	kWcnCeExtraRxEntries        = 32u,   /* CE8..CE11 RX (uMC/HTT2/HTT3/PKTLOG) */
 	kWcnCePipeMax               = 12u,   /* Total WCN3990 CE slots (0..11) */
 	kWcnCeActivePipeCount       = 9u,    /* Initialized CEs: CE0..4 + CE8..11 */
-	kWcnHttRxRingEntries        = 128u,  /* power-of-2 HTT 64-bit RX ring */
-	kWcnHttRxFillLevel          = 63u,   /* < HTT_RX_RING_SIZE/2 (ath10k/htt_rx.c:151) */
+	kWcnHttRxRingEntries        = 2048u, /* HTT_RX_RING_SIZE_MAX (ath10k WCN3990 dual-MAC) */
+	kWcnHttRxFillLevel          = 2047u, /* HTT_RX_RING_FILL_LEVEL_DUAL_MAC (core.c:546) */
+	kWcnHttRxBufChunkCount      = 16u,   /* 16 * 128 * 2048B = 4MiB in 256KiB DMA chunks */
+	kWcnHttRxBufsPerChunk       = 128u,  /* 256 KiB contiguous per DMA chunk */
 	kWcnHttRxBufSize            = 1920u, /* HTT_RX_BUF_SIZE (multiple of 128B) */
 	kWcnHttFragDescCount        = 256u,  /* 256 * 72B = 18432B in 20KiB DMA */
 	kWcnHttFragDescSize64       = 72u,   /* sizeof(struct htt_msdu_ext_desc_64) */
@@ -117,6 +119,8 @@ enum : uint32_t {
 	kWcnWmiEvServiceAvailable   = 0x0003u,
 	kWcnWmiEvScan               = 0x3001u,
 	kWcnWmiEvChanInfo           = 0x4002u,
+	kWcnWmiEvPhyErr             = 0x4003u,
+	kWcnWmiEvSvcReadyExt        = 0x4009u,
 	kWcnWmiEvMgmtRx             = 0x7001u,
 	kWcnWmiEvUpdateStats        = 0x1d004u,
 	kWcnWmiEvRegChanListCc      = 0x3a001u,
@@ -149,6 +153,7 @@ enum : uint32_t {
 	kWcnWmiTagStaPsParamCmd     = 109u,
 	kWcnWmiTagRequestStatsCmd   = 143u,
 	kWcnWmiStatPdev             = (1u << 2),
+	kWcnWmiStatMib              = (1u << 7),
 
 	/* WMI-TLV PDEV & VDEV parameter IDs (verified from LG SM8150 ath10k/wmi-tlv.h). */
 	kWcnWmiPdevParamTxChainMask = 0x01u,
@@ -159,6 +164,7 @@ enum : uint32_t {
 	kWcnWmiPdevParamPmfQos      = 0x22u,
 	kWcnWmiPdevParamArpAcOvr    = 0x23u,
 	kWcnWmiPdevParamAniEnable   = 0x25u,
+	kWcnWmiPdevParamBurstEnable = 0x30u,
 	kWcnWmiVdevParamRtsThresh   = 0x01u,
 	kWcnWmiVdevParamNss         = 0x22u,
 	kWcnWmiVdevParamTxEncapType = 0x30u,
@@ -192,6 +198,8 @@ enum : uint32_t {
 	kWcnWmiScanCtrlAddOfdm      = 0x08u,
 	kWcnWmiScanCtrlChanStat     = 0x10u,
 	kWcnWmiScanCtrlFilterProbe  = 0x20u,
+	kWcnWmiScanCtrlPromisc      = 0x100u,
+	kWcnWmiScanCtrlCapPhyErr    = 0x8000u,
 	kWcnWmiScanReqPrefix        = 0xa000u,
 	kWcnWmiVdevTypeSta          = 2u,
 };
@@ -276,6 +284,7 @@ struct WcnWmiMgmtRxMeta {
 
 struct WcnWmiPdevStats {
 	uint32_t numPdev;
+	uint32_t numMib;
 	uint32_t dataLen;
 	int32_t  chanNf;
 	uint32_t phyErrCnt;
@@ -291,6 +300,9 @@ struct WcnWmiPdevStats {
 	uint32_t rxPhyErrDrop;
 	uint32_t rxMpduErrs;
 	uint32_t rxOvflErrs;
+	uint32_t mibRxFrag;
+	uint32_t mibRxFcsErr;
+	uint32_t mibTxFrm;
 };
 
 struct Wcn3990Snapshot {
@@ -440,7 +452,7 @@ private:
 	CePipe            fPipes[kWcnCePipeMax];
 	IOQcomIcnssDmaBuf fHttRxRingDma;
 	IOQcomIcnssDmaBuf fHttRxIdxDma;
-	IOQcomIcnssDmaBuf fHttRxBufDma;
+	IOQcomIcnssDmaBuf fHttRxBufChunks[kWcnHttRxBufChunkCount];
 	IOQcomIcnssDmaBuf fHttFragDescDma;
 	IOQcomIcnssDmaBuf fHostChunksDma[kWcnMaxHostMemChunks];
 	WcnWmiHostMemChunk fHostChunks[kWcnMaxHostMemChunks];
@@ -508,8 +520,15 @@ private:
 	uint32_t       fWmiOtherEvUnique;
 	uint32_t       fPostScanWrapIs;
 	uint32_t       fPostScanRawIsMask;
+	uint32_t       fCe4PostSrri;
+	uint32_t       fCe4PostWrIdx;
 	uint32_t       fHttPostIdx;
 	uint32_t       fHttPostNonZero;
+	uint32_t       fWmiEvPhyErrCnt;
+	bool           fSvcExtSeen;
+	uint32_t       fSvcExtConcCfg;
+	uint32_t       fSvcExtFwCfg;
+	uint32_t       fSvcExtVerExt;
 	uint32_t       fRegCcStatus;
 	uint32_t       fRegCcAlpha2;
 	uint32_t       fRegCcN2g;

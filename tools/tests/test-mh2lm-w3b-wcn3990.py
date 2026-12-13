@@ -498,9 +498,9 @@ static void runT1Codecs(void)
 	assert(rdLe32(buf + 4 + 72) == 1u); /* num_ssids */
 	for (uint32_t m = 0; m < 12; ++m) assert(buf[4 + 84 + m] == 0u); /* mac_addr/mask zeroed */
 
-	/* Passive scan (hackios-raphael parity): num_ssids=0, flags=0x31 */
+	/* Passive diagnostic fallback scan: num_ssids=0, flags=CHAN_STAT|PASSIVE|PROMISC|CAP_PHYERR ^ FILTER_PROBE */
 	assert(ioQcomWcnEncodeWmiStartScan(0u, 2u, freqs, 2u, b1, buf, sizeof(buf), &outLen, true));
-	assert(rdLe32(buf + 4 + 56) == ((kWcnWmiScanCtrlChanStat | kWcnWmiScanCtrlPassive) ^ kWcnWmiScanCtrlFilterProbe));
+	assert(rdLe32(buf + 4 + 56) == ((kWcnWmiScanCtrlChanStat | kWcnWmiScanCtrlPassive | kWcnWmiScanCtrlPromisc | kWcnWmiScanCtrlCapPhyErr) ^ kWcnWmiScanCtrlFilterProbe));
 	assert(rdLe32(buf + 4 + 72) == 0u); /* num_ssids = 0 for passive */
 
 	/* Negative WMI decode tests */
@@ -529,7 +529,8 @@ static void runT1Codecs(void)
 	assert(rdLe16(buf + 20) == 128u && rdLe16(buf + 22) == 1920u);
 	assert(rdLe16(buf + 24) == kWcnHttRxFlagsScan && rdLe16(buf + 26) == 63u);
 	assert(kWcnHttRxFlagsScan == 0x0fc2u); /* MGMT_RX=0 (qcacld-3.0 normal STA/scan mode) */
-	assert(kWcnHttRxFillLevel < kWcnHttRxRingEntries / 2u);
+	assert(kWcnHttRxRingEntries == 2048u && kWcnHttRxFillLevel == 2047u); /* ath10k WCN3990 DUAL_MAC */
+	assert(kWcnHttRxBufChunkCount * kWcnHttRxBufsPerChunk == kWcnHttRxRingEntries);
 	assert(kWcnCe0Entries == 32u && kWcnCe4Entries == 256u);
 	assert(rdLe16(buf + 28) == 74u && rdLe16(buf + 30) == 90u && rdLe16(buf + 32) == 27u && rdLe16(buf + 34) == 37u);
 	assert(rdLe16(buf + 36) == 4u && rdLe16(buf + 38) == 26u && rdLe16(buf + 40) == 7u && rdLe16(buf + 42) == 12u);
@@ -566,11 +567,14 @@ static void runT1Codecs(void)
 		assert(ps.rxPhyErrs == 3u && ps.rxPhyErrDrop == 2u && ps.rxMpduErrs == 1u);
 		assert(!ioQcomWcnDecodeWmiPdevStats(stEv.data(), 8u, &ps));
 
-		/* AR900B/WCN3990 v2 (240 B * 2 pdevs, rx @ +168) */
+		/* AR900B/WCN3990 v2 (240 B * 2 pdevs + 28 B MIB stats, rx @ +168) */
 		std::vector<uint8_t> stV2;
-		wrLe32(shdr + 4, 2u);
-		putTlv(stV2, kWcnWmiTagStatsEv, shdr, sizeof(shdr));
-		uint8_t pdev2[480] = {};
+		uint8_t shdr2[28] = {};
+		wrLe32(shdr2 + 0, kWcnWmiStatPdev | kWcnWmiStatMib);
+		wrLe32(shdr2 + 4, 2u);
+		wrLe32(shdr2 + 24, 1u); /* num_mib_stats */
+		putTlv(stV2, kWcnWmiTagStatsEv, shdr2, sizeof(shdr2));
+		uint8_t pdev2[508] = {};
 		wrLe32(pdev2 + 0, (uint32_t)-96);
 		wrLe32(pdev2 + 20, 11u);         /* phy_err_count */
 		wrLe32(pdev2 + 28 + 20, 4u);     /* tx.local_enqued */
@@ -580,11 +584,15 @@ static void runT1Codecs(void)
 		wrLe32(pdev2 + 168 + 36, 17u);   /* rx.loc_mpdus */
 		wrLe32(pdev2 + 168 + 56, 3u);    /* rx.rx_ovfl_errs */
 		wrLe32(pdev2 + 240 + 168 + 4, 20u); /* pdev[1] rx.status_rcvd */
+		wrLe32(pdev2 + 480 + 12, 99u);   /* mib.rx_mpdu_frag_cnt */
+		wrLe32(pdev2 + 480 + 20, 7u);    /* mib.rx_mpdu_fcs_err */
+		wrLe32(pdev2 + 480 + 24, 18u);   /* mib.tx_msdu_frm_cnt */
 		putTlv(stV2, kWcnWmiTagArrayByte, pdev2, sizeof(pdev2));
 		assert(ioQcomWcnDecodeWmiPdevStats(stV2.data(), (uint32_t)stV2.size(), &ps));
-		assert(ps.numPdev == 2u && ps.dataLen == 480u && ps.chanNf == -96 && ps.phyErrCnt == 11u);
+		assert(ps.numPdev == 2u && ps.numMib == 1u && ps.dataLen == 508u && ps.chanNf == -96 && ps.phyErrCnt == 11u);
 		assert(ps.txLocalEnqued == 4u && ps.txSeqPosted == 15u && ps.txSeqDone == 14u);
 		assert(ps.rxStatusRcvd == 75u && ps.rxLocMpdus == 17u && ps.rxOvflErrs == 3u);
+		assert(ps.mibRxFrag == 99u && ps.mibRxFcsErr == 7u && ps.mibTxFrm == 18u);
 	}
 
 	assert(ioQcomWcnEncodeHttAggrCfg(64u, 3u, buf, sizeof(buf), &outLen));
@@ -1051,17 +1059,20 @@ public:
 				injectCreditOnly(1u, 1u);
 			} else if (cmdId == kWcnWmiCmdRequestStats) {
 				assert(tlvLen == 24u && rdLe16(tlv + 0) == 20u && rdLe16(tlv + 2) == kWcnWmiTagRequestStatsCmd);
-				assert(rdLe32(tlv + 4) == kWcnWmiStatPdev);
+				assert(rdLe32(tlv + 4) == (kWcnWmiStatPdev | kWcnWmiStatMib));
 				sawReqStats = true;
 				std::vector<uint8_t> stEv;
-				uint8_t shdr[24] = {};
-				wrLe32(shdr + 0, kWcnWmiStatPdev);
+				uint8_t shdr[28] = {};
+				wrLe32(shdr + 0, kWcnWmiStatPdev | kWcnWmiStatMib);
 				wrLe32(shdr + 4, 1u);
+				wrLe32(shdr + 24, 1u);
 				putTlv(stEv, kWcnWmiTagStatsEv, shdr, sizeof(shdr));
-				uint8_t pdev[240] = {};
+				uint8_t pdev[268] = {};
 				wrLe32(pdev + 28 + 28, 3u);
 				wrLe32(pdev + 168 + 4, 11u);
 				wrLe32(pdev + 168 + 36, 4u);
+				wrLe32(pdev + 240 + 12, 5u);
+				wrLe32(pdev + 240 + 24, 9u);
 				putTlv(stEv, kWcnWmiTagArrayByte, pdev, sizeof(pdev));
 				injectWmiEvent(kWcnWmiEvUpdateStats, stEv, true);
 			} else if (cmdId == kWcnWmiCmdVdevDelete) {
@@ -1122,7 +1133,7 @@ static void runT2EndToEndScan(void)
 	assert(drv.sawHttConn && drv.sawWmiConn && drv.sawSetupComplete);
 	assert(drv.sawInit && drv.initChunkCount == 2u);
 	assert(drv.sawHttVerReq && drv.sawHttFragCfg && drv.sawHttRxCfg && drv.sawHttAggrCfg);
-	assert(drv.pdevParamCount == 8u && drv.sawTxChainMask == 0x3u && drv.sawRxChainMask == 0x3u && drv.sawPdevRd);
+	assert(drv.pdevParamCount == 9u && drv.sawTxChainMask == 0x3u && drv.sawRxChainMask == 0x3u && drv.sawPdevRd);
 	assert(drv.sawVdevCreate && drv.vdevParamCount == 3u && drv.staPsCount == 3u);
 	assert(drv.sawScanChanList && drv.sawStartScan && drv.sawReqStats && drv.sawVdevDelete);
 	assert(icnss->dstWrWrites[8u] >= 1u && icnss->dstWrWrites[9u] >= 1u && icnss->dstWrWrites[10u] >= 1u && icnss->dstWrWrites[11u] >= 1u);

@@ -663,6 +663,8 @@ public:
                 assert((uint32_t)innerLen + 2u == (uint32_t)dataTlvLen);
                 assert(innerLen > 0u && innerLen <= 6144u);
                 assert(rd.readU8(0x14u, &isEnd));
+                uint8_t bdfType = 0xffu;
+                assert(rd.readU8(0x15u, &bdfType) && bdfType == 0u);
                 assert(!bdfSawEnd);
                 rxBdf.insert(rxBdf.end(), dataTlv + 2u, dataTlv + 2u + innerLen);
                 bdfSegCount++;
@@ -672,10 +674,19 @@ public:
             } else if (qh.msgId == 0x0026u) { /* CAL_REPORT */
                 const uint8_t *meta = nullptr; uint16_t metaLen = 0u;
                 assert(rd.find(0x01u, &meta, &metaLen) && metaLen == 1u && meta[0] == 0u);
+                uint8_t xoCal = 0xffu;
+                assert(rd.readU8(0x11u, &xoCal) && xoCal == 0u);
                 sawCalReport = true;
                 w.putResult(0u, 0u);
                 sendReply(42u, hdr.srcPort, qh.txnId, qh.msgId, w.data(), w.length());
                 if (injectFwReadyInd) {
+                    /* Inject WLFW_PIN_CONNECT_RESULT_IND (0x2c) before FW_READY (matches real WCN3998). */
+                    uint8_t pinTlv[24];
+                    IOQcomQmiTlvWriter pw(pinTlv, sizeof(pinTlv));
+                    pw.putU32(0x10u, 0x0u);
+                    pw.putU32(0x11u, 0x1u);
+                    pw.putU32(0x12u, 0x2u);
+                    injectIndication(42u, hdr.srcPort, 0x002cu, pinTlv, pw.length());
                     injectIndication(42u, hdr.srcPort, 0x0021u, nullptr, 0u);
                 }
             } else if (qh.msgId == 0x0033u) { /* MAC_ADDR */
@@ -1330,6 +1341,8 @@ int main(void) {
         assert(icnss->copySnapshot(&snap) == kIOReturnSuccess);
         assert(snap.mode == 3u && snap.w1Ready && snap.w2Ready && !snap.w3aReady);
         assert(snap.hostCapOk && snap.dynFeatOk && snap.msaReadyInd);
+        assert(snap.pinConnectSeen && snap.pinConnect.hasPwr && snap.pinConnect.hasPhyIo && snap.pinConnect.hasRf);
+        assert(snap.pinConnect.pwrResult == 0u && snap.pinConnect.phyIoResult == 1u && snap.pinConnect.rfResult == 2u);
         assert(snap.bdfLoaded && snap.bdfFromVendor && snap.bdfSize == 26328u && snap.bdfSegs == 5u && snap.bdfDownloaded);
         assert(snap.calReportOk && snap.fwReadyInd && snap.macAddrSent);
 

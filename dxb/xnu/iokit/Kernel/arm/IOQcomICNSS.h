@@ -182,6 +182,15 @@ struct IOQcomWlfwCapInfo {
 	char     fwTimestamp[36];
 };
 
+struct IOQcomWlfwPinConnectInfo {
+	bool     hasPwr;
+	uint32_t pwrResult;
+	bool     hasPhyIo;
+	uint32_t phyIoResult;
+	bool     hasRf;
+	uint32_t rfResult;
+};
+
 struct IOQcomIcnssVrmRailSpec {
 	const char *name;
 	uint32_t    voltageMv;
@@ -242,6 +251,8 @@ struct IOQcomIcnssSnapshot {
 	uint32_t bdfSegs;
 	bool     bdfDownloaded;
 	bool     calReportOk;
+	bool     pinConnectSeen;
+	IOQcomWlfwPinConnectInfo pinConnect;
 	bool     fwReadyInd;
 	bool     macAddrSent;
 	bool     w2Ready;
@@ -284,6 +295,8 @@ bool ioQcomWlfwDecodeMsaInfoResp(const void *tlvData, uint32_t tlvLen,
     IOQcomWlfwMsaRegion *regionsOut, uint32_t *countOut, uint16_t *qmiErrOut);
 bool ioQcomWlfwDecodeCapResp(const void *tlvData, uint32_t tlvLen,
     IOQcomWlfwCapInfo *capOut, uint16_t *qmiErrOut);
+bool ioQcomWlfwDecodePinConnectInd(const void *tlvData, uint32_t tlvLen,
+    IOQcomWlfwPinConnectInfo *pinOut);
 bool ioQcomWlfwEncodeBdfDownloadReq(uint32_t fileId, uint32_t totalSize,
     uint32_t segId, const uint8_t *chunk, uint16_t chunkLen, bool isEnd,
     uint8_t *buf, uint32_t cap, uint32_t *lenOut);
@@ -499,6 +512,8 @@ protected:
 	uint32_t        fBdfSegs;
 	bool            fBdfDownloaded;
 	bool            fCalReportOk;
+	bool            fPinConnectSeen;
+	IOQcomWlfwPinConnectInfo fPinConnect;
 	bool            fFwReadyInd;
 	bool            fMacAddrSent;
 	bool            fW2Ready;

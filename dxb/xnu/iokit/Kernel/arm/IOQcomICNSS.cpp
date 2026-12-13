@@ -542,6 +542,29 @@ ioQcomWlfwDecodeCapResp(const void *tlvData, uint32_t tlvLen,
 }
 
 bool
+ioQcomWlfwDecodePinConnectInd(const void *tlvData, uint32_t tlvLen,
+    IOQcomWlfwPinConnectInfo *pinOut)
+{
+	if (pinOut) memset(pinOut, 0, sizeof(*pinOut));
+	if (!tlvData || tlvLen == 0u || !pinOut) return false;
+	IOQcomQmiTlvReader rd(tlvData, tlvLen);
+	uint32_t v = 0u;
+	if (rd.readU32(0x10u, &v)) {
+		pinOut->hasPwr    = true;
+		pinOut->pwrResult = v;
+	}
+	if (rd.readU32(0x11u, &v)) {
+		pinOut->hasPhyIo    = true;
+		pinOut->phyIoResult = v;
+	}
+	if (rd.readU32(0x12u, &v)) {
+		pinOut->hasRf    = true;
+		pinOut->rfResult = v;
+	}
+	return pinOut->hasPwr || pinOut->hasPhyIo || pinOut->hasRf;
+}
+
+bool
 ioQcomWlfwEncodeHostCapReq(uint32_t daemonSupport,
     uint8_t *buf, uint32_t cap, uint32_t *lenOut)
 {
@@ -574,15 +597,16 @@ ioQcomWlfwEncodeBdfDownloadReq(uint32_t fileId, uint32_t totalSize,
 	    totalSize == 0u) {
 		return false;
 	}
-	/* Wire format from LG SM8150 ath10k/qmi_wlfw_v01.c:
+	/* Wire format from LG SM8150 ath10k/qmi_wlfw_v01.c & hackios-raphael:
 	 *   0x01: u8  valid = 1                 (3 + 1 = 4)
 	 *   0x10: s32 file_id                   (3 + 4 = 7)
 	 *   0x11: u32 total_size                (3 + 4 = 7)
 	 *   0x12: u32 seg_id                    (3 + 4 = 7)
 	 *   0x13: u16 data_len + u8[data_len]   (3 + 2 + chunkLen)
 	 *   0x14: u8  end                       (3 + 1 = 4)
+	 *   0x15: u8  bdf_type = 0 (BIN)        (3 + 1 = 4)
 	 */
-	uint32_t need = 4u + 7u + 7u + 7u + (5u + (uint32_t)chunkLen) + 4u;
+	uint32_t need = 4u + 7u + 7u + 7u + (5u + (uint32_t)chunkLen) + 4u + 4u;
 	if (need > cap) return false;
 
 	uint32_t pos = 0u;
@@ -605,6 +629,9 @@ ioQcomWlfwEncodeBdfDownloadReq(uint32_t fileId, uint32_t totalSize,
 	buf[pos++] = 0x14u; icnssPutLe16(buf + pos, 1u); pos += 2u;
 	buf[pos++] = isEnd ? 1u : 0u;
 
+	buf[pos++] = 0x15u; icnssPutLe16(buf + pos, 1u); pos += 2u;
+	buf[pos++] = 0u; /* WLFW_BDF_TYPE_BIN */
+
 	*lenOut = pos;
 	return true;
 }
@@ -613,9 +640,10 @@ bool
 ioQcomWlfwEncodeCalReportReq(uint8_t *buf, uint32_t cap, uint32_t *lenOut)
 {
 	if (!buf || cap == 0u || !lenOut) return false;
-	/* TLV 0x01: u8 meta_data_len (0 entries -> 1 byte: 0x00). */
+	/* TLV 0x01: u8 meta_data_len = 0; TLV 0x11: u8 xo_cal_data = 0 (matches hackios-raphael). */
 	IOQcomQmiTlvWriter w(buf, cap);
 	(void)w.putU8(0x01u, 0u);
+	(void)w.putU8(0x11u, 0u);
 	if (!w.ok()) return false;
 	*lenOut = w.length();
 	return true;
@@ -998,6 +1026,8 @@ IOQcomICNSS::init(OSDictionary *dictionary)
 	fBdfSegs         = 0u;
 	fBdfDownloaded   = false;
 	fCalReportOk     = false;
+	fPinConnectSeen  = false;
+	memset(&fPinConnect, 0, sizeof(fPinConnect));
 	fFwReadyInd      = false;
 	fMacAddrSent     = false;
 	fW2Ready         = false;
@@ -3032,8 +3062,11 @@ void
 IOQcomICNSS::handleWlfwIndication(uint32_t srcNode, uint32_t srcPort,
     uint16_t msgId, const uint8_t *tlvData, uint32_t tlvLen)
 {
-	(void)tlvData;
 	if (!fLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+
+	IOQcomWlfwPinConnectInfo pin;
+	bool pinDecoded = (msgId == kIOQcomWlfwIndPinConnect) &&
+	    ioQcomWlfwDecodePinConnectInd(tlvData, tlvLen, &pin);
 
 	uint32_t count = 0u;
 	bool needWake = false;
@@ -3046,6 +3079,9 @@ IOQcomICNSS::handleWlfwIndication(uint32_t srcNode, uint32_t srcPort,
 	} else if (msgId == kIOQcomWlfwIndFwReady) {
 		fFwReadyInd = true;
 		needWake = true;
+	} else if (pinDecoded) {
+		fPinConnectSeen = true;
+		fPinConnect     = pin;
 	}
 	IOLockUnlock(fLock);
 
@@ -3057,6 +3093,13 @@ IOQcomICNSS::handleWlfwIndication(uint32_t srcNode, uint32_t srcPort,
 		SWEET_LOG_INFO(
 		    "SWEET ICNSS: planID=W0 phase=wlfw-ind idx=%u node=%u port=%u msg=%#x len=%u\n",
 		    count, srcNode, srcPort, (unsigned)msgId, tlvLen);
+	}
+	if (pinDecoded) {
+		SWEET_LOG_INFO(
+		    "SWEET ICNSS: planID=W2 phase=pin-connect result=0 pwr=%#x(%u) phy=%#x(%u) rf=%#x(%u)\n",
+		    pin.pwrResult, pin.hasPwr ? 1u : 0u,
+		    pin.phyIoResult, pin.hasPhyIo ? 1u : 0u,
+		    pin.rfResult, pin.hasRf ? 1u : 0u);
 	}
 }
 
@@ -3234,6 +3277,8 @@ IOQcomICNSS::copySnapshot(IOQcomIcnssSnapshot *out)
 	out->bdfSegs         = fBdfSegs;
 	out->bdfDownloaded   = fBdfDownloaded;
 	out->calReportOk     = fCalReportOk;
+	out->pinConnectSeen  = fPinConnectSeen;
+	out->pinConnect      = fPinConnect;
 	out->fwReadyInd      = fFwReadyInd;
 	out->macAddrSent     = fMacAddrSent;
 	out->w2Ready         = fW2Ready;
