@@ -390,6 +390,8 @@ struct FakeTz {
     int interruptCountdown = 0;
     int ebusyCountdown = 0;
     uint64_t expectedSession = 0ULL;
+    uint32_t sessionFn = 0u;
+    bool sessionOpen = false;
     uint64_t lastCmd = 0ULL, lastArgInfo = 0ULL, lastX5 = 0ULL;
     uint32_t assignMemCalls = 0;
     uint64_t lastAssignMemAddr = 0, lastAssignMemSize = 0;
@@ -407,16 +409,23 @@ struct FakeTz {
         }
         if (interruptCountdown > 0) {
             if (x0 != (uint64_t)kIOQcomScmInterrupted) {
+                assert(!sessionOpen);
                 expectedSession = 0x55aa1234ULL;
+                sessionFn = (uint32_t)(x0 & 0xffffu);
+                sessionOpen = true;
             } else {
-                assert(x6 == expectedSession);
+                assert(sessionOpen && x6 == expectedSession);
             }
             interruptCountdown--;
             *a6Out = expectedSession;
             res->a0 = (uint64_t)kIOQcomScmInterrupted;
             return;
         } else if (x0 == (uint64_t)kIOQcomScmInterrupted) {
-            assert(x6 == expectedSession);
+            assert(sessionOpen && x6 == expectedSession);
+            sessionOpen = false;
+        } else {
+            /* Abandoning an interrupted TZ session and starting a new call deadlocks real QTEE! */
+            assert(!sessionOpen);
         }
 
         if (ebusyCountdown > 0) {
@@ -426,11 +435,7 @@ struct FakeTz {
         }
 
         lastCmd = x0; lastArgInfo = x1; lastX5 = x5;
-        uint32_t fn = (uint32_t)(x0 & 0xffffu);
-        if (x0 == (uint64_t)kIOQcomScmInterrupted) {
-            res->a0 = 0ULL; res->a1 = 1ULL;
-            return;
-        }
+        uint32_t fn = (x0 == (uint64_t)kIOQcomScmInterrupted) ? sessionFn : (uint32_t)(x0 & 0xffffu);
         if (fn == 0x0601u) { /* IS_CALL_AVAILABLE */
             res->a0 = 0ULL; res->a1 = 1ULL;
         } else if (fn == 0x0207u) { /* PAS_IS_SUPPORTED */
@@ -639,6 +644,17 @@ int main() {
     bool sup = false;
     assert(scm->pasIsSupported(kIOQcomPasAdsp, &sup) == kIOReturnSuccess && sup);
     assert(scm->copySnapshot(&ssnap) == kIOReturnSuccess && ssnap.interruptedCount >= 2ULL && ssnap.ebusyCount >= 1ULL);
+
+    // 0262 regression: >256 SCM_INTERRUPTED retries during heavy boot IRQ storms MUST keep resuming
+    // the same TZ session (x6) until completion without abandoning the session or turning into EBUSY.
+    uint64_t intrBeforeLong = ssnap.interruptedCount;
+    uint64_t ebusyBeforeLong = ssnap.ebusyCount;
+    gTz.interruptCountdown = 400;
+    gTz.ebusyCountdown = 0;
+    assert(scm->pasAuthAndReset(kIOQcomPasMpss) == kIOReturnSuccess);
+    assert(scm->copySnapshot(&ssnap) == kIOReturnSuccess);
+    assert(ssnap.interruptedCount == intrBeforeLong + 400ULL);
+    assert(ssnap.ebusyCount == ebusyBeforeLong);
 
     // Direct PAS helpers
     assert(scm->pasInitImage(kIOQcomPasAdsp, 0x8be00000ULL) == kIOReturnSuccess);
@@ -857,6 +873,10 @@ mutations = [
      tcsr_cpp, smem_cpp),
     ('M2-scm-skip-interrupted-retry',
      scm_cpp.replace('} while ((int64_t)res.a0 == kIOQcomScmInterrupted);', '} while (false);'),
+     tcsr_cpp, smem_cpp),
+    ('M2b-scm-abort-interrupted-at-256',
+     scm_cpp.replace('cmd = (uint64_t)kIOQcomScmInterrupted;',
+                     'cmd = (uint64_t)kIOQcomScmInterrupted; if (fInterruptedCount > 256u) { res.a0 = (uint64_t)kIOQcomScmErrV2Ebusy; break; }'),
      tcsr_cpp, smem_cpp),
     ('M3-scm-skip-ext-args-flush',
      scm_cpp.replace('FlushPoC_DcacheRegion(fDmaVa + kScmExtArgsOff, kIOQcomScmExtArgs * sizeof(uint64_t));', '/* mutated */'),

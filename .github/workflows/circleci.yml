@@ -983,6 +983,10 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomTcsrMutex.cpp 'IOQcomTcsrMutex::watchController('
             require_marker xnu/iokit/Kernel/arm/IOQcomSMEM.cpp 'SWEET SMEM: planID=H1 phase=wait-tcsr result=0'
             require_marker xnu/iokit/Kernel/arm/IOQcomSMEM.cpp 'IOQcomSMEM::publishReady(void)'
+            # 0262: Never abandon QCOM_SCM_INTERRUPTED TZ session mid-flight + PIL pas-auth-enter/intr telemetry.
+            require_marker xnu/iokit/Kernel/arm/IOQcomSCM.h 'kIOQcomScmEbusyMaxRetry      = 67u,'
+            require_marker xnu/iokit/Kernel/arm/IOQcomPIL.cpp 'SWEET PIL: planID=P1 phase=pas-auth-enter subsys=%s pas=%u'
+            require_marker xnu/iokit/Kernel/arm/IOQcomPIL.cpp 'SWEET PIL: planID=P1 phase=pas-auth subsys=%s pas=%u result=%d intr=%llu ebusy=%llu'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

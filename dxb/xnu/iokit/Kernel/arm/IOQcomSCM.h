@@ -42,14 +42,15 @@ enum : uint32_t {
 	kIOQcomScmArgRw              = 2u,
 	kIOQcomScmArgBufVal          = 3u,
 
-	/* Limits matching Qualcomm SCM v2 / Linux qcom_scm-64.c. */
+	/* Limits matching Qualcomm SCM v2 / Linux qcom_scm-64.c / LG SM8150 scm.c.
+	 * Note: QCOM_SCM_INTERRUPTED (1) MUST always be resumed with session a6
+	 * until TZ completes (never aborted mid-session). */
 	kIOQcomScmMaxArgs            = 10u,
 	kIOQcomScmRegArgs            = 4u,
 	kIOQcomScmExtArgs            = 7u,
 	kIOQcomScmFirstExtArg        = 3u,
-	kIOQcomScmEbusyMaxRetry      = 20u,
+	kIOQcomScmEbusyMaxRetry      = 67u,
 	kIOQcomScmEbusyWaitMs        = 30u,
-	kIOQcomScmMaxInterruptRetry  = 256u,
 
 	/* Service & Command IDs (verified against LG SM8150 qcom_scm.h). */
 	kIOQcomScmSvcBoot            = 0x01u,

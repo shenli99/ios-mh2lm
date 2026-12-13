@@ -478,6 +478,12 @@ IOReturn IOQcomSCM::pasShutdown(uint32_t pasId) {
     gTrace.push_back("SCM:shut:" + std::to_string(pasId));
     return kIOReturnSuccess;
 }
+IOReturn IOQcomSCM::copySnapshot(IOQcomScmSnapshot *out) {
+    if (!out) return kIOReturnBadArgument;
+    memset(out, 0, sizeof(*out));
+    out->ready = true;
+    return kIOReturnSuccess;
+}
 
 IOQcomQMP *IOQcomQMP::copyController(void) { if (gMockQmp) gMockQmp->retain(); return gMockQmp; }
 bool IOQcomQMP::init(OSDictionary *d) { return IOService::init(d); }

@@ -378,7 +378,9 @@ IOQcomSCM::call(uint32_t svcId, uint32_t cmdId, const IOQcomScmDesc *desc,
 
 		uint64_t cmd = (uint64_t)((fSmc64 ? kIOQcomScmSmc64StdPrefix : kIOQcomScmSmc32StdPrefix) | fn);
 		uint64_t sessionA6 = 0ULL;
-		uint32_t intRetries = 0u;
+		/* Match Linux qcom_scm-64.c / LG SM8150 scm.c: ALWAYS resume an
+		 * interrupted SMC with its TZ session handle (x6) until TZ finishes.
+		 * Aborting mid-session leaves TZ holding internal PAS/crypto locks. */
 		do {
 			rawSmc(cmd, (uint64_t)desc->arginfo, desc->args[0], desc->args[1],
 			    desc->args[2], x5, sessionA6, &res, &sessionA6);
@@ -386,10 +388,6 @@ IOQcomSCM::call(uint32_t svcId, uint32_t cmdId, const IOQcomScmDesc *desc,
 			if ((int64_t)res.a0 == kIOQcomScmInterrupted) {
 				fInterruptedCount++;
 				cmd = (uint64_t)kIOQcomScmInterrupted;
-				if (++intRetries > kIOQcomScmMaxInterruptRetry) {
-					res.a0 = (uint64_t)kIOQcomScmErrV2Ebusy;
-					break;
-				}
 			}
 		} while ((int64_t)res.a0 == kIOQcomScmInterrupted);
 

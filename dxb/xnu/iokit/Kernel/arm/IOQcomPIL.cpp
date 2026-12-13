@@ -1983,6 +1983,12 @@ IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs)
 
 	/* Step 7: Authenticate and release subsystem from reset via TrustZone! */
 	if (rc == kIOReturnSuccess) {
+		IOQcomScmSnapshot scmBefore = {};
+		IOQcomScmSnapshot scmAfter  = {};
+		(void)scm->copySnapshot(&scmBefore);
+		SWEET_LOG_INFO(
+		    "SWEET PIL: planID=P1 phase=pas-auth-enter subsys=%s pas=%u\n",
+		    cfg.name, cfg.pasId);
 #if !defined(SWEET_PIL_HOST_TEST)
 		if (subsysIdx == kIOQcomPilSubsysModem) {
 			/* Persist P3/P4 pre-boot evidence to sweetlog before MPSS leaves reset. */
@@ -1990,12 +1996,16 @@ IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs)
 		}
 #endif
 		rc = scm->pasAuthAndReset(cfg.pasId);
+		(void)scm->copySnapshot(&scmAfter);
 		if (rc == kIOReturnSuccess) {
 			pasAuthDone = true;
 		}
+		uint64_t intrDelta  = scmAfter.interruptedCount - scmBefore.interruptedCount;
+		uint64_t ebusyDelta = scmAfter.ebusyCount - scmBefore.ebusyCount;
 		SWEET_LOG_INFO(
-		    "SWEET PIL: planID=P1 phase=pas-auth subsys=%s pas=%u result=%d\n",
-		    cfg.name, cfg.pasId, rc);
+		    "SWEET PIL: planID=P1 phase=pas-auth subsys=%s pas=%u result=%d intr=%llu ebusy=%llu\n",
+		    cfg.name, cfg.pasId, rc,
+		    (unsigned long long)intrDelta, (unsigned long long)ebusyDelta);
 	}
 
 	/* Step 8: Kick GLINK VERSION only if remote DSP hasn't already initiated it. */
