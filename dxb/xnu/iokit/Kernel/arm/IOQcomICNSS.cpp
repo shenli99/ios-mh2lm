@@ -42,12 +42,15 @@ static const char kModemBdfFallback[] = "image/bdwlan.bin";
 /*
  * Strict LG G8X (mh2lm) WCN3990 4-rail VRM table (sm8150.dtsi:3850-3855).
  * ldoc10 is NOT wired on LG G8X and must NEVER be included here!
+ * PMIC5 LDO mode=7 is RPMH_REGULATOR_MODE_PMIC5_LDO_HPM (mode=4 is LPM ~10mA,
+ * which starves WCN3990 RF PA/LNA on ldoc11/ldoc2; sm8150-regulator.dtsi has
+ * qcom,mode-threshold-currents = <0 1>, switching all 4 rails to HPM on active load).
  */
 static const IOQcomIcnssVrmRailSpec kMh2lmVrmRails[kIOQcomIcnssVrmRailCount] = {
-	{ "ldoa1",   752u, 4u }, /* pm8150_l1  vdd-cx-mx   (752 mV)       */
-	{ "ldoa7",  1800u, 4u }, /* pm8150_l7  vdd-1.8-xo  (1800 mV, BT)  */
-	{ "ldoc2",  1304u, 4u }, /* pm8150l_l2 vdd-1.3-rfa (1304 mV, BT)  */
-	{ "ldoc11", 3312u, 4u }, /* pm8150l_l11 vdd-3.3-ch0 (3312 mV, matches bt/icnss/ath10k) */
+	{ "ldoa1",   752u, 7u }, /* pm8150_l1  vdd-cx-mx   (752 mV,  HPM) */
+	{ "ldoa7",  1800u, 7u }, /* pm8150_l7  vdd-1.8-xo  (1800 mV, HPM) */
+	{ "ldoc2",  1304u, 7u }, /* pm8150l_l2 vdd-1.3-rfa (1304 mV, HPM) */
+	{ "ldoc11", 3312u, 7u }, /* pm8150l_l11 vdd-3.3-ch0 (3312 mV, HPM) */
 };
 
 static inline uint16_t

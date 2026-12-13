@@ -1206,10 +1206,10 @@ int main(void) {
         assert(icnss->trace[0] == "SMMU:bind:4:6");
         assert(icnss->trace[1] == "SCM:8bc00000:100000:8->3008000:p6");
         assert(icnss->trace[2] == "SCM:8bd00000:80000:8->1008000:p6");
-        assert(icnss->trace[3] == "VRM:on:ldoa1:752:4");
-        assert(icnss->trace[4] == "VRM:on:ldoa7:1800:4");
-        assert(icnss->trace[5] == "VRM:on:ldoc2:1304:4");
-        assert(icnss->trace[6] == "VRM:on:ldoc11:3312:4");
+        assert(icnss->trace[3] == "VRM:on:ldoa1:752:7");
+        assert(icnss->trace[4] == "VRM:on:ldoa7:1800:7");
+        assert(icnss->trace[5] == "VRM:on:ldoc2:1304:7");
+        assert(icnss->trace[6] == "VRM:on:ldoc11:3312:7");
         assert(icnss->trace[7] == "QDSS:1");
 
         /* Deliver WLFW indication (0x0021) */
@@ -1221,10 +1221,10 @@ int main(void) {
         sweet_icnss_shutdown();
         assert(icnss->trace.size() == 8u);
         assert(icnss->trace[0] == "QDSS:0");
-        assert(icnss->trace[1] == "VRM:off:ldoc11:3312:4");
-        assert(icnss->trace[2] == "VRM:off:ldoc2:1304:4");
-        assert(icnss->trace[3] == "VRM:off:ldoa7:1800:4");
-        assert(icnss->trace[4] == "VRM:off:ldoa1:752:4");
+        assert(icnss->trace[1] == "VRM:off:ldoc11:3312:7");
+        assert(icnss->trace[2] == "VRM:off:ldoc2:1304:7");
+        assert(icnss->trace[3] == "VRM:off:ldoa7:1800:7");
+        assert(icnss->trace[4] == "VRM:off:ldoa1:752:7");
         assert(icnss->trace[5] == "SCM:8bc00000:100000:3008000->8:p7");
         assert(icnss->trace[6] == "SCM:8bd00000:80000:1008000->8:p7");
         assert(icnss->trace[7] == "SMMU:unbind");

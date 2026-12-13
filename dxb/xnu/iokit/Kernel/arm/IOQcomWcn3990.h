@@ -37,12 +37,12 @@ enum : uint32_t {
 	kWcnCe1Entries              = 32u,   /* HTT+HTC RX */
 	kWcnCe2Entries              = 64u,   /* WMI RX */
 	kWcnCe3Entries              = 32u,   /* WMI TX */
-	kWcnCe4Entries              = 32u,   /* HTT H2T TX */
+	kWcnCe4Entries              = 256u,  /* HTT H2T TX (matches target_ce_config_wlan[4].nentries) */
 	kWcnCeExtraRxEntries        = 32u,   /* CE8..CE11 RX (uMC/HTT2/HTT3/PKTLOG) */
 	kWcnCePipeMax               = 12u,   /* Total WCN3990 CE slots (0..11) */
 	kWcnCeActivePipeCount       = 9u,    /* Initialized CEs: CE0..4 + CE8..11 */
 	kWcnHttRxRingEntries        = 128u,  /* power-of-2 HTT 64-bit RX ring */
-	kWcnHttRxFillLevel          = 127u,  /* initial filled slots */
+	kWcnHttRxFillLevel          = 63u,   /* < HTT_RX_RING_SIZE/2 (ath10k/htt_rx.c:151) */
 	kWcnHttRxBufSize            = 1920u, /* HTT_RX_BUF_SIZE (multiple of 128B) */
 	kWcnHttFragDescCount        = 256u,  /* 256 * 72B = 18432B in 20KiB DMA */
 	kWcnHttFragDescSize64       = 72u,   /* sizeof(struct htt_msdu_ext_desc_64) */
@@ -108,6 +108,7 @@ enum : uint32_t {
 	kWcnWmiCmdVdevDelete        = 0x5002u,
 	kWcnWmiCmdVdevSetParam      = 0x5008u,
 	kWcnWmiCmdStaPsParam        = 0x9002u,
+	kWcnWmiCmdRequestStats      = 0x16001u,
 
 	kWcnWmiEvServiceReady       = 0x0001u,
 	kWcnWmiEvReady              = 0x0002u,
@@ -115,6 +116,7 @@ enum : uint32_t {
 	kWcnWmiEvScan               = 0x3001u,
 	kWcnWmiEvChanInfo           = 0x4002u,
 	kWcnWmiEvMgmtRx             = 0x7001u,
+	kWcnWmiEvUpdateStats        = 0x1d004u,
 
 	/* WMI-TLV tag IDs (exact enum values from wmi-tlv.h). */
 	kWcnWmiTagArrayU32          = 16u,
@@ -128,6 +130,7 @@ enum : uint32_t {
 	kWcnWmiTagScanEv            = 36u,
 	kWcnWmiTagChanInfoEv        = 38u,
 	kWcnWmiTagMgmtRxHdr         = 44u,
+	kWcnWmiTagStatsEv           = 70u,
 	kWcnWmiTagInitCmd           = 74u,
 	kWcnWmiTagResourceCfg       = 75u,
 	kWcnWmiTagHostMemChunk      = 76u,
@@ -141,6 +144,8 @@ enum : uint32_t {
 	kWcnWmiTagVdevDeleteCmd     = 87u,
 	kWcnWmiTagVdevSetParamCmd   = 95u,
 	kWcnWmiTagStaPsParamCmd     = 109u,
+	kWcnWmiTagRequestStatsCmd   = 143u,
+	kWcnWmiStatPdev             = (1u << 2),
 
 	/* WMI-TLV PDEV & VDEV parameter IDs (verified from LG SM8150 ath10k/wmi-tlv.h). */
 	kWcnWmiPdevParamTxChainMask = 0x01u,
@@ -235,7 +240,8 @@ struct WcnWmiSvcReadyInfo {
 	uint32_t minTxPower;
 	uint32_t maxTxPower;
 	uint32_t eepromRd;
-	uint32_t svcBitmap[4];
+	uint32_t svcBitmap[32];
+	uint32_t svcBitmapWords;
 	uint32_t numMemReqs;
 	bool     hasRxFullReorder;
 	uint32_t tlvCount;
@@ -263,6 +269,18 @@ struct WcnWmiMgmtRxMeta {
 	uint32_t bufLen;
 	uint32_t status;
 	const uint8_t *frame;
+};
+
+struct WcnWmiPdevStats {
+	uint32_t txLocalEnqued;
+	uint32_t txHwQueued;
+	uint32_t txHwReaped;
+	uint32_t rxStatusRcvd;
+	uint32_t rxHttMpdus;
+	uint32_t rxLocMpdus;
+	uint32_t rxPhyErrs;
+	uint32_t rxPhyErrDrop;
+	uint32_t rxMpduErrs;
 };
 
 struct Wcn3990Snapshot {
@@ -307,6 +325,7 @@ bool ioQcomWcnDecodeWmiReady(const uint8_t *tlvBuf, uint32_t tlvLen, WcnWmiReady
 bool ioQcomWcnDecodeWmiScanEvent(const uint8_t *tlvBuf, uint32_t tlvLen,
     uint32_t *evTypeOut, uint32_t *reasonOut, uint32_t *freqOut);
 bool ioQcomWcnDecodeWmiMgmtRx(const uint8_t *tlvBuf, uint32_t tlvLen, WcnWmiMgmtRxMeta *out);
+bool ioQcomWcnDecodeWmiPdevStats(const uint8_t *tlvBuf, uint32_t tlvLen, WcnWmiPdevStats *out);
 
 bool ioQcomWcnEncodeWmiInit(const WcnWmiHostMemChunk *chunks, uint32_t chunkCount,
     bool rxFullReorder, uint8_t *buf, uint32_t cap, uint32_t *lenOut, uint32_t chainMask = 0x3u);
@@ -327,6 +346,8 @@ bool ioQcomWcnEncodeWmiStartScan(uint32_t vdevId, uint32_t scanId,
     const uint16_t *freqsMhz, uint32_t count, const uint8_t mac[6],
     uint8_t *buf, uint32_t cap, uint32_t *lenOut, bool passive = false);
 bool ioQcomWcnEncodeWmiStopScan(uint32_t vdevId, uint32_t scanId,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut);
+bool ioQcomWcnEncodeWmiRequestStats(uint32_t statsMask, uint32_t vdevId,
     uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 
 bool ioQcomWcnEncodeHttVerReq(uint8_t *buf, uint32_t cap, uint32_t *lenOut);
@@ -477,6 +498,8 @@ private:
 	uint32_t       fPostScanWrapIs;
 	uint32_t       fPostScanRawIsMask;
 	bool           fPassiveScanTried;
+	bool           fPdevStatsReady;
+	WcnWmiPdevStats fPdevStats;
 	uint32_t       fBssCount;
 	WcnScanBss     fBssList[kWcnMaxScanBss];
 };

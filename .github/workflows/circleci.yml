@@ -1054,11 +1054,15 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'tag == kWcnWmiTagArrayU32 && !gotSvcBitmap && len >= 12u'
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'ioQcomWcnEncodeWmiVdevSetParam('
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'ioQcomWcnEncodeWmiStaPsParam('
-            # 0273: Full ath10k parity (CE8..11 RX pipes, HTT flags 0xffff, SCAN_CHAN_LIST before SET_REGDOMAIN with NO_CTL 0xff, zeroed scan mac_addr + 0x30/0x31 passive fallback, ldoc11=3312mV, MGMT_RX chan->freq, 2.4G/5G RF + TLV diagnostics).
-            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp '{ "ldoc11", 3312u, 4u }'
+            # 0273-0274: Full ath10k parity + PMIC5 LDO HPM (mode=7 on ldoa1/a7/c2/c11), CE4=256, HTT fill=63 (<128/2), 32-word 4-bit svcBitmap, WMI_REQUEST_STATS PDEV telemetry.
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp '{ "ldoc11", 3312u, 7u }'
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp '{ "ldoc2",  1304u, 7u }'
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.h 'kWcnHttRxFlagsScan          = 0xffffu,'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.h 'kWcnHttRxFillLevel          = 63u,'
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'ioQcomWcnChannelToFreq('
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'ioQcomWcnDecodeWmiPdevStats('
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'SWEET WIFI: planID=W3b phase=w3b-rf-bands'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'SWEET WIFI: planID=W3b phase=w3b-pdev-stats'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1
