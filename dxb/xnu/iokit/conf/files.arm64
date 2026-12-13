@@ -85,3 +85,4 @@ iokit/Kernel/arm/IOQcomQRTR.cpp                                   optional iokit
 iokit/Kernel/arm/IOQcomQMI.cpp                                    optional iokitcpp
 iokit/Kernel/arm/IOQcomPIL.cpp                                    optional iokitcpp
 iokit/Kernel/arm/IOQcomModemServices.cpp                          optional iokitcpp
+iokit/Kernel/arm/IOQcomICNSS.cpp                                  optional iokitcpp

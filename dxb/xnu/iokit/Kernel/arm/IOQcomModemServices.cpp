@@ -349,6 +349,7 @@ IOQcomModemServices::init(void)
 	fTftpReads = 0u;
 	fTftpWrites = 0u;
 	fTftpErrors = 0u;
+	fTftpRejectLogged = 0u;
 	memset(fTftpScratch, 0, sizeof(fTftpScratch));
 	fTftpScratch[0].path = "readwrite/server_check.txt";
 	fTftpScratch[1].path = "readwrite/mcfg.tmp";
@@ -1207,6 +1208,27 @@ IOQcomModemServices::sendTftpError(uint32_t fromPort, uint32_t node, uint32_t po
 }
 
 void
+IOQcomModemServices::logTftpReject(uint32_t srcNode, uint8_t op, uint8_t errCode,
+    const char *reason, const char *path)
+{
+	uint32_t idx = __atomic_fetch_add(&fTftpRejectLogged, 1u, __ATOMIC_RELAXED);
+	if (idx >= kIOQcomTftpMaxRejectLogs) return;
+	char safePath[96];
+	size_t n = 0u;
+	if (path) {
+		while (path[n] && n + 1u < sizeof(safePath)) {
+			unsigned char c = (unsigned char)path[n];
+			safePath[n] = (c >= 0x20u && c <= 0x7eu && c != '"') ? (char)c : '?';
+			n++;
+		}
+	}
+	safePath[n] = '\0';
+	SWEET_LOG_INFO(
+	    "SWEET P3: planID=W0 phase=tftp-reject idx=%u node=%u op=%u code=%u reason=%s path=\"%s\"\n",
+	    idx + 1u, srcNode, (unsigned)op, (unsigned)errCode, reason ? reason : "?", safePath);
+}
+
+void
 IOQcomModemServices::detachTftpSessionLocked(uint32_t slotIdx, TftpDetachedSession *out)
 {
 	if (out) memset(out, 0, sizeof(*out));
@@ -1469,11 +1491,13 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 	const uint8_t *bytes = (const uint8_t *)data;
 	if (bytes[0] != 0u) return;
 
-	bool writing = (bytes[1] == 2u);
-	if (bytes[1] != 1u && !writing) {
+	const uint8_t op = bytes[1];
+	bool writing = (op == 2u);
+	if (op != 1u && !writing) {
 		IOLockLock(fLock);
 		fTftpErrors++;
 		IOLockUnlock(fLock);
+		logTftpReject(srcNode, op, 2u, "bad-op", "");
 		sendTftpError(fTftpListenPort, srcNode, srcPort, 2u);
 		return;
 	}
@@ -1498,6 +1522,7 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 		if (slen == rem || slen >= kFieldCap || count >= kMaxFields) {
 			IOFreeData(fieldsBuf, kMaxFields * kFieldCap);
 			IOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);
+			logTftpReject(srcNode, op, 8u, "bad-fields", "");
 			sendTftpError(fTftpListenPort, srcNode, srcPort, 8u);
 			return;
 		}
@@ -1506,12 +1531,23 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 		at += (uint32_t)slen + 1u;
 	}
 	if (count < 2u || (count % 2u) != 0u || strcmp(fieldAt(1), "octet") != 0) {
+		char rawPath[96];
+		size_t rn = count > 0u ? strnlen(fieldAt(0), sizeof(rawPath) - 1u) : 0u;
+		if (rn > 0u) memcpy(rawPath, fieldAt(0), rn);
+		rawPath[rn] = '\0';
 		IOFreeData(fieldsBuf, kMaxFields * kFieldCap);
 		IOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);
+		logTftpReject(srcNode, op, 8u, "bad-mode", rawPath);
 		sendTftpError(fTftpListenPort, srcNode, srcPort, 8u);
 		return;
 	}
 
+	char reqPath[96];
+	{
+		size_t rn = strnlen(fieldAt(0), sizeof(reqPath) - 1u);
+		memcpy(reqPath, fieldAt(0), rn);
+		reqPath[rn] = '\0';
+	}
 	const char *normPath = fieldAt(0) + ((fieldAt(0)[0] == '/') ? 1u : 0u);
 	TftpScratchFile *scratch = NULL;
 	for (uint32_t i = 0u; i < kIOQcomTftpScratchCount; ++i) {
@@ -1532,6 +1568,7 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 			fTftpErrors++;
 			IOLockUnlock(fLock);
 			IOFreeData(fieldsBuf, kMaxFields * kFieldCap);
+			logTftpReject(srcNode, op, 1u, "scratch-empty", reqPath);
 			sendTftpError(fTftpListenPort, srcNode, srcPort, 1u); /* Not found */
 			return;
 		}
@@ -1541,12 +1578,14 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 		if (writing) {
 			IOFreeData(fieldsBuf, kMaxFields * kFieldCap);
 			IOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);
+			logTftpReject(srcNode, op, 2u, "ro-write", reqPath);
 			sendTftpError(fTftpListenPort, srcNode, srcPort, 2u); /* Access violation */
 			return;
 		}
 		if (!p3SanitizeModemImagePath(fieldAt(0), fatPath, sizeof(fatPath))) {
 			IOFreeData(fieldsBuf, kMaxFields * kFieldCap);
 			IOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);
+			logTftpReject(srcNode, op, 1u, "bad-path", reqPath);
 			sendTftpError(fTftpListenPort, srcNode, srcPort, 1u);
 			return;
 		}
@@ -1555,6 +1594,7 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 		    sz == 0u || sz > kIOQcomTftpMaxReadFileBytes) {
 			IOFreeData(fieldsBuf, kMaxFields * kFieldCap);
 			IOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);
+			logTftpReject(srcNode, op, 1u, "not-found", reqPath);
 			sendTftpError(fTftpListenPort, srcNode, srcPort, 1u);
 			return;
 		}
@@ -1579,6 +1619,7 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 		if (!p3ParseDecimalU64(fieldAt(i + 1u), &val)) {
 			IOFreeData(fieldsBuf, kMaxFields * kFieldCap);
 			IOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);
+			logTftpReject(srcNode, op, 8u, "bad-opt-val", reqPath);
 			sendTftpError(fTftpListenPort, srcNode, srcPort, 8u);
 			return;
 		}
@@ -1587,6 +1628,7 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 		if (opt >= 6u || (optMask & (1u << opt)) != 0u) {
 			IOFreeData(fieldsBuf, kMaxFields * kFieldCap);
 			IOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);
+			logTftpReject(srcNode, op, 8u, "unknown-opt", reqPath);
 			sendTftpError(fTftpListenPort, srcNode, srcPort, 8u);
 			return;
 		}
@@ -1621,6 +1663,7 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 		if (badOpt) {
 			IOFreeData(fieldsBuf, kMaxFields * kFieldCap);
 			IOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);
+			logTftpReject(srcNode, op, 8u, "bad-opt-range", reqPath);
 			sendTftpError(fTftpListenPort, srcNode, srcPort, 8u);
 			return;
 		}
@@ -1632,6 +1675,7 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 	    (!writing && (xferSize / blockSize) >= 65535ULL) ||
 	    (writing && writeSize > (uint64_t)kIOQcomTftpScratchCapacity - seek)) {
 		IOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);
+		logTftpReject(srcNode, op, 8u, "bad-xfer-bounds", reqPath);
 		sendTftpError(fTftpListenPort, srcNode, srcPort, 8u);
 		return;
 	}

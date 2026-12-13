@@ -1,6 +1,6 @@
 # MH2LM 当前状态
 
-更新：2026-12-10。具体证据见版本记录，操作见[构建指南](BUILD-GUIDE.md)，交接见[NOTES](../NOTES.md)，当前活跃推进的下一阶段计划见[异核通信栈与 UFS 优化总计划](HETERO-IPC-AND-UFS-PLAN.md)（已完结的旧主计划见[平台低功耗与核心子系统演进计划](PLATFORM-POWER-AND-SUBSYSTEM-PLAN.md)与[显示重构计划](FRAMEBUFFER-PANEL-PLAN.md)）。
+更新：2026-12-13。具体证据见版本记录，操作见[构建指南](BUILD-GUIDE.md)，交接见[NOTES](../NOTES.md)，当前活跃推进的下一阶段计划见[原生 Wi-Fi（WCN3990）总计划](WIFI-WCN3990-PLAN.md)（已完结的前期计划见[异核通信栈与 UFS 优化总计划](HETERO-IPC-AND-UFS-PLAN.md)、[平台低功耗与核心子系统演进计划](PLATFORM-POWER-AND-SUBSYSTEM-PLAN.md)与[显示重构计划](FRAMEBUFFER-PANEL-PLAN.md)）。
 
 ## 挂起（缺真实场景）
 

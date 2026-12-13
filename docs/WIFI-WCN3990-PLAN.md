@@ -1,0 +1,48 @@
+# MH2LM 原生 Wi-Fi（WCN3990 SNOC / ICNSS / QMI WLFW / `ath10k` / iOS 16 `en0` + `wifid`）总计划
+
+> **状态**：🚀 **活跃推进中（启动 `W0`：`0257` 实机只读侦察）**
+> **制定日期**：2026-12-13
+> **前置基线**：`0256`（`ecf45fe`，[sweetlog-0256-0.bin](../../logs/sweetlog-0256-0.bin)）已 100% 实机闭环 Track U（`U0–U4` 统一 `IOQcomUFS` 2-lane 11.6 Gbps `QD=32`）、Track H（`H0–H5` SCM/SMEM/APCS/QMP/SMP2P/GLINK/QRTR/QMI）与 Track P（`P0`/`P1` ADSP/`P3` PD-Mapper+RMTFS+TFTP/`P4` MPSS `PAS 4` 44 QMI 服务 + `DMS`）。
+> **硬件与软件参考**：LG G8X 原厂 `sm8150.dtsi` + 本机 `lgg8x_backup/{vendor_a,modem_a}.bin` 真值、Linux 7.0 `ath10k` (SNOC)、`ref/hackios-raphael`（SM8150 + iOS 16.5 `IO80211`/`wifid`/`configd` 实证路线）。
+
+---
+
+## 1. LG G8X（`mh2lm`）WCN3990 SNOC 硬件真值表
+
+> 全部经 `android_kernel_lge_sm8150/arch/arm64/boot/dts/qcom/sm8150.dtsi:3828-3862`、`sm8150-regulator.dtsi`、`COM7_PartitionsList.xml` 与本机 `lgg8x_backup/{modem_a,vendor_a}.bin` 交叉核实。
+
+| 项目 | LG G8X (`mh2lm`) 真值 | 现有底座状态 / 注意事项 |
+|---|---|---|
+| **SNOC MMIO** | `0x18800000`, `0x800000` (8 MiB) | `W0` 加入 `/arm-io/icnss` ADT |
+| **12 路 CE 中断** | GIC SPI `414..425` → **INTID `446..457`**（level-high, flags=`4`） | `W0` 加入 `/arm-io/icnss` ADT，`W3` 接入真硬中断（零轮询） |
+| **SMMU (`apps_smmu`)** | `0x15000000`，**SID `0x0640` / mask `0x1`**（`SMR = 0x80010640`） | **`IOQcomSMMU` + `IOQcomIommuDomain` 已原生支持！** `0256` 实锤该 SID 100% 空闲 |
+| **SMMU IOVA 窗口** | `0xa0000000`, `0x10000000` (256 MiB) + MSA 恒等映射 | 全部 DMA 经 Stage-1 39-bit IOVA，兼容 `4.75 GiB` RAM 无需 `<4 GiB` 物理约束 |
+| **MSA 保留内存** | `pil_wlan_fw_mem` = **`0x8BC00000`, `0x180000` (1.5 MiB)** | LG G8X **未偏移**；`IOQcomSCM` 已内置 `HLOS(3)`/`MSS_MSA(15)`/`WLAN(24)`/`WLAN_CE(25)` |
+| **4 路 PMIC VRM 电源轨** | **`ldoa1`** (`752 mV`), **`ldoa7`** (`1800 mV`), **`ldoc2`** (`1304 mV`), **`ldoc11`** (`3104–3312 mV`) | **与 `raphael` 关键差异**：LG G8X `sm8150.dtsi` **无 `ldoc10`**！严格经单写者 `SweetRPMh` 扩展，预留 BT 共享仲裁 |
+| **时钟** | 无 DT `clocks`；上电期经 `IOQcomQMP` 启停 `{class: clock, res: qdss, val: 1/0}` | 复用现有 `IOQcomQMP`（`0x0c300000`, SPI 389） |
+| **SMP2P 崩溃监听** | MPSS edge (`kIOQcomSmp2pEdgeMpss=0`), entry `"wlan"` bit 0/1 | 复用现有 `IOQcomSMP2P`（`435/428`, SPI 451） |
+| **固件与 BDF 真源** | `LUN 4 modem_a`: `image/wlanmdsp.mbn` (`4,057,088 B`) + `image/bdwlan.bin` (`26,328 B`, 通用回退)<br>`LUN 0 vendor_a` (ext4 4K): `/etc/wifi/GLOBAL/bdwlan.bin` (`26,328 B`, `sha256=79f9e452…`, == `CN/bdwlan.bin`, LG G8X 原厂调优 BDF！) | 零外部 RAM 盘依赖！`W2` 实现轻量只读 ext4 读取 `vendor_a`（`modem_a` 自动回退），并支持覆盖测试 |
+| **WLAN MAC 来源** | 优先 QMI `DMS` (`0x005c`, device=0) 直接从本机 MPSS+RMTFS 获取 | `W0` 实机验证 |
+
+---
+
+## 2. 核心架构原则与安全红线
+
+1. **底层平台 100% 原生单写者**：电源轨走 `SweetRPMh`（绝不旁路裸写 TCS）、SMMU 走 `IOQcomSMMU`/`IOQcomIommuDomain`、TZ 权限走 `IOQcomSCM`、QMI/QRTR 走 `IOQcomQRTR`/`IOQcomQMI`、时钟走 `IOQcomQMP`、崩溃通知走 `IOQcomSMP2P`、12 路 CE 走真 GICv3 硬中断（零轮询）。
+2. **协议栈务实分层**：WCN3990 的 CE/HTC/WMI-TLV/HTT + 802.11 STA/WPA2/WPA3 接入成熟的上游 Linux `ath10k`（SNOC）+ 精简 LinuxKPI（与 `hackios-raphael` 同源但**修正其已知缺陷**：消除 12 MiB ring 池只分配不释放泄漏、补齐 Open 网络支持、`to_ethernet()` 强制检查 `RX_FLAG_DECRYPTED` 与组播 CCMP 重放计数检查）。
+3. **iOS 16.7.16 原生体验**：发布 `IO80211Controller` → `IONetworkInterface`（`en0`, `IO80211InterfaceRole="Infrastructure"`, `newUserClient()` 返回 `kIOReturnUnsupported` 引导 `IO80211.framework`/`wifid` 走 `SIOCGA80211`/`SIOCSA80211` + `KEV_IEEE80211_CLASS`），配合 `configd` 自动 DHCP，原生「设置 → 无线局域网」可用且无需 Skywalk。
+4. **零回退与可切换**：保持 `ADT_DISPCC` 字节不变；新增 `sweeticnss=0/1/2` / `sweetwifi=0/1` 启动开关；确保 UFS LUN 0/4/5 零非授权写入、`0 [ERROR]`、`PSCI-2b` 96% C4 深睡与 `MDSS CORE` GDSC 塌缩零回退；每阶段配齐宿主机 ASan/UBSan + 变异测试。
+
+---
+
+## 3. 分阶段里程碑（`W0` → `W6`）
+
+| 里程碑 | 目标与交付内容 | 实机验收标准 | 状态 |
+|---|---|---|---|
+| **`W0`：WLFW / TFTP / DMS MAC 全量只读侦察 + `/arm-io/icnss` ADT** | ① 解除 `IOQcomPIL` `qrtr-svc` 32 条打印上限（改 64 条看全 MPSS 44 服务，确认 `WLFW 69:0`）；<br>② 在 `IOQcomModemServices` 限频打印被拒 TFTP 路径，查清 `0256` 中 `tftp-err=9` 真相；<br>③ 增强 `queryModemDms()`（超时重试 `rev`/`mfr` + 新增 `DMS_GET_MAC_ADDRESS 0x005c` 读原厂 WLAN MAC）；<br>④ 在 `mk-mh2lm-mdss-adt.py` 添加 `/arm-io/icnss`（`0x18800000/0x800000` + 12 路 level-high CE SPI `446..457`），新增零写只读版 `IOQcomICNSS.{h,cpp}` 监听 QRTR `WLFW (69)` 并校验 `IOQcomSMMU` 与 12 路中断描述。 | 日志实锤 `WLFW (69)` 节点/端口、9 条被拒 TFTP 路径、本机真实 WLAN MAC、`IOQcomICNSS` 0 写就绪且 `0 [ERROR]`。 | 🔄 进行中（`0257`） |
+| **`W1`：`SweetRPMh` 4 路 WCN3990 VRM + `IOQcomICNSS` 供电/QDSS/SMMU/SCM** | 在单写者 `SweetRPMh` 扩展 `ldoa1`/`ldoa7`/`ldoc2`/`ldoc11`（带 BT 共享仲裁）；在 `IOQcomICNSS` 实现 `IOQcomSMMU` `0x0640/0x1` CB 分配 + `0x8BC00000/1.5 MiB` 恒等映射 + `QMP qdss=1/0` + `SCM assignMem` 授权/回收 + `SMP2P "wlan"` 监听 + 关机钩子。 | 4 路 VRM `ACTIVE ACK`、`SMMU 0x0640/0x1` 回读无错、`QMP qdss=1` 成功、0 真错。 | ⬜ 待启动 |
+| **`W2`：QMI `WLFW (0x45)` 握手 + 只读 ext4 `vendor_a` BDF → `FW_READY_IND`** | 实现轻量只读 ext4 单文件读取器从 LUN 0 `vendor_a:/etc/wifi/GLOBAL/bdwlan.bin` 加载 LG G8X 原厂 26,328 B BDF（`modem_a:/image/bdwlan.bin` 回退）；跑通完整 WLFW 握手（`0x20`/`0x2d`/`0x2e`/`0x24`/上电/`0x3b`/`0x25` 分块 BDF/`0x26`/`0x33` MAC）直到收到 **`FW_READY_IND (0x21)`**。 | 实机收到 WCN3990 **`FW_READY_IND (0x21)`**，打印真实芯片版本、`board_id` 与 MAC；关机干净下电与 MSA 回收。 | ⬜ 待启动 |
+| **`W3`：`ath10k`（SNOC）+ 精简 LinuxKPI 桥接 `IOQcomICNSS`（12 路真中断 + 首次扫网）** | 接入上游 Linux `ath10k` (SNOC) + 精简 LinuxKPI 桥接 `IOQcomICNSS`（12 路 GICv3 level-high SPI `446..457` + 有界可释放 WCOMB DMA 池 + `IOQcomSMMU` IOVA `0xa0000000` + `IOQcomQMI`），完成 `WLAN_CFG`/`WLAN_MODE=MISSION` + HTC/WMI-TLV/HTT 初始化与被动/主动扫网。 | 真机 12 路 CE 硬中断零杂散跑通，**首次实机扫出真实 2.4G/5G Wi-Fi SSID 与 RSSI 列表**！ | ⬜ 待启动 |
+| **`W4`：802.11 STA（Open / WPA2-PSK / WPA3-SAE / PMF）+ BSD `en0`** | 接入 802.11 STA 状态机与加密握手（修补 `RX_FLAG_DECRYPTED` 与组播重放检查，支持 Open + WPA2-PSK + WPA3-SAE + PMF/IGTK）+ BSD `ifnet` `en0`（`IFM_IEEE80211` / BPF / `KEV_DL_LINK_ON`），通过测试配置验证真机关联 AP、4-way 握手与收发 IP 包。 | `en0` 实机成功连上路由器、稳定收发数据包、0 SMMU fault。 | ⬜ 待启动 |
+| **`W5`：iOS 16.7.16 `IO80211Controller` + `SIOCGA80211`/`SIOCSA80211` + `wifid`/`configd`** | 注册 `IO80211Controller` → `IONetworkInterface`（`en0`, `newUserClient` 回退 ioctl），实现完整 iOS 16.7.16 `SIOCGA80211`/`SIOCSA80211` 与 `KEV_IEEE80211_CLASS` 异步事件，打通 `wifid` + `configd` 自动 DHCP。 | iOS 16.7.16 原生「设置 → 无线局域网」正常开关、扫网、输密码连网、状态栏 Wi-Fi 图标与 Safari/App 上网全通！ | ⬜ 待启动 |
+| **`W6`：息屏低功耗 + 崩溃自愈 + PSCI-2b C4 深睡零回退** | 接入 `IOPMrootDomain` 电源管理、完善 `SMP2P "wlan"`/`REJUVENATE` 恢复与热卸载，长稳与多轮息屏/亮屏回归测试。 | 多轮息屏亮屏零断流、零内存泄漏、`PSCI-2b` C4 深睡与 `MDSS CORE` GDSC 无明显回退。 | ⬜ 待启动 |

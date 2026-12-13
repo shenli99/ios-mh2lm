@@ -856,6 +856,40 @@ int main() {
     }
     printf("PASS T3: ELF32/ELF64 carve-out bounds, raphael-addr, overflow & HASH-filter verified\n");
 
+    /* ---- T3b: W0 QMI DMS_GET_MAC_ADDRESS_RESP (0x005c) decoder ---- */
+    {
+        uint8_t mac[6] = {};
+        uint16_t qerr = 0xffffu;
+        /* Valid unicast factory MAC: TLV 0x02 (res=0, err=0) + TLV 0x10 (len=6, 6 bytes) */
+        const uint8_t goodResp[] = {
+            0x02, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x10, 0x07, 0x00, 0x06, 0x20, 0x3d, 0xbd, 0x11, 0x22, 0x33
+        };
+        assert(ioQcomPilDecodeDmsMacResp(goodResp, sizeof(goodResp), mac, &qerr));
+        assert(qerr == 0u && mac[0] == 0x20 && mac[5] == 0x33);
+
+        /* Reject multicast MAC (LSB of byte 0 set) */
+        const uint8_t mcastResp[] = {
+            0x02, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x10, 0x07, 0x00, 0x06, 0x21, 0x3d, 0xbd, 0x11, 0x22, 0x33
+        };
+        assert(!ioQcomPilDecodeDmsMacResp(mcastResp, sizeof(mcastResp), mac, &qerr));
+
+        /* Reject all-zero MAC */
+        const uint8_t zeroResp[] = {
+            0x02, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x10, 0x07, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+        };
+        assert(!ioQcomPilDecodeDmsMacResp(zeroResp, sizeof(zeroResp), mac, &qerr));
+
+        /* Reject QMI failure result */
+        const uint8_t errResp[] = {
+            0x02, 0x04, 0x00, 0x01, 0x00, 0x5e, 0x00
+        };
+        assert(!ioQcomPilDecodeDmsMacResp(errResp, sizeof(errResp), mac, &qerr));
+        assert(qerr == 0x5eu);
+    }
+
     /* ---- T4: P0 Dry-Run (mode=1) + P1 Live ADSP Proxy/HANDOVER/FATAL/Shutdown Lifecycle ---- */
     {
         gBootArgs.clear(); gLogs.clear(); gTrace.clear(); gUfsActive = false;

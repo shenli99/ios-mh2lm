@@ -948,6 +948,15 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomModemServices.cpp 'IOQcomModemServices::sendStagedTftpWindow('
             require_marker xnu/iokit/Kernel/arm/IOQcomGLINK.cpp 'IOQcomGLINK::deliverEdgeWork('
             require_marker xnu/iokit/Kernel/arm/SweetRPMh.cpp 'SweetRPMh::launchArcNamedFloor('
+            # 0257: W0 WCN3990 ICNSS zero-write reconnaissance, DMS factory WLAN MAC, QRTR 64-svc cap & TFTP reject logging.
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomICNSS.cpp'
+            require_marker xnu/iokit/KernelConfigTables.cpp "'IOClass'         = IOQcomICNSS;"
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.h 'class IOQcomICNSS : public IOService'
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W0 phase=ready result=0'
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W0 phase=wlfw-svc arrived=%u'
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W0 phase=wlfw-ind-reg result=%d'
+            require_marker xnu/iokit/Kernel/arm/IOQcomPIL.cpp 'SWEET PIL: planID=W0 phase=dms-mac result=%d'
+            require_marker xnu/iokit/Kernel/arm/IOQcomModemServices.cpp 'SWEET P3: planID=W0 phase=tftp-reject idx=%u'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

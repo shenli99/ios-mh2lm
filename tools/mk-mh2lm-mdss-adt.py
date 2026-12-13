@@ -610,6 +610,33 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
                               ('compatible', 0, b'qcom,sm8150-pil\0'),
                               ('sweet,pil-abi', 0, struct.pack('<I', 1))]
             arm.children.append(pil_node)
+        if not any(n.name == 'icnss' for n in arm.children):
+            # W0 (0257): Qualcomm SM8150 WCN3990 Integrated Wi-Fi (ICNSS SNOC):
+            #   - SNOC MMIO 0x18800000 / 0x800000 (8 MiB)
+            #   - 12 CE GIC SPIs 414..425 -> INTIDs 446..457 (level-high, flags=4)
+            #   - apps_smmu SID 0x0640 / mask 0x1, IOVA arena 0xA0000000 / 256 MiB
+            #   - LG G8X pil_wlan_fw_mem MSA region 0x8BC00000 / 0x180000 (1.5 MiB)
+            icnss_node = adt.Node()
+            icnss_node.props = [('name', 0, b'icnss\0'),
+                                ('compatible', 0, b'qcom,sm8150-icnss\0'),
+                                ('reg', 0, encode(((0x18800000, 0x800000),))),
+                                ('sweet,icnss-abi', 0, struct.pack('<I', 1)),
+                                ('sweet,icnss-sid', 0, struct.pack('<I', 0x0640)),
+                                ('sweet,icnss-sid-mask', 0, struct.pack('<I', 0x0001)),
+                                ('sweet,icnss-msa-base', 0, struct.pack('<Q', 0x8bc00000)),
+                                ('sweet,icnss-msa-size', 0, struct.pack('<Q', 0x00180000)),
+                                ('sweet,icnss-iova-base', 0, struct.pack('<Q', 0xa0000000)),
+                                ('sweet,icnss-iova-size', 0, struct.pack('<Q', 0x10000000))]
+            ph = gic_phandle()
+            if ph:
+                ce_irqs = []
+                for intid in range(446, 458):
+                    ce_irqs.extend((intid, 0, 4))
+                icnss_node.props.extend([
+                    ('interrupt-parent', 0, struct.pack('<I', ph)),
+                    ('interrupts', 0, struct.pack('<36I', *ce_irqs)),
+                ])
+            arm.children.append(icnss_node)
     if qupv3_2 and not any(n.name == 'qupv3-2' for n in arm.children):
         # Q2/Q3/G3: ADT-driven QUPv3_2 wrapper (0x00cc0000) with child generic
         # GENI SE17 I2C controller (0x00c80000, 400 kHz, gpio55/56 func=1,

@@ -736,6 +736,55 @@ ioQcomPilParseAndValidateMdt(const void *mdtData, uint32_t mdtLen,
 	return kIOReturnSuccess;
 }
 
+bool
+ioQcomPilDecodeDmsMacResp(const void *tlvData, uint32_t tlvLen,
+    uint8_t macOut[6], uint16_t *qmiErrOut)
+{
+	if (macOut) memset(macOut, 0, 6u);
+	if (qmiErrOut) *qmiErrOut = 1u; /* QMI_ERR_MALFORMED_MSG */
+	if (!tlvData || tlvLen < 7u) return false;
+
+	const uint8_t *p = (const uint8_t *)tlvData;
+	bool haveResult = false;
+	uint16_t qmiRes = 1u;
+	uint16_t qmiErr = 1u;
+	const uint8_t *macTlv = NULL;
+	uint16_t macTlvLen = 0u;
+
+	uint32_t pos = 0u;
+	while (pos + 3u <= tlvLen) {
+		uint8_t t = p[pos];
+		uint16_t l = (uint16_t)((uint32_t)p[pos + 1u] | ((uint32_t)p[pos + 2u] << 8));
+		pos += 3u;
+		if ((uint32_t)l > (tlvLen - pos)) {
+			return false;
+		}
+		if (t == 0x02u && l == 4u) {
+			qmiRes = (uint16_t)((uint32_t)p[pos] | ((uint32_t)p[pos + 1u] << 8));
+			qmiErr = (uint16_t)((uint32_t)p[pos + 2u] | ((uint32_t)p[pos + 3u] << 8));
+			haveResult = true;
+		} else if (t == 0x10u) {
+			macTlv = p + pos;
+			macTlvLen = l;
+		}
+		pos += (uint32_t)l;
+	}
+
+	if (!haveResult) return false;
+	if (qmiErrOut) *qmiErrOut = qmiErr;
+	if (qmiRes != 0u || !macTlv || macTlvLen < 7u || macTlv[0] != 6u) {
+		return false;
+	}
+
+	const uint8_t *m = macTlv + 1u;
+	uint8_t orAll = (uint8_t)(m[0] | m[1] | m[2] | m[3] | m[4] | m[5]);
+	if (orAll == 0u || (m[0] & 0x01u) != 0u) {
+		return false; /* Reject all-zero or multicast MAC */
+	}
+	if (macOut) memcpy(macOut, m, 6u);
+	return true;
+}
+
 /* ---- IOQcomPIL IOService ---- */
 
 OSDefineMetaClassAndStructors(IOQcomPIL, IOService);
@@ -778,8 +827,24 @@ IOQcomPIL::init(OSDictionary *dictionary)
 	fUfsCbRegistered = false;
 	fDryRunScheduled = false;
 	fDryRunComplete = false;
+	fWlanMacValid = false;
+	memset(fWlanMac, 0, sizeof(fWlanMac));
 	memset(fStates, 0, sizeof(fStates));
 	return true;
+}
+
+bool
+IOQcomPIL::copyFactoryWlanMac(uint8_t out[6])
+{
+	if (!out || !fLock) return false;
+	bool valid = false;
+	IOLockLock(fLock);
+	if (fWlanMacValid) {
+		memcpy(out, fWlanMac, 6u);
+		valid = true;
+	}
+	IOLockUnlock(fLock);
+	return valid;
 }
 
 void
@@ -1347,7 +1412,7 @@ IOQcomPIL::logPostBootDiscovery(uint32_t subsysIdx)
 	    qrtrOpen ? 1u : 0u, peerNode, svcCount);
 
 	if (qrtr && svcCount > 0u) {
-		uint32_t cap = (svcCount > 32u) ? 32u : svcCount;
+		uint32_t cap = (svcCount > 64u) ? 64u : svcCount;
 		IOQcomQrtrServiceInfo *list = IONewZero(IOQcomQrtrServiceInfo, cap);
 		if (list) {
 			uint32_t got = 0u;
@@ -1406,12 +1471,23 @@ IOQcomPIL::queryModemDms(uint32_t dmsNode, uint32_t dmsPort)
 		return rc;
 	}
 
+	auto sendDmsWithRetry = [&](uint16_t msgId, const void *req, uint32_t reqLen,
+	    uint8_t *resp, uint32_t respCap, uint32_t *rlenOut) -> IOReturn {
+		for (unsigned attempt = 0u; attempt < 2u; ++attempt) {
+			*rlenOut = 0u;
+			IOReturn qrc = client.sendRequestSync(dmsNode, dmsPort, msgId, req, reqLen,
+			    resp, respCap, rlenOut, 3000u);
+			if (qrc != kIOReturnTimeout || attempt == 1u) return qrc;
+			IOSleep(500u);
+		}
+		return kIOReturnTimeout;
+	};
+
 	auto queryStr = [&](uint16_t msgId, char *out, uint32_t cap) -> IOReturn {
 		out[0] = '\0';
 		uint8_t resp[256];
 		uint32_t rlen = 0u;
-		IOReturn qrc = client.sendRequestSync(dmsNode, dmsPort, msgId, NULL, 0u,
-		    resp, (uint32_t)sizeof(resp), &rlen, 3000u);
+		IOReturn qrc = sendDmsWithRetry(msgId, NULL, 0u, resp, (uint32_t)sizeof(resp), &rlen);
 		if (qrc != kIOReturnSuccess) return qrc;
 		IOQcomQmiTlvReader rd(resp, rlen);
 		uint16_t res = 1u, err = 0u;
@@ -1434,12 +1510,35 @@ IOQcomPIL::queryModemDms(uint32_t dmsNode, uint32_t dmsPort)
 	{
 		uint8_t resp[64];
 		uint32_t rlen = 0u;
-		if (client.sendRequestSync(dmsNode, dmsPort, 0x002du, NULL, 0u,
-		    resp, (uint32_t)sizeof(resp), &rlen, 3000u) == kIOReturnSuccess) {
+		if (sendDmsWithRetry(0x002du, NULL, 0u, resp, (uint32_t)sizeof(resp), &rlen) == kIOReturnSuccess) {
 			IOQcomQmiTlvReader rd(resp, rlen);
 			uint16_t res = 1u, err = 0u;
 			if (rd.readResult(&res, &err) && res == 0u) {
 				(void)rd.readU8(0x01u, &opMode);
+			}
+		}
+	}
+
+	/* W0: Query factory WLAN MAC via DMS_GET_MAC_ADDRESS_REQ (0x005c, device=0=WLAN). */
+	uint8_t mac[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
+	bool macValid = false;
+	uint16_t macQmiErr = 0u;
+	IOReturn macRc = kIOReturnError;
+	{
+		uint8_t reqTlv[16];
+		IOQcomQmiTlvWriter mw(reqTlv, (uint32_t)sizeof(reqTlv));
+		(void)mw.putU32(0x01u, 0u); /* DMS_DEVICE_MAC_WLAN = 0 */
+		uint8_t resp[64];
+		uint32_t rlen = 0u;
+		macRc = sendDmsWithRetry(0x005cu, mw.data(), mw.length(),
+		    resp, (uint32_t)sizeof(resp), &rlen);
+		if (macRc == kIOReturnSuccess) {
+			macValid = ioQcomPilDecodeDmsMacResp(resp, rlen, mac, &macQmiErr);
+			if (macValid && fLock) {
+				IOLockLock(fLock);
+				memcpy(fWlanMac, mac, 6u);
+				fWlanMacValid = true;
+				IOLockUnlock(fLock);
 			}
 		}
 	}
@@ -1449,7 +1548,11 @@ IOQcomPIL::queryModemDms(uint32_t dmsNode, uint32_t dmsPort)
 	    "SWEET PIL: planID=P4 phase=qmi-dms result=%d node=%u port=%u rev=\"%s\" mfr=\"%s\" model=\"%s\" opmode=%u\n",
 	    revRc, dmsNode, dmsPort, rev[0] ? rev : "?", mfr[0] ? mfr : "?",
 	    model[0] ? model : "?", (unsigned)opMode);
-	return revRc;
+	SWEET_LOG_INFO(
+	    "SWEET PIL: planID=W0 phase=dms-mac result=%d valid=%u qmi-err=%u mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
+	    macRc, macValid ? 1u : 0u, (unsigned)macQmiErr,
+	    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+	return (revRc == kIOReturnSuccess || modelRc == kIOReturnSuccess) ? kIOReturnSuccess : revRc;
 #else
 	(void)dmsNode; (void)dmsPort;
 	return kIOReturnSuccess;

@@ -195,6 +195,10 @@ private:
 IOReturn ioQcomPilParseAndValidateMdt(const void *mdtData, uint32_t mdtLen,
     uint64_t carveBase, uint64_t carveSize, IOQcomPilElfPlan *planOut);
 
+/* Standalone QMI DMS_GET_MAC_ADDRESS_RESP (0x005c) TLV decoder (rejects multicast/zero MAC). */
+bool ioQcomPilDecodeDmsMacResp(const void *tlvData, uint32_t tlvLen,
+    uint8_t macOut[6], uint16_t *qmiErrOut = NULL);
+
 class IOQcomPIL : public IOService
 {
 	OSDeclareDefaultStructors(IOQcomPIL)
@@ -221,6 +225,9 @@ public:
 	    uint32_t stopTimeoutMs = kIOQcomPilDefaultStopMs);
 
 	IOReturn copySubsysState(uint32_t subsysIdx, IOQcomPilSubsysState *out);
+
+	/* Return factory WLAN MAC queried from MPSS QMI DMS (0x005c), if available. */
+	bool copyFactoryWlanMac(uint8_t out[6]);
 
 	/* Read-only modem_a FAT access for P3 host services (PD-Mapper .jsn & TFTP). */
 	IOReturn statModemFile(const char *relPath, uint32_t *sizeOut);
@@ -274,6 +281,8 @@ protected:
 	bool                  fUfsCbRegistered;
 	bool                  fDryRunScheduled;
 	bool                  fDryRunComplete;
+	bool                  fWlanMacValid;
+	uint8_t               fWlanMac[6];
 	IOQcomPilSubsysState  fStates[kIOQcomPilSubsysCount];
 };
 

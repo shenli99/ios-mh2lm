@@ -71,6 +71,7 @@ enum : uint32_t {
 	kIOQcomTftpMaxBlockSize       = 7680u,             /* Fits comfortably in 16 KiB QRTR MTU */
 	kIOQcomTftpMaxWindow          = 10u,
 	kIOQcomTftpSessionTimeoutUs   = 30000000u,         /* 30 s stale transfer expiry */
+	kIOQcomTftpMaxRejectLogs      = 16u,               /* W0: rate-limited rejected path logs */
 };
 
 struct IOQcomP3Snapshot {
@@ -228,6 +229,8 @@ protected:
 	void     finishDetachedSession(const TftpDetachedSession &d);
 	void     expireTftpSessionsLocked(uint64_t now, TftpDetachedSession *out, uint32_t *outCount);
 	void     sendTftpError(uint32_t fromPort, uint32_t node, uint32_t port, uint8_t code);
+	void     logTftpReject(uint32_t srcNode, uint8_t op, uint8_t errCode,
+	    const char *reason, const char *path);
 	void     stageTftpWindowLocked(TftpSession *s, TftpStagedWindow *winOut);
 	void     sendStagedTftpWindow(TftpStagedWindow *win);
 
@@ -268,6 +271,7 @@ protected:
 	uint32_t           fTftpReads;
 	uint32_t           fTftpWrites;
 	uint32_t           fTftpErrors;
+	uint32_t           fTftpRejectLogged;
 	TftpScratchFile    fTftpScratch[kIOQcomTftpScratchCount];
 	TftpSession        fTftpSessions[kIOQcomTftpMaxSessions];
 	TftpSlotTag        fTftpTags[kIOQcomTftpMaxSessions];
