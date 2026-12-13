@@ -1665,7 +1665,8 @@ IOQcomICNSS::readMmio32(uint32_t offset, uint32_t *valOut)
 	if (!valOut || (offset & 3u) != 0u || (uint64_t)offset + 4ULL > fMmioSize) {
 		return kIOReturnBadArgument;
 	}
-	if (!fMmioMapped || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+	if (!fMmioMapped || !__atomic_load_n(&fWlanModeMission, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
 		return kIOReturnNotReady;
 	}
 	*valOut = hwReadMmio32(offset);
@@ -1678,7 +1679,8 @@ IOQcomICNSS::writeMmio32(uint32_t offset, uint32_t val)
 	if ((offset & 3u) != 0u || (uint64_t)offset + 4ULL > fMmioSize) {
 		return kIOReturnBadArgument;
 	}
-	if (!fMmioMapped || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+	if (!fMmioMapped || !__atomic_load_n(&fWlanModeMission, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
 		return kIOReturnNotReady;
 	}
 	hwWriteMmio32(offset, val);
@@ -2029,6 +2031,11 @@ IOQcomICNSS::setWlanMode(uint32_t mode, uint16_t *qmiErrOut)
 	if (!ioQcomWlfwEncodeWlanModeReq(mode, 0u, req, (uint32_t)sizeof(req), &reqLen)) {
 		return kIOReturnBadArgument;
 	}
+	if (mode == kIOQcomWlfwModeOff) {
+		/* Gate all SNOC MMIO (0x18800000) BEFORE asking WLFW to power-collapse
+		 * WCN3990, preventing any AXI/NoC hang on clock-gated registers. */
+		__atomic_store_n(&fWlanModeMission, false, __ATOMIC_RELEASE);
+	}
 	IOReturn rc = sendWlfwSync(node, port, kIOQcomWlfwMsgWlanMode,
 	    req, reqLen, resp, (uint32_t)sizeof(resp), &respLen);
 	if (rc != kIOReturnSuccess) return rc;
@@ -2040,9 +2047,9 @@ IOQcomICNSS::setWlanMode(uint32_t mode, uint16_t *qmiErrOut)
 	if (ok) {
 		IOLockLock(fLock);
 		if (mode == kIOQcomWlfwModeMission) {
-			fWlanModeMission = true;
+			__atomic_store_n(&fWlanModeMission, true, __ATOMIC_RELEASE);
 		} else if (mode == kIOQcomWlfwModeOff) {
-			fWlanModeMission = false;
+			__atomic_store_n(&fWlanModeMission, false, __ATOMIC_RELEASE);
 			fWlanModeOffOk   = true;
 		}
 		IOLockUnlock(fLock);

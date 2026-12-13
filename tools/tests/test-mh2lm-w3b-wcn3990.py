@@ -512,6 +512,7 @@ public:
 	bool rxPostSeen = false;
 	uint32_t dstWrWrites[kWcnCeActivePipeCount] = {};
 	uint32_t srWrWrites[kWcnCeActivePipeCount] = {};
+	uint32_t hostIeZeroWrites = 0u;
 
 	bool startForSim(void) {
 		OSDictionary *d = new OSDictionary();
@@ -550,6 +551,7 @@ public:
 		assert(setupSmmuStage1(&cb, &smr) == kIOReturnSuccess);
 		assert(mapSnocMmio() == kIOReturnSuccess);
 		assert(setupCeInterrupts() == kIOReturnSuccess);
+		fWlanModeMission = true;
 		return true;
 	}
 
@@ -591,6 +593,9 @@ public:
 					}
 				}
 				dstWrWrites[i]++;
+			}
+			if (off == base + kWcnCeRegHostIe && val == 0u) {
+				hostIeZeroWrites++;
 			}
 			if (off == base + kWcnCeRegSrWrIdx) {
 				srWrWrites[i]++;
@@ -933,7 +938,9 @@ static void runT2EndToEndScan(void)
 	assert(strcmp(bss[1].ssid, "Lab5G") == 0 && bss[1].channel == 149 && bss[1].rssiDbm == -50 && bss[1].security == kWcnSecWpa3Sae);
 	assert(strcmp(bss[2].ssid, "CafeGuest") == 0 && bss[2].channel == 1 && bss[2].rssiDbm == -65 && bss[2].security == kWcnSecOpen);
 
-	/* Verify zero DMA leaks & all CE0..CE3 IRQs masked after stop() */
+	/* Verify zero DMA leaks, CE0..CE3 HOST_IE masked exactly once BEFORE WLAN_MODE=OFF
+	 * (zero MMIO writes in teardownCopyEngines(false) after WLAN_MODE=OFF!), & all IRQs masked */
+	assert(icnss->hostIeZeroWrites == kWcnCeActivePipeCount);
 	IOQcomIcnssSnapshot isnap;
 	assert(icnss->copySnapshot(&isnap) == kIOReturnSuccess);
 	assert(isnap.dmaLiveCount == 0u && isnap.dmaLiveBytes == 0u);
@@ -1085,6 +1092,9 @@ MUTATIONS = [
     ("M12_skip_vdev_delete",
      "(void)wmiSendCmd(kWcnWmiCmdVdevDelete, delTlv, delLen);",
      "/* MUTATED: skip VDEV_DELETE */"),
+    ("M13_teardown_mmio_after_wlan_off",
+     "teardownCopyEngines(false);",
+     "teardownCopyEngines(true);"),
 ]
 
 killed = 0

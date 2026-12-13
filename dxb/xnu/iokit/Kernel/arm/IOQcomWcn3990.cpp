@@ -941,25 +941,23 @@ IOQcomWcn3990::initCopyEngines(void)
 	return kIOReturnSuccess;
 
 fail:
-	teardownCopyEngines();
+	teardownCopyEngines(true);
 	return rc;
 }
 
 void
-IOQcomWcn3990::teardownCopyEngines(void)
+IOQcomWcn3990::teardownCopyEngines(bool hwAlive)
 {
 	if (!fIcnss) return;
 	for (uint32_t i = 0u; i < kWcnCeActivePipeCount; ++i) {
 		(void)fIcnss->disableCeIrq(i);
 		(void)fIcnss->detachCeIrq(i);
 		if (fPipes[i].initialized) {
-			uint32_t base = wcnCeBase(i);
-			(void)fIcnss->writeMmio32(base + kWcnCeRegHostIe, 0u);
-			(void)fIcnss->writeMmio32(base + kWcnCeRegHostIs, kWcnCeHostIsCcMask | kWcnCeHostIsWmMask);
-			if (fPipes[i].isRx) {
-				(void)fIcnss->writeMmio32(base + kWcnCeRegDrSize, 0u);
-			} else {
-				(void)fIcnss->writeMmio32(base + kWcnCeRegSrSize, 0u);
+			if (hwAlive) {
+				uint32_t base = wcnCeBase(i);
+				(void)fIcnss->writeMmio32(base + kWcnCeRegHostIe, 0u);
+				(void)fIcnss->writeMmio32(base + kWcnCeRegHostIs,
+				    kWcnCeHostIsCcMask | kWcnCeHostIsWmMask);
 			}
 			fIcnss->freeDma(&fPipes[i].bufDma);
 			fIcnss->freeDma(&fPipes[i].ringDma);
@@ -1593,7 +1591,9 @@ IOQcomWcn3990::stop(void)
 {
 	if (__atomic_exchange_n(&fStopping, true, __ATOMIC_ACQ_REL)) return;
 	wakeWaiters();
-	/* 1. Mask & detach CE0..CE3 IRQs and drain pending thread_call FIRST. */
+	/* 1. Mask & detach GIC CE0..CE3 IRQs, drain pending thread_call, and mask
+	 *    hardware HOST_IE / clear HOST_IS WHILE WLAN_MODE=MISSION (SNOC clocks ON).
+	 *    Do NOT zero SR_SIZE/DR_SIZE while firmware is active! */
 	if (fIcnss) {
 		for (uint32_t i = 0u; i < kWcnCeActivePipeCount; ++i) {
 			(void)fIcnss->disableCeIrq(i);
@@ -1603,13 +1603,22 @@ IOQcomWcn3990::stop(void)
 	if (fCeWorkCall) {
 		thread_call_cancel_wait(fCeWorkCall);
 	}
-	/* 2. Tell WLFW WLAN_MODE=OFF BEFORE zeroing/freeing CE rings & DMA
-	 *    (matches ath10k_snoc_hif_power_down; prevents wlan_pd DMA fault!). */
 	if (fIcnss) {
+		for (uint32_t i = 0u; i < kWcnCeActivePipeCount; ++i) {
+			if (fPipes[i].initialized) {
+				uint32_t base = wcnCeBase(i);
+				(void)fIcnss->writeMmio32(base + kWcnCeRegHostIe, 0u);
+				(void)fIcnss->writeMmio32(base + kWcnCeRegHostIs,
+				    kWcnCeHostIsCcMask | kWcnCeHostIsWmMask);
+			}
+		}
+		/* 2. Tell WLFW WLAN_MODE=OFF BEFORE freeing DMA buffers (matches
+		 *    ath10k_snoc_hif_power_down; prevents wlan_pd DMA fault!).
+		 *    After WLAN_MODE=OFF, SNOC clocks are gated: ZERO MMIO to 0x18800000! */
 		(void)fIcnss->disableWlanForTeardown();
 	}
-	/* 3. Now safely zero CE ring registers and free all Stage-1 DMA buffers. */
-	teardownCopyEngines();
+	/* 3. Free all Stage-1 DMA buffers with ZERO MMIO accesses (hwAlive=false). */
+	teardownCopyEngines(false);
 	freeHostMemChunks();
 	fIcnss = NULL;
 }

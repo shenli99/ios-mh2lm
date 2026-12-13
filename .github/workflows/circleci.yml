@@ -1041,6 +1041,9 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/SweetRPMh.cpp 'kSweetRpmhStepTimeoutNS = 1000000000ULL'
             require_marker xnu/iokit/Kernel/arm/SweetRPMh.cpp 'self->fGate->runAction(completionAction)'
             require_marker xnu/iokit/Kernel/arm/SweetRPMh.cpp 'bool irqReady = fExecuting && !fOperationCount && fIRQObserved;'
+            # 0269: IOQcomICNSS MMIO clock-gate guard (requires fWlanModeMission) + W3b zero-MMIO teardownCopyEngines(false) after WLAN_MODE=OFF.
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp '!__atomic_load_n(&fWlanModeMission, __ATOMIC_ACQUIRE)'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'teardownCopyEngines(false);'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

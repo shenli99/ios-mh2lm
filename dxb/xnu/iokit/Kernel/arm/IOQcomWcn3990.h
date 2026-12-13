@@ -321,7 +321,7 @@ private:
 	static void ceWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 
 	IOReturn initCopyEngines(void);
-	void     teardownCopyEngines(void);
+	void     teardownCopyEngines(bool hwAlive = false);
 	IOReturn initTxPipe(uint32_t ceId, uint32_t nentries);
 	IOReturn initRxPipe(uint32_t ceId, uint32_t nentries);
 	void     postInitialRxBuffers(uint32_t ceId);

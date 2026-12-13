@@ -1473,12 +1473,13 @@ int main(void) {
         assert(icnss->detachCeIrq(2u) == kIOReturnSuccess && !icnss->hwIrqEn[2]);
         assert(icnss->copySnapshot(&snap) == kIOReturnSuccess && snap.ceIrqSpurious == 1u);
 
-        /* Exercise runtime MMIO bounds checking & read/write */
+        /* Exercise runtime MMIO bounds checking & clock-gate guard (0269):
+         * After W3a WLAN_MODE=OFF, SNOC 0x18800000 clocks are gated -> MUST return NotReady! */
         uint32_t mv = 0u;
         assert(icnss->readMmio32(0x1u, &mv) == kIOReturnBadArgument); /* Unaligned rejected */
         assert(icnss->readMmio32(0x800000u, &mv) == kIOReturnBadArgument); /* OOB rejected */
-        assert(icnss->writeMmio32(0x24003cu, 0x7u) == kIOReturnSuccess);
-        assert(icnss->readMmio32(0x24003cu, &mv) == kIOReturnSuccess && mv == 0x7u);
+        assert(icnss->writeMmio32(0x24003cu, 0x7u) == kIOReturnNotReady);
+        assert(icnss->readMmio32(0x24003cu, &mv) == kIOReturnNotReady);
 
         /* Exercise coalescing Stage-1 IOVA DMA allocator (multi-alloc + middle free + coalesce + zero leaks) */
         IOQcomIcnssDmaBuf b0, b1, b2, b3;
@@ -1490,9 +1491,12 @@ int main(void) {
         icnss->freeDma(&b0); icnss->freeDma(&b2); icnss->freeDma(&b3);
         assert(icnss->copySnapshot(&snap) == kIOReturnSuccess && snap.dmaLiveCount == 0u && snap.dmaLiveBytes == 0ULL);
 
-        /* Put back in MISSION mode & verify sweet_icnss_shutdown() sends WLAN_MODE=OFF before unmap/power-off */
+        /* Put back in MISSION mode -> MMIO is now live & permitted, then sweet_icnss_shutdown()
+         * sends WLAN_MODE=OFF and re-gates MMIO before unmap/power-off. */
         assert(icnss->setWlanMode(kIOQcomWlfwModeMission) == kIOReturnSuccess);
         assert(icnss->copySnapshot(&snap) == kIOReturnSuccess && snap.wlanModeMission);
+        assert(icnss->writeMmio32(0x24003cu, 0x7u) == kIOReturnSuccess);
+        assert(icnss->readMmio32(0x24003cu, &mv) == kIOReturnSuccess && mv == 0x7u);
         icnss->trace.clear();
         sweet_icnss_shutdown();
         assert(qrtr->wlanModeOffCount == 2u);
