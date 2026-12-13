@@ -47,7 +47,7 @@ static const IOQcomIcnssVrmRailSpec kMh2lmVrmRails[kIOQcomIcnssVrmRailCount] = {
 	{ "ldoa1",   752u, 4u }, /* pm8150_l1  vdd-cx-mx   (752 mV)       */
 	{ "ldoa7",  1800u, 4u }, /* pm8150_l7  vdd-1.8-xo  (1800 mV, BT)  */
 	{ "ldoc2",  1304u, 4u }, /* pm8150l_l2 vdd-1.3-rfa (1304 mV, BT)  */
-	{ "ldoc11", 3104u, 4u }, /* pm8150l_l11 vdd-3.3-ch0 (3104..3312)  */
+	{ "ldoc11", 3312u, 4u }, /* pm8150l_l11 vdd-3.3-ch0 (3312 mV, matches bt/icnss/ath10k) */
 };
 
 static inline uint16_t

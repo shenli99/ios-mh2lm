@@ -416,6 +416,15 @@ static void runT1Codecs(void)
 	assert(ioQcomWcnFreqToChannel(2400) == 0);
 	assert(ioQcomWcnFreqToChannel(6000) == 0);
 
+	/* Channel number -> Freq (WMI_MGMT_RX_EVENTID sends channel number, not MHz!) */
+	assert(ioQcomWcnChannelToFreq(1) == 2412);
+	assert(ioQcomWcnChannelToFreq(6) == 2437);
+	assert(ioQcomWcnChannelToFreq(14) == 2484);
+	assert(ioQcomWcnChannelToFreq(36) == 5180);
+	assert(ioQcomWcnChannelToFreq(149) == 5745);
+	assert(ioQcomWcnChannelToFreq(2437) == 2437);
+	assert(ioQcomWcnChannelToFreq(5745) == 5745);
+
 	const uint8_t b1[6] = { 0xaa, 0xbb, 0xcc, 0x11, 0x22, 0x33 };
 	WcnScanBss bss;
 
@@ -477,17 +486,22 @@ static void runT1Codecs(void)
 	assert(rdLe16(buf + arrOff + 4) == 12u && rdLe16(buf + arrOff + 6) == kWcnWmiTagHostMemChunk);
 	assert(rdLe32(buf + arrOff + 8) == 7u && rdLe32(buf + arrOff + 12) == 0xa0020000u && rdLe32(buf + arrOff + 16) == 4096u);
 
-	/* WMI_TLV_START_SCAN exact byte check: WMI_SCAN_FILTER_PROBE_REQ inversion + field order */
+	/* WMI_TLV_START_SCAN exact byte check: ath10k active (0x30) + passive (0x31) + zeroed mac_addr */
 	uint16_t freqs[2] = { 2412, 5180 };
-	assert(ioQcomWcnEncodeWmiStartScan(0u, 1u, freqs, 2u, b1, buf, sizeof(buf), &outLen));
+	assert(ioQcomWcnEncodeWmiStartScan(0u, 1u, freqs, 2u, b1, buf, sizeof(buf), &outLen, false));
 	assert(rdLe16(buf + 0) == 100u && rdLe16(buf + 2) == kWcnWmiTagStartScanCmd);
-	/* scan_ctrl_flags at cmd+56: MUST have kWcnWmiScanCtrlFilterProbe (0x20) inverted (set!) */
+	/* scan_ctrl_flags at cmd+56: exact ath10k active = CHAN_STAT(0x10) ^ FILTER_PROBE(0x20) = 0x30 */
 	uint32_t scanFlags = rdLe32(buf + 4 + 56);
-	assert((scanFlags & kWcnWmiScanCtrlFilterProbe) != 0u);
-	assert((scanFlags & kWcnWmiScanCtrlChanStat) != 0u);
+	assert(scanFlags == (kWcnWmiScanCtrlChanStat ^ kWcnWmiScanCtrlFilterProbe));
 	assert(rdLe32(buf + 4 + 64) == 2u); /* num_channels */
 	assert(rdLe32(buf + 4 + 68) == 1u); /* num_bssids */
 	assert(rdLe32(buf + 4 + 72) == 1u); /* num_ssids */
+	for (uint32_t m = 0; m < 12; ++m) assert(buf[4 + 84 + m] == 0u); /* mac_addr/mask zeroed */
+
+	/* Passive scan (hackios-raphael parity): num_ssids=0, flags=0x31 */
+	assert(ioQcomWcnEncodeWmiStartScan(0u, 2u, freqs, 2u, b1, buf, sizeof(buf), &outLen, true));
+	assert(rdLe32(buf + 4 + 56) == ((kWcnWmiScanCtrlChanStat | kWcnWmiScanCtrlPassive) ^ kWcnWmiScanCtrlFilterProbe));
+	assert(rdLe32(buf + 4 + 72) == 0u); /* num_ssids = 0 for passive */
 
 	/* Negative WMI decode tests */
 	WcnWmiSvcReadyInfo sri;
@@ -534,8 +548,8 @@ public:
 	bool ceIrqWasMaskedInIsr = false;
 	bool ceIrqsEnabledBeforeRxPost = true;
 	bool rxPostSeen = false;
-	uint32_t dstWrWrites[kWcnCeActivePipeCount] = {};
-	uint32_t srWrWrites[kWcnCeActivePipeCount] = {};
+	uint32_t dstWrWrites[kWcnCePipeMax] = {};
+	uint32_t srWrWrites[kWcnCePipeMax] = {};
 	uint32_t hostIeZeroWrites = 0u;
 
 	bool startForSim(void) {
@@ -607,13 +621,15 @@ public:
 	}
 	void hwWriteMmio32(uint32_t off, uint32_t val) override {
 		regs[off] = val;
-		for (uint32_t i = 0; i < kWcnCeActivePipeCount; ++i) {
+		static const uint32_t kActiveCes[kWcnCeActivePipeCount] = { 0, 1, 2, 3, 4, 8, 9, 10, 11 };
+		for (uint32_t idx = 0; idx < kWcnCeActivePipeCount; ++idx) {
+			uint32_t i = kActiveCes[idx];
 			uint32_t base = kIOQcomWcn3990Ce0Base + i * kIOQcomWcn3990CeStride;
 			if (off == base + kWcnCeRegDstWrIdx) {
 				if (!rxPostSeen) {
 					rxPostSeen = true;
 					for (uint32_t c = 0; c < kWcnCeActivePipeCount; ++c) {
-						if (!ceEnabled[c]) ceIrqsEnabledBeforeRxPost = false;
+						if (!ceEnabled[kActiveCes[c]]) ceIrqsEnabledBeforeRxPost = false;
 					}
 				}
 				dstWrWrites[i]++;
@@ -888,6 +904,8 @@ public:
 			} else if (cmdId == kWcnWmiCmdPdevSetRegdomain) {
 				assert(tlvLen == 28u && rdLe16(tlv + 0) == 24u && rdLe16(tlv + 2) == kWcnWmiTagPdevSetRdCmd);
 				assert(rdLe32(tlv + 8) == 0x60u);
+				assert(rdLe32(tlv + 20) == 0xffu && rdLe32(tlv + 24) == 0xffu); /* NO_CTL for WOR0_WORLD */
+				assert(sawScanChanList); /* ath10k_regd_update sends SCAN_CHAN_LIST BEFORE SET_REGDOMAIN! */
 				sawPdevRd = true;
 				if (wantCreditUpdate) injectCreditOnly(1u, 1u);
 			} else if (cmdId == kWcnWmiCmdVdevCreate) {
@@ -953,9 +971,10 @@ public:
 				const uint8_t ap1[6] = { 0x10, 0x20, 0x30, 0x40, 0x50, 0x01 };
 				const uint8_t ap2[6] = { 0x10, 0x20, 0x30, 0x40, 0x50, 0x02 };
 				const uint8_t ap3[6] = { 0x10, 0x20, 0x30, 0x40, 0x50, 0x03 };
-				sendMgmt(2437, 35, make80211Frame(0x80, ap1, 0x0411, "HomeNet", 6, makeRsnIe({ 2 })));       /* -60 dBm */
-				sendMgmt(5745, 45, make80211Frame(0x80, ap2, 0x0411, "Lab5G", 0, makeRsnIe({ 8 })));         /* -50 dBm */
-				sendMgmt(2412, 30, make80211Frame(0x50, ap3, 0x0401, "CafeGuest", 1, {}));                   /* -65 dBm */
+				/* Test both real WCN3990 channel numbers (6, 149, 1) and MHz values in MGMT_RX! */
+				sendMgmt(6,    35, make80211Frame(0x80, ap1, 0x0411, "HomeNet", 6, makeRsnIe({ 2 })));       /* -60 dBm */
+				sendMgmt(149,  45, make80211Frame(0x80, ap2, 0x0411, "Lab5G", 0, makeRsnIe({ 8 })));         /* -50 dBm */
+				sendMgmt(1,    30, make80211Frame(0x50, ap3, 0x0401, "CafeGuest", 1, {}));                   /* -65 dBm */
 				sendMgmt(2437, 53, make80211Frame(0x50, ap1, 0x0411, "HomeNet", 6, makeRsnIe({ 2 })));       /* -42 dBm dedup */
 				sendScanEv(kWcnWmiScanEvCompleted, 0u, 5825u);
 				injectCreditOnly(1u, 1u);
@@ -1017,9 +1036,10 @@ static void runT2EndToEndScan(void)
 	assert(drv.sawHttConn && drv.sawWmiConn && drv.sawSetupComplete);
 	assert(drv.sawInit && drv.initChunkCount == 2u);
 	assert(drv.sawHttVerReq && drv.sawHttFragCfg && drv.sawHttRxCfg && drv.sawHttAggrCfg);
-	assert(drv.pdevParamCount == 6u && drv.sawTxChainMask == 0x3u && drv.sawRxChainMask == 0x3u && drv.sawPdevRd);
-	assert(drv.sawVdevCreate && drv.vdevParamCount == 2u && drv.staPsCount == 1u);
+	assert(drv.pdevParamCount == 8u && drv.sawTxChainMask == 0x3u && drv.sawRxChainMask == 0x3u && drv.sawPdevRd);
+	assert(drv.sawVdevCreate && drv.vdevParamCount == 3u && drv.staPsCount == 3u);
 	assert(drv.sawScanChanList && drv.sawStartScan && drv.sawVdevDelete);
+	assert(icnss->dstWrWrites[8u] >= 1u && icnss->dstWrWrites[9u] >= 1u && icnss->dstWrWrites[10u] >= 1u && icnss->dstWrWrites[11u] >= 1u);
 
 	Wcn3990Snapshot snap;
 	drv.copySnapshot(&snap);
@@ -1044,7 +1064,7 @@ static void runT2EndToEndScan(void)
 	assert(icnss->copySnapshot(&isnap) == kIOReturnSuccess);
 	assert(isnap.dmaLiveCount == 0u && isnap.dmaLiveBytes == 0u);
 	assert(isnap.ceIrqSpurious == 0u);
-	for (uint32_t i = 0; i < kWcnCeActivePipeCount; ++i) {
+	for (uint32_t i = 0; i < kWcnCePipeMax; ++i) {
 		assert(!icnss->ceEnabled[i]);
 	}
 
@@ -1067,7 +1087,7 @@ static void runT3TimeoutRollback(void)
 	IOQcomIcnssSnapshot isnap;
 	assert(icnss->copySnapshot(&isnap) == kIOReturnSuccess);
 	assert(isnap.dmaLiveCount == 0u && isnap.dmaLiveBytes == 0u);
-	for (uint32_t i = 0; i < kWcnCeActivePipeCount; ++i) {
+	for (uint32_t i = 0; i < kWcnCePipeMax; ++i) {
 		assert(!icnss->ceEnabled[i]);
 	}
 
@@ -1159,8 +1179,8 @@ MUTATIONS = [
      "wcnPutLe16(p + 0u, len);\n\twcnPutLe16(p + 2u, tag);",
      "wcnPutLe16(p + 0u, tag);\n\twcnPutLe16(p + 2u, len);"),
     ("M2_no_scan_filter_invert",
-     "kWcnWmiScanCtrlAddOfdm  | kWcnWmiScanCtrlChanStat) ^ kWcnWmiScanCtrlFilterProbe",
-     "kWcnWmiScanCtrlAddOfdm  | kWcnWmiScanCtrlChanStat)"),
+     "wcnPutLe32(c + 56u, ctrlFlags ^ kWcnWmiScanCtrlFilterProbe);",
+     "wcnPutLe32(c + 56u, ctrlFlags);"),
     ("M3_wrong_res_cfg_size",
      "const uint32_t kResCfgLen  = 176u;",
      "const uint32_t kResCfgLen  = 172u;"),
@@ -1215,6 +1235,12 @@ MUTATIONS = [
     ("M20_pass_country_erd_to_regd",
      "(fSvcInfo.eepromRd != 0u && (fSvcInfo.eepromRd & 0x8000u) == 0u)",
      "(fSvcInfo.eepromRd != 0u)"),
+    ("M21_skip_mgmt_chan_to_freq",
+     "uint16_t freqMhz = ioQcomWcnChannelToFreq(meta.channelMhz);",
+     "uint16_t freqMhz = (uint16_t)meta.channelMhz;"),
+    ("M22_wrong_world_regd_ctl",
+     "uint32_t ctl = (rd == 0x0060u) ? 0xffu : 0x10u;",
+     "uint32_t ctl = 0x10u;"),
 ]
 
 killed = 0

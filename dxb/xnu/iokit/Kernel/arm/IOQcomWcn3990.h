@@ -38,7 +38,9 @@ enum : uint32_t {
 	kWcnCe2Entries              = 64u,   /* WMI RX */
 	kWcnCe3Entries              = 32u,   /* WMI TX */
 	kWcnCe4Entries              = 32u,   /* HTT H2T TX */
-	kWcnCeActivePipeCount       = 5u,    /* CE0..CE4 */
+	kWcnCeExtraRxEntries        = 32u,   /* CE8..CE11 RX (uMC/HTT2/HTT3/PKTLOG) */
+	kWcnCePipeMax               = 12u,   /* Total WCN3990 CE slots (0..11) */
+	kWcnCeActivePipeCount       = 9u,    /* Initialized CEs: CE0..4 + CE8..11 */
 	kWcnHttRxRingEntries        = 128u,  /* power-of-2 HTT 64-bit RX ring */
 	kWcnHttRxFillLevel          = 127u,  /* initial filled slots */
 	kWcnHttRxBufSize            = 1920u, /* HTT_RX_BUF_SIZE (multiple of 128B) */
@@ -49,7 +51,7 @@ enum : uint32_t {
 	kWcnHttMsgAggrCfg           = 5u,    /* HTT_H2T_MSG_TYPE_AGGR_CFG */
 	kWcnHttMsgFragDescBankCfg   = 6u,    /* HTT_H2T_MSG_TYPE_FRAG_DESC_BANK_CFG */
 	kWcnHttT2hVerConf           = 0u,    /* HTT_T2H_MSG_TYPE_VERSION_CONF */
-	kWcnHttRxFlagsScan          = 0x2ff3u, /* MAC80211_HDR+MSDU+MPDU+ATTN+FRAG+UCAST+MCAST+MGMT_RX */
+	kWcnHttRxFlagsScan          = 0xffffu, /* All 16 HTT_RX_RING_FLAGS_* (matches ath10k_htt_send_rx_ring_cfg_64) */
 	kWcnMaxHostMemChunks        = 16u,
 	kWcnMaxHostMemChunkBytes    = 131072u, /* 128 KiB contiguous chunk cap */
 	kWcnMaxScanBss              = 64u,
@@ -143,10 +145,13 @@ enum : uint32_t {
 	/* WMI-TLV PDEV & VDEV parameter IDs (verified from LG SM8150 ath10k/wmi-tlv.h). */
 	kWcnWmiPdevParamTxChainMask = 0x01u,
 	kWcnWmiPdevParamRxChainMask = 0x02u,
+	kWcnWmiPdevParamTxPower2g   = 0x03u,
+	kWcnWmiPdevParamTxPower5g   = 0x04u,
 	kWcnWmiPdevParamDynamicBw   = 0x0au,
 	kWcnWmiPdevParamPmfQos      = 0x22u,
 	kWcnWmiPdevParamArpAcOvr    = 0x23u,
 	kWcnWmiPdevParamAniEnable   = 0x25u,
+	kWcnWmiVdevParamRtsThresh   = 0x01u,
 	kWcnWmiVdevParamNss         = 0x22u,
 	kWcnWmiVdevParamTxEncapType = 0x30u,
 
@@ -168,7 +173,12 @@ enum : uint32_t {
 	/* WMI scan flags & event bits. */
 	kWcnWmiScanEvStarted        = (1u << 0),
 	kWcnWmiScanEvCompleted      = (1u << 1),
+	kWcnWmiScanEvBssChan        = (1u << 2),
+	kWcnWmiScanEvForeignChan    = (1u << 3),
+	kWcnWmiScanEvDequeued       = (1u << 4),
 	kWcnWmiScanEvStartFailed    = (1u << 6),
+	kWcnWmiScanEvForeignExit    = (1u << 8),
+	kWcnWmiScanCtrlPassive      = 0x01u,
 	kWcnWmiScanCtrlAddBcast     = 0x02u,
 	kWcnWmiScanCtrlAddCck       = 0x04u,
 	kWcnWmiScanCtrlAddOfdm      = 0x08u,
@@ -228,6 +238,9 @@ struct WcnWmiSvcReadyInfo {
 	uint32_t svcBitmap[4];
 	uint32_t numMemReqs;
 	bool     hasRxFullReorder;
+	uint32_t tlvCount;
+	uint16_t tlvTags[6];
+	uint16_t tlvLens[6];
 	WcnWmiHostMemReq memReqs[8];
 };
 
@@ -283,7 +296,8 @@ struct Wcn3990Snapshot {
 };
 
 /* Standalone WMI-TLV & 802.11 Beacon/ProbeResp codecs (pure, host-testable). */
-uint8_t ioQcomWcnFreqToChannel(uint16_t freqMhz);
+uint8_t  ioQcomWcnFreqToChannel(uint16_t freqMhz);
+uint16_t ioQcomWcnChannelToFreq(uint32_t chanOrFreq);
 const char *ioQcomWcnSecurityName(uint8_t sec);
 bool ioQcomWcnParseBeaconOrProbe(const uint8_t *frame, uint32_t frameLen,
     uint16_t freqMhz, int16_t rssiDbm, WcnScanBss *out);
@@ -311,7 +325,7 @@ bool ioQcomWcnEncodeWmiScanChanList(const uint16_t *freqsMhz, uint32_t count,
     uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 bool ioQcomWcnEncodeWmiStartScan(uint32_t vdevId, uint32_t scanId,
     const uint16_t *freqsMhz, uint32_t count, const uint8_t mac[6],
-    uint8_t *buf, uint32_t cap, uint32_t *lenOut);
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut, bool passive = false);
 bool ioQcomWcnEncodeWmiStopScan(uint32_t vdevId, uint32_t scanId,
     uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 
@@ -392,7 +406,7 @@ private:
 	bool           fStopping;
 
 	IOQcomIcnssDmaBuf fRriDma;
-	CePipe            fPipes[kWcnCeActivePipeCount];
+	CePipe            fPipes[kWcnCePipeMax];
 	IOQcomIcnssDmaBuf fHttRxRingDma;
 	IOQcomIcnssDmaBuf fHttRxIdxDma;
 	IOQcomIcnssDmaBuf fHttRxBufDma;
@@ -434,6 +448,7 @@ private:
 	uint32_t       fCeIrqs;
 	uint32_t       fCeRxFrames;
 	uint32_t       fCeTxFrames;
+	uint32_t       fCeRxByPipe[kWcnCePipeMax];
 	uint32_t       fMgmtRxCount;
 	uint32_t       fWmiEvMgmtRaw;
 	uint32_t       fMgmtDecodeFail;
@@ -446,11 +461,22 @@ private:
 	uint32_t       fChanInfoMaxClr;
 	uint32_t       fChanInfoSumRxFrm;
 	uint32_t       fChanInfoSumTxFrm;
+	int32_t        fChan2gNf;
+	uint32_t       fChan2gMaxClr;
+	uint32_t       fChan2gSumRxFrm;
+	uint32_t       fChan2gSumTxFrm;
+	int32_t        fChan5gNf;
+	uint32_t       fChan5gMaxClr;
+	uint32_t       fChan5gSumRxFrm;
+	uint32_t       fChan5gSumTxFrm;
+	uint32_t       fChanMacClkMhz;
 	uint32_t       fWmiEvOtherCnt;
 	uint32_t       fWmiLastOtherEvId;
 	uint32_t       fWmiOtherEvIds[4];
 	uint32_t       fWmiOtherEvUnique;
 	uint32_t       fPostScanWrapIs;
+	uint32_t       fPostScanRawIsMask;
+	bool           fPassiveScanTried;
 	uint32_t       fBssCount;
 	WcnScanBss     fBssList[kWcnMaxScanBss];
 };
