@@ -323,6 +323,7 @@ struct WcnScanBss {
 	bool     hasPmfCapable;
 	bool     hasPmfRequired;
 	bool     hasSha256Akm;
+	uint64_t lastSeenMs;
 	uint32_t seenCount;
 };
 
@@ -604,10 +605,13 @@ public:
 	void     copySnapshot(Wcn3990Snapshot *out);
 	uint32_t copyScanResults(WcnScanBss *out, uint32_t maxCount);
 	IOReturn triggerScan(const uint16_t *freqsMhz, uint32_t count,
-	    const uint8_t *ssid = NULL, uint32_t ssidLen = 0u);
+	    const uint8_t *ssid = NULL, uint32_t ssidLen = 0u, bool passive = false);
+	void     clearScanCache(void);
+	bool     copyScanBssAt(uint32_t index, WcnScanBss *out, uint32_t *ageMsOut = NULL);
 	IOReturn joinNetwork(const WcnJoinConfig &cfg);
 	IOReturn leaveNetwork(void);
-	IOReturn sendEthernetFrame(const uint8_t *ethFrame, uint32_t len, bool noEncrypt = false);
+	IOReturn sendEthernetFrame(const uint8_t *ethFrame, uint32_t len, bool noEncrypt = false,
+	    uint16_t *msduIdOut = NULL);
 	void     setRxDataCallback(WcnRxDataFn fn, void *ctx);
 	void     setLinkCallback(WcnLinkEventFn fn, void *ctx);
 	WcnStaState getStaState(void);
@@ -662,7 +666,7 @@ private:
 	IOReturn bringupCore(IOQcomICNSS *icnss);
 	IOReturn sendMgmtFrame(const uint8_t *frame, uint32_t len, uint16_t freqMhz);
 	IOReturn sendHttTxFrame(const uint8_t *frame, uint32_t len, uint8_t pktType,
-	    uint8_t extTid, bool noEncrypt, uint16_t offchanFreq = 0u);
+	    uint8_t extTid, bool noEncrypt, uint16_t offchanFreq = 0u, uint16_t *msduIdOut = NULL);
 	void     handleHttRxInOrdPaddr(const uint8_t *payload, uint32_t len);
 	void     replenishHttRxSlot(uint64_t paddr, uint8_t *slotVa);
 	bool     lookupHttRxBuf(uint64_t paddr, uint8_t **vaOut);
@@ -815,6 +819,8 @@ private:
 	uint8_t        fJoinGtkIdx;
 	bool           fJoinGtkReady;
 	bool           fJoinM4Sent;
+	uint16_t       fJoinM4MsduId;
+	bool           fJoinM4TxDone;
 	uint16_t       fJoinKeyDescVer;
 	bool           fKeysInstalled;
 	uint32_t       fDataTxSubmitted;

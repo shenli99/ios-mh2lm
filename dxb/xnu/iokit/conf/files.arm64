@@ -88,3 +88,4 @@ iokit/Kernel/arm/IOQcomModemServices.cpp                          optional iokit
 iokit/Kernel/arm/IOQcomICNSS.cpp                                  optional iokitcpp
 iokit/Kernel/arm/IOQcomWcn3990.cpp                                optional iokitcpp
 iokit/Kernel/arm/IOQcomWpaCrypto.cpp                              optional iokitcpp
+iokit/Kernel/arm/IOQcomWlanInterface.cpp                          optional iokitcpp

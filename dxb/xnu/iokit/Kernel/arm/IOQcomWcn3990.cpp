@@ -12,6 +12,7 @@
 #include <string.h>
 #if !defined(SWEET_ICNSS_HOST_TEST)
 #include <pexpert/pexpert.h>
+#include "../../../bsd/dev/sweet_wifi_bridge.h"
 extern "C" void read_random(void *buffer, unsigned int numBytes);
 #endif
 #define SWEET_LOG_SINK IOLog
@@ -123,6 +124,19 @@ wcnDmaReadBarrier(void)
 	__asm__ volatile("dsb ld" ::: "memory");
 #else
 	__atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
+}
+
+static inline uint64_t
+wcnNowMs(void)
+{
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	uint64_t abstime = 0ULL, ns = 0ULL;
+	clock_get_uptime(&abstime);
+	absolutetime_to_nanoseconds(abstime, &ns);
+	return ns / 1000000ULL;
+#else
+	return 0ULL;
 #endif
 }
 
@@ -1632,6 +1646,8 @@ IOQcomWcn3990::IOQcomWcn3990(void)
       fJoinGtkIdx(0u),
       fJoinGtkReady(false),
       fJoinM4Sent(false),
+      fJoinM4MsduId(0xffffu),
+      fJoinM4TxDone(false),
       fJoinKeyDescVer(kWpaKeyInfoVerHmacSha1),
       fKeysInstalled(false),
       fDataTxSubmitted(0u),
@@ -2298,7 +2314,12 @@ IOQcomWcn3990::handleEapolRx(const uint8_t *ethFrame, uint32_t ethLen)
 			return;
 		}
 		bool noEnc = !fKeysInstalled;
-		if (sendEthernetFrame(m4Frame, 14u + m4PayLen, noEnc) == kIOReturnSuccess) {
+		uint16_t m4MsduId = 0xffffu;
+		IOLockLock(fLock);
+		fJoinM4TxDone = false;
+		fJoinM4MsduId = 0xffffu;
+		IOLockUnlock(fLock);
+		if (sendEthernetFrame(m4Frame, 14u + m4PayLen, noEnc, &m4MsduId) == kIOReturnSuccess) {
 			__atomic_fetch_add(&fEapolTxCount, 1u, __ATOMIC_RELAXED);
 			IOLockLock(fLock);
 			if (gotGtk) {
@@ -2306,6 +2327,12 @@ IOQcomWcn3990::handleEapolRx(const uint8_t *ethFrame, uint32_t ethLen)
 				fJoinGtkLen   = gtkLen;
 				fJoinGtkIdx   = gtkIdx;
 				fJoinGtkReady = true;
+			}
+			fJoinM4MsduId = m4MsduId;
+			/* If HTT_T2H_TX_COMPL_IND already fired synchronously/before we stored m4MsduId,
+			 * check whether the slot is already clear in fHttTxInFlightMask! */
+			if (m4MsduId < kWcnHttTxSlots && (fHttTxInFlightMask & (1ULL << m4MsduId)) == 0ULL) {
+				fJoinM4TxDone = true;
 			}
 			fJoinM4Sent = true;
 			IOLockUnlock(fLock);
@@ -2467,15 +2494,21 @@ IOQcomWcn3990::handleHttRx(const uint8_t *payload, uint32_t len)
 		uint16_t ids[64];
 		uint32_t cnt = 0u;
 		if (ioQcomWcnDecodeHttTxCompl(payload, len, &status, ids, 64u, &cnt)) {
+			bool wakeM4 = false;
 			IOLockLock(fLock);
 			for (uint32_t i = 0u; i < cnt; ++i) {
 				if (ids[i] < kWcnHttTxSlots) {
 					fHttTxInFlightMask &= ~(1ULL << ids[i]);
 				}
+				if (fJoinM4MsduId != 0xffffu && ids[i] == fJoinM4MsduId) {
+					fJoinM4TxDone = true;
+					wakeM4 = true;
+				}
 				fDataTxCompleted++;
 				if (status != 0u) fDataTxErrors++;
 			}
 			IOLockUnlock(fLock);
+			if (wakeM4) wakeWaiters();
 		}
 	} else if (msgType == kWcnHttT2hSecInd) {
 		uint8_t secType = 0u;
@@ -2524,14 +2557,21 @@ IOQcomWcn3990::handleHtcControlRx(const uint8_t *payload, uint32_t len)
 void
 IOQcomWcn3990::recordScanBss(const WcnScanBss &bss)
 {
+	uint64_t nowMs = wcnNowMs();
 	IOLockLock(fLock);
 	for (uint32_t i = 0u; i < fBssCount; ++i) {
 		if (memcmp(fBssList[i].bssid, bss.bssid, 6u) == 0) {
 			fBssList[i].seenCount++;
+			fBssList[i].lastSeenMs = nowMs;
 			if (bss.rssiDbm > fBssList[i].rssiDbm) fBssList[i].rssiDbm = bss.rssiDbm;
+			if (bss.ieLen > fBssList[i].ieLen) {
+				fBssList[i].ieLen = bss.ieLen;
+				memcpy(fBssList[i].ies, bss.ies, bss.ieLen);
+			}
 			if (fBssList[i].ssidLen == 0u && bss.ssidLen > 0u) {
 				fBssList[i].ssidLen = bss.ssidLen;
 				memcpy(fBssList[i].ssid, bss.ssid, sizeof(fBssList[i].ssid));
+				memcpy(fBssList[i].ssidRaw, bss.ssidRaw, bss.ssidLen);
 			}
 			IOLockUnlock(fLock);
 			return;
@@ -2539,7 +2579,8 @@ IOQcomWcn3990::recordScanBss(const WcnScanBss &bss)
 	}
 	if (fBssCount < kWcnMaxScanBss) {
 		fBssList[fBssCount] = bss;
-		fBssList[fBssCount].seenCount = 1u;
+		fBssList[fBssCount].seenCount  = 1u;
+		fBssList[fBssCount].lastSeenMs = nowMs;
 		uint32_t idx = fBssCount++;
 		IOLockUnlock(fLock);
 		if (idx < 24u) {
@@ -3022,7 +3063,7 @@ IOQcomWcn3990::freeHostMemChunks(void)
 
 IOReturn
 IOQcomWcn3990::sendHttTxFrame(const uint8_t *frame, uint32_t len, uint8_t pktType,
-    uint8_t extTid, bool noEncrypt, uint16_t offchanFreq)
+    uint8_t extTid, bool noEncrypt, uint16_t offchanFreq, uint16_t *msduIdOut)
 {
 	if (!frame || len == 0u || len > 1600u || !fHttTxBufDma.va || !fHttFragDescDma.va ||
 	    fHttEid == 0u || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
@@ -3041,6 +3082,7 @@ IOQcomWcn3990::sendHttTxFrame(const uint8_t *frame, uint32_t len, uint8_t pktTyp
 	}
 	IOLockUnlock(fLock);
 	if (slot >= kWcnHttTxSlots) return kIOReturnNoSpace;
+	if (msduIdOut) *msduIdOut = (uint16_t)slot;
 
 	uint8_t *bufVa = (uint8_t *)fHttTxBufDma.va + (size_t)slot * kWcnCeBufSize;
 	uint64_t bufIova = fHttTxBufDma.iova + (uint64_t)slot * kWcnCeBufSize;
@@ -3080,10 +3122,10 @@ IOQcomWcn3990::sendHttTxFrame(const uint8_t *frame, uint32_t len, uint8_t pktTyp
 }
 
 IOReturn
-IOQcomWcn3990::sendEthernetFrame(const uint8_t *ethFrame, uint32_t len, bool noEncrypt)
+IOQcomWcn3990::sendEthernetFrame(const uint8_t *ethFrame, uint32_t len, bool noEncrypt, uint16_t *msduIdOut)
 {
 	if (!ethFrame || len < 14u || len > 1522u) return kIOReturnBadArgument;
-	return sendHttTxFrame(ethFrame, len, kWcnHttTxPktTypeEth, kWcnHttTxExtTidNonQos, noEncrypt, 0u);
+	return sendHttTxFrame(ethFrame, len, kWcnHttTxPktTypeEth, kWcnHttTxExtTidNonQos, noEncrypt, 0u, msduIdOut);
 }
 
 IOReturn
@@ -3327,7 +3369,7 @@ IOQcomWcn3990::bringupCore(IOQcomICNSS *icnss)
 
 IOReturn
 IOQcomWcn3990::triggerScan(const uint16_t *freqsMhz, uint32_t count,
-    const uint8_t *ssid, uint32_t ssidLen)
+    const uint8_t *ssid, uint32_t ssidLen, bool passive)
 {
 	(void)ssid;
 	(void)ssidLen;
@@ -3348,7 +3390,7 @@ IOQcomWcn3990::triggerScan(const uint16_t *freqsMhz, uint32_t count,
 	uint32_t scanLen = 0u;
 	IOReturn rc = kIOReturnBadArgument;
 	if (!ioQcomWcnEncodeWmiStartScan(0u, scanId, useFreqs, useCount, fWlanMac,
-	    scanTlv, (uint32_t)sizeof(scanTlv), &scanLen, false) ||
+	    scanTlv, (uint32_t)sizeof(scanTlv), &scanLen, passive) ||
 	    (rc = wmiSendCmd(kWcnWmiCmdStartScan, scanTlv, scanLen)) != kIOReturnSuccess) {
 		IOLockLock(fLock);
 		if (fStaState == kWcnStaScan) fStaState = kWcnStaInit;
@@ -3652,21 +3694,14 @@ IOQcomWcn3990::joinNetwork(const WcnJoinConfig &cfg)
 		}
 	}
 
-	/* 6. If WPA2-PSK: wait for EAPOL 4-way handshake (M1->M2->M3->M4), pause 30 ms, install PTK+GTK. */
+	/* 6. If WPA2-PSK: wait for EAPOL 4-way handshake (M1->M2->M3->M4) and event-driven
+	 *    HTT_T2H_TX_COMPL_IND confirmation of M4 TX (zero blind sleep!) before PTK+GTK install. */
 	if (secured) {
-		IOLockLock(fLock);
-		fStaState = kWcnStaHandshake;
-		IOLockUnlock(fLock);
 		if (!waitFlag(&fJoinM4Sent, 5000u)) {
 			rc = kIOReturnTimeout;
 			goto fail;
 		}
-#if !defined(SWEET_ICNSS_HOST_TEST)
-		/* Critical WCN3990 quirk (hackios-raphael lx_80211.c:2130): let unencrypted M4 drain
-		 * over the air before firmware installs PTK (event-driven scheduler sleep, zero polling). */
-		bool m4DrainNever = false;
-		(void)waitFlag(&m4DrainNever, 30u);
-#endif
+		(void)waitFlag(&fJoinM4TxDone, 500u);
 		uint8_t tk[16], gtk[32];
 		uint32_t gtkLen = 0u;
 		uint8_t gtkIdx = 0u;
@@ -3766,6 +3801,17 @@ IOQcomWcn3990::startRuntime(IOQcomICNSS *icnss)
 	    bssCount, kWcnHttTxSlots, kWcnHttRxRingEntries, fSvcInfo.hasMgmtTxWmi ? 1u : 0u);
 
 #if !defined(SWEET_ICNSS_HOST_TEST)
+	/* W4b+W5: Register BSD en0 + IO80211Controller/IONetworkInterface + Apple80211 station! */
+	setRxDataCallback([](void * /*ctx*/, const uint8_t *eth, uint32_t len) {
+		sweet_wifi_net_input(eth, len);
+	}, NULL);
+	setLinkCallback([](void * /*ctx*/, WcnLinkEventType ev, int32_t st) {
+		if (ev == kWcnLinkEvLinkUp) sweet_wifi_net_set_link(true);
+		else if (ev == kWcnLinkEvLinkDown) sweet_wifi_net_set_link(false);
+		sweet_apple80211_on_driver_event((uint8_t)ev, st);
+	}, NULL);
+	(void)sweet_wifi_net_attach(fWlanMac);
+
 	/* Optional boot-arg test join: sweetwifi_join=<SSID> [sweetwifi_psk=<PASSPHRASE>]. */
 	char joinSsid[36];
 	memset(joinSsid, 0, sizeof(joinSsid));
@@ -3963,6 +4009,11 @@ IOQcomWcn3990::runBringupAndScan(IOQcomICNSS *icnss)
 void
 IOQcomWcn3990::stop(void)
 {
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	if (fRuntimeActive) {
+		sweet_wifi_net_detach();
+	}
+#endif
 	/* Best-effort STA leave & VDEV delete while CE/WMI are still alive. */
 	if (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) && fIcnss && fVdevCreated) {
 		if (fPeerCreated || fVdevStarted) {
@@ -4114,6 +4165,168 @@ IOQcomWcn3990::copyScanResults(WcnScanBss *out, uint32_t maxCount)
 	IOLockUnlock(fLock);
 	return n;
 }
+
+void
+IOQcomWcn3990::clearScanCache(void)
+{
+	if (!fLock) return;
+	IOLockLock(fLock);
+	fBssCount = 0u;
+	memset(fBssList, 0, sizeof(fBssList));
+	IOLockUnlock(fLock);
+}
+
+bool
+IOQcomWcn3990::copyScanBssAt(uint32_t index, WcnScanBss *out, uint32_t *ageMsOut)
+{
+	if (!out || !fLock) return false;
+	uint64_t nowMs = wcnNowMs();
+	IOLockLock(fLock);
+	if (index >= fBssCount) {
+		IOLockUnlock(fLock);
+		return false;
+	}
+	*out = fBssList[index];
+	if (ageMsOut) {
+		uint64_t age = (nowMs >= out->lastSeenMs) ? (nowMs - out->lastSeenMs) : 0ULL;
+		*ageMsOut = (age > 0xffffffffULL) ? 0xffffffffu : (uint32_t)age;
+	}
+	IOLockUnlock(fLock);
+	return true;
+}
+
+#if !defined(SWEET_ICNSS_HOST_TEST)
+static void
+wcnFillBridgeBss(const WcnScanBss &src, uint32_t ageMs, SweetWifiBss *dst)
+{
+	memset(dst, 0, sizeof(*dst));
+	memcpy(dst->bssid, src.bssid, 6u);
+	dst->freqMhz        = src.freqMhz;
+	dst->rssiDbm        = src.rssiDbm;
+	dst->channel        = src.channel;
+	dst->security       = src.security;
+	dst->ssidLen        = src.ssidLen;
+	if (src.ssidLen > 0u) memcpy(dst->ssidRaw, src.ssidRaw, src.ssidLen);
+	dst->beaconInterval = src.beaconInterval ? src.beaconInterval : 100u;
+	dst->capInfo        = src.capInfo;
+	dst->ageMs          = ageMs;
+	dst->ieLen          = src.ieLen;
+	if (src.ieLen > 0u) memcpy(dst->ies, src.ies, src.ieLen);
+}
+
+extern "C" bool
+sweet_wcn3990_is_ready(void)
+{
+	IOQcomWcn3990 *drv = sweet_wcn3990_get_active();
+	if (!drv) return false;
+	Wcn3990Snapshot snap;
+	drv->copySnapshot(&snap);
+	return snap.runtimeActive;
+}
+
+extern "C" uint8_t
+sweet_wcn3990_get_state(void)
+{
+	IOQcomWcn3990 *drv = sweet_wcn3990_get_active();
+	return drv ? (uint8_t)drv->getStaState() : (uint8_t)kWcnStaInit;
+}
+
+extern "C" uint32_t
+sweet_wcn3990_get_channels(SweetWifiChan *out, uint32_t maxCount)
+{
+	if (!out || maxCount == 0u) return 0u;
+	uint32_t n = (kWcnScanChanCount < maxCount) ? kWcnScanChanCount : maxCount;
+	for (uint32_t i = 0u; i < n; ++i) {
+		uint16_t f = kDefaultScanFreqsMhz[i];
+		out[i].freqMhz = f;
+		/* 5 GHz UNII-2A (5260..5320 = ch 52..64) are DFS/passive. */
+		bool isDfs = (f >= 5260u && f <= 5320u);
+		out[i].flags = isDfs ? (uint16_t)(kSweetWifiChanFlagPassive | kSweetWifiChanFlagRadar) : 0u;
+	}
+	return n;
+}
+
+extern "C" bool
+sweet_wcn3990_copy_bss(uint32_t index, SweetWifiBss *out)
+{
+	IOQcomWcn3990 *drv = sweet_wcn3990_get_active();
+	if (!drv || !out) return false;
+	WcnScanBss bss;
+	uint32_t ageMs = 0u;
+	if (!drv->copyScanBssAt(index, &bss, &ageMs)) return false;
+	wcnFillBridgeBss(bss, ageMs, out);
+	return true;
+}
+
+extern "C" bool
+sweet_wcn3990_copy_joined(SweetWifiBss *out)
+{
+	IOQcomWcn3990 *drv = sweet_wcn3990_get_active();
+	if (!drv || !out) return false;
+	WcnScanBss bss;
+	if (!drv->copyJoinedBss(&bss)) return false;
+	uint64_t nowMs = wcnNowMs();
+	uint32_t ageMs = (nowMs >= bss.lastSeenMs) ? (uint32_t)(nowMs - bss.lastSeenMs) : 0u;
+	wcnFillBridgeBss(bss, ageMs, out);
+	return true;
+}
+
+extern "C" void
+sweet_wcn3990_clear_scan_cache(void)
+{
+	IOQcomWcn3990 *drv = sweet_wcn3990_get_active();
+	if (drv) drv->clearScanCache();
+}
+
+extern "C" int
+sweet_wcn3990_tx_eth(const uint8_t *ethFrame, uint32_t len)
+{
+	IOQcomWcn3990 *drv = sweet_wcn3990_get_active();
+	if (!drv) return -1;
+	return (drv->sendEthernetFrame(ethFrame, len, false) == kIOReturnSuccess) ? 0 : -1;
+}
+
+extern "C" int
+sweet_wcn3990_do_scan(const uint16_t *freqsMhz, uint32_t count, bool passive)
+{
+	IOQcomWcn3990 *drv = sweet_wcn3990_get_active();
+	if (!drv) return -1;
+	return (drv->triggerScan(freqsMhz, count, NULL, 0u, passive) == kIOReturnSuccess) ? 0 : -1;
+}
+
+extern "C" int
+sweet_wcn3990_do_join(const SweetWifiJoinReq *req)
+{
+	IOQcomWcn3990 *drv = sweet_wcn3990_get_active();
+	if (!drv || !req) return -1;
+	WcnJoinConfig cfg;
+	memset(&cfg, 0, sizeof(cfg));
+	memcpy(cfg.bssid, req->bssid, 6u);
+	cfg.hasBssid      = req->hasBssid;
+	memcpy(cfg.ssid, req->ssid, sizeof(cfg.ssid));
+	cfg.ssidLen       = req->ssidLen;
+	cfg.freqMhz       = req->freqMhz;
+	cfg.security      = req->security;
+	memcpy(cfg.passphrase, req->passphrase, sizeof(cfg.passphrase));
+	cfg.passphraseLen = req->passphraseLen;
+	memcpy(cfg.pmk, req->pmk, 32u);
+	cfg.hasPmk        = req->hasPmk;
+	cfg.useSha256Akm  = req->useSha256Akm;
+	IOReturn rc = drv->joinNetwork(cfg);
+	if (rc == kIOReturnSuccess) return 0;
+	if (rc == kIOReturnTimeout) return 60;      /* ETIMEDOUT */
+	if (rc == kIOReturnNotPermitted) return 80; /* EAUTH */
+	return 5;                                   /* EIO */
+}
+
+extern "C" int
+sweet_wcn3990_do_leave(void)
+{
+	IOQcomWcn3990 *drv = sweet_wcn3990_get_active();
+	if (!drv) return 0;
+	return (drv->leaveNetwork() == kIOReturnSuccess) ? 0 : -1;
+}
+#endif /* !SWEET_ICNSS_HOST_TEST */
 
 IOReturn
 sweet_wcn3990_run_scan(IOQcomICNSS *icnss)

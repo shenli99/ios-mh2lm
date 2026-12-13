@@ -1,0 +1,897 @@
+/*
+ * Sweet MH2LM iOS 16.7.16 Apple80211 IOCTL & Event Engine (sweet_apple80211.c) — W5.
+ *
+ * Implements the exact iOS 16 SIOCGA80211 / SIOCSA80211 ioctl contract, KEV_IEEE80211_CLASS
+ * kernel events, and an event-driven "sweet-wifi-sta" worker thread (woken strictly via
+ * lck_mtx_sleep + thread_wakeup; ZERO polling, ZERO IOSleep/delay).
+ *
+ * Pure ABI codecs & parsers are host-testable via -DSWEET_APPLE80211_HOST_TEST=1.
+ */
+#if defined(ARM64_BOARD_CONFIG_MH2LM) || defined(SWEET_APPLE80211_HOST_TEST)
+
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <string.h>
+#include "sweet_wifi_bridge.h"
+
+#if !defined(SWEET_APPLE80211_HOST_TEST)
+#include <kern/kalloc.h>
+#include <kern/locks.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
+#include <libkern/libkern.h>
+#include <mach/mach_types.h>
+#include <sys/errno.h>
+#include <sys/kern_event.h>
+#include <sys/proc.h>
+#include <sys/sockio.h>
+#include <sys/systm.h>
+#include "sweet_log_level.h"
+#else
+#include <errno.h>
+#include <stdlib.h>
+#include <stdio.h>
+typedef uint64_t user_addr_t;
+#define USER_ADDR_NULL ((user_addr_t)0)
+#endif
+
+/* ---- Exact iOS 16 Apple80211 Wire ABI ---- */
+
+#define SWEET_SIOCSA80211         0x802869c8u /* _IOW('i', 200, struct sweet_a80211_req) */
+#define SWEET_SIOCGA80211         0xc02869c9u /* _IOWR('i', 201, struct sweet_a80211_req) */
+
+#define SWEET_A80211_CH_20MHZ     0x0002u
+#define SWEET_A80211_CH_2GHZ      0x0008u
+#define SWEET_A80211_CH_5GHZ      0x0010u
+#define SWEET_A80211_CH_ACTIVE    0x0080u
+#define SWEET_A80211_CH_DFS       0x0100u
+#define SWEET_A80211_CH_6GHZ      0x2000u
+
+#define SWEET_A80211_CIPHER_PMK        6u
+#define SWEET_A80211_CIPHER_PASSPHRASE 10u
+#define SWEET_A80211_AUTH_WPA3_SAE     0x1000u
+
+enum {
+	kSweetA80211EvPowerChanged = 1,
+	kSweetA80211EvSsidChanged  = 2,
+	kSweetA80211EvBssidChanged = 3,
+	kSweetA80211EvLinkChanged  = 4,
+	kSweetA80211EvAssocDone    = 9,
+	kSweetA80211EvScanDone     = 10,
+};
+
+struct sweet_a80211_req {
+	char        req_if_name[16];
+	int32_t     req_type;
+	int32_t     req_val;
+	uint32_t    req_len;
+	user_addr_t req_data __attribute__((aligned(8)));
+};
+
+struct sweet_a80211_channel {
+	uint32_t version;
+	uint32_t channel;
+	uint32_t flags;
+};
+
+struct sweet_a80211_channels {
+	uint32_t                    version;
+	uint32_t                    count;
+	struct sweet_a80211_channel channels[401];
+	uint32_t                    unused;
+};
+
+struct sweet_a80211_channels_info {
+	uint8_t  unknown_0[12];
+	uint16_t count;
+	uint8_t  unknown_1[800];
+	uint8_t  number[400];
+	uint8_t  indoor[400];
+	uint8_t  dfs[400];
+	uint8_t  passive[400];
+	uint8_t  wide_40[400];
+	uint8_t  wide_80[400];
+	uint8_t  unknown_2[1602];
+	uint32_t flags[400];
+	uint8_t  unknown_3[3600];
+} __attribute__((packed));
+
+struct sweet_a80211_scan_request {
+	uint32_t                    version;
+	uint32_t                    bss_type;
+	uint8_t                     bssid[6];
+	uint8_t                     unused_0[2];
+	uint32_t                    ssid_length;
+	uint8_t                     ssid[32];
+	uint32_t                    scan_type; /* 1=active, 2=passive */
+	uint32_t                    phy_mode;
+	uint16_t                    dwell_ms;
+	uint16_t                    unused_1;
+	uint32_t                    rest_ms;
+	uint32_t                    channel_count;
+	struct sweet_a80211_channel channels[400];
+	uint64_t                    flags;
+	uint32_t                    unused_2;
+	uint32_t                    name_count;
+	uint8_t                     names[10][56];
+	uint32_t                    short_ssid;
+	uint32_t                    unused_3;
+};
+
+struct sweet_a80211_scan_result {
+	uint32_t                    version;
+	struct sweet_a80211_channel channel;
+	uint16_t                    noise_known;
+	int16_t                     noise;
+	int16_t                     snr;
+	int16_t                     rssi;
+	uint16_t                    beacon_interval;
+	uint16_t                    capability;
+	uint8_t                     bssid[6];
+	uint8_t                     rate_count;
+	uint8_t                     unused_0;
+	uint32_t                    rates[15];
+	uint8_t                     ssid_length;
+	uint8_t                     ssid[32];
+	uint8_t                     unused_1[3];
+	uint32_t                    age_ms;
+	uint8_t                     flags;
+	uint8_t                     unused_2;
+	uint16_t                    elements_length;
+	uint8_t                     elements[1024];
+};
+
+struct sweet_a80211_assoc {
+	uint32_t version;
+	uint16_t mode;
+	uint16_t auth_lower;
+	uint16_t auth_upper;
+	uint16_t unused_0;
+	uint32_t ssid_length;
+	uint8_t  ssid[32];
+	uint8_t  bssid[6];
+	uint8_t  unused_1[2];
+	uint32_t key_version;
+	uint32_t key_length;
+	uint32_t key_cipher;
+	uint16_t key_flags;
+	uint16_t key_index;
+	uint8_t  key[64];
+	uint8_t  rest[0x250 - 0x88];
+};
+
+struct sweet_a80211_link_changed {
+	uint8_t  down;
+	uint8_t  unused_0[3];
+	int32_t  rssi;
+	uint16_t snr;
+	uint16_t noise;
+	uint8_t  unused_1[4];
+	uint8_t  involuntary;
+	uint8_t  unused_2[3];
+	uint32_t reason;
+	uint32_t subreason;
+	uint8_t  unused_3[4];
+};
+
+_Static_assert(sizeof(struct sweet_a80211_req) == 40, "apple80211req size");
+_Static_assert(sizeof(struct sweet_a80211_assoc) == 592 &&
+    offsetof(struct sweet_a80211_assoc, key) == 0x48, "apple80211_assoc ABI");
+_Static_assert(sizeof(struct sweet_a80211_link_changed) == 32 &&
+    offsetof(struct sweet_a80211_link_changed, reason) == 0x14, "apple80211_link_changed ABI");
+_Static_assert(sizeof(struct sweet_a80211_channels) == 4824, "apple80211_channels ABI");
+_Static_assert(sizeof(struct sweet_a80211_channels_info) == 10016 &&
+    offsetof(struct sweet_a80211_channels_info, number) == 0x32e &&
+    offsetof(struct sweet_a80211_channels_info, flags) == 0x12d0, "apple80211_channels_info ABI");
+_Static_assert(sizeof(struct sweet_a80211_scan_request) == 5456 &&
+    offsetof(struct sweet_a80211_scan_request, channels) == 0x48 &&
+    offsetof(struct sweet_a80211_scan_request, flags) == 0x1308 &&
+    offsetof(struct sweet_a80211_scan_request, names) == 0x1318, "apple80211_scan_request ABI");
+_Static_assert(sizeof(struct sweet_a80211_scan_result) == 1164 &&
+    offsetof(struct sweet_a80211_scan_result, ssid_length) == 0x60 &&
+    offsetof(struct sweet_a80211_scan_result, age_ms) == 0x84 &&
+    offsetof(struct sweet_a80211_scan_result, elements) == 0x8c, "apple80211_scan_result ABI");
+
+/* ---- Pure ABI Helpers (shared with host test suite) ---- */
+
+#if !defined(SWEET_APPLE80211_HOST_TEST)
+#define A80211_TESTABLE static
+#else
+#define A80211_TESTABLE
+#endif
+
+A80211_TESTABLE uint32_t
+sweet_a80211_channel_number(uint16_t freqMhz)
+{
+	if (freqMhz == 2484u) return 14u;
+	if (freqMhz >= 2412u && freqMhz <= 2472u) return (uint32_t)((freqMhz - 2407u) / 5u);
+	if (freqMhz >= 5180u && freqMhz <= 5885u) return (uint32_t)((freqMhz - 5000u) / 5u);
+	return 0u;
+}
+
+A80211_TESTABLE uint16_t
+sweet_a80211_channel_freq(const struct sweet_a80211_channel *ch)
+{
+	if (!ch || ch->channel == 0u || ch->channel > 196u || (ch->flags & SWEET_A80211_CH_6GHZ) != 0u) {
+		return 0u;
+	}
+	bool is2g = (ch->flags & SWEET_A80211_CH_2GHZ) != 0u ? true
+	          : (ch->flags & SWEET_A80211_CH_5GHZ) != 0u ? false
+	          : (ch->channel <= 14u);
+	if (is2g) {
+		if (ch->channel > 14u) return 0u;
+		return (ch->channel == 14u) ? 2484u : (uint16_t)(2407u + 5u * ch->channel);
+	}
+	if (ch->channel < 36u) return 0u;
+	return (uint16_t)(5000u + 5u * ch->channel);
+}
+
+A80211_TESTABLE void
+sweet_a80211_fill_channel(struct sweet_a80211_channel *out, uint16_t freqMhz, uint16_t flags)
+{
+	out->version = 1u;
+	out->channel = sweet_a80211_channel_number(freqMhz);
+	out->flags   = SWEET_A80211_CH_20MHZ |
+	    ((freqMhz < 4000u) ? SWEET_A80211_CH_2GHZ : SWEET_A80211_CH_5GHZ) |
+	    (((flags & kSweetWifiChanFlagPassive) != 0u) ? 0u : SWEET_A80211_CH_ACTIVE) |
+	    (((flags & kSweetWifiChanFlagRadar) != 0u) ? SWEET_A80211_CH_DFS : 0u);
+}
+
+A80211_TESTABLE void
+sweet_a80211_fill_card_caps(uint8_t bits13[13])
+{
+	memset(bits13, 0, 13u);
+	/* iOS 16 IO80211 CARD_CAPABILITIES: 13 raw bytes (no leading version word).
+	 * Bits {2,3,6,9,10,14,17,19} = WPA2, AES, AES-CCMP, WME, PM, ShortSlot, ShortPreamble, SGI20.
+	 * Intentionally omits WPA3-SAE (byte 9 bit 3) until Dragonfly is implemented so WPA2/3 APs
+	 * cleanly associate via WPA2-PSK! */
+	static const uint8_t kCaps[] = { 2u, 3u, 6u, 9u, 10u, 14u, 17u, 19u };
+	for (uint32_t i = 0u; i < (uint32_t)sizeof(kCaps); ++i) {
+		bits13[kCaps[i] / 8u] |= (uint8_t)(1u << (kCaps[i] % 8u));
+	}
+}
+
+A80211_TESTABLE void
+sweet_a80211_fill_scan_result(const SweetWifiBss *bss, uint16_t callerRoom,
+    struct sweet_a80211_scan_result *out)
+{
+	memset(out, 0, sizeof(*out));
+	if (!bss) return;
+	uint16_t room = (callerRoom < (uint16_t)sizeof(out->elements)) ? callerRoom : (uint16_t)sizeof(out->elements);
+	out->version = 1u;
+	sweet_a80211_fill_channel(&out->channel, bss->freqMhz, 0u);
+	out->noise_known     = 1u;
+	out->noise           = -95;
+	out->rssi            = bss->rssiDbm;
+	out->snr             = (int16_t)((bss->rssiDbm > -95) ? (bss->rssiDbm + 95) : 0);
+	out->beacon_interval = bss->beaconInterval ? bss->beaconInterval : 100u;
+	out->capability      = bss->capInfo;
+	memcpy(out->bssid, bss->bssid, 6u);
+	uint8_t slen = (bss->ssidLen <= 32u) ? bss->ssidLen : 32u;
+	out->ssid_length = slen;
+	if (slen > 0u) memcpy(out->ssid, bss->ssidRaw, slen);
+	out->age_ms = bss->ageMs;
+	uint16_t ielen = (bss->ieLen <= (uint16_t)sizeof(bss->ies) && bss->ieLen <= room) ? bss->ieLen : 0u;
+	out->elements_length = ielen;
+	if (ielen > 0u) memcpy(out->elements, bss->ies, ielen);
+
+	/* Extract supported rates (Mbit/s) from IE 1 (Supported Rates) and IE 50 (Extended Rates). */
+	for (uint32_t pos = 0u; pos + 2u <= bss->ieLen && pos + 2u + bss->ies[pos + 1u] <= bss->ieLen;
+	     pos += 2u + bss->ies[pos + 1u]) {
+		uint8_t id = bss->ies[pos];
+		uint8_t el = bss->ies[pos + 1u];
+		if (id != 1u && id != 50u) continue;
+		for (uint8_t i = 0u; i < el && out->rate_count < 15u; ++i) {
+			uint32_t mbps = (uint32_t)(bss->ies[pos + 2u + i] & 0x7fu) / 2u;
+			if (mbps > 0u && mbps <= 54u) {
+				out->rates[out->rate_count++] = mbps;
+			}
+		}
+	}
+}
+
+A80211_TESTABLE int
+sweet_a80211_parse_assoc_req(const struct sweet_a80211_assoc *asked, SweetWifiJoinReq *out)
+{
+	if (!asked || !out) return EINVAL;
+	memset(out, 0, sizeof(*out));
+	if (asked->ssid_length == 0u || asked->ssid_length > 32u) return EINVAL;
+	out->ssidLen = (uint8_t)asked->ssid_length;
+	memcpy(out->ssid, asked->ssid, out->ssidLen);
+	uint8_t bOr = 0u;
+	for (uint32_t i = 0u; i < 6u; ++i) bOr |= asked->bssid[i];
+	if (bOr != 0u) {
+		memcpy(out->bssid, asked->bssid, 6u);
+		out->hasBssid = true;
+	}
+	if (asked->key_length == 0u) {
+		out->security = kSweetWifiSecOpen;
+		return 0;
+	}
+	if (asked->key_cipher == SWEET_A80211_CIPHER_PASSPHRASE &&
+	    asked->key_length >= 8u && asked->key_length <= 63u) {
+		out->security      = kSweetWifiSecWpa2;
+		out->passphraseLen = (uint8_t)asked->key_length;
+		memcpy(out->passphrase, asked->key, asked->key_length);
+		return 0;
+	}
+	if (asked->key_cipher == SWEET_A80211_CIPHER_PMK && asked->key_length == 32u) {
+		if ((asked->auth_upper & SWEET_A80211_AUTH_WPA3_SAE) != 0u) return EINVAL;
+		out->security = kSweetWifiSecWpa2;
+		out->hasPmk   = true;
+		memcpy(out->pmk, asked->key, 32u);
+		return 0;
+	}
+	return EINVAL;
+}
+
+A80211_TESTABLE int
+sweet_a80211_parse_scan_req(const struct sweet_a80211_scan_request *asked,
+    uint16_t freqsOut[64], uint32_t *freqCountOut, bool *passiveOut)
+{
+	if (!asked || !freqsOut || !freqCountOut || !passiveOut) return EINVAL;
+	*freqCountOut = 0u;
+	*passiveOut   = (asked->scan_type == 2u);
+	if (asked->channel_count == 0u || asked->channel_count > 64u) {
+		/* >64 or 0 channels means scan all radio channels. */
+		return 0;
+	}
+	uint32_t n = 0u;
+	for (uint32_t i = 0u; i < asked->channel_count && i < 400u; ++i) {
+		uint16_t f = sweet_a80211_channel_freq(&asked->channels[i]);
+		if (f != 0u && n < 64u) {
+			freqsOut[n++] = f;
+		}
+	}
+	if (n == 0u) return EINVAL; /* None of requested channels supported (e.g. 6GHz-only) */
+	*freqCountOut = n;
+	return 0;
+}
+
+A80211_TESTABLE uint32_t
+sweet_a80211_map_join_result(int err)
+{
+	if (err == 0) return 1u;          /* APPLE80211_RESULT_SUCCESS */
+	if (err == 80 /* EAUTH */) return 21u; /* Invalid PMK / wrong passphrase */
+	if (err == 60 /* ETIMEDOUT */) return 9u; /* Timeout */
+	return 2u;                        /* Generic failure */
+}
+
+A80211_TESTABLE uint32_t
+sweet_a80211_map_sta_state(uint8_t driverState)
+{
+	/* APPLE80211_S_INIT=0, _SCAN=1, _AUTH=2, _ASSOC=3, _RUN=4 */
+	switch (driverState) {
+	case 1u: return 1u;
+	case 2u: return 2u;
+	case 3u: return 3u;
+	case 4u: return 3u; /* 4-way handshake -> ASSOC until RUN */
+	case 5u: return 4u; /* RUN */
+	default: return 0u;
+	}
+}
+
+#if !defined(SWEET_APPLE80211_HOST_TEST)
+
+/* ---- Kernel Runtime: KEV_IEEE80211_CLASS Events & Event-Driven Station Worker ---- */
+
+static void
+a80211_zero_mem(volatile uint8_t *p, size_t n)
+{
+	while (n-- > 0u) *p++ = 0u;
+}
+
+static const char kSweetWifiIfName[16] = "en0";
+
+static LCK_GRP_DECLARE(g_a80211_lck_grp, "sweet-apple80211");
+static LCK_MTX_DECLARE(g_a80211_lock, &g_a80211_lck_grp);
+
+enum {
+	kStaWorkPower = (1u << 0),
+	kStaWorkLeave = (1u << 1),
+	kStaWorkJoin  = (1u << 2),
+	kStaWorkScan  = (1u << 3),
+	kStaWorkStop  = (1u << 4),
+};
+
+static uint32_t g_a80211_result_next = 0u;
+static uint32_t g_a80211_join_result = 0u;
+static bool     g_sta_powered        = true;
+static bool     g_sta_want_power     = true;
+static bool     g_sta_started        = false;
+static uint32_t g_sta_work_mask      = 0u;
+static uint32_t g_sta_work_chan      = 0u;
+static uint16_t g_sta_scan_freqs[64];
+static uint32_t g_sta_scan_count     = 0u;
+static bool     g_sta_scan_passive   = false;
+static SweetWifiJoinReq g_sta_join_req;
+static uint32_t g_a80211_log_count   = 0u;
+
+static void
+a80211_post_event(uint32_t code, const void *data, uint32_t length)
+{
+	struct kev_msg msg;
+	memset(&msg, 0, sizeof(msg));
+	msg.vendor_code  = KEV_VENDOR_APPLE;
+	msg.kev_class    = KEV_IEEE80211_CLASS;
+	msg.kev_subclass = 1;
+	msg.event_code   = code;
+
+	char ifname[16];
+	memcpy(ifname, kSweetWifiIfName, sizeof(ifname));
+	msg.dv[0].data_length = sizeof(ifname);
+	msg.dv[0].data_ptr    = ifname;
+	if (data && length > 0u) {
+		msg.dv[1].data_length = length;
+		msg.dv[1].data_ptr    = __DECONST(void *, data);
+	}
+	kev_post_msg(&msg);
+}
+
+void
+sweet_apple80211_on_driver_event(uint8_t evType, int32_t statusOrReason)
+{
+	SWEET_LOG_INFO("SWEET WIFI: planID=W5 phase=a80211-ev ev=%u st=%d\n",
+	    (unsigned)evType, (int)statusOrReason);
+	if (evType == kSweetWifiLinkEvScanDone) {
+		lck_mtx_lock(&g_a80211_lock);
+		g_a80211_result_next = 0u;
+		lck_mtx_unlock(&g_a80211_lock);
+		a80211_post_event(kSweetA80211EvScanDone, NULL, 0u);
+	} else if (evType == kSweetWifiLinkEvAssocDone) {
+		int mappedErr = (statusOrReason == 0) ? 0
+		              : (statusOrReason == -5 /* kIOReturnTimeout */) ? ETIMEDOUT
+		              : (statusOrReason == -13 /* kIOReturnNotPermitted */) ? EAUTH
+		              : EIO;
+		lck_mtx_lock(&g_a80211_lock);
+		g_a80211_join_result = sweet_a80211_map_join_result(mappedErr);
+		lck_mtx_unlock(&g_a80211_lock);
+		a80211_post_event(kSweetA80211EvAssocDone, NULL, 0u);
+	} else if (evType == kSweetWifiLinkEvLinkUp || evType == kSweetWifiLinkEvLinkDown) {
+		struct sweet_a80211_link_changed lc;
+		memset(&lc, 0, sizeof(lc));
+		bool isUp = (evType == kSweetWifiLinkEvLinkUp);
+		lc.down        = isUp ? 0u : 1u;
+		lc.involuntary = (!isUp && statusOrReason != 0) ? 1u : 0u;
+		lc.reason      = (!isUp && statusOrReason != 0) ? (uint32_t)statusOrReason : 0u;
+		if (isUp) {
+			SweetWifiBss *bss = (SweetWifiBss *)kalloc_data(sizeof(*bss), Z_WAITOK | Z_ZERO);
+			if (bss) {
+				if (sweet_wcn3990_copy_joined(bss)) {
+					lc.rssi  = (int32_t)bss->rssiDbm;
+					lc.noise = (uint16_t)(int16_t)-95;
+					lc.snr   = (uint16_t)((bss->rssiDbm > -95) ? (bss->rssiDbm + 95) : 0);
+				}
+				kfree_data(bss, sizeof(*bss));
+			}
+		}
+		a80211_post_event(kSweetA80211EvSsidChanged, NULL, 0u);
+		a80211_post_event(kSweetA80211EvBssidChanged, NULL, 0u);
+		a80211_post_event(kSweetA80211EvLinkChanged, &lc, (uint32_t)sizeof(lc));
+	}
+}
+
+/* Single event-driven station worker thread: sleeps on g_sta_work_chan with ZERO polling/sleep! */
+static void
+sweet_wifi_sta_worker(void *arg, __unused wait_result_t wr)
+{
+	(void)arg;
+	for (;;) {
+		lck_mtx_lock(&g_a80211_lock);
+		while (g_sta_work_mask == 0u) {
+			lck_mtx_sleep(&g_a80211_lock, LCK_SLEEP_DEFAULT, &g_sta_work_chan, THREAD_UNINT);
+		}
+		uint32_t work = g_sta_work_mask;
+		if ((work & kStaWorkStop) != 0u) {
+			g_sta_work_mask = 0u;
+			g_sta_started   = false;
+			lck_mtx_unlock(&g_a80211_lock);
+			thread_terminate(current_thread());
+			return;
+		}
+		if ((work & kStaWorkPower) != 0u) {
+			bool want = g_sta_want_power;
+			g_sta_work_mask &= ~kStaWorkPower;
+			if (!want) {
+				g_sta_work_mask &= ~(kStaWorkJoin | kStaWorkScan);
+			}
+			g_sta_powered = want;
+			lck_mtx_unlock(&g_a80211_lock);
+			if (!want) {
+				(void)sweet_wcn3990_do_leave();
+			}
+			a80211_post_event(kSweetA80211EvPowerChanged, NULL, 0u);
+			continue;
+		}
+		if ((work & kStaWorkLeave) != 0u) {
+			g_sta_work_mask &= ~kStaWorkLeave;
+			lck_mtx_unlock(&g_a80211_lock);
+			(void)sweet_wcn3990_do_leave();
+			continue;
+		}
+		if ((work & kStaWorkJoin) != 0u) {
+			SweetWifiJoinReq req = g_sta_join_req;
+			a80211_zero_mem((volatile uint8_t *)&g_sta_join_req, sizeof(g_sta_join_req));
+			g_sta_work_mask &= ~kStaWorkJoin;
+			bool powered = g_sta_powered;
+			lck_mtx_unlock(&g_a80211_lock);
+			if (!powered) {
+				lck_mtx_lock(&g_a80211_lock);
+				g_a80211_join_result = 2u;
+				lck_mtx_unlock(&g_a80211_lock);
+				a80211_post_event(kSweetA80211EvAssocDone, NULL, 0u);
+			} else {
+				(void)sweet_wcn3990_do_join(&req);
+			}
+			a80211_zero_mem((volatile uint8_t *)&req, sizeof(req));
+			continue;
+		}
+		if ((work & kStaWorkScan) != 0u) {
+			uint16_t freqs[64];
+			uint32_t cnt = g_sta_scan_count;
+			bool passive = g_sta_scan_passive;
+			if (cnt > 64u) cnt = 64u;
+			if (cnt > 0u) memcpy(freqs, g_sta_scan_freqs, cnt * sizeof(uint16_t));
+			g_sta_work_mask &= ~kStaWorkScan;
+			bool powered = g_sta_powered;
+			lck_mtx_unlock(&g_a80211_lock);
+			if (powered) {
+				(void)sweet_wcn3990_do_scan(cnt > 0u ? freqs : NULL, cnt, passive);
+			} else {
+				a80211_post_event(kSweetA80211EvScanDone, NULL, 0u);
+			}
+			continue;
+		}
+		lck_mtx_unlock(&g_a80211_lock);
+	}
+}
+
+void
+sweet_apple80211_init(void)
+{
+	lck_mtx_lock(&g_a80211_lock);
+	if (g_sta_started) {
+		lck_mtx_unlock(&g_a80211_lock);
+		return;
+	}
+	g_sta_started   = true;
+	g_sta_powered   = true;
+	g_sta_want_power = true;
+	g_sta_work_mask = 0u;
+	lck_mtx_unlock(&g_a80211_lock);
+
+	thread_t th = THREAD_NULL;
+	if (kernel_thread_start(sweet_wifi_sta_worker, NULL, &th) == KERN_SUCCESS && th != THREAD_NULL) {
+		thread_set_thread_name(th, "sweet-wifi-sta");
+		thread_deallocate(th);
+		SWEET_LOG_INFO("SWEET WIFI: planID=W5 phase=a80211-init result=0 worker=sweet-wifi-sta\n");
+	} else {
+		lck_mtx_lock(&g_a80211_lock);
+		g_sta_started = false;
+		lck_mtx_unlock(&g_a80211_lock);
+		SWEET_LOG_ERROR("SWEET WIFI: planID=W5 phase=a80211-init result=%d\n", ENOMEM);
+	}
+}
+
+void
+sweet_apple80211_shutdown(void)
+{
+	lck_mtx_lock(&g_a80211_lock);
+	if (g_sta_started) {
+		g_sta_work_mask |= kStaWorkStop;
+		thread_wakeup(&g_sta_work_chan);
+	}
+	lck_mtx_unlock(&g_a80211_lock);
+}
+
+static int
+a80211_give(const struct sweet_a80211_req *req, const void *data, size_t len)
+{
+	if (req->req_data == USER_ADDR_NULL) return 0;
+	size_t n = (len < (size_t)req->req_len) ? len : (size_t)req->req_len;
+	return copyout(data, req->req_data, n);
+}
+
+static int
+a80211_give_bss(const struct sweet_a80211_req *req, const SweetWifiBss *bss)
+{
+	struct sweet_a80211_scan_result *res =
+	    (struct sweet_a80211_scan_result *)kalloc_data(sizeof(*res), Z_WAITOK | Z_ZERO);
+	if (!res) return ENOMEM;
+
+	uint16_t callerRoom = (uint16_t)sizeof(res->elements);
+	if (req->req_len >= sizeof(*res) && req->req_data != USER_ADDR_NULL &&
+	    copyin(req->req_data, res, offsetof(struct sweet_a80211_scan_result, elements)) == 0 &&
+	    res->elements_length < callerRoom) {
+		callerRoom = res->elements_length;
+	}
+	sweet_a80211_fill_scan_result(bss, callerRoom, res);
+	int err = a80211_give(req, res, sizeof(*res));
+	kfree_data(res, sizeof(*res));
+	return err;
+}
+
+static int
+a80211_handle_get(struct sweet_a80211_req *req)
+{
+	switch (req->req_type) {
+	case 43: /* DRIVER_VERSION */
+	case 44: { /* HARDWARE_VERSION */
+		char ver[256];
+		memset(ver, 0, sizeof(ver));
+		strlcpy(ver, "mh2lm: native IOQcomWcn3990 WCN3998 SNOC", sizeof(ver));
+		return a80211_give(req, ver, sizeof(ver));
+	}
+	case 12: { /* CARD_CAPABILITIES */
+		uint8_t bits[13];
+		sweet_a80211_fill_card_caps(bits);
+		return a80211_give(req, bits, sizeof(bits));
+	}
+	case 19: { /* POWER */
+		struct { uint32_t version, radios, state[4]; } ans;
+		memset(&ans, 0, sizeof(ans));
+		ans.version = 1u;
+		ans.radios  = 1u;
+		lck_mtx_lock(&g_a80211_lock);
+		ans.state[0] = (!sweet_wcn3990_is_ready() || g_sta_powered) ? 1u : 0u;
+		lck_mtx_unlock(&g_a80211_lock);
+		return a80211_give(req, &ans, sizeof(ans));
+	}
+	case 14: /* PHY_MODE */
+		req->req_val = 0x10 /* 11N */ | 0x80 /* 11AC */ | 0x04 /* 11G */ | 0x02 /* 11A */;
+		return 0;
+	case 15: /* OP_MODE */
+		req->req_val = 1; /* APPLE80211_M_STA */
+		return 0;
+	case 51: { /* COUNTRY_CODE */
+		char cc[4] = { 'X', '0', 0, 0 };
+		return a80211_give(req, cc, sizeof(cc));
+	}
+	case 13: /* STATE */
+		req->req_val = (int32_t)sweet_a80211_map_sta_state(sweet_wcn3990_get_state());
+		return 0;
+	case 21: /* ASSOCIATE_RESULT */
+		lck_mtx_lock(&g_a80211_lock);
+		req->req_val = (int32_t)g_a80211_join_result;
+		lck_mtx_unlock(&g_a80211_lock);
+		return 0;
+	case 27:  /* SUPPORTED_CHANNELS */
+	case 254: { /* HW_SUPPORTED_CHANNELS */
+		SweetWifiChan chs[64];
+		uint32_t cnt = sweet_wcn3990_get_channels(chs, 64u);
+		if (cnt == 0u) return ENXIO;
+		struct sweet_a80211_channels *ans =
+		    (struct sweet_a80211_channels *)kalloc_data(sizeof(*ans), Z_WAITOK | Z_ZERO);
+		if (!ans) return ENOMEM;
+		ans->version = 1u;
+		ans->count   = cnt;
+		for (uint32_t i = 0u; i < cnt; ++i) {
+			sweet_a80211_fill_channel(&ans->channels[i], chs[i].freqMhz, chs[i].flags);
+		}
+		int err = a80211_give(req, ans, sizeof(*ans));
+		kfree_data(ans, sizeof(*ans));
+		return err;
+	}
+	case 207: { /* CHANNELS_INFO */
+		SweetWifiChan chs[64];
+		uint32_t cnt = sweet_wcn3990_get_channels(chs, 64u);
+		if (cnt == 0u) return ENXIO;
+		struct sweet_a80211_channels_info *ans =
+		    (struct sweet_a80211_channels_info *)kalloc_data(sizeof(*ans), Z_WAITOK | Z_ZERO);
+		if (!ans) return ENOMEM;
+		ans->count = (uint16_t)cnt;
+		for (uint32_t i = 0u; i < cnt; ++i) {
+			struct sweet_a80211_channel ch;
+			sweet_a80211_fill_channel(&ch, chs[i].freqMhz, chs[i].flags);
+			ans->number[i]  = (uint8_t)ch.channel;
+			ans->dfs[i]     = ((chs[i].flags & kSweetWifiChanFlagRadar) != 0u) ? 1u : 0u;
+			ans->passive[i] = ((chs[i].flags & kSweetWifiChanFlagPassive) != 0u) ? 1u : 0u;
+			ans->flags[i]   = ch.flags;
+		}
+		int err = a80211_give(req, ans, sizeof(*ans));
+		kfree_data(ans, sizeof(*ans));
+		return err;
+	}
+	case 11: { /* SCAN_RESULT */
+		SweetWifiBss *bss = (SweetWifiBss *)kalloc_data(sizeof(*bss), Z_WAITOK | Z_ZERO);
+		if (!bss) return ENOMEM;
+		lck_mtx_lock(&g_a80211_lock);
+		uint32_t idx = g_a80211_result_next++;
+		lck_mtx_unlock(&g_a80211_lock);
+		int err = sweet_wcn3990_copy_bss(idx, bss) ? a80211_give_bss(req, bss) : EIO;
+		kfree_data(bss, sizeof(*bss));
+		return err;
+	}
+	default:
+		break;
+	}
+
+	/* Remaining GET queries require an active association (RUN state). */
+	if (sweet_wcn3990_get_state() != 5u /* kWcnStaRun */) {
+		switch (req->req_type) {
+		case 1: case 2: case 4: case 9: case 16: case 17: case 103:
+			return ENXIO;
+		default:
+			return EOPNOTSUPP;
+		}
+	}
+
+	SweetWifiBss *joined = (SweetWifiBss *)kalloc_data(sizeof(*joined), Z_WAITOK | Z_ZERO);
+	if (!joined) return ENOMEM;
+	if (!sweet_wcn3990_copy_joined(joined)) {
+		kfree_data(joined, sizeof(*joined));
+		return ENXIO;
+	}
+
+	int err = EOPNOTSUPP;
+	switch (req->req_type) {
+	case 1: /* SSID */
+		err = a80211_give(req, joined->ssidRaw, joined->ssidLen);
+		if (err == 0) req->req_len = joined->ssidLen;
+		break;
+	case 9: /* BSSID */
+		err = a80211_give(req, joined->bssid, 6u);
+		break;
+	case 4: { /* CHANNEL */
+		struct { uint32_t version; struct sweet_a80211_channel ch; } ans;
+		memset(&ans, 0, sizeof(ans));
+		ans.version = 1u;
+		sweet_a80211_fill_channel(&ans.ch, joined->freqMhz, 0u);
+		err = a80211_give(req, &ans, sizeof(ans));
+		break;
+	}
+	case 16: { /* RSSI */
+		struct { uint32_t version, radios, unit; int32_t each[4], all, each_ext[4], all_ext; } ans;
+		memset(&ans, 0, sizeof(ans));
+		ans.version     = 1u;
+		ans.radios      = 1u;
+		ans.each[0]     = joined->rssiDbm;
+		ans.all         = joined->rssiDbm;
+		ans.each_ext[0] = joined->rssiDbm;
+		ans.all_ext     = joined->rssiDbm;
+		err = a80211_give(req, &ans, sizeof(ans));
+		break;
+	}
+	case 17: { /* NOISE */
+		struct { uint32_t version, radios, unit; int32_t each[4], all, each_ext[4], all_ext; } ans;
+		memset(&ans, 0, sizeof(ans));
+		ans.version     = 1u;
+		ans.radios      = 1u;
+		ans.each[0]     = -95;
+		ans.all         = -95;
+		ans.each_ext[0] = -95;
+		ans.all_ext     = -95;
+		err = a80211_give(req, &ans, sizeof(ans));
+		break;
+	}
+	case 2: { /* AUTH_TYPE */
+		struct { uint32_t version, lower, upper, extended; } ans;
+		memset(&ans, 0, sizeof(ans));
+		ans.version = 1u;
+		ans.lower   = 1u; /* OPEN */
+		ans.upper   = (joined->security == kSweetWifiSecOpen) ? 0u : 8u /* WPA2_PSK */;
+		err = a80211_give(req, &ans, sizeof(ans));
+		break;
+	}
+	case 103: /* CURRENT_NETWORK */
+		err = a80211_give_bss(req, joined);
+		break;
+	default:
+		err = EOPNOTSUPP;
+		break;
+	}
+	kfree_data(joined, sizeof(*joined));
+	return err;
+}
+
+static int
+a80211_handle_set(const struct sweet_a80211_req *req)
+{
+	switch (req->req_type) {
+	case 10: { /* SCAN_REQ */
+		if (req->req_len != sizeof(struct sweet_a80211_scan_request)) return EINVAL;
+		if (!sweet_wcn3990_is_ready()) return EBUSY;
+		struct sweet_a80211_scan_request *asked =
+		    (struct sweet_a80211_scan_request *)kalloc_data(sizeof(*asked), Z_WAITOK);
+		if (!asked) return ENOMEM;
+		int err = copyin(req->req_data, asked, sizeof(*asked));
+		uint16_t freqs[64];
+		uint32_t fcnt = 0u;
+		bool passive = false;
+		if (err == 0) {
+			err = sweet_a80211_parse_scan_req(asked, freqs, &fcnt, &passive);
+		}
+		kfree_data(asked, sizeof(*asked));
+		if (err != 0) return err;
+
+		lck_mtx_lock(&g_a80211_lock);
+		g_a80211_result_next = 0u;
+		g_sta_scan_count     = fcnt;
+		g_sta_scan_passive   = passive;
+		if (fcnt > 0u) memcpy(g_sta_scan_freqs, freqs, fcnt * sizeof(uint16_t));
+		g_sta_work_mask |= kStaWorkScan;
+		thread_wakeup(&g_sta_work_chan);
+		lck_mtx_unlock(&g_a80211_lock);
+		return 0;
+	}
+	case 19: { /* POWER */
+		struct { uint32_t version, radios, state[4]; } asked;
+		if (req->req_len < sizeof(asked)) return EINVAL;
+		int err = copyin(req->req_data, &asked, sizeof(asked));
+		if (err != 0) return err;
+		lck_mtx_lock(&g_a80211_lock);
+		g_sta_want_power = (asked.state[0] != 0u);
+		g_sta_work_mask |= kStaWorkPower;
+		thread_wakeup(&g_sta_work_chan);
+		lck_mtx_unlock(&g_a80211_lock);
+		return 0;
+	}
+	case 20: { /* ASSOCIATE */
+		if (req->req_len < offsetof(struct sweet_a80211_assoc, rest)) return EINVAL;
+		if (!sweet_wcn3990_is_ready()) return EBUSY;
+		struct sweet_a80211_assoc *asked =
+		    (struct sweet_a80211_assoc *)kalloc_data(sizeof(*asked), Z_WAITOK | Z_ZERO);
+		if (!asked) return ENOMEM;
+		int err = copyin(req->req_data, asked, offsetof(struct sweet_a80211_assoc, rest));
+		SweetWifiJoinReq jreq;
+		if (err == 0) {
+			err = sweet_a80211_parse_assoc_req(asked, &jreq);
+		}
+		a80211_zero_mem((volatile uint8_t *)asked, sizeof(*asked));
+		kfree_data(asked, sizeof(*asked));
+		if (err != 0) {
+			a80211_zero_mem((volatile uint8_t *)&jreq, sizeof(jreq));
+			return err;
+		}
+		lck_mtx_lock(&g_a80211_lock);
+		g_a80211_join_result = 0u;
+		g_sta_join_req       = jreq;
+		g_sta_work_mask     |= kStaWorkJoin;
+		thread_wakeup(&g_sta_work_chan);
+		lck_mtx_unlock(&g_a80211_lock);
+		a80211_zero_mem((volatile uint8_t *)&jreq, sizeof(jreq));
+		return 0;
+	}
+	case 22: /* DISASSOCIATE */
+		lck_mtx_lock(&g_a80211_lock);
+		g_sta_work_mask |= kStaWorkLeave;
+		thread_wakeup(&g_sta_work_chan);
+		lck_mtx_unlock(&g_a80211_lock);
+		return 0;
+	case 90: /* SCANCACHE_CLEAR */
+		sweet_wcn3990_clear_scan_cache();
+		lck_mtx_lock(&g_a80211_lock);
+		g_a80211_result_next = 0u;
+		lck_mtx_unlock(&g_a80211_lock);
+		return 0;
+	default:
+		return EOPNOTSUPP;
+	}
+}
+
+int
+sweet_apple80211_ioctl(unsigned long command, void *data)
+{
+	if (!data || (command != SWEET_SIOCGA80211 && command != SWEET_SIOCSA80211)) {
+		return EOPNOTSUPP;
+	}
+	struct sweet_a80211_req *req = (struct sweet_a80211_req *)data;
+	bool isSet = (command == SWEET_SIOCSA80211);
+	int err = isSet ? a80211_handle_set(req) : a80211_handle_get(req);
+
+	uint32_t cnt = __atomic_fetch_add(&g_a80211_log_count, 1u, __ATOMIC_RELAXED);
+	if (cnt < 96u || (isSet && cnt < 256u)) {
+		char who[24];
+		memset(who, 0, sizeof(who));
+		proc_selfname(who, sizeof(who));
+		SWEET_LOG_INFO(
+		    "SWEET WIFI: planID=W5 phase=a80211-ioctl op=%s type=%d val=%d len=%u err=%d proc=%s\n",
+		    isSet ? "SET" : "GET", (int)req->req_type, (int)req->req_val,
+		    (unsigned)req->req_len, err, who);
+	}
+	return err;
+}
+
+#endif /* !SWEET_APPLE80211_HOST_TEST */
+#endif /* ARM64_BOARD_CONFIG_MH2LM || SWEET_APPLE80211_HOST_TEST */

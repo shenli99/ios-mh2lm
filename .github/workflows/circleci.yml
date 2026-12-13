@@ -1078,6 +1078,17 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'ioQcomWcnEncodeHttTxFrm64('
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'SWEET WIFI: planID=W4a phase=w4a-ready result=0'
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'SWEET WIFI: planID=W4a phase=sta-join result=0'
+            # 0278: W4b+W5 BSD en0 (IFNET_SUBFAMILY_WIFI) + IO80211Controller/IONetworkInterface + iOS 16 Apple80211 ioctls & event-driven STA worker (zero sleep).
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomWlanInterface.cpp'
+            require_marker xnu/bsd/conf/files 'bsd/dev/sweet_wifi_net.c'
+            require_marker xnu/bsd/conf/files 'bsd/dev/sweet_apple80211.c'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWlanInterface.cpp 'SWEET WIFI: planID=W4b phase=iokit-publish result=0'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWlanInterface.cpp 'SWEET WIFI: planID=W5 phase=userclient-fallback'
+            require_marker xnu/bsd/dev/sweet_wifi_net.c 'SWEET WIFI: planID=W4b phase=en0-attach result=0'
+            require_marker xnu/bsd/dev/sweet_wifi_net.c 'IFNET_SUBFAMILY_WIFI'
+            require_marker xnu/bsd/dev/sweet_apple80211.c 'SWEET WIFI: planID=W5 phase=a80211-init result=0'
+            require_marker xnu/bsd/dev/sweet_apple80211.c 'SWEET WIFI: planID=W5 phase=a80211-ioctl'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'waitFlag(&fJoinM4TxDone, 500u)'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1
