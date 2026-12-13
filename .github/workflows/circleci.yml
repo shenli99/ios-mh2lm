@@ -589,7 +589,7 @@ jobs:
             require_marker xnu/iokit/KernelConfigTables.cpp "'IONameMatch'     = 'qcom,sm8150-gpi-dma2';"
             require_marker xnu/iokit/KernelConfigTables.cpp "'IONameMatch'     = 'qcom,sm8150-dwc3';"
             require_marker xnu/iokit/KernelConfigTables.cpp "'IONameMatch'     = 'qcom,sm8150-ufshci';"
-            require_marker xnu/iokit/Kernel/arm/SweetSynapticsTCM.cpp 'IOService::waitForMatchingService('
+            require_marker xnu/iokit/Kernel/arm/SweetSynapticsTCM.cpp 'IOQcomSMMU::waitForController('
             require_marker xnu/iokit/Kernel/arm/SweetSynapticsTCM.cpp 'SWEET TCM: planID=Q5 phase=deps-ready mode=wait-matching ok=%u direct-gpio=1 delay=%u'
             require_marker xnu/iokit/Kernel/arm/IOQcomSMMU.cpp 'SWEET SMMU: planID=S3S4 phase=skip result=0 detail=live-qup2-consumer'
             require_marker xnu/iokit/Kernel/arm/IOQcomQupClock.cpp 'SWEET QUPV3 CLK: planID=Q1 phase=q0b-skip result=0 detail=live-consumer'
@@ -1021,6 +1021,18 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'SWEET WIFI: planID=W3b phase=scan-start result=0'
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'SWEET WIFI: planID=W3b phase=scan-bss idx=%u'
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'SWEET WIFI: planID=W3b phase=w3b-scan-done result=%d'
+            # 0266: IOPropertyMatch role-filtered waitForController (gAppsSmmuSlot/gGpuSmmuSlot ready-before-publish) + W3b RF scan & teardown order.
+            require_marker xnu/iokit/Kernel/arm/IOQcomServiceReady.h 'ioQcomBuildMatchingDict('
+            require_marker xnu/iokit/Kernel/arm/IOQcomServiceReady.h '"IOPropertyMatch"'
+            require_marker xnu/iokit/Kernel/arm/IOQcomSMMU.cpp 'gAppsSmmuSlot;'
+            require_marker xnu/iokit/Kernel/arm/IOQcomSMMU.cpp 'gGpuSmmuSlot;'
+            require_marker xnu/iokit/Kernel/arm/IOQcomSMMU.cpp 'IOQcomSMMU::waitForController('
+            require_marker xnu/iokit/Kernel/arm/IOQcomQupClock.cpp 'IOQcomQupClock::waitForController('
+            require_marker xnu/iokit/Kernel/arm/IOQcomGPIDMA.cpp 'IOQcomGPIDMA::waitForController('
+            require_marker xnu/iokit/Kernel/arm/SweetSynapticsTCM.cpp 'IOQcomSMMU::waitForController('
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'IOQcomICNSS::disableWlanForTeardown('
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'SWEET WIFI: planID=W3b phase=pdev-cfg result=0'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'SWEET WIFI: planID=W3b phase=w3b-wmi-stats'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

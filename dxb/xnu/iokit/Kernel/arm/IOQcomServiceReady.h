@@ -20,6 +20,10 @@
 #include <stdint.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
+#if defined(KERNEL) || defined(SWEET_SERVICE_READY_PROP_MATCH_TEST)
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSString.h>
+#endif
 
 template <typename T>
 struct IOQcomSingletonSlot {
@@ -103,16 +107,53 @@ ioQcomServiceWatchTrampoline(void *target, void *refCon,
 	return cb(refCon, ctrl);
 }
 
+/* Build an IOKit service matching dictionary, optionally constrained by an
+ * exact string IOPropertyMatch pair (e.g. "sweet,smmu-role" -> "apps-smmu")
+ * so multi-instance classes never wake consumers on the wrong role. */
+static inline OSDictionary *
+ioQcomBuildMatchingDict(const char *className,
+    const char *propKey = NULL, const char *propVal = NULL)
+{
+	if (!className) return NULL;
+	OSDictionary *matching = IOService::serviceMatching(className);
+	if (!matching) return NULL;
+	if (propKey && propVal) {
+#if defined(KERNEL) || defined(SWEET_SERVICE_READY_PROP_MATCH_TEST)
+		OSDictionary *propDict = OSDictionary::withCapacity(1);
+		OSString *valStr = OSString::withCString(propVal);
+		if (!propDict || !valStr) {
+			if (valStr) valStr->release();
+			if (propDict) propDict->release();
+			matching->release();
+			return NULL;
+		}
+		bool ok = propDict->setObject(propKey, valStr) &&
+		          matching->setObject("IOPropertyMatch", propDict);
+		valStr->release();
+		propDict->release();
+		if (!ok) {
+			matching->release();
+			return NULL;
+		}
+#else
+		(void)propKey;
+		(void)propVal;
+#endif
+	}
+	return matching;
+}
+
 /* Unified event-driven async subscription (safe from IOService::start(),
  * zero polling). Fires synchronously if already published, or asynchronously
  * when registerService() runs. Return false from cb to stop watching; caller
  * owns the returned IONotifier and must call notifier->remove() on teardown. */
 template <typename T>
 static inline IONotifier *
-ioQcomWatchService(const char *className, IOQcomReadyCallback<T> cb, void *ctx)
+ioQcomWatchService(const char *className, IOQcomReadyCallback<T> cb, void *ctx,
+    const char *propKey = NULL, const char *propVal = NULL)
 {
 	if (!className || !cb) return NULL;
-	OSDictionary *matching = IOService::serviceMatching(className);
+	OSDictionary *matching = ioQcomBuildMatchingDict(className, propKey, propVal);
 	if (!matching) return NULL;
 	IONotifier *notifier = IOService::addMatchingNotification(
 	    gIOFirstPublishNotification, matching,
@@ -124,15 +165,17 @@ ioQcomWatchService(const char *className, IOQcomReadyCallback<T> cb, void *ctx)
 
 /* Unified thread-context blocking wait (worker threads only, NEVER start()).
  * Fast-paths via slot.copy(); otherwise blocks on IOKit waitForMatchingService
- * with zero IOSleep() polling. Caller must call release() on non-NULL return. */
+ * (with optional IOPropertyMatch role filtering) with zero IOSleep() polling.
+ * Caller must call release() on non-NULL return. */
 template <typename T>
 static inline T *
 ioQcomWaitForService(const char *className, IOQcomSingletonSlot<T> &slot,
-    uint64_t timeoutNs = 5000000000ULL)
+    uint64_t timeoutNs = 5000000000ULL,
+    const char *propKey = NULL, const char *propVal = NULL)
 {
 	T *ctrl = slot.copy();
 	if (ctrl) return ctrl;
-	OSDictionary *matching = IOService::serviceMatching(className);
+	OSDictionary *matching = ioQcomBuildMatchingDict(className, propKey, propVal);
 	if (!matching) return NULL;
 	IOService *svc = IOService::waitForMatchingService(matching, timeoutNs);
 	matching->release();

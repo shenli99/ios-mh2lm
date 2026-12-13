@@ -135,6 +135,8 @@ struct IOQcomQupClkPowerPlaneState {
 	char     parentName[32];
 };
 
+class IONotifier;
+
 class IOQcomQupClock : public IOService {
 	OSDeclareDefaultStructors(IOQcomQupClock);
 
@@ -149,8 +151,10 @@ public:
 	IOReturn powerStateWillChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 	IOReturn powerStateDidChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 
-	/* Retained singleton accessor; caller must release() when non-NULL. */
+	/* Retained singleton accessor & unified event-driven readiness waits. */
 	static IOQcomQupClock *copyController(void);
+	static IONotifier     *watchController(bool (*cb)(void *ctx, IOQcomQupClock *ctrl), void *ctx);
+	static IOQcomQupClock *waitForController(uint64_t timeoutNs = 5000000000ULL);
 
 	/* Refcounted single-writer QUPv3_2 clock control (0x52014). */
 	IOReturn acquireClocks(uint32_t mask, const char *owner, IOQcomQup2ClkSnapshot *out = NULL);

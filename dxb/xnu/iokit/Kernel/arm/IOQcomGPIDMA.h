@@ -180,6 +180,8 @@ struct IOQcomGpiDmaPowerPlaneState {
 	char     parentName[32];
 };
 
+class IONotifier;
+
 class IOQcomGPIDMA : public IOService {
 	OSDeclareDefaultStructors(IOQcomGPIDMA);
 
@@ -195,6 +197,8 @@ public:
 	IOReturn powerStateDidChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 
 	static IOQcomGPIDMA *copyController(void);
+	static IONotifier   *watchController(bool (*cb)(void *ctx, IOQcomGPIDMA *ctrl), void *ctx);
+	static IOQcomGPIDMA *waitForController(uint64_t timeoutNs = 5000000000ULL);
 	static bool isHlosGpiiAllowed(uint32_t gpii);
 	bool isSessionOpen(void);
 

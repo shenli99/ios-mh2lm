@@ -11,6 +11,7 @@
  */
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 #include "IOQcomSMMU.h"
+#include "IOQcomServiceReady.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -46,8 +47,8 @@ OSDefineMetaClassAndStructors(IOQcomSMMUDevice, IOService);
 
 OSDefineMetaClassAndStructors(IOQcomSMMU, IOService);
 
-static IOQcomSMMU *gSmmuInstances[kIOQcomSmmuMaxInstances];
-static IOSimpleLock *gSmmuGlobalLock;
+static IOQcomSingletonSlot<IOQcomSMMU> gAppsSmmuSlot;
+static IOQcomSingletonSlot<IOQcomSMMU> gGpuSmmuSlot;
 
 static bool
 smmuIsAllowedPa(uint64_t pa)
@@ -61,49 +62,10 @@ smmuNameForPa(vm_offset_t pa)
 	return (pa == (vm_offset_t)kIOQcomGpuSmmuPa) ? "gpu-smmu" : "apps-smmu";
 }
 
-static bool
-smmuRegisterInstanceLocked(IOQcomSMMU *ctrl, vm_offset_t physBase)
+static IOQcomSingletonSlot<IOQcomSMMU> &
+smmuSlotForPa(vm_offset_t pa)
 {
-	int freeIdx = -1;
-	for (uint32_t i = 0; i < kIOQcomSmmuMaxInstances; ++i) {
-		if (gSmmuInstances[i] == NULL) {
-			if (freeIdx < 0) freeIdx = (int)i;
-		} else if (gSmmuInstances[i]->getPhysBase() == physBase) {
-			return false; /* duplicate owner for same physical SMMU */
-		}
-	}
-	if (freeIdx < 0) return false;
-	gSmmuInstances[freeIdx] = ctrl;
-	return true;
-}
-
-static void
-smmuUnregisterInstanceLocked(IOQcomSMMU *ctrl)
-{
-	for (uint32_t i = 0; i < kIOQcomSmmuMaxInstances; ++i) {
-		if (gSmmuInstances[i] == ctrl) {
-			gSmmuInstances[i] = NULL;
-		}
-	}
-}
-
-static IOSimpleLock *
-smmuGlobalLock(void)
-{
-	IOSimpleLock *lock = __atomic_load_n(&gSmmuGlobalLock, __ATOMIC_ACQUIRE);
-	if (!lock) {
-		IOSimpleLock *fresh = IOSimpleLockAlloc();
-		if (!fresh) return NULL;
-		IOSimpleLock *expected = NULL;
-		if (__atomic_compare_exchange_n(&gSmmuGlobalLock, &expected, fresh,
-		    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-			lock = fresh;
-		} else {
-			IOSimpleLockFree(fresh);
-			lock = expected;
-		}
-	}
-	return lock;
+	return (pa == (vm_offset_t)kIOQcomGpuSmmuPa) ? gGpuSmmuSlot : gAppsSmmuSlot;
 }
 
 static vm_offset_t
@@ -400,45 +362,55 @@ IOQcomSMMU::decodeAddrSizeBits(uint32_t enc)
 IOQcomSMMU *
 IOQcomSMMU::copyControllerByPa(vm_offset_t physBase)
 {
-	IOSimpleLock *lock = __atomic_load_n(&gSmmuGlobalLock, __ATOMIC_ACQUIRE);
-	if (!lock) return NULL;
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(lock);
-	IOQcomSMMU *ctrl = NULL;
-	for (uint32_t i = 0; i < kIOQcomSmmuMaxInstances; ++i) {
-		if (gSmmuInstances[i] && gSmmuInstances[i]->getPhysBase() == physBase) {
-			ctrl = gSmmuInstances[i];
-			ctrl->retain();
-			break;
-		}
-	}
-	IOSimpleLockUnlockEnableInterrupt(lock, saved);
-	return ctrl;
+	if (physBase == (vm_offset_t)kIOQcomSmmuPa)    return gAppsSmmuSlot.copy();
+	if (physBase == (vm_offset_t)kIOQcomGpuSmmuPa) return gGpuSmmuSlot.copy();
+	return NULL;
 }
 
 IOQcomSMMU *
 IOQcomSMMU::copyController(void)
 {
-	return copyControllerByPa((vm_offset_t)kIOQcomSmmuPa);
+	return gAppsSmmuSlot.copy();
 }
 
 IOQcomSMMU *
 IOQcomSMMU::copyGpuController(void)
 {
-	return copyControllerByPa((vm_offset_t)kIOQcomGpuSmmuPa);
+	return gGpuSmmuSlot.copy();
+}
+
+IONotifier *
+IOQcomSMMU::watchController(bool (*cb)(void *ctx, IOQcomSMMU *ctrl), void *ctx)
+{
+	return ioQcomWatchService<IOQcomSMMU>("IOQcomSMMU", cb, ctx,
+	    "sweet,smmu-role", "apps-smmu");
+}
+
+IONotifier *
+IOQcomSMMU::watchGpuController(bool (*cb)(void *ctx, IOQcomSMMU *ctrl), void *ctx)
+{
+	return ioQcomWatchService<IOQcomSMMU>("IOQcomSMMU", cb, ctx,
+	    "sweet,smmu-role", "gpu-smmu");
+}
+
+IOQcomSMMU *
+IOQcomSMMU::waitForController(uint64_t timeoutNs)
+{
+	return ioQcomWaitForService<IOQcomSMMU>("IOQcomSMMU", gAppsSmmuSlot, timeoutNs,
+	    "sweet,smmu-role", "apps-smmu");
+}
+
+IOQcomSMMU *
+IOQcomSMMU::waitForGpuController(uint64_t timeoutNs)
+{
+	return ioQcomWaitForService<IOQcomSMMU>("IOQcomSMMU", gGpuSmmuSlot, timeoutNs,
+	    "sweet,smmu-role", "gpu-smmu");
 }
 
 uint32_t
 IOQcomSMMU::instanceCount(void)
 {
-	IOSimpleLock *lock = __atomic_load_n(&gSmmuGlobalLock, __ATOMIC_ACQUIRE);
-	if (!lock) return 0u;
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(lock);
-	uint32_t count = 0u;
-	for (uint32_t i = 0; i < kIOQcomSmmuMaxInstances; ++i) {
-		if (gSmmuInstances[i] != NULL) count++;
-	}
-	IOSimpleLockUnlockEnableInterrupt(lock, saved);
-	return count;
+	return (gAppsSmmuSlot.isOwned() ? 1u : 0u) + (gGpuSmmuSlot.isOwned() ? 1u : 0u);
 }
 
 bool
@@ -652,14 +624,6 @@ IOQcomSMMU::start(IOService *provider)
 		return false;
 	}
 
-	IOSimpleLock *glock = smmuGlobalLock();
-	if (!glock) {
-		releaseResources();
-		IOService::stop(provider);
-		fSuperStarted = false;
-		return false;
-	}
-
 	vm_offset_t mapPa = kIOQcomSmmuPa;
 	vm_size_t mapSize = kIOQcomSmmuGrSize;
 	vm_offset_t clkGatePa = 0;
@@ -691,11 +655,11 @@ IOQcomSMMU::start(IOService *provider)
 	fClockGatePa = clkGatePa;
 	fInstanceName = smmuNameForPa(mapPa);
 	bool isGpu = (mapPa == (vm_offset_t)kIOQcomGpuSmmuPa);
+	IOQcomSingletonSlot<IOQcomSMMU> &slot = smmuSlotForPa(mapPa);
 
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-	bool taken = !smmuRegisterInstanceLocked(this, mapPa);
-	IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	if (taken) {
+	/* Fast pre-check before touching MMIO (atomic publish happens ONLY after
+	 * hardware scan + fReady = true, strictly before registerService()). */
+	if (slot.isOwned()) {
 		SWEET_LOG_WARN("SWEET SMMU: planID=%s phase=start result=%d detail=already-owned base=%#x\n",
 		    isGpu ? "S5" : "S1", kIOReturnBusy, (unsigned)mapPa);
 		releaseResources();
@@ -717,6 +681,16 @@ IOQcomSMMU::start(IOService *provider)
 		memset(&pmState, 0, sizeof(pmState));
 		copyPowerPlaneState(&pmState);
 
+		if (!slot.publish(this)) {
+			shutdown();
+			SWEET_LOG_WARN("SWEET SMMU: planID=S5 phase=start result=%d detail=already-owned base=%#x\n",
+			    kIOReturnBusy, (unsigned)mapPa);
+			releaseResources();
+			IOService::stop(provider);
+			fSuperStarted = false;
+			return false;
+		}
+
 #if defined(KERNEL)
 		setProperty("sweet,smmu-role", fInstanceName);
 #endif
@@ -731,9 +705,6 @@ IOQcomSMMU::start(IOService *provider)
 
 	fBase = smmuMapMMIO(mapPa, kIOQcomSmmuGrSize);
 	if (!fBase) {
-		saved = IOSimpleLockLockDisableInterrupt(glock);
-		smmuUnregisterInstanceLocked(this);
-		IOSimpleLockUnlockEnableInterrupt(glock, saved);
 		SWEET_LOG_ERROR("SWEET SMMU: planID=%s phase=start result=%d detail=map-failed pa=%#x\n",
 		    isGpu ? "S5" : "S1", kIOReturnNoMemory, (unsigned)mapPa);
 		releaseResources();
@@ -746,9 +717,6 @@ IOQcomSMMU::start(IOService *provider)
 	IOReturn scanRc = scanArrivalHardwareLocked();
 	IOLockUnlock(fLock);
 	if (scanRc != kIOReturnSuccess) {
-		saved = IOSimpleLockLockDisableInterrupt(glock);
-		smmuUnregisterInstanceLocked(this);
-		IOSimpleLockUnlockEnableInterrupt(glock, saved);
 		releaseResources();
 		IOService::stop(provider);
 		fSuperStarted = false;
@@ -759,6 +727,18 @@ IOQcomSMMU::start(IOService *provider)
 	IOQcomSmmuPowerPlaneState pmState;
 	memset(&pmState, 0, sizeof(pmState));
 	copyPowerPlaneState(&pmState);
+
+	/* Ready-before-publish contract: publish into role-specific slot ONLY after
+	 * scanArrivalHardwareLocked() has set fReady = true, and BEFORE registerService(). */
+	if (!slot.publish(this)) {
+		shutdown();
+		SWEET_LOG_WARN("SWEET SMMU: planID=%s phase=start result=%d detail=already-owned base=%#x\n",
+		    isGpu ? "S5" : "S1", kIOReturnBusy, (unsigned)mapPa);
+		releaseResources();
+		IOService::stop(provider);
+		fSuperStarted = false;
+		return false;
+	}
 
 #if defined(KERNEL)
 	setProperty("sweet,smmu-role", fInstanceName);
@@ -1787,14 +1767,9 @@ IOQcomSMMU::requestPowerPlaneTransition(unsigned long targetState, IOQcomSmmuPow
 void
 IOQcomSMMU::shutdown(void)
 {
+	gAppsSmmuSlot.unpublish(this);
+	gGpuSmmuSlot.unpublish(this);
 	detachPowerPlane();
-
-	IOSimpleLock *glock = __atomic_load_n(&gSmmuGlobalLock, __ATOMIC_ACQUIRE);
-	if (glock) {
-		IOInterruptState gsaved = IOSimpleLockLockDisableInterrupt(glock);
-		smmuUnregisterInstanceLocked(this);
-		IOSimpleLockUnlockEnableInterrupt(glock, gsaved);
-	}
 
 	if (!fLock) return;
 	IOLockLock(fLock);

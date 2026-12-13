@@ -653,6 +653,10 @@ public:
 	bool sawWmiConn = false;
 	bool sawSetupComplete = false;
 	bool sawInit = false;
+	uint32_t pdevParamCount = 0;
+	uint32_t sawTxChainMask = 0;
+	uint32_t sawRxChainMask = 0;
+	bool sawPdevRd = false;
 	bool sawVdevCreate = false;
 	bool sawScanChanList = false;
 	bool sawStartScan = false;
@@ -815,6 +819,19 @@ public:
 				wrLe32(rfixed + 32, 0u); /* status = 0 */
 				putTlv(rtlv, kWcnWmiTagReadyEv, rfixed, sizeof(rfixed));
 				injectWmiEvent(kWcnWmiEvReady, rtlv, true);
+			} else if (cmdId == kWcnWmiCmdPdevSetParam) {
+				assert(tlvLen == 16u && rdLe16(tlv + 0) == 12u && rdLe16(tlv + 2) == kWcnWmiTagPdevSetParamCmd);
+				uint32_t pid = rdLe32(tlv + 8);
+				uint32_t pval = rdLe32(tlv + 12);
+				pdevParamCount++;
+				if (pid == kWcnWmiPdevParamTxChainMask) sawTxChainMask = pval;
+				if (pid == kWcnWmiPdevParamRxChainMask) sawRxChainMask = pval;
+				injectCreditOnly(1u, 1u);
+			} else if (cmdId == kWcnWmiCmdPdevSetRegdomain) {
+				assert(tlvLen == 28u && rdLe16(tlv + 0) == 24u && rdLe16(tlv + 2) == kWcnWmiTagPdevSetRdCmd);
+				assert(rdLe32(tlv + 8) == 0x60u);
+				sawPdevRd = true;
+				injectCreditOnly(1u, 1u);
 			} else if (cmdId == kWcnWmiCmdVdevCreate) {
 				sawVdevCreate = true;
 				assert(tlvLen == 24u && rdLe16(tlv + 0) == 20u && rdLe16(tlv + 2) == kWcnWmiTagVdevCreateCmd);
@@ -898,6 +915,7 @@ static void runT2EndToEndScan(void)
 
 	assert(drv.sawHttConn && drv.sawWmiConn && drv.sawSetupComplete);
 	assert(drv.sawInit && drv.initChunkCount == 2u);
+	assert(drv.pdevParamCount == 5u && drv.sawTxChainMask == 0x3u && drv.sawRxChainMask == 0x3u && drv.sawPdevRd);
 	assert(drv.sawVdevCreate && drv.sawScanChanList && drv.sawStartScan && drv.sawVdevDelete);
 
 	Wcn3990Snapshot snap;
@@ -1035,8 +1053,8 @@ MUTATIONS = [
      "wcnPutLe16(p + 0u, len);\n\twcnPutLe16(p + 2u, tag);",
      "wcnPutLe16(p + 0u, tag);\n\twcnPutLe16(p + 2u, len);"),
     ("M2_no_scan_filter_invert",
-     "kWcnWmiScanCtrlChanStat ^ kWcnWmiScanCtrlFilterProbe",
-     "kWcnWmiScanCtrlChanStat"),
+     "kWcnWmiScanCtrlAddOfdm  | kWcnWmiScanCtrlChanStat) ^ kWcnWmiScanCtrlFilterProbe",
+     "kWcnWmiScanCtrlAddOfdm  | kWcnWmiScanCtrlChanStat)"),
     ("M3_wrong_res_cfg_size",
      "const uint32_t kResCfgLen  = 176u;",
      "const uint32_t kResCfgLen  = 172u;"),

@@ -6,6 +6,7 @@
  */
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 #include "IOQcomGPIDMA.h"
+#include "IOQcomServiceReady.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPM.h>
@@ -40,27 +41,7 @@ OSDefineMetaClassAndStructors(IOQcomGPIDMADevice, IOService);
 
 OSDefineMetaClassAndStructors(IOQcomGPIDMA, IOService);
 
-static IOQcomGPIDMA *gGpiDmaController;
-static IOSimpleLock *gGpiDmaGlobalLock;
-
-static IOSimpleLock *
-gpiGlobalLock(void)
-{
-	IOSimpleLock *lock = __atomic_load_n(&gGpiDmaGlobalLock, __ATOMIC_ACQUIRE);
-	if (!lock) {
-		IOSimpleLock *fresh = IOSimpleLockAlloc();
-		if (!fresh) return NULL;
-		IOSimpleLock *expected = NULL;
-		if (__atomic_compare_exchange_n(&gGpiDmaGlobalLock, &expected, fresh,
-		    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-			lock = fresh;
-		} else {
-			IOSimpleLockFree(fresh);
-			lock = expected;
-		}
-	}
-	return lock;
-}
+static IOQcomSingletonSlot<IOQcomGPIDMA> gGpiDmaSlot;
 
 static vm_offset_t
 gpiMapMMIO(vm_offset_t pa, vm_size_t size)
@@ -118,13 +99,19 @@ IOQcomGPIDMA::isSessionOpen(void)
 IOQcomGPIDMA *
 IOQcomGPIDMA::copyController(void)
 {
-	IOSimpleLock *lock = __atomic_load_n(&gGpiDmaGlobalLock, __ATOMIC_ACQUIRE);
-	if (!lock) return NULL;
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(lock);
-	IOQcomGPIDMA *ctrl = gGpiDmaController;
-	if (ctrl) ctrl->retain();
-	IOSimpleLockUnlockEnableInterrupt(lock, saved);
-	return ctrl;
+	return gGpiDmaSlot.copy();
+}
+
+IONotifier *
+IOQcomGPIDMA::watchController(bool (*cb)(void *ctx, IOQcomGPIDMA *ctrl), void *ctx)
+{
+	return ioQcomWatchService<IOQcomGPIDMA>("IOQcomGPIDMA", cb, ctx);
+}
+
+IOQcomGPIDMA *
+IOQcomGPIDMA::waitForController(uint64_t timeoutNs)
+{
+	return ioQcomWaitForService<IOQcomGPIDMA>("IOQcomGPIDMA", gGpiDmaSlot, timeoutNs);
 }
 
 uint32_t
@@ -236,18 +223,7 @@ IOQcomGPIDMA::start(IOService *provider)
 		return false;
 	}
 
-	IOSimpleLock *glock = gpiGlobalLock();
-	if (!glock) {
-		releaseResources();
-		IOService::stop(provider);
-		fSuperStarted = false;
-		return false;
-	}
-
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-	bool taken = (gGpiDmaController != NULL);
-	IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	if (taken) {
+	if (gGpiDmaSlot.isOwned()) {
 		SWEET_LOG_WARN("SWEET GPI: planID=G2 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
 		releaseResources();
@@ -265,16 +241,8 @@ IOQcomGPIDMA::start(IOService *provider)
 	memset(&pmState, 0, sizeof(pmState));
 	copyPowerPlaneState(&pmState);
 
-	saved = IOSimpleLockLockDisableInterrupt(glock);
-	taken = (gGpiDmaController != NULL);
-	if (!taken) {
-		gGpiDmaController = this;
-	}
-	IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	if (taken) {
-		IOLockLock(fLock);
-		fReady = false;
-		IOLockUnlock(fLock);
+	if (!gGpiDmaSlot.publish(this)) {
+		shutdown();
 		SWEET_LOG_WARN("SWEET GPI: planID=G2 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
 		releaseResources();
@@ -1276,12 +1244,7 @@ IOQcomGPIDMA::requestPowerPlaneTransition(unsigned long targetState, IOQcomGpiDm
 void
 IOQcomGPIDMA::shutdown(void)
 {
-	IOSimpleLock *glock = __atomic_load_n(&gGpiDmaGlobalLock, __ATOMIC_ACQUIRE);
-	if (glock) {
-		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-		if (gGpiDmaController == this) gGpiDmaController = NULL;
-		IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	}
+	gGpiDmaSlot.unpublish(this);
 	if (fLock) {
 		IOLockLock(fLock);
 		fStopping = true;

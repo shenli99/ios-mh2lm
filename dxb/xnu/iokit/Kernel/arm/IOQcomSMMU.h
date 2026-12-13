@@ -284,6 +284,8 @@ struct IOQcomSmmuS3S4Report {
 	bool     passed;
 };
 
+class IONotifier;
+
 class IOQcomSMMU : public IOService {
 	OSDeclareDefaultStructors(IOQcomSMMU);
 
@@ -300,10 +302,16 @@ public:
 
 	/* Retained instance accessors; caller must release() when non-NULL.
 	 * copyController() returns apps_smmu (0x15000000) for backward compatibility;
-	 * copyControllerByPa() / copyGpuController() address multi-instance SMMUs (S5). */
+	 * copyControllerByPa() / copyGpuController() address multi-instance SMMUs (S5).
+	 * watchController() / waitForController() filter by "sweet,smmu-role" so
+	 * gpu-smmu never spuriously wakes an apps-smmu consumer. */
 	static IOQcomSMMU *copyController(void);
 	static IOQcomSMMU *copyControllerByPa(vm_offset_t physBase);
 	static IOQcomSMMU *copyGpuController(void);
+	static IONotifier *watchController(bool (*cb)(void *ctx, IOQcomSMMU *ctrl), void *ctx);
+	static IONotifier *watchGpuController(bool (*cb)(void *ctx, IOQcomSMMU *ctrl), void *ctx);
+	static IOQcomSMMU *waitForController(uint64_t timeoutNs = 5000000000ULL);
+	static IOQcomSMMU *waitForGpuController(uint64_t timeoutNs = 5000000000ULL);
 	static uint32_t    instanceCount(void);
 
 	/* S5: deferred clock-gated SMMU activation (e.g. gpu_smmu once GPU CX+AHB on). */

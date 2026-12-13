@@ -8,6 +8,7 @@
  */
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 #include "IOQcomQupClock.h"
+#include "IOQcomServiceReady.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPM.h>
@@ -41,27 +42,7 @@ OSDefineMetaClassAndStructors(IOQcomQupClockDevice, IOService);
 
 OSDefineMetaClassAndStructors(IOQcomQupClock, IOService);
 
-static IOQcomQupClock *gQupClockController;
-static IOSimpleLock *gQupClockGlobalLock;
-
-static IOSimpleLock *
-qupClockGlobalLock(void)
-{
-	IOSimpleLock *lock = __atomic_load_n(&gQupClockGlobalLock, __ATOMIC_ACQUIRE);
-	if (!lock) {
-		IOSimpleLock *fresh = IOSimpleLockAlloc();
-		if (!fresh) return NULL;
-		IOSimpleLock *expected = NULL;
-		if (__atomic_compare_exchange_n(&gQupClockGlobalLock, &expected, fresh,
-		    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-			lock = fresh;
-		} else {
-			IOSimpleLockFree(fresh);
-			lock = expected;
-		}
-	}
-	return lock;
-}
+static IOQcomSingletonSlot<IOQcomQupClock> gQupClockSlot;
 
 static vm_offset_t
 qupMapMMIO(vm_offset_t pa, vm_size_t size)
@@ -121,13 +102,19 @@ IOQcomQupClock::writeVote(uint32_t off, uint32_t val)
 IOQcomQupClock *
 IOQcomQupClock::copyController(void)
 {
-	IOSimpleLock *lock = __atomic_load_n(&gQupClockGlobalLock, __ATOMIC_ACQUIRE);
-	if (!lock) return NULL;
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(lock);
-	IOQcomQupClock *ctrl = gQupClockController;
-	if (ctrl) ctrl->retain();
-	IOSimpleLockUnlockEnableInterrupt(lock, saved);
-	return ctrl;
+	return gQupClockSlot.copy();
+}
+
+IONotifier *
+IOQcomQupClock::watchController(bool (*cb)(void *ctx, IOQcomQupClock *ctrl), void *ctx)
+{
+	return ioQcomWatchService<IOQcomQupClock>("IOQcomQupClock", cb, ctx);
+}
+
+IOQcomQupClock *
+IOQcomQupClock::waitForController(uint64_t timeoutNs)
+{
+	return ioQcomWaitForService<IOQcomQupClock>("IOQcomQupClock", gQupClockSlot, timeoutNs);
 }
 
 bool
@@ -172,18 +159,7 @@ IOQcomQupClock::start(IOService *provider)
 		return false;
 	}
 
-	IOSimpleLock *glock = qupClockGlobalLock();
-	if (!glock) {
-		releaseResources();
-		IOService::stop(provider);
-		fSuperStarted = false;
-		return false;
-	}
-
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-	bool taken = (gQupClockController != NULL);
-	IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	if (taken) {
+	if (gQupClockSlot.isOwned()) {
 		SWEET_LOG_WARN("SWEET QUPV3 CLK: planID=Q1 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
 		releaseResources();
@@ -235,14 +211,8 @@ IOQcomQupClock::start(IOService *provider)
 	memset(&pmState, 0, sizeof(pmState));
 	copyPowerPlaneState(&pmState);
 
-	saved = IOSimpleLockLockDisableInterrupt(glock);
-	taken = (gQupClockController != NULL);
-	if (!taken) gQupClockController = this;
-	IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	if (taken) {
-		IOLockLock(fLock);
-		fReady = false;
-		IOLockUnlock(fLock);
+	if (!gQupClockSlot.publish(this)) {
+		shutdown();
 		SWEET_LOG_WARN("SWEET QUPV3 CLK: planID=Q1 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
 		releaseResources();
@@ -763,14 +733,8 @@ IOQcomQupClock::requestPowerPlaneTransition(unsigned long targetState,
 void
 IOQcomQupClock::shutdown(void)
 {
+	gQupClockSlot.unpublish(this);
 	detachPowerPlane();
-
-	IOSimpleLock *glock = __atomic_load_n(&gQupClockGlobalLock, __ATOMIC_ACQUIRE);
-	if (glock) {
-		IOInterruptState gsaved = IOSimpleLockLockDisableInterrupt(glock);
-		if (gQupClockController == this) gQupClockController = NULL;
-		IOSimpleLockUnlockEnableInterrupt(glock, gsaved);
-	}
 
 	if (!fLock) return;
 	IOLockLock(fLock);

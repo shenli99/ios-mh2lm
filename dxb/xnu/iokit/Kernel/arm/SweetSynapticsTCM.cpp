@@ -8,6 +8,9 @@
  */
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 #include "SweetSynapticsTCM.h"
+#include "IOQcomSMMU.h"
+#include "IOQcomQupClock.h"
+#include "IOQcomGPIDMA.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
@@ -1521,32 +1524,26 @@ SweetSynapticsTCM::workerEntry(void *arg, wait_result_t wr)
 	thread_block(THREAD_CONTINUE_NULL);
 }
 
-static bool
-tcmWaitForServiceClass(const char *className, uint64_t timeoutNs)
-{
-	if (!className) return false;
-	OSDictionary *match = IOService::serviceMatching(className);
-	if (!match) return false;
-	IOService *svc = IOService::waitForMatchingService(match, timeoutNs);
-	match->release();
-	if (!svc) return false;
-	svc->release();
-	return true;
-}
-
 bool
 SweetSynapticsTCM::waitForDependencies(void)
 {
 	/* Event-driven IOKit matching waits (strictly from worker thread, never
-	 * start()) — zero polling loops. Uses unified TLMMGPIOController::waitForController();
-	 * SweetSynapticsTCM owns gpio122 directly so no SweetTouchPanel wait is needed. */
+	 * start()) — zero polling loops. Uses unified role-filtered waitForController()
+	 * across TLMM, apps-smmu (never falsely matching gpu-smmu!), QUPv3 clock,
+	 * and GPI DMA so every singleton is 100% ready before bringUp(). */
 	constexpr uint64_t kReqTimeoutNs = 5000000000ULL;
 	TLMMGPIOController *tlmm = TLMMGPIOController::waitForController(kReqTimeoutNs);
 	bool tlmmOk = (tlmm != NULL);
 	if (tlmm) tlmm->release();
-	bool smmuOk  = tcmWaitForServiceClass("IOQcomSMMU",     kReqTimeoutNs);
-	bool clkOk   = tcmWaitForServiceClass("IOQcomQupClock", kReqTimeoutNs);
-	bool gpiOk   = tcmWaitForServiceClass("IOQcomGPIDMA",   kReqTimeoutNs);
+	IOQcomSMMU *smmu = IOQcomSMMU::waitForController(kReqTimeoutNs);
+	bool smmuOk = (smmu != NULL);
+	if (smmu) smmu->release();
+	IOQcomQupClock *clk = IOQcomQupClock::waitForController(kReqTimeoutNs);
+	bool clkOk = (clk != NULL);
+	if (clk) clk->release();
+	IOQcomGPIDMA *gpi = IOQcomGPIDMA::waitForController(kReqTimeoutNs);
+	bool gpiOk = (gpi != NULL);
+	if (gpi) gpi->release();
 	return tlmmOk && smmuOk && clkOk && gpiOk;
 }
 

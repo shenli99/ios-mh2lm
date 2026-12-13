@@ -226,6 +226,8 @@ ioQcomWcnDecodeWmiSvcReady(const uint8_t *tlvBuf, uint32_t tlvLen, WcnWmiSvcRead
 			out->maxTxPower  = wcnLe32(val + 56u);
 			out->numMemReqs  = wcnLe32(val + 72u);
 			gotEv = true;
+		} else if (tag == kWcnWmiTagHalRegCaps && len >= 4u) {
+			out->eepromRd = wcnLe32(val + 0u);
 		} else if (tag == kWcnWmiTagArrayU32 && len >= 12u) {
 			/* WMI_TLV_SERVICE_RX_FULL_REORDER = bit 65 -> word 2, bit 1 */
 			uint32_t w2 = wcnLe32(val + 8u);
@@ -336,12 +338,13 @@ ioQcomWcnDecodeWmiMgmtRx(const uint8_t *tlvBuf, uint32_t tlvLen, WcnWmiMgmtRxMet
 
 bool
 ioQcomWcnEncodeWmiInit(const WcnWmiHostMemChunk *chunks, uint32_t chunkCount,
-    bool rxFullReorder, uint8_t *buf, uint32_t cap, uint32_t *lenOut)
+    bool rxFullReorder, uint8_t *buf, uint32_t cap, uint32_t *lenOut, uint32_t chainMask)
 {
 	if (!buf || !lenOut || chunkCount > kWcnMaxHostMemChunks ||
 	    (chunkCount > 0u && !chunks)) {
 		return false;
 	}
+	if (chainMask == 0u || chainMask > 0x7u) chainMask = 0x3u;
 	const uint32_t kInitCmdLen = 28u;
 	const uint32_t kResCfgLen  = 176u; /* 44 * __le32 (verified wmi-tlv.h) */
 	const uint32_t chunksLen   = chunkCount * (4u + 12u);
@@ -373,8 +376,8 @@ ioQcomWcnEncodeWmiInit(const WcnWmiHostMemChunk *chunks, uint32_t chunkCount,
 	wcnPutLe32(c +  16u, 2u);                           /* num_peer_keys */
 	wcnPutLe32(c +  20u, kWcnTargetNumTids);            /* num_tids = 66 */
 	wcnPutLe32(c +  24u, kWcnTargetAstSkidLimit);       /* ast_skid_limit = 6 */
-	wcnPutLe32(c +  28u, 0x7u);                         /* tx_chain_mask */
-	wcnPutLe32(c +  32u, 0x7u);                         /* rx_chain_mask */
+	wcnPutLe32(c +  28u, chainMask);                    /* tx_chain_mask */
+	wcnPutLe32(c +  32u, chainMask);                    /* rx_chain_mask */
 	wcnPutLe32(c +  36u, 0x64u);                        /* rx_timeout_pri[0] */
 	wcnPutLe32(c +  40u, 0x64u);                        /* rx_timeout_pri[1] */
 	wcnPutLe32(c +  44u, 0x64u);                        /* rx_timeout_pri[2] */
@@ -411,6 +414,37 @@ ioQcomWcnEncodeWmiInit(const WcnWmiHostMemChunk *chunks, uint32_t chunkCount,
 	}
 
 	*lenOut = pos;
+	return true;
+}
+
+bool
+ioQcomWcnEncodeWmiPdevSetParam(uint32_t paramId, uint32_t paramValue,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut)
+{
+	if (!buf || !lenOut || cap < 16u) return false;
+	memset(buf, 0, 16u);
+	wcnPutTlvHdr(buf + 0u, kWcnWmiTagPdevSetParamCmd, 12u);
+	wcnPutLe32(buf +  4u, 0u); /* pdev_id */
+	wcnPutLe32(buf +  8u, paramId);
+	wcnPutLe32(buf + 12u, paramValue);
+	*lenOut = 16u;
+	return true;
+}
+
+bool
+ioQcomWcnEncodeWmiPdevSetRegdomain(uint32_t regd, uint32_t ctl2g, uint32_t ctl5g,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut)
+{
+	if (!buf || !lenOut || cap < 28u) return false;
+	memset(buf, 0, 28u);
+	wcnPutTlvHdr(buf + 0u, kWcnWmiTagPdevSetRdCmd, 24u);
+	wcnPutLe32(buf +  4u, 0u);    /* pdev_id */
+	wcnPutLe32(buf +  8u, regd);  /* regd */
+	wcnPutLe32(buf + 12u, regd);  /* regd_2ghz */
+	wcnPutLe32(buf + 16u, regd);  /* regd_5ghz */
+	wcnPutLe32(buf + 20u, ctl2g); /* conform_limit_2ghz */
+	wcnPutLe32(buf + 24u, ctl5g); /* conform_limit_5ghz */
+	*lenOut = 28u;
 	return true;
 }
 
@@ -511,17 +545,19 @@ ioQcomWcnEncodeWmiStartScan(uint32_t vdevId, uint32_t scanId,
 	wcnPutLe32(c + 12u, 1u);                                       /* WMI_SCAN_PRIORITY_LOW */
 	wcnPutLe32(c + 16u, kWcnWmiScanEvStarted | kWcnWmiScanEvCompleted |
 	                    kWcnWmiScanEvStartFailed);                 /* notify_scan_events */
-	wcnPutLe32(c + 20u, 50u);                                      /* dwell_time_active */
-	wcnPutLe32(c + 24u, 110u);                                     /* dwell_time_passive */
+	wcnPutLe32(c + 20u, 100u);                                     /* dwell_time_active */
+	wcnPutLe32(c + 24u, 150u);                                     /* dwell_time_passive */
 	wcnPutLe32(c + 28u, 50u);                                      /* min_rest_time */
 	wcnPutLe32(c + 32u, 500u);                                     /* max_rest_time */
 	wcnPutLe32(c + 36u, 0u);                                       /* repeat_probe_time */
 	wcnPutLe32(c + 40u, 0u);                                       /* probe_spacing_time */
 	wcnPutLe32(c + 44u, 0u);                                       /* idle_time */
-	wcnPutLe32(c + 48u, 15000u);                                   /* max_scan_time */
+	wcnPutLe32(c + 48u, 20000u);                                   /* max_scan_time */
 	wcnPutLe32(c + 52u, 5u);                                       /* probe_delay */
-	/* WMI-TLV inverts WMI_SCAN_FILTER_PROBE_REQ (wmi-tlv.c:1652)! */
-	wcnPutLe32(c + 56u, kWcnWmiScanCtrlChanStat ^ kWcnWmiScanCtrlFilterProbe);
+	/* Active broadcast probe + CCK/OFDM rates + chan stats; WMI-TLV inverts FILTER_PROBE_REQ! */
+	wcnPutLe32(c + 56u,
+	    (kWcnWmiScanCtrlAddBcast | kWcnWmiScanCtrlAddCck |
+	     kWcnWmiScanCtrlAddOfdm  | kWcnWmiScanCtrlChanStat) ^ kWcnWmiScanCtrlFilterProbe);
 	wcnPutLe32(c + 60u, 0u);                                       /* burst_duration_ms */
 	wcnPutLe32(c + 64u, count);                                    /* num_channels */
 	wcnPutLe32(c + 68u, 1u);                                       /* num_bssids */
@@ -606,6 +642,13 @@ IOQcomWcn3990::IOQcomWcn3990(void)
       fCeRxFrames(0u),
       fCeTxFrames(0u),
       fMgmtRxCount(0u),
+      fWmiEvMgmtRaw(0u),
+      fMgmtDecodeFail(0u),
+      fMgmtParseFail(0u),
+      fWmiEvScanCnt(0u),
+      fWmiEvChanInfoCnt(0u),
+      fWmiEvOtherCnt(0u),
+      fWmiLastOtherEvId(0u),
       fBssCount(0u)
 {
 	memset(&fRriDma, 0, sizeof(fRriDma));
@@ -1172,6 +1215,7 @@ IOQcomWcn3990::handleWmiEventRx(const uint8_t *payload, uint32_t len)
 			wakeWaiters();
 		}
 	} else if (evId == kWcnWmiEvMgmtRx) {
+		__atomic_fetch_add(&fWmiEvMgmtRaw, 1u, __ATOMIC_RELAXED);
 		WcnWmiMgmtRxMeta meta;
 		if (ioQcomWcnDecodeWmiMgmtRx(tlv, tlvLen, &meta)) {
 			__atomic_fetch_add(&fMgmtRxCount, 1u, __ATOMIC_RELAXED);
@@ -1180,9 +1224,14 @@ IOQcomWcn3990::handleWmiEventRx(const uint8_t *payload, uint32_t len)
 			if (ioQcomWcnParseBeaconOrProbe(meta.frame, meta.bufLen,
 			    (uint16_t)meta.channelMhz, rssiDbm, &bss)) {
 				recordScanBss(bss);
+			} else {
+				__atomic_fetch_add(&fMgmtParseFail, 1u, __ATOMIC_RELAXED);
 			}
+		} else {
+			__atomic_fetch_add(&fMgmtDecodeFail, 1u, __ATOMIC_RELAXED);
 		}
 	} else if (evId == kWcnWmiEvScan) {
+		__atomic_fetch_add(&fWmiEvScanCnt, 1u, __ATOMIC_RELAXED);
 		uint32_t evType = 0u, reason = 0u, freq = 0u;
 		if (ioQcomWcnDecodeWmiScanEvent(tlv, tlvLen, &evType, &reason, &freq)) {
 			bool wake = false;
@@ -1198,6 +1247,11 @@ IOQcomWcn3990::handleWmiEventRx(const uint8_t *payload, uint32_t len)
 			IOLockUnlock(fLock);
 			if (wake) wakeWaiters();
 		}
+	} else if (evId == kWcnWmiEvChanInfo) {
+		__atomic_fetch_add(&fWmiEvChanInfoCnt, 1u, __ATOMIC_RELAXED);
+	} else {
+		__atomic_fetch_add(&fWmiEvOtherCnt, 1u, __ATOMIC_RELAXED);
+		__atomic_store_n(&fWmiLastOtherEvId, evId, __ATOMIC_RELAXED);
 	}
 }
 
@@ -1406,10 +1460,12 @@ IOQcomWcn3990::runBringupAndScan(IOQcomICNSS *icnss)
 		stop();
 		return rc;
 	}
+	uint32_t chainMask = (fSvcInfo.numRfChains >= 1u && fSvcInfo.numRfChains <= 3u)
+	    ? ((1u << fSvcInfo.numRfChains) - 1u) : 0x3u;
 	uint8_t initTlv[512];
 	uint32_t initLen = 0u;
 	if (!ioQcomWcnEncodeWmiInit(fHostChunks, fHostChunkCount, fSvcInfo.hasRxFullReorder,
-	    initTlv, (uint32_t)sizeof(initTlv), &initLen)) {
+	    initTlv, (uint32_t)sizeof(initTlv), &initLen, chainMask)) {
 		stop();
 		return kIOReturnBadArgument;
 	}
@@ -1429,6 +1485,31 @@ IOQcomWcn3990::runBringupAndScan(IOQcomICNSS *icnss)
 	if (!gotReady || fReadyInfo.status != 0u) {
 		stop();
 		return gotReady ? kIOReturnError : kIOReturnTimeout;
+	}
+
+	/* 6b. Configure PDEV RF chains, PMF/BW/ANI & regulatory domain (matches ath10k_start). */
+	auto sendPdevParam = [&](uint32_t pid, uint32_t pval) -> IOReturn {
+		uint8_t pt[16];
+		uint32_t pl = 0u;
+		if (!ioQcomWcnEncodeWmiPdevSetParam(pid, pval, pt, (uint32_t)sizeof(pt), &pl)) {
+			return kIOReturnBadArgument;
+		}
+		return wmiSendCmd(kWcnWmiCmdPdevSetParam, pt, pl);
+	};
+	(void)sendPdevParam(kWcnWmiPdevParamPmfQos, 1u);
+	(void)sendPdevParam(kWcnWmiPdevParamDynamicBw, 1u);
+	(void)sendPdevParam(kWcnWmiPdevParamTxChainMask, chainMask);
+	(void)sendPdevParam(kWcnWmiPdevParamRxChainMask, chainMask);
+	(void)sendPdevParam(kWcnWmiPdevParamAniEnable, 1u);
+	{
+		uint32_t rd = (fSvcInfo.eepromRd != 0u) ? (fSvcInfo.eepromRd & 0xfffu) : 0x0060u;
+		uint8_t rdTlv[28];
+		uint32_t rdLen = 0u;
+		if (ioQcomWcnEncodeWmiPdevSetRegdomain(rd, 0x10u, 0x10u, rdTlv, (uint32_t)sizeof(rdTlv), &rdLen)) {
+			(void)wmiSendCmd(kWcnWmiCmdPdevSetRegdomain, rdTlv, rdLen);
+		}
+		SWEET_LOG_INFO("SWEET WIFI: planID=W3b phase=pdev-cfg result=0 chains=%#x rd=%#x\n",
+		    chainMask, rd);
 	}
 
 	/* 7. Create STA VDEV 0 + program 2.4G/5G scan channel list + start live scan! */
@@ -1492,6 +1573,15 @@ IOQcomWcn3990::runBringupAndScan(IOQcomICNSS *icnss)
 	    __atomic_load_n(&fMgmtRxCount, __ATOMIC_RELAXED),
 	    __atomic_load_n(&fCeIrqs, __ATOMIC_RELAXED),
 	    fCeRxFrames, fCeTxFrames);
+	SWEET_LOG_INFO(
+	    "SWEET WIFI: planID=W3b phase=w3b-wmi-stats mgmt-raw=%u dec-fail=%u parse-fail=%u scan-ev=%u chan-info=%u other=%u last=%#x\n",
+	    __atomic_load_n(&fWmiEvMgmtRaw, __ATOMIC_RELAXED),
+	    __atomic_load_n(&fMgmtDecodeFail, __ATOMIC_RELAXED),
+	    __atomic_load_n(&fMgmtParseFail, __ATOMIC_RELAXED),
+	    __atomic_load_n(&fWmiEvScanCnt, __ATOMIC_RELAXED),
+	    __atomic_load_n(&fWmiEvChanInfoCnt, __ATOMIC_RELAXED),
+	    __atomic_load_n(&fWmiEvOtherCnt, __ATOMIC_RELAXED),
+	    __atomic_load_n(&fWmiLastOtherEvId, __ATOMIC_RELAXED));
 
 	IOReturn finalRc = fW3bReady ? kIOReturnSuccess : kIOReturnTimeout;
 	stop();
@@ -1503,9 +1593,22 @@ IOQcomWcn3990::stop(void)
 {
 	if (__atomic_exchange_n(&fStopping, true, __ATOMIC_ACQ_REL)) return;
 	wakeWaiters();
+	/* 1. Mask & detach CE0..CE3 IRQs and drain pending thread_call FIRST. */
+	if (fIcnss) {
+		for (uint32_t i = 0u; i < kWcnCeActivePipeCount; ++i) {
+			(void)fIcnss->disableCeIrq(i);
+			(void)fIcnss->detachCeIrq(i);
+		}
+	}
 	if (fCeWorkCall) {
 		thread_call_cancel_wait(fCeWorkCall);
 	}
+	/* 2. Tell WLFW WLAN_MODE=OFF BEFORE zeroing/freeing CE rings & DMA
+	 *    (matches ath10k_snoc_hif_power_down; prevents wlan_pd DMA fault!). */
+	if (fIcnss) {
+		(void)fIcnss->disableWlanForTeardown();
+	}
+	/* 3. Now safely zero CE ring registers and free all Stage-1 DMA buffers. */
 	teardownCopyEngines();
 	freeHostMemChunks();
 	fIcnss = NULL;

@@ -565,6 +565,9 @@ IOQcomQupClock *IOQcomQupClock::copyController(void) {
     gClkCtrl->retain();
     return gClkCtrl;
 }
+IOQcomQupClock *IOQcomQupClock::waitForController(uint64_t) {
+    return copyController();
+}
 IOReturn IOQcomQupClock::acquireClocks(uint32_t, const char *, IOQcomQup2ClkSnapshot *) {
     if (gHw.transientClockNotReady > 0u) {
         gHw.transientClockNotReady--;
@@ -595,6 +598,9 @@ IOQcomSMMU *IOQcomSMMU::copyController(void) {
     if (!gSmmuCtrl) gSmmuCtrl = new IOQcomSMMU();
     gSmmuCtrl->retain();
     return gSmmuCtrl;
+}
+IOQcomSMMU *IOQcomSMMU::waitForController(uint64_t) {
+    return copyController();
 }
 static bool mockAllocPage(void *, uint64_t **vaOut, uint64_t *paOut, void **cookieOut) {
     static uint64_t nextPa = 0xc5b00000ULL;
@@ -1134,6 +1140,7 @@ def run_case(label: str, mutations: dict[str, tuple[str, str]] | None = None) ->
         src_arm = td_path / 'iokit/Kernel/arm'
         src_arm.mkdir(parents=True, exist_ok=True)
         arm_files = [
+            'IOQcomServiceReady.h',
             'IOQcomIommuDomain.h', 'IOQcomIommuDomain.cpp',
             'IOQcomSMMU.h', 'IOQcomQupClock.h', 'TLMMGPIOController.h',
             'IOQcomGpiRing.h', 'IOQcomGpiRing.cpp',
@@ -1156,7 +1163,7 @@ def run_case(label: str, mutations: dict[str, tuple[str, str]] | None = None) ->
         # Add setProperty(const char *, unsigned long long, unsigned) and virtual getWorkLoop() to IOService stub
         iodev_h = inc_dir / 'IOKit/IOService.h'
         iodev_txt = iodev_h.read_text()
-        iodev_txt = 'class IOWorkLoop;\n' + iodev_txt
+        iodev_txt = 'class IOWorkLoop;\nclass IONotifier;\n' + iodev_txt
         iodev_txt = iodev_txt.replace(
             'void setProperty(const char *k, OSObject *v) {',
             'void setProperty(const char *, unsigned long long, unsigned) {}\n'
@@ -1165,8 +1172,10 @@ def run_case(label: str, mutations: dict[str, tuple[str, str]] | None = None) ->
         iodev_txt = iodev_txt.replace(
             'virtual bool start(IOService *)',
             'virtual IOWorkLoop *getWorkLoop(void) const { return nullptr; }\n'
+            '    static IONotifier *addMatchingNotification(const void *, OSDictionary *, bool (*)(void *, void *, IOService *, IONotifier *), void *, void *) { return nullptr; }\n'
             '    virtual bool start(IOService *)',
         )
+        iodev_txt += '\nclass IONotifier : public OSObject { public: void remove() { release(); } };\nstatic const void *const gIOFirstPublishNotification = (const void *)1;\n'
         iodev_h.write_text(iodev_txt)
 
         harness_cpp = td_path / 'harness.cpp'

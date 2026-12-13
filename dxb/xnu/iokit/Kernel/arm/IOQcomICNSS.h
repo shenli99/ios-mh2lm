@@ -332,6 +332,7 @@ public:
 	void     freeDma(IOQcomIcnssDmaBuf *buf);
 	IOReturn sendWlanConfigDefault(uint16_t *qmiErrOut = NULL);
 	IOReturn setWlanMode(uint32_t mode, uint16_t *qmiErrOut = NULL);
+	IOReturn disableWlanForTeardown(uint16_t *qmiErrOut = NULL);
 
 	/* Virtual platform hooks for host ASan/UBSan & mutation tests. */
 	virtual bool     checkSmmuReadOnly(uint32_t sid, uint32_t sidMask,

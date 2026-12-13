@@ -2050,6 +2050,24 @@ IOQcomICNSS::setWlanMode(uint32_t mode, uint16_t *qmiErrOut)
 	return ok ? kIOReturnSuccess : kIOReturnError;
 }
 
+IOReturn
+IOQcomICNSS::disableWlanForTeardown(uint16_t *qmiErrOut)
+{
+	if (qmiErrOut) *qmiErrOut = 0u;
+	if (!fLock) return kIOReturnSuccess;
+	IOLockLock(fLock);
+	bool inMission = fWlanModeMission;
+	IOLockUnlock(fLock);
+	if (!inMission) return kIOReturnSuccess;
+
+	uint16_t qerr = 0u;
+	IOReturn rc = setWlanMode(kIOQcomWlfwModeOff, &qerr);
+	if (qmiErrOut) *qmiErrOut = qerr;
+	SWEET_LOG_INFO("SWEET ICNSS: planID=W3a phase=wlan-mode result=%d mode=off qmi-err=%u\n",
+	    rc, (unsigned)qerr);
+	return rc;
+}
+
 /* ---- Power & MSA Helpers ---- */
 
 IOReturn
@@ -2981,11 +2999,11 @@ IOQcomICNSS::runWlfwProbeWork(void)
 	}
 #endif
 
-	/* Step 18 (W3a): Cleanly return WCN3990 to WLAN_MODE=OFF after scan/probe. */
+	/* Step 18 (W3a): Ensure WCN3990 is cleanly in WLAN_MODE=OFF after scan/probe.
+	 * When W3b ran, IOQcomWcn3990::stop() already called disableWlanForTeardown()
+	 * BEFORE freeing CE rings/DMA (matches ath10k_snoc_hif_power_down). */
 	uint16_t modeOffErr = 0u;
-	IOReturn modeOffRc = setWlanMode(kIOQcomWlfwModeOff, &modeOffErr);
-	SWEET_LOG_INFO("SWEET ICNSS: planID=W3a phase=wlan-mode result=%d mode=off qmi-err=%u\n",
-	    modeOffRc, (unsigned)modeOffErr);
+	IOReturn modeOffRc = disableWlanForTeardown(&modeOffErr);
 	if (modeOffRc != kIOReturnSuccess) {
 		rollbackW3a();
 		return;

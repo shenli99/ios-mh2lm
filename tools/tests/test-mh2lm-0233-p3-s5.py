@@ -157,8 +157,52 @@ enum {
     kIOMapWriteCombineCache       = 0x20,
     kIOMemoryPhysicallyContiguous = 0x40,
 };
-class OSDictionary {};
-class OSObject { public: virtual ~OSObject() = default; };
+#include <map>
+#include <string>
+#include <vector>
+#define OSDynamicCast(cls, obj) dynamic_cast<cls *>(obj)
+class OSObject {
+public:
+    int fRef = 1;
+    virtual ~OSObject() = default;
+    void retain(void) { fRef++; }
+    void release(void) { if (--fRef <= 0) delete this; }
+};
+class OSString : public OSObject {
+public:
+    std::string fStr;
+    static OSString *withCString(const char *s) {
+        auto *o = new OSString();
+        o->fStr = s ? s : "";
+        return o;
+    }
+    const char *getCStringNoCopy(void) const { return fStr.c_str(); }
+};
+class OSDictionary : public OSObject {
+public:
+    std::string matchClass;
+    std::map<std::string, OSObject *> entries;
+    static OSDictionary *withCapacity(unsigned int) { return new OSDictionary(); }
+    bool setObject(const char *k, OSObject *v) {
+        if (!k || !v) return false;
+        auto it = entries.find(k);
+        if (it != entries.end() && it->second) it->second->release();
+        v->retain();
+        entries[k] = v;
+        return true;
+    }
+    OSObject *getObject(const char *k) const {
+        auto it = entries.find(k);
+        return (it != entries.end()) ? it->second : nullptr;
+    }
+    ~OSDictionary() override {
+        for (auto &kv : entries) if (kv.second) kv.second->release();
+    }
+};
+class IONotifier : public OSObject { public: void remove(void) { release(); } };
+class IOService;
+typedef bool (*IOServiceMatchingNotificationHandler)(void *target, void *refCon, IOService *newService, IONotifier *notifier);
+static const void *const gIOFirstPublishNotification = (const void *)1;
 static OSObject gOsTrueObj;
 static OSObject * const kOSBooleanTrue = &gOsTrueObj;
 class IORegistryPlane {};
@@ -170,13 +214,14 @@ public:
     uint64_t getPhysicalAddress(void) const { return fPa; }
     uint64_t getLength(void) const { return fLen; }
 };
-class IOService;
 class IOPlatformExpert;
 using IORegistryEntry = IOService;
+extern std::vector<IOService *> gRegisteredServices;
 class IOService {
 public:
     int fRef = 1;
     const char *fName = "service";
+    std::map<std::string, std::string> fStrProps;
     IOService *fPowerParent = nullptr;
     IOService *fProvider = nullptr;
     IODeviceMemory fMem[2];
@@ -186,7 +231,7 @@ public:
     void release(void) { if (--fRef <= 0) { free(); delete this; } }
     void setName(const char *n) { fName = n; }
     const char *getName(void) const { return fName; }
-    void setProperty(const char *, const char *) {}
+    void setProperty(const char *k, const char *v) { if (k && v) fStrProps[k] = v; }
     void setProperty(const char *, bool) {}
     void setProperty(const char *, unsigned long long, unsigned int) {}
     OSObject *getProperty(const char *) const { return nullptr; }
@@ -201,7 +246,7 @@ public:
     virtual void stop(IOService *) {}
     virtual void free(void) {}
     bool attach(IOService *) { return true; }
-    void registerService(IOOptionBits = 0) {}
+    void registerService(IOOptionBits = 0) { gRegisteredServices.push_back(this); }
     void PMinit(void) {}
     void PMstop(void) {}
     bool joinPMtree(IOService *p) { fPowerParent = p; return true; }
@@ -212,6 +257,34 @@ public:
     virtual IOReturn setPowerState(unsigned long, IOService *) { return kIOPMAckImplied; }
     virtual IOReturn powerStateWillChangeTo(IOPMPowerFlags, unsigned long, IOService *) { return kIOPMAckImplied; }
     virtual IOReturn powerStateDidChangeTo(IOPMPowerFlags, unsigned long, IOService *) { return kIOPMAckImplied; }
+    static OSDictionary *serviceMatching(const char *cls) {
+        auto *d = new OSDictionary();
+        d->matchClass = cls ? cls : "";
+        return d;
+    }
+    static IONotifier *addMatchingNotification(const void *, OSDictionary *,
+        IOServiceMatchingNotificationHandler, void *, void *) {
+        return new IONotifier();
+    }
+    static IOService *waitForMatchingService(OSDictionary *matching, uint64_t = 0ULL) {
+        if (!matching) return nullptr;
+        OSDictionary *pm = dynamic_cast<OSDictionary *>(matching->getObject("IOPropertyMatch"));
+        for (auto *svc : gRegisteredServices) {
+            bool ok = true;
+            if (pm) {
+                for (auto &kv : pm->entries) {
+                    auto *want = dynamic_cast<OSString *>(kv.second);
+                    auto it = svc->fStrProps.find(kv.first);
+                    if (!want || it == svc->fStrProps.end() || it->second != want->fStr) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if (ok) { svc->retain(); return svc; }
+        }
+        return nullptr;
+    }
     static IOPlatformExpert *getPlatform(void);
     static IOService *getPMRootDomain(void);
 };
@@ -242,6 +315,8 @@ static inline void *IOMalloc(size_t sz) { return malloc(sz); }
 static inline void IOFree(void *p, size_t) { free(p); }
 ''',
     'IOKit/IOPlatformExpert.h': '#pragma once\n#include <IOKit/IOService.h>\n',
+    'libkern/c++/OSDictionary.h': '#pragma once\n#include <IOKit/IOService.h>\n',
+    'libkern/c++/OSString.h': '#pragma once\n#include <IOKit/IOService.h>\n',
     'IOKit/pwr_mgt/RootDomain.h': '#pragma once\n#include <IOKit/IOService.h>\n',
     'IOKit/IOBufferMemoryDescriptor.h': '#pragma once\n#include <IOKit/IOService.h>\n',
     'machine/machine_routines.h': '#pragma once\n#include <stdint.h>\nextern "C" inline void flush_dcache(uintptr_t, unsigned, int) {}\n',
@@ -274,6 +349,7 @@ const IORegistryPlane *gIOPowerPlane = &gPowerPlaneObj;
 void *kernel_task = nullptr;
 static IOPlatformExpert gPlatformObj;
 static IOService gRootDomainObj;
+std::vector<IOService *> gRegisteredServices;
 IOPlatformExpert *IOService::getPlatform(void) { return &gPlatformObj; }
 IOService *IOService::getPMRootDomain(void) { return &gRootDomainObj; }
 
@@ -396,6 +472,17 @@ int main() {
     pdc->release();
 
     // ==== PART B: S5 Multi-instance IOQcomSMMU + Clock-Gate-Safe gpu-smmu ====
+    // First verify arbitrary PA is rejected even when both SMMU slots are empty!
+    {
+        IOService badProv0;
+        badProv0.fMemCount = 1;
+        badProv0.fMem[0] = { 0x12340000u, kIOQcomSmmuGrSize };
+        IOQcomSMMU *bad0 = new IOQcomSMMU();
+        assert(bad0->init() && !bad0->start(&badProv0));
+        bad0->release();
+        assert(gBadSmmuMapCalls == 0u);
+    }
+
     IOService appsProv;
     appsProv.fMemCount = 1;
     appsProv.fMem[0] = { kIOQcomSmmuPa, kIOQcomSmmuGrSize };
@@ -471,7 +558,30 @@ int main() {
     apps->release();
     assert(IOQcomSMMU::instanceCount() == 0u);
 
-    printf("PASS: 0233 P3 + S5 runtime harness (%zu log rows <= 254B)\n", gLogs.size());
+    /* 0266 regression test: gpu-smmu started BEFORE apps-smmu must NEVER fool
+     * IOQcomSMMU::waitForController() (role-filtered via IOPropertyMatch)! */
+    {
+        gRegisteredServices.clear();
+        IOService gpuFirstProv;
+        gpuFirstProv.fMem[0].fPa = kIOQcomGpuSmmuPa;
+        gpuFirstProv.fMem[0].fLen = 0x20000;
+        gpuFirstProv.fMem[1].fPa = kIOQcomGpuSmmuGccPa;
+        gpuFirstProv.fMem[1].fLen = 0x1000;
+        gpuFirstProv.fMemCount = 2;
+        IOQcomSMMU *gpuFirst = new IOQcomSMMU();
+        assert(gpuFirst->init());
+        assert(gpuFirst->start(&gpuFirstProv));
+        assert(IOQcomSMMU::copyController() == nullptr);
+        assert(IOQcomSMMU::waitForController(1000ULL) == nullptr);
+        IOQcomSMMU *gotGpu = IOQcomSMMU::waitForGpuController(1000ULL);
+        assert(gotGpu == gpuFirst);
+        gotGpu->release();
+        gpuFirst->stop(&gpuFirstProv);
+        gpuFirst->release();
+        gRegisteredServices.clear();
+    }
+
+    printf("PASS: 0233 P3 + S5 + 0266 IOPropertyMatch runtime harness (%zu log rows <= 254B)\n", gLogs.size());
     return 0;
 }
 '''
@@ -497,6 +607,7 @@ def run_build(pdc_src: str, smmu_src: str, label: str, expect_fail: bool = False
                     .replace('__asm__ volatile("dmb oshst" ::: "memory");', '') \
                     .replace('__asm__ volatile("dsb osh" ::: "memory");', '') \
                     .replace('__asm__ volatile("dsb sy" ::: "memory");', '')
+        (arm / 'IOQcomServiceReady.h').write_text((arm_dir / 'IOQcomServiceReady.h').read_text())
         (arm / 'IOQcomPDC.h').write_text(pdc_h)
         (arm / 'IOQcomPDC.cpp').write_text(scrub_arm_barriers(pdc_src))
         (arm / 'IOQcomIommuDomain.h').write_text(dom_h)
@@ -534,8 +645,11 @@ mutations = [
     ('M4_pdc_drop_reserved_check', 'pdc', 'case 2u:  /* ee1_apps_trustzone_spmi_periph_irq */', 'case 200u:'),
     ('M5_smmu_skip_gpu_clock_gate', 'smmu', 'if (isGpu && !probeGpuClocksOn(&fGpuGccCfgAhb, &fGpuGccMemnoc, &fGpuGccSnoc, &fGpuGccDdrss))', 'if (false && isGpu)'),
     ('M6_smmu_allow_arbitrary_pa', 'smmu', 'if (!smmuIsAllowedPa(pa) || sz < kIOQcomSmmuGrSize)', 'if (sz < kIOQcomSmmuGrSize)'),
-    ('M7_smmu_allow_duplicate_pa', 'smmu', 'else if (gSmmuInstances[i]->getPhysBase() == physBase) {', 'else if (false && gSmmuInstances[i]->getPhysBase() == physBase) {'),
+    ('M7_smmu_drop_role_prop_match', 'smmu',
+     'return ioQcomWaitForService<IOQcomSMMU>("IOQcomSMMU", gAppsSmmuSlot, timeoutNs,\n\t    "sweet,smmu-role", "apps-smmu");',
+     'return ioQcomWaitForService<IOQcomSMMU>("IOQcomSMMU", gAppsSmmuSlot, timeoutNs, NULL, NULL);'),
     ('M8_smmu_drop_activate_clock_check', 'smmu', 'if (!probeGpuClocksOn(&fGpuGccCfgAhb, &fGpuGccMemnoc, &fGpuGccSnoc, &fGpuGccDdrss)) {\n\t\tIOLockUnlock(fLock);\n\t\treturn kIOReturnNotReady;\n\t}', 'if (false) { IOLockUnlock(fLock); return kIOReturnNotReady; }'),
+    ('M9_smmu_allow_duplicate_pa', 'smmu', 'if (slot.isOwned()) {', 'if (false && slot.isOwned()) {'),
 ]
 
 killed = 0
@@ -545,7 +659,10 @@ for name, target, old, new in mutations:
         run_build(pdc_cpp.replace(old, new, 1), smmu_cpp, name, expect_fail=True)
     else:
         assert old in smmu_cpp, f'Missing anchor for {name}'
-        run_build(pdc_cpp, smmu_cpp.replace(old, new, 1), name, expect_fail=True)
+        mut_smmu = smmu_cpp.replace(old, new, 1)
+        if name == 'M9_smmu_allow_duplicate_pa':
+            mut_smmu = mut_smmu.replace('if (!slot.publish(this)) {', 'if (false && !slot.publish(this)) {')
+        run_build(pdc_cpp, mut_smmu, name, expect_fail=True)
     killed += 1
 
 print(f'PASS: 0233 P3 + S5 ({killed}/{len(mutations)} mutations killed, ASan/UBSan clean)')
