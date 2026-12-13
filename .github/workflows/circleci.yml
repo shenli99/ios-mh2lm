@@ -1045,6 +1045,11 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp '!__atomic_load_n(&fWlanModeMission, __ATOMIC_ACQUIRE)'
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'teardownCopyEngines(false);'
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'kWcnHtcFlagNeedCreditUpdate'
+            # 0271: W3b CE4 TX + 64-bit HTT setup (VERSION_REQ -> FRAG_DESC_BANK_CFG -> RX_RING_CFG -> AGGR_CFG) + WMI_CHAN_INFO RF stats.
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'SWEET WIFI: planID=W3b phase=htt-ver result=%d'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'SWEET WIFI: planID=W3b phase=htt-rx-cfg result=0'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'SWEET WIFI: planID=W3b phase=w3b-rf-stats'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'freeHttResources();'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

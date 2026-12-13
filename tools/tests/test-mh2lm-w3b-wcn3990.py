@@ -498,6 +498,30 @@ static void runT1Codecs(void)
 	assert(!ioQcomWcnDecodeWmiReady(buf, 4, &ri));
 	assert(!ioQcomWcnDecodeWmiScanEvent(buf, 4, &evT, &rsn, &frq));
 	assert(!ioQcomWcnDecodeWmiMgmtRx(buf, 4, &mm));
+
+	/* HTT H2T 64-bit codec exact byte checks (ath10k/htt.h & fw-api/fw/htt.h) */
+	assert(ioQcomWcnEncodeHttVerReq(buf, sizeof(buf), &outLen));
+	assert(outLen == 4u && buf[0] == kWcnHttMsgVerReq && buf[1] == 0u && buf[2] == 0u && buf[3] == 0u);
+
+	assert(ioQcomWcnEncodeHttFragDescBankCfg64(0x00000001a0050000ULL, 255u, buf, sizeof(buf), &outLen));
+	assert(outLen == 64u && buf[0] == kWcnHttMsgFragDescBankCfg && buf[2] == 1u && buf[3] == 72u);
+	assert(rdLe32(buf + 4) == 0xa0050000u && rdLe32(buf + 8) == 0x1u);
+	assert(rdLe16(buf + 36) == 0u && rdLe16(buf + 38) == 255u);
+	assert(!ioQcomWcnEncodeHttFragDescBankCfg64(0ULL, 255u, buf, sizeof(buf), &outLen));
+
+	assert(ioQcomWcnEncodeHttRxRingCfg64(0xa0060000ULL, 0xa0070000ULL, 128u, 127u, buf, sizeof(buf), &outLen));
+	assert(outLen == 48u && buf[0] == kWcnHttMsgRxRingCfg && buf[1] == 1u);
+	assert(rdLe32(buf + 4) == 0xa0060000u && rdLe32(buf + 12) == 0xa0070000u);
+	assert(rdLe16(buf + 20) == 128u && rdLe16(buf + 22) == 1920u);
+	assert(rdLe16(buf + 24) == kWcnHttRxFlagsNormalSta && rdLe16(buf + 26) == 127u);
+	assert(rdLe16(buf + 28) == 74u && rdLe16(buf + 30) == 90u && rdLe16(buf + 32) == 27u && rdLe16(buf + 34) == 37u);
+	assert(rdLe16(buf + 36) == 4u && rdLe16(buf + 38) == 26u && rdLe16(buf + 40) == 7u && rdLe16(buf + 42) == 12u);
+	assert(rdLe16(buf + 44) == 1u && rdLe16(buf + 46) == 2u);
+
+	assert(ioQcomWcnEncodeHttAggrCfg(64u, 3u, buf, sizeof(buf), &outLen));
+	assert(outLen == 4u && buf[0] == kWcnHttMsgAggrCfg && buf[1] == 64u && buf[2] == 3u && buf[3] == 0u);
+	assert(!ioQcomWcnEncodeHttAggrCfg(0u, 3u, buf, sizeof(buf), &outLen));
+	assert(!ioQcomWcnEncodeHttAggrCfg(64u, 32u, buf, sizeof(buf), &outLen));
 }
 
 /* ---- Simulated IOQcomICNSS Platform Bridge ---- */
@@ -653,11 +677,16 @@ class SimWcn3990 : public IOQcomWcn3990 {
 public:
 	SimIcnss *sim = nullptr;
 	bool dropHtcReady = false;
+	uint32_t ce1RxIdx = 0;
 	uint32_t ce2RxIdx = 0;
 	bool sawHttConn = false;
 	bool sawWmiConn = false;
 	bool sawSetupComplete = false;
 	bool sawInit = false;
+	bool sawHttVerReq = false;
+	bool sawHttFragCfg = false;
+	bool sawHttRxCfg = false;
+	bool sawHttAggrCfg = false;
 	uint32_t pdevParamCount = 0;
 	uint32_t sawTxChainMask = 0;
 	uint32_t sawRxChainMask = 0;
@@ -668,18 +697,19 @@ public:
 	bool sawVdevDelete = false;
 	uint32_t initChunkCount = 0;
 
-	void injectCe2Rx(uint8_t eid, const uint8_t *body, uint32_t bodyLen,
+	void injectCeRx(uint32_t ceId, uint32_t &rxIdx, uint8_t eid,
+	    const uint8_t *body, uint32_t bodyLen,
 	    const uint8_t *trailer = nullptr, uint32_t trailerLen = 0)
 	{
 		IOQcomIcnssDmaBuf ringDma, bufDma;
 		uint32_t nentries = 0, swIdx = 0, wrIdx = 0;
-		assert(getPipeDmaInfo(2u, &ringDma, &bufDma, &nentries, &swIdx, &wrIdx));
+		assert(getPipeDmaInfo(ceId, &ringDma, &bufDma, &nentries, &swIdx, &wrIdx));
 
 		uint32_t totalPay = bodyLen + trailerLen;
 		uint32_t totalLen = kWcnHtcHdrSize + totalPay;
 		assert(totalLen <= kWcnCeBufSize);
 
-		uint32_t slot = ce2RxIdx & (nentries - 1u);
+		uint32_t slot = rxIdx & (nentries - 1u);
 		uint8_t *dst = (uint8_t *)bufDma.va + (size_t)slot * kWcnCeBufSize;
 		memset(dst, 0, kWcnHtcHdrSize);
 		dst[0] = eid;
@@ -691,16 +721,27 @@ public:
 
 		Wcn3990CeDesc64 *ring = (Wcn3990CeDesc64 *)ringDma.va;
 		ring[slot].nbytes = (uint16_t)totalLen;
-		ce2RxIdx = (ce2RxIdx + 1u) & (nentries - 1u);
+		rxIdx = (rxIdx + 1u) & (nentries - 1u);
 
-		/* Fire real GICv3 level-high CE2 IRQ path & verify mask-in-ISR before drain! */
+		/* Fire real GICv3 level-high CE IRQ path & verify mask-in-ISR before drain! */
 		gMockDeferThreadCalls = 1;
-		sim->handleCeInterrupt(2u);
-		assert(!sim->ceEnabled[2u]); /* MUST be masked immediately inside ISR! */
+		sim->handleCeInterrupt(ceId);
+		assert(!sim->ceEnabled[ceId]); /* MUST be masked immediately inside ISR! */
 		sim->ceIrqWasMaskedInIsr = true;
 		gMockDeferThreadCalls = 0;
 		drainCePipes();
-		assert(sim->ceEnabled[2u]);  /* MUST be unmasked after HOST_IS clear! */
+		assert(sim->ceEnabled[ceId]);  /* MUST be unmasked after HOST_IS clear! */
+	}
+
+	void injectCe1Rx(uint8_t eid, const uint8_t *body, uint32_t bodyLen)
+	{
+		injectCeRx(1u, ce1RxIdx, eid, body, bodyLen, nullptr, 0u);
+	}
+
+	void injectCe2Rx(uint8_t eid, const uint8_t *body, uint32_t bodyLen,
+	    const uint8_t *trailer = nullptr, uint32_t trailerLen = 0)
+	{
+		injectCeRx(2u, ce2RxIdx, eid, body, bodyLen, trailer, trailerLen);
 	}
 
 	void injectWmiEvent(uint32_t evId, const std::vector<uint8_t> &tlv, bool returnCredit)
@@ -878,6 +919,20 @@ public:
 				};
 
 				sendScanEv(kWcnWmiScanEvStarted, 0u, 2412u);
+				/* Emit a realistic WMI_CHAN_INFO_EVENT to verify RF telemetry decode! */
+				{
+					std::vector<uint8_t> ci;
+					uint8_t cb[48] = {};
+					wrLe32(cb +  0, 0u);          /* err_code */
+					wrLe32(cb +  4, 2437u);       /* freq */
+					wrLe32(cb + 12, (uint32_t)-95); /* noise_floor */
+					wrLe32(cb + 16, 12000u);      /* rx_clear_count */
+					wrLe32(cb + 20, 100000u);     /* cycle_count */
+					wrLe32(cb + 32, 14u);         /* rx_frame_count */
+					wrLe32(cb + 44, 3u);          /* tx_frame_cnt */
+					putTlv(ci, kWcnWmiTagChanInfoEv, cb, sizeof(cb));
+					injectWmiEvent(kWcnWmiEvChanInfo, ci, false);
+				}
 				const uint8_t ap1[6] = { 0x10, 0x20, 0x30, 0x40, 0x50, 0x01 };
 				const uint8_t ap2[6] = { 0x10, 0x20, 0x30, 0x40, 0x50, 0x02 };
 				const uint8_t ap3[6] = { 0x10, 0x20, 0x30, 0x40, 0x50, 0x03 };
@@ -889,6 +944,27 @@ public:
 				injectCreditOnly(1u, 1u);
 			} else if (cmdId == kWcnWmiCmdVdevDelete) {
 				sawVdevDelete = true;
+			}
+		} else if (ceIdx == 4u && eid == 2u && payLen >= 4u) {
+			uint8_t msgType = pay[0];
+			if (msgType == kWcnHttMsgVerReq) {
+				assert(payLen == 4u);
+				sawHttVerReq = true;
+				uint8_t resp[4] = { (uint8_t)kWcnHttT2hVerConf, 3u, 3u, 0u }; /* HTT v3.3 */
+				injectCe1Rx(2u, resp, sizeof(resp));
+			} else if (msgType == kWcnHttMsgFragDescBankCfg) {
+				assert(payLen == 64u && pay[2] == 1u && pay[3] == 72u);
+				assert(rdLe32(pay + 4) >= 0xa0000000u && rdLe32(pay + 4) < 0xb0000000u);
+				sawHttFragCfg = true;
+			} else if (msgType == kWcnHttMsgRxRingCfg) {
+				assert(payLen == 48u && pay[1] == 1u);
+				assert(rdLe16(pay + 20) == kWcnHttRxRingEntries && rdLe16(pay + 22) == kWcnHttRxBufSize);
+				assert(rdLe16(pay + 24) == kWcnHttRxFlagsNormalSta && rdLe16(pay + 26) == kWcnHttRxFillLevel);
+				assert(rdLe16(pay + 30) == 90u && rdLe16(pay + 44) == 1u);
+				sawHttRxCfg = true;
+			} else if (msgType == kWcnHttMsgAggrCfg) {
+				assert(payLen == 4u && pay[1] == 64u && pay[2] == 3u);
+				sawHttAggrCfg = true;
 			}
 		}
 	}
@@ -923,6 +999,7 @@ static void runT2EndToEndScan(void)
 
 	assert(drv.sawHttConn && drv.sawWmiConn && drv.sawSetupComplete);
 	assert(drv.sawInit && drv.initChunkCount == 2u);
+	assert(drv.sawHttVerReq && drv.sawHttFragCfg && drv.sawHttRxCfg && drv.sawHttAggrCfg);
 	assert(drv.pdevParamCount == 5u && drv.sawTxChainMask == 0x3u && drv.sawRxChainMask == 0x3u && drv.sawPdevRd);
 	assert(drv.sawVdevCreate && drv.sawScanChanList && drv.sawStartScan && drv.sawVdevDelete);
 
@@ -930,6 +1007,7 @@ static void runT2EndToEndScan(void)
 	drv.copySnapshot(&snap);
 	assert(snap.htcReady && snap.htcCredits == 2u && snap.htcCreditSize == 2048u);
 	assert(snap.wmiEid == 1u && snap.httEid == 2u);
+	assert(snap.httVerReady && snap.httVerMajor == 3u && snap.httVerMinor == 3u && snap.httRxCfgSent && snap.httT2hCount == 1u);
 	assert(snap.wmiSvcReady && snap.fwBuildVers == 0x41000039u && snap.numRfChains == 2u);
 	assert(snap.wmiReady && snap.scanStarted && snap.scanCompleted && snap.w3bReady);
 	assert(snap.mgmtRxCount == 4u && snap.bssCount == 3u);
@@ -1101,6 +1179,18 @@ MUTATIONS = [
     ("M14_skip_need_credit_update_flag",
      "pkt[1] = (eid == fWmiEid && fHtcCredits > 0u) ? kWcnHtcFlagNeedCreditUpdate : 0u;",
      "pkt[1] = 0u;"),
+    ("M15_skip_setup_htt",
+     "rc = setupHtt();",
+     "rc = kIOReturnSuccess;"),
+    ("M16_skip_free_htt_resources",
+     "freeHttResources();\n\tfreeHostMemChunks();",
+     "/* MUTATED: leak HTT DMA */\n\tfreeHostMemChunks();"),
+    ("M17_wrong_htt_rx_desc_offset",
+     "wcnPutLe16(buf + 30u, 90u);",
+     "wcnPutLe16(buf + 30u, 88u);"),
+    ("M18_wrong_htt_ce_pipe",
+     "htcSend(fHttEid, 4u, msg, mlen)",
+     "htcSend(fHttEid, 3u, msg, mlen)"),
 ]
 
 killed = 0

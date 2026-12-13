@@ -32,11 +32,24 @@
 enum : uint32_t {
 	/* Copy Engine geometry for W3b (matches LG SM8150 ath10k/snoc.c). */
 	kWcnCeBufSize               = 2048u,
+	kWcnCe4BufSize              = 256u,  /* target_ce_config_wlan[4].nbytes_max */
 	kWcnCe0Entries              = 16u,   /* HTC TX */
 	kWcnCe1Entries              = 32u,   /* HTT+HTC RX */
 	kWcnCe2Entries              = 64u,   /* WMI RX */
 	kWcnCe3Entries              = 32u,   /* WMI TX */
-	kWcnCeActivePipeCount       = 4u,    /* CE0..CE3 */
+	kWcnCe4Entries              = 32u,   /* HTT H2T TX */
+	kWcnCeActivePipeCount       = 5u,    /* CE0..CE4 */
+	kWcnHttRxRingEntries        = 128u,  /* power-of-2 HTT 64-bit RX ring */
+	kWcnHttRxFillLevel          = 127u,  /* initial filled slots */
+	kWcnHttRxBufSize            = 1920u, /* HTT_RX_BUF_SIZE (multiple of 128B) */
+	kWcnHttFragDescCount        = 256u,  /* 256 * 72B = 18432B in 20KiB DMA */
+	kWcnHttFragDescSize64       = 72u,   /* sizeof(struct htt_msdu_ext_desc_64) */
+	kWcnHttMsgVerReq            = 0u,    /* HTT_H2T_MSG_TYPE_VERSION_REQ */
+	kWcnHttMsgRxRingCfg         = 2u,    /* HTT_H2T_MSG_TYPE_RX_RING_CFG */
+	kWcnHttMsgAggrCfg           = 5u,    /* HTT_H2T_MSG_TYPE_AGGR_CFG */
+	kWcnHttMsgFragDescBankCfg   = 6u,    /* HTT_H2T_MSG_TYPE_FRAG_DESC_BANK_CFG */
+	kWcnHttT2hVerConf           = 0u,    /* HTT_T2H_MSG_TYPE_VERSION_CONF */
+	kWcnHttRxFlagsNormalSta     = 0x0ff2u, /* qcacld-3.0 htt_h2t.c normal STA RXDMA */
 	kWcnMaxHostMemChunks        = 16u,
 	kWcnMaxHostMemChunkBytes    = 131072u, /* 128 KiB contiguous chunk cap */
 	kWcnMaxScanBss              = 64u,
@@ -109,6 +122,7 @@ enum : uint32_t {
 	kWcnWmiTagHostMemReq        = 34u,
 	kWcnWmiTagReadyEv           = 35u,
 	kWcnWmiTagScanEv            = 36u,
+	kWcnWmiTagChanInfoEv        = 38u,
 	kWcnWmiTagMgmtRxHdr         = 44u,
 	kWcnWmiTagInitCmd           = 74u,
 	kWcnWmiTagResourceCfg       = 75u,
@@ -237,6 +251,11 @@ struct Wcn3990Snapshot {
 	uint16_t htcCreditSize;
 	uint8_t  wmiEid;
 	uint8_t  httEid;
+	bool     httVerReady;
+	uint8_t  httVerMajor;
+	uint8_t  httVerMinor;
+	bool     httRxCfgSent;
+	uint32_t httT2hCount;
 	bool     wmiSvcReady;
 	uint32_t fwBuildVers;
 	uint32_t numRfChains;
@@ -284,6 +303,14 @@ bool ioQcomWcnEncodeWmiStartScan(uint32_t vdevId, uint32_t scanId,
 bool ioQcomWcnEncodeWmiStopScan(uint32_t vdevId, uint32_t scanId,
     uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 
+bool ioQcomWcnEncodeHttVerReq(uint8_t *buf, uint32_t cap, uint32_t *lenOut);
+bool ioQcomWcnEncodeHttFragDescBankCfg64(uint64_t fragBaseIova, uint16_t maxTxIdx,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut);
+bool ioQcomWcnEncodeHttRxRingCfg64(uint64_t idxShadowIova, uint64_t ringBaseIova,
+    uint16_t ringLen, uint16_t initFillIdx, uint8_t *buf, uint32_t cap, uint32_t *lenOut);
+bool ioQcomWcnEncodeHttAggrCfg(uint8_t maxAmpdu, uint8_t maxAmsdu,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut);
+
 class IOQcomWcn3990 {
 public:
 	IOQcomWcn3990(void);
@@ -310,6 +337,7 @@ private:
 		uint32_t ceId;
 		uint32_t nentries;
 		uint32_t mask;
+		uint32_t bufSize;
 		bool     isRx;
 		uint32_t swIdx;
 		uint32_t wrIdx;
@@ -323,7 +351,7 @@ private:
 
 	IOReturn initCopyEngines(void);
 	void     teardownCopyEngines(bool hwAlive = false);
-	IOReturn initTxPipe(uint32_t ceId, uint32_t nentries);
+	IOReturn initTxPipe(uint32_t ceId, uint32_t nentries, uint32_t bufSize = kWcnCeBufSize);
 	IOReturn initRxPipe(uint32_t ceId, uint32_t nentries);
 	void     postInitialRxBuffers(uint32_t ceId);
 	IOReturn ceSendPacket(uint32_t ceId, uint8_t transferId, const void *data, uint32_t len);
@@ -331,10 +359,13 @@ private:
 	void     handleRxPacket(uint32_t ceId, const uint8_t *data, uint32_t len);
 	void     processHtcTrailer(const uint8_t *trailer, uint32_t len);
 	void     handleHtcControlRx(const uint8_t *payload, uint32_t len);
+	void     handleHttRx(const uint8_t *payload, uint32_t len);
 	void     handleWmiEventRx(const uint8_t *payload, uint32_t len);
 	void     recordScanBss(const WcnScanBss &bss);
 	IOReturn htcSend(uint8_t eid, uint32_t ceId, const void *payload, uint32_t len);
 	IOReturn wmiSendCmd(uint32_t cmdId, const void *tlv, uint32_t tlvLen);
+	IOReturn setupHtt(void);
+	void     freeHttResources(void);
 	IOReturn allocHostMemChunks(const WcnWmiSvcReadyInfo &svc);
 	void     freeHostMemChunks(void);
 	void     wakeWaiters(void);
@@ -350,6 +381,10 @@ private:
 
 	IOQcomIcnssDmaBuf fRriDma;
 	CePipe            fPipes[kWcnCeActivePipeCount];
+	IOQcomIcnssDmaBuf fHttRxRingDma;
+	IOQcomIcnssDmaBuf fHttRxIdxDma;
+	IOQcomIcnssDmaBuf fHttRxBufDma;
+	IOQcomIcnssDmaBuf fHttFragDescDma;
 	IOQcomIcnssDmaBuf fHostChunksDma[kWcnMaxHostMemChunks];
 	WcnWmiHostMemChunk fHostChunks[kWcnMaxHostMemChunks];
 	uint32_t          fHostChunkCount;
@@ -365,6 +400,12 @@ private:
 	uint8_t        fConnRespEid;
 	uint8_t        fWmiEid;
 	uint8_t        fHttEid;
+	bool           fHttVerReady;
+	uint8_t        fHttVerMajor;
+	uint8_t        fHttVerMinor;
+	bool           fHttRxCfgSent;
+	uint32_t       fHttT2hCount;
+	uint8_t        fHttLastT2hType;
 	uint32_t       fWmiCredits;
 	bool           fWmiHasCredits;
 
@@ -387,6 +428,12 @@ private:
 	uint32_t       fMgmtParseFail;
 	uint32_t       fWmiEvScanCnt;
 	uint32_t       fWmiEvChanInfoCnt;
+	uint32_t       fChanInfoErr;
+	int32_t        fChanInfoLastNf;
+	uint32_t       fChanInfoMaxCyc;
+	uint32_t       fChanInfoMaxClr;
+	uint32_t       fChanInfoSumRxFrm;
+	uint32_t       fChanInfoSumTxFrm;
 	uint32_t       fWmiEvOtherCnt;
 	uint32_t       fWmiLastOtherEvId;
 	uint32_t       fBssCount;
