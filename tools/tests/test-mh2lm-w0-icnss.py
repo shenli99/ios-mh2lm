@@ -334,6 +334,7 @@ public:
         gLastNotifier = n;
         return n;
     }
+    static IOService *waitForMatchingService(OSDictionary *, uint64_t = 0ULL) { return nullptr; }
     static IOServiceMatchingNotificationHandler gLastMatchCb;
     static void *gLastMatchTarget;
     static void *gLastMatchRefCon;
@@ -445,6 +446,7 @@ struct IOQcomGlinkClientOps {
 class IOQcomGLINK : public IOService {
 public:
     static IOQcomGLINK *copyController(void) { return nullptr; }
+    static IONotifier *watchController(bool (*)(void *, IOQcomGLINK *), void *) { return nullptr; }
     IOReturn registerChannelClient(uint32_t, const char *, const IOQcomGlinkClientOps *, uint32_t, uint32_t) { return kIOReturnSuccess; }
     IOReturn send(uint32_t, const char *, const void *, uint32_t) { return kIOReturnSuccess; }
 };
@@ -974,7 +976,7 @@ def build_and_run(work_dir: Path, h_src: str, cpp_src: str, label: str) -> int:
     (work_dir / "bsd/dev/sweet_log_level.h").write_text(SHIM_HEADERS["bsd/dev/sweet_log_level.h"])
     src_arm = work_dir / "iokit/Kernel/arm"
     src_arm.mkdir(parents=True, exist_ok=True)
-    for fn in ("IOQcomQRTR.h", "IOQcomQRTR.cpp", "IOQcomQMI.h", "IOQcomQMI.cpp"):
+    for fn in ("IOQcomServiceReady.h", "IOQcomQRTR.h", "IOQcomQRTR.cpp", "IOQcomQMI.h", "IOQcomQMI.cpp"):
         (src_arm / fn).write_text((arm_dir / fn).read_text())
     (src_arm / "IOQcomICNSS.h").write_text(h_src)
     (src_arm / "IOQcomICNSS.cpp").write_text(cpp_src)

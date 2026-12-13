@@ -510,7 +510,6 @@ IOQcomUFS::start(IOService *provider)
 
 	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
 	bool taken = (gUfsController != NULL);
-	if (!taken) gUfsController = this;
 	IOSimpleLockUnlockEnableInterrupt(glock, saved);
 	if (taken) {
 		SWEET_LOG_WARN("SWEET UFS: planID=U1 phase=start result=%d detail=already-owned\n",
@@ -525,9 +524,6 @@ IOQcomUFS::start(IOService *provider)
 	fRegSize = sz;
 	fBase    = ufsMapMMIO(fBasePa, fRegSize);
 	if (!fBase) {
-		saved = IOSimpleLockLockDisableInterrupt(glock);
-		if (gUfsController == this) gUfsController = NULL;
-		IOSimpleLockUnlockEnableInterrupt(glock, saved);
 		SWEET_LOG_ERROR("SWEET UFS: planID=U1 phase=start result=%d detail=map-failed\n",
 		    kIOReturnNoMemory);
 		releaseResources();
@@ -548,6 +544,22 @@ IOQcomUFS::start(IOService *provider)
 	IOQcomUfsPowerPlaneState pmState;
 	memset(&pmState, 0, sizeof(pmState));
 	copyPowerPlaneState(&pmState);
+
+	saved = IOSimpleLockLockDisableInterrupt(glock);
+	taken = (gUfsController != NULL);
+	if (!taken) gUfsController = this;
+	IOSimpleLockUnlockEnableInterrupt(glock, saved);
+	if (taken) {
+		IOLockLock(fLock);
+		fReady = false;
+		IOLockUnlock(fLock);
+		SWEET_LOG_WARN("SWEET UFS: planID=U1 phase=start result=%d detail=already-owned\n",
+		    kIOReturnBusy);
+		releaseResources();
+		IOService::stop(provider);
+		fSuperStarted = false;
+		return false;
+	}
 
 	setProperty("SweetUfsABI", (unsigned long long)kIOQcomUfsAbiVersion, 32);
 	setProperty("SweetUfsAH8Cap", snap.capAh8 ? kOSBooleanTrue : kOSBooleanFalse);

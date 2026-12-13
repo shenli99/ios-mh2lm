@@ -155,12 +155,19 @@ struct IOQcomGlinkClientOps {
 	IOQcomGlinkStateCallback  onState;
 };
 
+class IONotifier;
+class IOQcomGLINK;
+
+typedef bool (*IOQcomGlinkReadyCallback)(void *ctx, IOQcomGLINK *ctrl);
+
 class IOQcomGLINK : public IOService
 {
 	OSDeclareDefaultStructors(IOQcomGLINK)
 
 public:
 	static IOQcomGLINK *copyController(void);
+	static IONotifier  *watchController(IOQcomGlinkReadyCallback cb, void *ctx);
+	static IOQcomGLINK *waitForController(uint64_t timeoutNs = 5000000000ULL);
 	static const IOQcomGlinkEdgeConfig *edgeConfig(uint32_t edgeIdx);
 
 	bool init(OSDictionary *dictionary = NULL) override;
@@ -299,8 +306,8 @@ protected:
 
 	static void interruptHandler(OSObject *target, void *refCon,
 	    IOService *nub, int source);
-	static bool depMatchedHandler(void *target, void *refCon,
-	    IOService *newService, IONotifier *notifier);
+	static bool smemMatchedHandler(void *ctx, IOQcomSMEM *smem);
+	static bool apcsMatchedHandler(void *ctx, IOQcomAPCS *apcs);
 	static void initWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 	static void rxWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 	static void deliverWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);

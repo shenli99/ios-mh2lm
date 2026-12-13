@@ -5,6 +5,7 @@
 
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 
+#include "IOQcomServiceReady.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <libkern/c++/OSData.h>
@@ -36,24 +37,7 @@ apcsReadReg0(IOService *provider, uint64_t *paOut, uint64_t *sizeOut)
 	return (*paOut != 0ULL && *sizeOut != 0ULL);
 }
 
-static IOSimpleLock *
-apcsGlobalLock(void)
-{
-	static IOSimpleLock *gLock = NULL;
-	IOSimpleLock *cur = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
-	if (cur) return cur;
-	IOSimpleLock *fresh = IOSimpleLockAlloc();
-	if (!fresh) return NULL;
-	IOSimpleLock *expected = NULL;
-	if (__atomic_compare_exchange_n(&gLock, &expected, fresh, false,
-	    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-		return fresh;
-	}
-	IOSimpleLockFree(fresh);
-	return expected;
-}
-
-static IOQcomAPCS *gApcsController = NULL;
+static IOQcomSingletonSlot<IOQcomAPCS> gApcsSlot = { NULL, NULL };
 
 } /* namespace */
 
@@ -62,13 +46,19 @@ OSDefineMetaClassAndStructors(IOQcomAPCS, IOService);
 IOQcomAPCS *
 IOQcomAPCS::copyController(void)
 {
-	IOSimpleLock *glock = apcsGlobalLock();
-	if (!glock) return NULL;
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-	IOQcomAPCS *ctrl = gApcsController;
-	if (ctrl) ctrl->retain();
-	IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	return ctrl;
+	return gApcsSlot.copy();
+}
+
+IONotifier *
+IOQcomAPCS::watchController(IOQcomApcsReadyCallback cb, void *ctx)
+{
+	return ioQcomWatchService<IOQcomAPCS>("IOQcomAPCS", cb, ctx);
+}
+
+IOQcomAPCS *
+IOQcomAPCS::waitForController(uint64_t timeoutNs)
+{
+	return ioQcomWaitForService<IOQcomAPCS>("IOQcomAPCS", gApcsSlot, timeoutNs);
 }
 
 void
@@ -156,19 +146,7 @@ IOQcomAPCS::start(IOService *provider)
 		return false;
 	}
 
-	IOSimpleLock *glock = apcsGlobalLock();
-	if (!glock) {
-		releaseResources();
-		IOService::stop(provider);
-		fSuperStarted = false;
-		return false;
-	}
-
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-	bool taken = (gApcsController != NULL);
-	if (!taken) gApcsController = this;
-	IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	if (taken) {
+	if (gApcsSlot.isOwned()) {
 		SWEET_LOG_WARN("SWEET APCS: planID=H2 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
 		releaseResources();
@@ -180,9 +158,6 @@ IOQcomAPCS::start(IOService *provider)
 	IOMemoryMap *map = provider->mapDeviceMemoryWithIndex(0);
 	if (!map || !map->getVirtualAddress()) {
 		if (map) map->release();
-		saved = IOSimpleLockLockDisableInterrupt(glock);
-		if (gApcsController == this) gApcsController = NULL;
-		IOSimpleLockUnlockEnableInterrupt(glock, saved);
 		SWEET_LOG_ERROR("SWEET APCS: planID=H2 phase=start result=%d detail=map-failed pa=%#llx\n",
 		    kIOReturnNoMemory, (unsigned long long)basePa);
 		releaseResources();
@@ -199,9 +174,21 @@ IOQcomAPCS::start(IOService *provider)
 	fBase      = (vm_offset_t)map->getVirtualAddress();
 	fIpcOffset = ipcOff;
 
-	saved = IOSimpleLockLockDisableInterrupt(fLock);
+	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fLock);
 	fReady = true;
 	IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+
+	if (!gApcsSlot.publish(this)) {
+		saved = IOSimpleLockLockDisableInterrupt(fLock);
+		fReady = false;
+		IOSimpleLockUnlockEnableInterrupt(fLock, saved);
+		SWEET_LOG_WARN("SWEET APCS: planID=H2 phase=start result=%d detail=already-owned\n",
+		    kIOReturnBusy);
+		releaseResources();
+		IOService::stop(provider);
+		fSuperStarted = false;
+		return false;
+	}
 
 	/* Strictly 0 MMIO writes at start(): IPC register is write-1-to-ring. */
 	SWEET_LOG_INFO(
@@ -267,17 +254,12 @@ IOQcomAPCS::copySnapshot(IOQcomApcsSnapshot *out)
 void
 IOQcomAPCS::shutdown(void)
 {
+	gApcsSlot.unpublish(this);
 	if (fLock) {
 		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fLock);
 		fStopping = true;
 		fReady = false;
 		IOSimpleLockUnlockEnableInterrupt(fLock, saved);
-	}
-	IOSimpleLock *glock = apcsGlobalLock();
-	if (glock) {
-		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-		if (gApcsController == this) gApcsController = NULL;
-		IOSimpleLockUnlockEnableInterrupt(glock, saved);
 	}
 }
 

@@ -246,9 +246,6 @@ IOQcomGPIDMA::start(IOService *provider)
 
 	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
 	bool taken = (gGpiDmaController != NULL);
-	if (!taken) {
-		gGpiDmaController = this;
-	}
 	IOSimpleLockUnlockEnableInterrupt(glock, saved);
 	if (taken) {
 		SWEET_LOG_WARN("SWEET GPI: planID=G2 phase=start result=%d detail=already-owned\n",
@@ -267,6 +264,24 @@ IOQcomGPIDMA::start(IOService *provider)
 	IOQcomGpiDmaPowerPlaneState pmState;
 	memset(&pmState, 0, sizeof(pmState));
 	copyPowerPlaneState(&pmState);
+
+	saved = IOSimpleLockLockDisableInterrupt(glock);
+	taken = (gGpiDmaController != NULL);
+	if (!taken) {
+		gGpiDmaController = this;
+	}
+	IOSimpleLockUnlockEnableInterrupt(glock, saved);
+	if (taken) {
+		IOLockLock(fLock);
+		fReady = false;
+		IOLockUnlock(fLock);
+		SWEET_LOG_WARN("SWEET GPI: planID=G2 phase=start result=%d detail=already-owned\n",
+		    kIOReturnBusy);
+		releaseResources();
+		IOService::stop(provider);
+		fSuperStarted = false;
+		return false;
+	}
 
 	registerService();
 	/* Strictly 0 MMIO writes & 0 unclocked bus accesses at start(). */

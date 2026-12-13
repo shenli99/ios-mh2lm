@@ -5,6 +5,7 @@
 
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 
+#include "IOQcomServiceReady.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <libkern/c++/OSData.h>
@@ -41,24 +42,7 @@ tcsrReadReg0(IOService *provider, uint64_t *paOut, uint64_t *sizeOut)
 	return (*paOut != 0ULL && *sizeOut != 0ULL);
 }
 
-static IOSimpleLock *
-tcsrGlobalLock(void)
-{
-	static IOSimpleLock *gLock = NULL;
-	IOSimpleLock *cur = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
-	if (cur) return cur;
-	IOSimpleLock *fresh = IOSimpleLockAlloc();
-	if (!fresh) return NULL;
-	IOSimpleLock *expected = NULL;
-	if (__atomic_compare_exchange_n(&gLock, &expected, fresh, false,
-	    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-		return fresh;
-	}
-	IOSimpleLockFree(fresh);
-	return expected;
-}
-
-static IOQcomTcsrMutex *gTcsrController = NULL;
+static IOQcomSingletonSlot<IOQcomTcsrMutex> gTcsrSlot = { NULL, NULL };
 
 } /* namespace */
 
@@ -67,13 +51,19 @@ OSDefineMetaClassAndStructors(IOQcomTcsrMutex, IOService);
 IOQcomTcsrMutex *
 IOQcomTcsrMutex::copyController(void)
 {
-	IOSimpleLock *glock = tcsrGlobalLock();
-	if (!glock) return NULL;
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-	IOQcomTcsrMutex *ctrl = gTcsrController;
-	if (ctrl) ctrl->retain();
-	IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	return ctrl;
+	return gTcsrSlot.copy();
+}
+
+IONotifier *
+IOQcomTcsrMutex::watchController(IOQcomTcsrReadyCallback cb, void *ctx)
+{
+	return ioQcomWatchService<IOQcomTcsrMutex>("IOQcomTcsrMutex", cb, ctx);
+}
+
+IOQcomTcsrMutex *
+IOQcomTcsrMutex::waitForController(uint64_t timeoutNs)
+{
+	return ioQcomWaitForService<IOQcomTcsrMutex>("IOQcomTcsrMutex", gTcsrSlot, timeoutNs);
 }
 
 uint32_t
@@ -166,18 +156,7 @@ IOQcomTcsrMutex::start(IOService *provider)
 		}
 	}
 
-	IOSimpleLock *glock = tcsrGlobalLock();
-	if (!glock) {
-		releaseResources();
-		IOService::stop(provider);
-		fSuperStarted = false;
-		return false;
-	}
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-	bool taken = (gTcsrController != NULL);
-	if (!taken) gTcsrController = this;
-	IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	if (taken) {
+	if (gTcsrSlot.isOwned()) {
 		SWEET_LOG_WARN("SWEET TCSR: planID=H1 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
 		releaseResources();
@@ -190,9 +169,6 @@ IOQcomTcsrMutex::start(IOService *provider)
 	fRegSize = sz;
 	fBase    = ml_io_map_unmappable((vm_offset_t)fBasePa, (vm_size_t)fRegSize, VM_WIMG_IO);
 	if (!fBase) {
-		saved = IOSimpleLockLockDisableInterrupt(glock);
-		if (gTcsrController == this) gTcsrController = NULL;
-		IOSimpleLockUnlockEnableInterrupt(glock, saved);
 		SWEET_LOG_ERROR("SWEET TCSR: planID=H1 phase=start result=%d detail=map-failed\n",
 		    kIOReturnNoMemory);
 		releaseResources();
@@ -205,7 +181,18 @@ IOQcomTcsrMutex::start(IOService *provider)
 
 	/* Strictly 0 MMIO writes at start(): read arrival owner of lock #3 only. */
 	fArrivalOwner3 = read32(kIOQcomTcsrMutexSmemLockId * kIOQcomTcsrMutexStride);
+	/* Ready-before-publish: mark fReady BEFORE exposing singleton or registerService(). */
 	__atomic_store_n(&fReady, true, __ATOMIC_RELEASE);
+
+	if (!gTcsrSlot.publish(this)) {
+		__atomic_store_n(&fReady, false, __ATOMIC_RELEASE);
+		SWEET_LOG_WARN("SWEET TCSR: planID=H1 phase=start result=%d detail=already-owned\n",
+		    kIOReturnBusy);
+		releaseResources();
+		IOService::stop(provider);
+		fSuperStarted = false;
+		return false;
+	}
 
 	setProperty("SweetTcsrMutexABI", (unsigned long long)kIOQcomTcsrMutexAbiVersion, 32);
 	registerService();
@@ -311,12 +298,7 @@ IOQcomTcsrMutex::shutdown(void)
 {
 	__atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
 	__atomic_store_n(&fReady, false, __ATOMIC_RELEASE);
-	IOSimpleLock *glock = tcsrGlobalLock();
-	if (glock) {
-		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-		if (gTcsrController == this) gTcsrController = NULL;
-		IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	}
+	gTcsrSlot.unpublish(this);
 }
 
 void

@@ -68,6 +68,7 @@ assert not any(n.name in ('apcs-ipc', 'aop-qmp') for n in disp_arm.children)
 print('PASS: ADT /arm-io/{apcs-ipc,aop-qmp(INTID 421 edge)} verified & ADT_DISPCC bit-exact')
 
 apcs_h = (xnu / 'iokit/Kernel/arm/IOQcomAPCS.h').read_text()
+ready_h = (xnu / 'iokit/Kernel/arm/IOQcomServiceReady.h').read_text()
 apcs_cpp = (xnu / 'iokit/Kernel/arm/IOQcomAPCS.cpp').read_text()
 qmp_h = (xnu / 'iokit/Kernel/arm/IOQcomQMP.h').read_text()
 qmp_cpp = (xnu / 'iokit/Kernel/arm/IOQcomQMP.cpp').read_text()
@@ -352,6 +353,7 @@ public:
         gPendingNotifiers.push_back({ matching ? matching->matchClass : "", handler, target, refCon, n });
         return n;
     }
+    static IOService *waitForMatchingService(OSDictionary *, uint64_t = 0ULL) { return nullptr; }
 };
 ''',
     'bsd/dev/sweet_log_level.h': r'''
@@ -734,6 +736,7 @@ def run_build(apcs_src, qmp_src, label, asan=True):
         (t / 'bsd/dev/sweet_log_level.h').write_text(STUBS['bsd/dev/sweet_log_level.h'])
         arm = t / 'iokit/Kernel/arm'
         arm.mkdir(parents=True, exist_ok=True)
+        (arm / 'IOQcomServiceReady.h').write_text(ready_h)
         (arm / 'IOQcomAPCS.h').write_text(apcs_h)
         (arm / 'IOQcomAPCS.cpp').write_text(apcs_src)
         (arm / 'IOQcomQMP.h').write_text(qmp_h)

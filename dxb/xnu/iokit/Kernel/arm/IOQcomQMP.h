@@ -91,12 +91,19 @@ struct IOQcomQmpSnapshot {
 	uint64_t       txBusyErrors;
 };
 
+class IONotifier;
+class IOQcomQMP;
+
+typedef bool (*IOQcomQmpReadyCallback)(void *ctx, IOQcomQMP *ctrl);
+
 class IOQcomQMP : public IOService
 {
 	OSDeclareDefaultStructors(IOQcomQMP)
 
 public:
-	static IOQcomQMP *copyController(void);
+	static IOQcomQMP  *copyController(void);
+	static IONotifier *watchController(IOQcomQmpReadyCallback cb, void *ctx);
+	static IOQcomQMP  *waitForController(uint64_t timeoutNs = 5000000000ULL);
 
 	bool init(OSDictionary *dictionary = NULL) override;
 	bool start(IOService *provider) override;
@@ -129,8 +136,7 @@ public:
 protected:
 	static void interruptHandler(OSObject *target, void *refCon,
 	    IOService *nub, int source);
-	static bool apcsMatchedHandler(void *target, void *refCon,
-	    IOService *newService, IONotifier *notifier);
+	static bool apcsMatchedHandler(void *ctx, IOQcomAPCS *apcs);
 	static void handshakeTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 
 	bool     validateHeaderLocked(void);

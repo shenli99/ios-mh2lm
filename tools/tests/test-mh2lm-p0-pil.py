@@ -72,6 +72,7 @@ for line in pil_cpp.splitlines():
         assert len(line) < 230, f'log line too long: {line}'
 
 REAL_HEADERS = [
+    'IOQcomServiceReady.h',
     'IOQcomTcsrMutex.h', 'IOQcomSMEM.h', 'IOQcomAPCS.h',
     'IOQcomSCM.h', 'IOQcomQMP.h', 'IOQcomSMP2P.h', 'IOQcomGLINK.h',
     'IOQcomQRTR.h', 'IOQcomUFS.h', 'IOQcomPIL.h',
@@ -277,7 +278,12 @@ public:
     static IOService *waitForMatchingService(OSDictionary *, uint64_t = 0ULL) {
         return nullptr;
     }
+    static IONotifier *addMatchingNotification(const void *, OSDictionary *,
+        bool (*)(void *, void *, IOService *, IONotifier *), void *, void *) {
+        return nullptr;
+    }
 };
+inline const void *const gIOFirstPublishNotification = (const void *)1;
 ''',
     'iokit/Kernel/arm/SweetRPMh.h': r'''
 #pragma once

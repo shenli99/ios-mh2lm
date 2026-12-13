@@ -70,6 +70,7 @@ glink_h   = (xnu / 'iokit/Kernel/arm/IOQcomGLINK.h').read_text()
 glink_cpp = (xnu / 'iokit/Kernel/arm/IOQcomGLINK.cpp').read_text()
 smem_h    = (xnu / 'iokit/Kernel/arm/IOQcomSMEM.h').read_text()
 apcs_h    = (xnu / 'iokit/Kernel/arm/IOQcomAPCS.h').read_text()
+ready_h   = (xnu / 'iokit/Kernel/arm/IOQcomServiceReady.h').read_text()
 apcs_cpp  = (xnu / 'iokit/Kernel/arm/IOQcomAPCS.cpp').read_text()
 tcsr_h    = (xnu / 'iokit/Kernel/arm/IOQcomTcsrMutex.h').read_text()
 
@@ -349,6 +350,7 @@ public:
         gPendingNotifiers.push_back({m->matchClass, h, target, refCon, n});
         return n;
     }
+    static IOService *waitForMatchingService(OSDictionary *, uint64_t = 0ULL) { return nullptr; }
 };
 ''',
     'bsd/dev/sweet_log_level.h': r'''
@@ -374,6 +376,7 @@ HARNESS = r'''
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
+#include "IOQcomServiceReady.h"
 #include "IOQcomSMEM.h"
 #include "IOQcomAPCS.h"
 #include "IOQcomGLINK.h"
@@ -432,6 +435,9 @@ static uint32_t gSmemAllocCount = 0;
 IOQcomSMEM *IOQcomSMEM::copyController(void) {
     if (gMockSmem) gMockSmem->retain();
     return gMockSmem;
+}
+IONotifier *IOQcomSMEM::watchController(IOQcomSmemReadyCallback cb, void *ctx) {
+    return ioQcomWatchService<IOQcomSMEM>("IOQcomSMEM", cb, ctx);
 }
 bool IOQcomSMEM::init(OSDictionary *d) { return IOService::init(d); }
 bool IOQcomSMEM::start(IOService *p) { (void)p; gMockSmem = this; registerService(); return true; }
@@ -1099,6 +1105,7 @@ def run_build_and_test(src_glink_cpp: str, tag: str) -> tuple[bool, str]:
         arm_dir = t / 'iokit/Kernel/arm'
         arm_dir.mkdir(parents=True, exist_ok=True)
         (arm_dir / 'IOQcomTcsrMutex.h').write_text(tcsr_h)
+        (arm_dir / 'IOQcomServiceReady.h').write_text(ready_h)
         (arm_dir / 'IOQcomSMEM.h').write_text(smem_h)
         (arm_dir / 'IOQcomAPCS.h').write_text(apcs_h)
         (arm_dir / 'IOQcomAPCS.cpp').write_text(apcs_cpp)

@@ -68,6 +68,7 @@ print('PASS: ADT /arm-io/smp2p (4 edge-rising SPIs 483/190/204/608) verified & A
 smp2p_h   = (xnu / 'iokit/Kernel/arm/IOQcomSMP2P.h').read_text()
 smp2p_cpp = (xnu / 'iokit/Kernel/arm/IOQcomSMP2P.cpp').read_text()
 apcs_h    = (xnu / 'iokit/Kernel/arm/IOQcomAPCS.h').read_text()
+ready_h   = (xnu / 'iokit/Kernel/arm/IOQcomServiceReady.h').read_text()
 apcs_cpp  = (xnu / 'iokit/Kernel/arm/IOQcomAPCS.cpp').read_text()
 
 assert 'ml_io_map(' not in smp2p_cpp
@@ -315,6 +316,7 @@ public:
         gPendingNotifiers.push_back({ matching ? matching->matchClass : "", handler, target, refCon, n });
         return n;
     }
+    static IOService *waitForMatchingService(OSDictionary *, uint64_t = 0ULL) { return nullptr; }
 };
 ''',
     'bsd/dev/sweet_log_level.h': r'''
@@ -328,6 +330,7 @@ public:
     'IOQcomSMEM.h': r'''
 #pragma once
 #include <IOKit/IOService.h>
+#include "IOQcomServiceReady.h"
 #include <map>
 #include <utility>
 #include <vector>
@@ -349,6 +352,9 @@ public:
     static IOQcomSMEM *copyController(void) {
         if (gInst) gInst->retain();
         return gInst;
+    }
+    static IONotifier *watchController(bool (*cb)(void *, IOQcomSMEM *), void *ctx) {
+        return ioQcomWatchService<IOQcomSMEM>("IOQcomSMEM", cb, ctx);
     }
     IOReturn getItem(uint32_t host, uint32_t item, void **ptrOut, size_t *sizeOut, bool = true) {
         auto it = items.find({(uint16_t)host, (uint16_t)item});
@@ -688,6 +694,7 @@ def run_build(src_smp2p, label, asan=True):
         (t / 'bsd/dev/sweet_log_level.h').write_text(STUBS['bsd/dev/sweet_log_level.h'])
         arm = t / 'iokit/Kernel/arm'
         arm.mkdir(parents=True, exist_ok=True)
+        (arm / 'IOQcomServiceReady.h').write_text(ready_h)
         (arm / 'IOQcomAPCS.h').write_text(apcs_h)
         (arm / 'IOQcomAPCS.cpp').write_text(apcs_cpp)
         (arm / 'IOQcomSMP2P.h').write_text(smp2p_h)

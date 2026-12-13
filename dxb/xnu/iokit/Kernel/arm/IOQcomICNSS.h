@@ -215,8 +215,7 @@ public:
 	    uint16_t msgId, const uint8_t *tlvData, uint32_t tlvLen);
 
 protected:
-	static bool depMatchedHandler(void *target, void *refCon,
-	    IOService *newService, IONotifier *notifier);
+	static bool qrtrMatchedHandler(void *ctx, IOQcomQRTR *qrtr);
 	static void bindWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 	static void probeWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 	static void pdrWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);

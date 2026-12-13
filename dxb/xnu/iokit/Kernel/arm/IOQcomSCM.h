@@ -145,6 +145,11 @@ IOQcomScmMakeArgInfo(uint32_t nargs,
 	       ((t8 & 0x3u) << 20) | ((t9 & 0x3u) << 22);
 }
 
+class IONotifier;
+class IOQcomSCM;
+
+typedef bool (*IOQcomScmReadyCallback)(void *ctx, IOQcomSCM *ctrl);
+
 class IOQcomSCM : public IOService {
 	OSDeclareDefaultStructors(IOQcomSCM);
 
@@ -155,7 +160,9 @@ public:
 	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
 	void free(void) APPLE_KEXT_OVERRIDE;
 
-	static IOQcomSCM *copyController(void);
+	static IOQcomSCM  *copyController(void);
+	static IONotifier *watchController(IOQcomScmReadyCallback cb, void *ctx);
+	static IOQcomSCM  *waitForController(uint64_t timeoutNs = 5000000000ULL);
 
 	IOReturn call(uint32_t svcId, uint32_t cmdId, const IOQcomScmDesc *desc,
 	    IOQcomScmRes *resOut);

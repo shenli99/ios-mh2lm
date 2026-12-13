@@ -43,6 +43,11 @@ struct IOQcomTcsrMutexSnapshot {
 	uint64_t lockTimeouts;
 };
 
+class IONotifier;
+class IOQcomTcsrMutex;
+
+typedef bool (*IOQcomTcsrReadyCallback)(void *ctx, IOQcomTcsrMutex *ctrl);
+
 class IOQcomTcsrMutex : public IOService {
 	OSDeclareDefaultStructors(IOQcomTcsrMutex);
 
@@ -54,6 +59,8 @@ public:
 	void free(void) APPLE_KEXT_OVERRIDE;
 
 	static IOQcomTcsrMutex *copyController(void);
+	static IONotifier      *watchController(IOQcomTcsrReadyCallback cb, void *ctx);
+	static IOQcomTcsrMutex *waitForController(uint64_t timeoutNs = 5000000000ULL);
 
 	IOReturn lock(uint32_t lockId, uint32_t timeoutMs = kIOQcomTcsrMutexDefaultMs);
 	IOReturn unlock(uint32_t lockId);

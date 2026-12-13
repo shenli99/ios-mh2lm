@@ -6,6 +6,7 @@
 
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 
+#include "IOQcomServiceReady.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <libkern/c++/OSData.h>
@@ -142,24 +143,7 @@ smemReadReg0(IOService *provider, uint64_t *paOut, uint64_t *sizeOut)
 	return (*paOut != 0ULL && *sizeOut != 0ULL);
 }
 
-static IOSimpleLock *
-smemGlobalLock(void)
-{
-	static IOSimpleLock *gLock = NULL;
-	IOSimpleLock *cur = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
-	if (cur) return cur;
-	IOSimpleLock *fresh = IOSimpleLockAlloc();
-	if (!fresh) return NULL;
-	IOSimpleLock *expected = NULL;
-	if (__atomic_compare_exchange_n(&gLock, &expected, fresh, false,
-	    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-		return fresh;
-	}
-	IOSimpleLockFree(fresh);
-	return expected;
-}
-
-static IOQcomSMEM *gSmemController = NULL;
+static IOQcomSingletonSlot<IOQcomSMEM> gSmemSlot = { NULL, NULL };
 
 } /* namespace */
 
@@ -168,13 +152,19 @@ OSDefineMetaClassAndStructors(IOQcomSMEM, IOService);
 IOQcomSMEM *
 IOQcomSMEM::copyController(void)
 {
-	IOSimpleLock *glock = smemGlobalLock();
-	if (!glock) return NULL;
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-	IOQcomSMEM *ctrl = gSmemController;
-	if (ctrl) ctrl->retain();
-	IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	return ctrl;
+	return gSmemSlot.copy();
+}
+
+IONotifier *
+IOQcomSMEM::watchController(IOQcomSmemReadyCallback cb, void *ctx)
+{
+	return ioQcomWatchService<IOQcomSMEM>("IOQcomSMEM", cb, ctx);
+}
+
+IOQcomSMEM *
+IOQcomSMEM::waitForController(uint64_t timeoutNs)
+{
+	return ioQcomWaitForService<IOQcomSMEM>("IOQcomSMEM", gSmemSlot, timeoutNs);
 }
 
 bool
@@ -184,6 +174,7 @@ IOQcomSMEM::init(OSDictionary *dictionary)
 	fLock = NULL;
 	fProvider = NULL;
 	fTcsr = NULL;
+	fTcsrNotifier = NULL;
 	fBasePa = 0ULL;
 	fRegionSize = 0ULL;
 	fBase = 0;
@@ -200,6 +191,7 @@ IOQcomSMEM::init(OSDictionary *dictionary)
 	fGetCount = 0ULL;
 	fAllocCount = 0ULL;
 	fReady = false;
+	fPublished = false;
 	fStopping = false;
 	fSuperStarted = false;
 	return true;
@@ -364,18 +356,7 @@ IOQcomSMEM::start(IOService *provider)
 		return false;
 	}
 
-	IOSimpleLock *glock = smemGlobalLock();
-	if (!glock) {
-		releaseResources();
-		IOService::stop(provider);
-		fSuperStarted = false;
-		return false;
-	}
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-	bool taken = (gSmemController != NULL);
-	if (!taken) gSmemController = this;
-	IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	if (taken) {
+	if (gSmemSlot.isOwned()) {
 		SWEET_LOG_WARN("SWEET SMEM: planID=H1 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
 		releaseResources();
@@ -389,9 +370,6 @@ IOQcomSMEM::start(IOService *provider)
 	/* Map SMEM with VM_WIMG_WCOMB via ml_io_map_unmappable (never ml_io_map!). */
 	fBase = ml_io_map_unmappable((vm_offset_t)fBasePa, (vm_size_t)fRegionSize, VM_WIMG_WCOMB);
 	if (!fBase) {
-		saved = IOSimpleLockLockDisableInterrupt(glock);
-		if (gSmemController == this) gSmemController = NULL;
-		IOSimpleLockUnlockEnableInterrupt(glock, saved);
 		SWEET_LOG_ERROR("SWEET SMEM: planID=H1 phase=start result=%d detail=map-failed\n",
 		    kIOReturnNoMemory);
 		releaseResources();
@@ -405,7 +383,6 @@ IOQcomSMEM::start(IOService *provider)
 	IOLockLock(fLock);
 	IOReturn rc = parseSmemReadOnlyLocked();
 	if (rc == kIOReturnSuccess) {
-		fReady = true;
 		/* Purely read-only probe of SMEM_HW_SW_BUILD_ID (item 137), zero TCSR/SMEM writes. */
 		void *socPtr = NULL;
 		size_t socSz = 0u;
@@ -427,9 +404,89 @@ IOQcomSMEM::start(IOService *provider)
 		return false;
 	}
 
+	/* Ready-before-publish: bind IOQcomTcsrMutex BEFORE exposing gSmemSlot / registerService().
+	 * If TCSR is not yet published, stay quiet and subscribe asynchronously (zero IOSleep polling). */
+	IOQcomTcsrMutex *tcsr = IOQcomTcsrMutex::copyController();
+	if (tcsr) {
+		IOLockLock(fLock);
+		fTcsr = tcsr;
+		fReady = true;
+		IOLockUnlock(fLock);
+		if (!publishReady()) {
+			shutdown();
+			releaseResources();
+			IOService::stop(provider);
+			fSuperStarted = false;
+			return false;
+		}
+		return true;
+	}
+
+	SWEET_LOG_INFO("SWEET SMEM: planID=H1 phase=wait-tcsr result=0 base=%#llx writes=0\n",
+	    (unsigned long long)fBasePa);
+	IONotifier *notifier = IOQcomTcsrMutex::watchController(&IOQcomSMEM::tcsrMatchedHandler, this);
+	if (notifier) {
+		bool removeNow = false;
+		IOLockLock(fLock);
+		if (fStopping || fPublished) {
+			removeNow = true;
+		} else {
+			fTcsrNotifier = notifier;
+		}
+		IOLockUnlock(fLock);
+		if (removeNow) notifier->remove();
+	}
+	return true;
+}
+
+bool
+IOQcomSMEM::tcsrMatchedHandler(void *ctx, IOQcomTcsrMutex *tcsr)
+{
+	IOQcomSMEM *self = (IOQcomSMEM *)ctx;
+	if (!self || !tcsr || !self->fLock) return true;
+
+	IOLockLock(self->fLock);
+	if (self->fStopping || self->fPublished) {
+		IOLockUnlock(self->fLock);
+		return false;
+	}
+	if (!self->fTcsr) {
+		tcsr->retain();
+		self->fTcsr = tcsr;
+	}
+	self->fReady = true;
+	IOLockUnlock(self->fLock);
+
+	(void)self->publishReady();
+	return false;
+}
+
+bool
+IOQcomSMEM::publishReady(void)
+{
+	if (!fLock) return false;
+	IOLockLock(fLock);
+	if (fStopping || fPublished || !fReady || !fTcsr) {
+		bool already = fPublished;
+		IOLockUnlock(fLock);
+		return already;
+	}
+	fPublished = true;
+	IOLockUnlock(fLock);
+
+	if (!gSmemSlot.publish(this)) {
+		IOLockLock(fLock);
+		fPublished = false;
+		fReady = false;
+		IOLockUnlock(fLock);
+		SWEET_LOG_WARN("SWEET SMEM: planID=H1 phase=start result=%d detail=already-owned\n",
+		    kIOReturnBusy);
+		return false;
+	}
+
 	uint32_t gFree = fGlobalPart.present ? (fGlobalPart.freeCached - fGlobalPart.freeUncached) : 0u;
 	SWEET_LOG_INFO(
-	    "SWEET SMEM: planID=H1 phase=start result=0 base=%#llx sz=%uKB ver=%#x(v%u) toc=%u items=%u gprt=%u(%uKB/%uKB) pmask=%#x(%u) soc137=%u(%uB) writes=0\n",
+	    "SWEET SMEM: planID=H1 phase=start result=0 base=%#llx sz=%uKB ver=%#x(v%u) toc=%u items=%u gprt=%u(%uKB/%uKB) pmask=%#x(%u) soc137=%u(%uB) tcsr=1 writes=0\n",
 	    (unsigned long long)fBasePa, (unsigned)(fRegionSize >> 10),
 	    fSblVersion, fSmemMajor, fTocEntries, fItemCount,
 	    fGlobalPart.present ? 1u : 0u, fGlobalPart.size >> 10, gFree >> 10,
@@ -447,17 +504,16 @@ IOQcomSMEM::acquireHwLock(IOQcomTcsrMutex **heldOut)
 {
 	if (!heldOut) return kIOReturnBadArgument;
 	*heldOut = NULL;
-	IOQcomTcsrMutex *tcsr = IOQcomTcsrMutex::copyController();
-	uint32_t waitedMs = 0u;
-	while (!tcsr && !fStopping && waitedMs < 3000u) {
-		IOSleep(10u);
-		waitedMs += 10u;
-		tcsr = IOQcomTcsrMutex::copyController();
+	IOQcomTcsrMutex *tcsr = NULL;
+	if (fLock) {
+		IOLockLock(fLock);
+		if (fTcsr && !fStopping) {
+			tcsr = fTcsr;
+			tcsr->retain();
+		}
+		IOLockUnlock(fLock);
 	}
 	if (!tcsr) return kIOReturnNotReady;
-	if (waitedMs > 0u) {
-		SWEET_LOG_INFO("SWEET SMEM: planID=H1 phase=tcsr-wait result=0 waited-ms=%u\n", waitedMs);
-	}
 	IOReturn rc = tcsr->lock(kIOQcomTcsrMutexSmemLockId, kIOQcomTcsrMutexDefaultMs);
 	if (rc != kIOReturnSuccess) {
 		tcsr->release();
@@ -807,17 +863,19 @@ IOQcomSMEM::copySnapshot(IOQcomSmemSnapshot *out)
 void
 IOQcomSMEM::shutdown(void)
 {
+	gSmemSlot.unpublish(this);
+	IONotifier *notifier = NULL;
 	if (fLock) {
 		IOLockLock(fLock);
 		fStopping = true;
 		fReady = false;
+		fPublished = false;
+		notifier = fTcsrNotifier;
+		fTcsrNotifier = NULL;
 		IOLockUnlock(fLock);
 	}
-	IOSimpleLock *glock = smemGlobalLock();
-	if (glock) {
-		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-		if (gSmemController == this) gSmemController = NULL;
-		IOSimpleLockUnlockEnableInterrupt(glock, saved);
+	if (notifier) {
+		notifier->remove();
 	}
 }
 

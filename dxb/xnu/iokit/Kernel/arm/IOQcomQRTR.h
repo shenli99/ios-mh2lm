@@ -137,12 +137,19 @@ typedef void (*IOQcomQrtrRxCallback)(void *ctx, uint32_t srcNode, uint32_t srcPo
 typedef void (*IOQcomQrtrServerCallback)(void *ctx, bool arrived, uint32_t service,
     uint32_t instance, uint32_t node, uint32_t port);
 
+class IONotifier;
+class IOQcomQRTR;
+
+typedef bool (*IOQcomQrtrReadyCallback)(void *ctx, IOQcomQRTR *ctrl);
+
 class IOQcomQRTR : public IOService
 {
 	OSDeclareDefaultStructors(IOQcomQRTR)
 
 public:
 	static IOQcomQRTR *copyController(void);
+	static IONotifier *watchController(IOQcomQrtrReadyCallback cb, void *ctx);
+	static IOQcomQRTR *waitForController(uint64_t timeoutNs = 5000000000ULL);
 
 	bool init(OSDictionary *dictionary = NULL) override;
 	bool start(IOService *provider) override;
@@ -229,8 +236,7 @@ protected:
 		void                    *ctx;
 	};
 
-	static bool depMatchedHandler(void *target, void *refCon,
-	    IOService *newService, IONotifier *notifier);
+	static bool glinkMatchedHandler(void *ctx, IOQcomGLINK *gl);
 	static void bindWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 	static void glinkRxCallback(void *ctx, uint32_t edgeIdx,
 	    const char *channelName, const void *data, uint32_t len);

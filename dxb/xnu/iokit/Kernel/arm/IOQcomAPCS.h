@@ -49,12 +49,19 @@ struct IOQcomApcsSnapshot {
 	uint64_t bitRings[kIOQcomApcsMaxBits];
 };
 
+class IONotifier;
+class IOQcomAPCS;
+
+typedef bool (*IOQcomApcsReadyCallback)(void *ctx, IOQcomAPCS *ctrl);
+
 class IOQcomAPCS : public IOService
 {
 	OSDeclareDefaultStructors(IOQcomAPCS)
 
 public:
 	static IOQcomAPCS *copyController(void);
+	static IONotifier *watchController(IOQcomApcsReadyCallback cb, void *ctx);
+	static IOQcomAPCS *waitForController(uint64_t timeoutNs = 5000000000ULL);
 
 	bool init(OSDictionary *dictionary = NULL) override;
 	bool start(IOService *provider) override;

@@ -66,6 +66,7 @@ tcsr_h = (xnu / 'iokit/Kernel/arm/IOQcomTcsrMutex.h').read_text()
 tcsr_cpp = (xnu / 'iokit/Kernel/arm/IOQcomTcsrMutex.cpp').read_text()
 smem_h = (xnu / 'iokit/Kernel/arm/IOQcomSMEM.h').read_text()
 smem_cpp = (xnu / 'iokit/Kernel/arm/IOQcomSMEM.cpp').read_text()
+ready_h = (xnu / 'iokit/Kernel/arm/IOQcomServiceReady.h').read_text()
 
 # Static invariants: SMEM uses ml_io_map_unmappable(VM_WIMG_WCOMB), never ml_io_map()
 assert 'ml_io_map(' not in smem_cpp
@@ -185,7 +186,28 @@ public:
     size_t getLength() const { return fBytes.size(); }
     const void *getBytesNoCopy() const { return fBytes.empty() ? nullptr : fBytes.data(); }
 };
-class OSDictionary : public OSObject {};
+class OSDictionary : public OSObject {
+public:
+    std::string fMatchClass;
+};
+class IONotifier : public OSObject {
+public:
+    bool removed = false;
+    void remove() { removed = true; release(); }
+};
+class IOService;
+typedef bool (*IOServiceMatchingNotificationHandler)(void *target, void *refCon,
+    IOService *newService, IONotifier *notifier);
+inline const void *const gIOFirstPublishNotification = (const void *)1;
+struct PendingMatchNote {
+    std::string matchClass;
+    IOServiceMatchingNotificationHandler handler;
+    void *target;
+    void *refCon;
+    IONotifier *notifier;
+};
+inline std::vector<PendingMatchNote> gPendingNotifiers;
+inline std::vector<std::pair<std::string, IOService *>> gPublishedServices;
 class IODeviceMemory : public OSObject {
 public:
     uint64_t fPa = 0, fLen = 0;
@@ -221,7 +243,42 @@ public:
     virtual bool start(IOService *) { return true; }
     virtual bool willTerminate(IOService *, IOOptionBits) { return true; }
     virtual void stop(IOService *) {}
-    virtual void registerService(IOOptionBits = 0) {}
+    virtual void registerService(IOOptionBits = 0) {
+        std::string cls = fClassName;
+        if (!cls.empty()) {
+            gPublishedServices.push_back({ cls, this });
+            auto notes = gPendingNotifiers;
+            for (auto &n : notes) {
+                if (n.notifier && !n.notifier->removed && n.matchClass == cls) {
+                    if (!n.handler(n.target, n.refCon, this, n.notifier)) {
+                        n.notifier->removed = true;
+                    }
+                }
+            }
+        }
+    }
+    std::string fClassName;
+    static OSDictionary *serviceMatching(const char *name) {
+        auto *d = new OSDictionary();
+        d->fMatchClass = name ? name : "";
+        return d;
+    }
+    static IONotifier *addMatchingNotification(const void *, OSDictionary *matching,
+        IOServiceMatchingNotificationHandler handler, void *target, void *refCon) {
+        auto *n = new IONotifier();
+        std::string cls = matching ? matching->fMatchClass : "";
+        gPendingNotifiers.push_back({ cls, handler, target, refCon, n });
+        for (auto &p : gPublishedServices) {
+            if (p.first == cls && !n->removed) {
+                if (!handler(target, refCon, p.second, n)) {
+                    n->removed = true;
+                    break;
+                }
+            }
+        }
+        return n;
+    }
+    static IOService *waitForMatchingService(OSDictionary *, uint64_t = 0ULL) { return nullptr; }
 };
 ''',
     'IOKit/IOBufferMemoryDescriptor.h': r'''
@@ -298,9 +355,10 @@ int testParseBootArg(const char *k, void *v, size_t sz) {
 }
 
 static uint64_t gNowNs = 1000000ULL;
+static uint32_t gSleepCalls = 0;
 uint64_t mach_absolute_time(void) { return gNowNs; }
 extern "C" void delay(int us) { gNowNs += (uint64_t)us * 1000ULL; }
-extern "C" void IOSleep(unsigned ms) { gNowNs += (uint64_t)ms * 1000000ULL; }
+extern "C" void IOSleep(unsigned ms) { gSleepCalls++; gNowNs += (uint64_t)ms * 1000000ULL; }
 
 static uint32_t gFlushCount = 0;
 static uint32_t gExtArgsFlushes = 0;
@@ -675,8 +733,48 @@ int main() {
 
     smem->stop(smemProv); smem->release(); smemProv->release();
     tcsr->stop(tcsrProv); tcsr->release(); tcsrProv->release();
+
+    // ---- T4: Out-of-order SMEM starts BEFORE TCSR (zero IOSleep polling, deferred ready-before-publish) ----
+    gPendingNotifiers.clear();
+    gPublishedServices.clear();
+    gLogs.clear();
+    buildFakeSmemV12();
+    uint32_t sleepsBeforeT4 = gSleepCalls;
+    auto *smemProv2 = new IOService();
+    smemProv2->setName("smem");
+    smemProv2->addDeviceMemory(0x86000000ULL, 0x200000ULL);
+    setU32(smemProv2, "sweet,smem-abi", 1u);
+    auto *smem2 = new IOQcomSMEM();
+    smem2->fClassName = "IOQcomSMEM";
+    assert(smem2->init() && smem2->start(smemProv2));
+    // Must NOT publish singleton or become ready before TCSR arrives!
+    assert(IOQcomSMEM::copyController() == nullptr);
+    assert(hasLog("SWEET SMEM: planID=H1 phase=wait-tcsr result=0"));
+    assert(gPublishedServices.empty());
+    assert(gSleepCalls == sleepsBeforeT4);
+
+    // Now start TCSR -> publishes itself -> wakes SMEM via IOQcomTcsrMutex::watchController -> SMEM publishes!
+    auto *tcsrProv2 = new IOService();
+    tcsrProv2->setName("tcsr-mutex");
+    tcsrProv2->addDeviceMemory(0x1f40000ULL, 0x20000ULL);
+    setU32(tcsrProv2, "sweet,tcsr-mutex-abi", 1u);
+    auto *tcsr2 = new IOQcomTcsrMutex();
+    tcsr2->fClassName = "IOQcomTcsrMutex";
+    assert(tcsr2->init() && tcsr2->start(tcsrProv2));
+
+    IOQcomSMEM *gotSmem = IOQcomSMEM::copyController();
+    assert(gotSmem == smem2);
+    gotSmem->release();
+    assert(gSleepCalls == sleepsBeforeT4); // Strictly ZERO IOSleep!
+    assert(hasLog("tcsr=1 writes=0"));
+    void *pLate = nullptr;
+    assert(smem2->allocItem(kIOQcomSmemHostAdsp, 478u, 32u, &pLate) == kIOReturnSuccess && pLate != nullptr);
+    assert(gSleepCalls == sleepsBeforeT4);
+
+    smem2->stop(smemProv2); smem2->release(); smemProv2->release();
+    tcsr2->stop(tcsrProv2); tcsr2->release(); tcsrProv2->release();
     scm->stop(scmProv); scm->release(); scmProv->release();
-    std::printf("PASS: H0 IOQcomSCM + H1a IOQcomTcsrMutex + H1b IOQcomSMEM v12 T1..T3\n");
+    std::printf("PASS: H0 IOQcomSCM + H1a IOQcomTcsrMutex + H1b IOQcomSMEM v12 T1..T4 (incl. zero-sleep async SMEM<-TCSR)\n");
     return 0;
 }
 '''
@@ -725,6 +823,7 @@ def run_harness(s_cpp, t_cpp, m_cpp):
         arm = td / 'iokit/Kernel/arm'
         arm.mkdir(parents=True, exist_ok=True)
         sp, tp = patch_hooks(s_cpp, t_cpp)
+        (arm / 'IOQcomServiceReady.h').write_text(ready_h)
         (arm / 'IOQcomSCM.h').write_text(scm_h)
         (arm / 'IOQcomSCM.cpp').write_text(sp)
         (arm / 'IOQcomTcsrMutex.h').write_text(tcsr_h)

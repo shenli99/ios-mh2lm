@@ -85,6 +85,11 @@ struct IOQcomSmemSnapshot {
 	uint64_t allocCount;
 };
 
+class IONotifier;
+class IOQcomSMEM;
+
+typedef bool (*IOQcomSmemReadyCallback)(void *ctx, IOQcomSMEM *ctrl);
+
 class IOQcomSMEM : public IOService {
 	OSDeclareDefaultStructors(IOQcomSMEM);
 
@@ -96,6 +101,8 @@ public:
 	void free(void) APPLE_KEXT_OVERRIDE;
 
 	static IOQcomSMEM *copyController(void);
+	static IONotifier *watchController(IOQcomSmemReadyCallback cb, void *ctx);
+	static IOQcomSMEM *waitForController(uint64_t timeoutNs = 5000000000ULL);
 
 	IOReturn getItem(uint32_t host, uint32_t item, void **ptrOut, size_t *sizeOut,
 	    bool lockHw = true);
@@ -109,6 +116,7 @@ private:
 	IOLock            *fLock;
 	IOService         *fProvider;
 	IOQcomTcsrMutex   *fTcsr;
+	IONotifier        *fTcsrNotifier;
 	uint64_t           fBasePa;
 	uint64_t           fRegionSize;
 	vm_offset_t        fBase;
@@ -128,9 +136,12 @@ private:
 	uint64_t           fAllocCount;
 
 	bool               fReady;
+	bool               fPublished;
 	bool               fStopping;
 	bool               fSuperStarted;
 
+	static bool tcsrMatchedHandler(void *ctx, IOQcomTcsrMutex *tcsr);
+	bool     publishReady(void);
 	IOReturn parseSmemReadOnlyLocked(void);
 	IOReturn getPrivateItemLocked(const IOQcomSmemPartInfo &part, uint32_t item,
 	    void **ptrOut, size_t *sizeOut) const;

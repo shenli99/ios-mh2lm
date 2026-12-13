@@ -75,6 +75,7 @@ for line in qrtr_cpp.splitlines():
         assert len(line) < 230, f'log line too long: {line}'
 
 REAL_FILES = [
+    'IOQcomServiceReady.h',
     'IOQcomTcsrMutex.h', 'IOQcomSMEM.h',
     'IOQcomAPCS.h', 'IOQcomAPCS.cpp',
     'IOQcomGLINK.h', 'IOQcomGLINK.cpp',
@@ -343,6 +344,7 @@ public:
         gPendingNotifiers.push_back({m->matchClass, h, target, refCon, n});
         return n;
     }
+    static IOService *waitForMatchingService(OSDictionary *, uint64_t = 0ULL) { return nullptr; }
 };
 ''',
     'bsd/dev/sweet_log_level.h': r'''
@@ -368,6 +370,7 @@ HARNESS = r'''
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
+#include "IOQcomServiceReady.h"
 #include "IOQcomSMEM.h"
 #include "IOQcomAPCS.h"
 #include "IOQcomGLINK.h"
@@ -418,6 +421,9 @@ extern "C" void thread_wakeup(event_t) {}
 static IOQcomSMEM *gMockSmem = nullptr;
 static std::map<std::pair<uint32_t, uint32_t>, std::vector<uint8_t>> gSmemItems;
 IOQcomSMEM *IOQcomSMEM::copyController(void) { if (gMockSmem) gMockSmem->retain(); return gMockSmem; }
+IONotifier *IOQcomSMEM::watchController(IOQcomSmemReadyCallback cb, void *ctx) {
+    return ioQcomWatchService<IOQcomSMEM>("IOQcomSMEM", cb, ctx);
+}
 bool IOQcomSMEM::init(OSDictionary *d) { return IOService::init(d); }
 bool IOQcomSMEM::start(IOService *) { gMockSmem = this; registerService(); return true; }
 bool IOQcomSMEM::willTerminate(IOService *, IOOptionBits) { return true; }

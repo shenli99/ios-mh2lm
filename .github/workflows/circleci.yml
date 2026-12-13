@@ -976,8 +976,13 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomGLINK.cpp 'SWEET GLINK: planID=H4 phase=intent-full'
             require_marker xnu/iokit/Kernel/arm/IOQcomGLINK.cpp 'SWEET GLINK: planID=H4 phase=send-fail'
             require_marker xnu/iokit/Kernel/arm/IOQcomModemServices.cpp 'SWEET P3: planID=W1 phase=tftp-send-fail'
-            # 0260: W1c fix parallel IOKit boot race where SMEM/GLINK/SMP2P ran allocItem() before IOQcomTcsrMutex published.
-            require_marker xnu/iokit/Kernel/arm/IOQcomSMEM.cpp 'SWEET SMEM: planID=H1 phase=tcsr-wait result=0 waited-ms=%u'
+            # 0261: Unified IOQcomServiceReady.h (watchController/waitForController + ready-before-publish) & zero-sleep SMEM<-TCSR async publish.
+            require_marker xnu/iokit/Kernel/arm/IOQcomServiceReady.h 'struct IOQcomSingletonSlot'
+            require_marker xnu/iokit/Kernel/arm/IOQcomServiceReady.h 'ioQcomWatchService('
+            require_marker xnu/iokit/Kernel/arm/IOQcomServiceReady.h 'ioQcomWaitForService('
+            require_marker xnu/iokit/Kernel/arm/IOQcomTcsrMutex.cpp 'IOQcomTcsrMutex::watchController('
+            require_marker xnu/iokit/Kernel/arm/IOQcomSMEM.cpp 'SWEET SMEM: planID=H1 phase=wait-tcsr result=0'
+            require_marker xnu/iokit/Kernel/arm/IOQcomSMEM.cpp 'IOQcomSMEM::publishReady(void)'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

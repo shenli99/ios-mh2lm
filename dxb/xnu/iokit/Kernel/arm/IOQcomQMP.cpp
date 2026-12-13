@@ -5,6 +5,7 @@
 
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 
+#include "IOQcomServiceReady.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <libkern/c++/OSData.h>
@@ -39,24 +40,7 @@ qmpReadReg0(IOService *provider, uint64_t *paOut, uint64_t *sizeOut)
 	return (*paOut != 0ULL && *sizeOut != 0ULL);
 }
 
-static IOSimpleLock *
-qmpGlobalLock(void)
-{
-	static IOSimpleLock *gLock = NULL;
-	IOSimpleLock *cur = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
-	if (cur) return cur;
-	IOSimpleLock *fresh = IOSimpleLockAlloc();
-	if (!fresh) return NULL;
-	IOSimpleLock *expected = NULL;
-	if (__atomic_compare_exchange_n(&gLock, &expected, fresh, false,
-	    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-		return fresh;
-	}
-	IOSimpleLockFree(fresh);
-	return expected;
-}
-
-static IOQcomQMP *gQmpController = NULL;
+static IOQcomSingletonSlot<IOQcomQMP> gQmpSlot = { NULL, NULL };
 
 } /* namespace */
 
@@ -65,13 +49,19 @@ OSDefineMetaClassAndStructors(IOQcomQMP, IOService);
 IOQcomQMP *
 IOQcomQMP::copyController(void)
 {
-	IOSimpleLock *glock = qmpGlobalLock();
-	if (!glock) return NULL;
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-	IOQcomQMP *ctrl = gQmpController;
-	if (ctrl) ctrl->retain();
-	IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	return ctrl;
+	return gQmpSlot.copy();
+}
+
+IONotifier *
+IOQcomQMP::watchController(IOQcomQmpReadyCallback cb, void *ctx)
+{
+	return ioQcomWatchService<IOQcomQMP>("IOQcomQMP", cb, ctx);
+}
+
+IOQcomQMP *
+IOQcomQMP::waitForController(uint64_t timeoutNs)
+{
+	return ioQcomWaitForService<IOQcomQMP>("IOQcomQMP", gQmpSlot, timeoutNs);
 }
 
 uint32_t
@@ -316,12 +306,9 @@ IOQcomQMP::handshakeTrampoline(thread_call_param_t p0, thread_call_param_t p1)
 }
 
 bool
-IOQcomQMP::apcsMatchedHandler(void *target, void *refCon,
-    IOService *newService, IONotifier *notifier)
+IOQcomQMP::apcsMatchedHandler(void *ctx, IOQcomAPCS *apcs)
 {
-	(void)refCon; (void)notifier;
-	IOQcomQMP *self = (IOQcomQMP *)target;
-	IOQcomAPCS *apcs = OSDynamicCast(IOQcomAPCS, newService);
+	IOQcomQMP *self = (IOQcomQMP *)ctx;
 	if (!self || !apcs) return true;
 	self->attachApcsAndScheduleHandshake(apcs);
 	return false; /* one-shot match */
@@ -402,19 +389,7 @@ IOQcomQMP::start(IOService *provider)
 		return false;
 	}
 
-	IOSimpleLock *glock = qmpGlobalLock();
-	if (!glock) {
-		releaseResources();
-		IOService::stop(provider);
-		fSuperStarted = false;
-		return false;
-	}
-
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-	bool taken = (gQmpController != NULL);
-	if (!taken) gQmpController = this;
-	IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	if (taken) {
+	if (gQmpSlot.isOwned()) {
 		SWEET_LOG_WARN("SWEET QMP: planID=H2 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
 		releaseResources();
@@ -426,9 +401,6 @@ IOQcomQMP::start(IOService *provider)
 	IOMemoryMap *map = provider->mapDeviceMemoryWithIndex(0);
 	if (!map || !map->getVirtualAddress()) {
 		if (map) map->release();
-		saved = IOSimpleLockLockDisableInterrupt(glock);
-		if (gQmpController == this) gQmpController = NULL;
-		IOSimpleLockUnlockEnableInterrupt(glock, saved);
 		SWEET_LOG_ERROR("SWEET QMP: planID=H2 phase=start result=%d detail=map-failed pa=%#llx\n",
 		    kIOReturnNoMemory, (unsigned long long)basePa);
 		releaseResources();
@@ -456,9 +428,6 @@ IOQcomQMP::start(IOService *provider)
 	uint32_t mChAck   = hdrOk ? read32(kIOQcomQmpRegMcoreChAck) : 0u;
 	if (!hdrOk) {
 		IOLockUnlock(fLock);
-		saved = IOSimpleLockLockDisableInterrupt(glock);
-		if (gQmpController == this) gQmpController = NULL;
-		IOSimpleLockUnlockEnableInterrupt(glock, saved);
 		SWEET_LOG_ERROR(
 		    "SWEET QMP: planID=H2 phase=start result=%d base=%#llx magic=%#x ver=%u mbox=%#x/%u detail=bad-header\n",
 		    kIOReturnUnsupported, (unsigned long long)fBasePa,
@@ -475,6 +444,16 @@ IOQcomQMP::start(IOService *provider)
 	(void)PE_parse_boot_argn("sweetqmpirq", &irqArg, sizeof(irqArg));
 	setupInterrupts(irqArg != 0u);
 
+	if (!gQmpSlot.publish(this)) {
+		shutdown();
+		SWEET_LOG_WARN("SWEET QMP: planID=H2 phase=start result=%d detail=already-owned\n",
+		    kIOReturnBusy);
+		releaseResources();
+		IOService::stop(provider);
+		fSuperStarted = false;
+		return false;
+	}
+
 	SWEET_LOG_INFO(
 	    "SWEET QMP: planID=H2 phase=probe result=0 base=%#llx magic=%#x ver=%u feat=%#x ubox=%#x/%u mbox=%#x/%u u=(%#x,%#x,%#x) m=(%#x,%#x,%#x,%#x) irq=%u\n",
 	    (unsigned long long)fBasePa, fMagic, fVersion, fFeatures,
@@ -488,13 +467,8 @@ IOQcomQMP::start(IOService *provider)
 			attachApcsAndScheduleHandshake(apcs);
 			apcs->release();
 		} else {
-			OSDictionary *matching = IOService::serviceMatching("IOQcomAPCS");
-			if (matching) {
-				fApcsNotifier = IOService::addMatchingNotification(
-				    gIOFirstPublishNotification, matching,
-				    &IOQcomQMP::apcsMatchedHandler, this, NULL);
-				matching->release();
-			}
+			fApcsNotifier = IOQcomAPCS::watchController(
+			    &IOQcomQMP::apcsMatchedHandler, this);
 		}
 	}
 
@@ -752,6 +726,7 @@ IOQcomQMP::copySnapshot(IOQcomQmpSnapshot *out)
 void
 IOQcomQMP::shutdown(void)
 {
+	gQmpSlot.unpublish(this);
 	if (fLock) {
 		IOLockLock(fLock);
 		fStopping = true;
@@ -771,12 +746,6 @@ IOQcomQMP::shutdown(void)
 	}
 	if (fHandshakeCall) {
 		thread_call_cancel_wait(fHandshakeCall);
-	}
-	IOSimpleLock *glock = qmpGlobalLock();
-	if (glock) {
-		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-		if (gQmpController == this) gQmpController = NULL;
-		IOSimpleLockUnlockEnableInterrupt(glock, saved);
 	}
 }
 

@@ -182,7 +182,6 @@ IOQcomQupClock::start(IOService *provider)
 
 	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
 	bool taken = (gQupClockController != NULL);
-	if (!taken) gQupClockController = this;
 	IOSimpleLockUnlockEnableInterrupt(glock, saved);
 	if (taken) {
 		SWEET_LOG_WARN("SWEET QUPV3 CLK: planID=Q1 phase=start result=%d detail=already-owned\n",
@@ -203,9 +202,6 @@ IOQcomQupClock::start(IOService *provider)
 		    (uint64_t)m0->getLength() < kIOQcomQup2PageSize ||
 		    (uint64_t)m1->getPhysicalAddress() != kIOQcomQup2GccVotePa ||
 		    (uint64_t)m1->getLength() < kIOQcomQup2PageSize) {
-			saved = IOSimpleLockLockDisableInterrupt(glock);
-			if (gQupClockController == this) gQupClockController = NULL;
-			IOSimpleLockUnlockEnableInterrupt(glock, saved);
 			SWEET_LOG_ERROR("SWEET QUPV3 CLK: planID=Q1 phase=start result=%d detail=invalid-adt-reg\n",
 			    kIOReturnBadArgument);
 			releaseResources();
@@ -220,9 +216,6 @@ IOQcomQupClock::start(IOService *provider)
 	fClkBase  = qupMapMMIO(clkPa, kIOQcomQup2PageSize);
 	fVoteBase = qupMapMMIO(votePa, kIOQcomQup2PageSize);
 	if (!fClkBase || !fVoteBase) {
-		saved = IOSimpleLockLockDisableInterrupt(glock);
-		if (gQupClockController == this) gQupClockController = NULL;
-		IOSimpleLockUnlockEnableInterrupt(glock, saved);
 		SWEET_LOG_ERROR("SWEET QUPV3 CLK: planID=Q1 phase=start result=%d detail=map-failed\n",
 		    kIOReturnNoMemory);
 		releaseResources();
@@ -241,6 +234,22 @@ IOQcomQupClock::start(IOService *provider)
 	IOQcomQupClkPowerPlaneState pmState;
 	memset(&pmState, 0, sizeof(pmState));
 	copyPowerPlaneState(&pmState);
+
+	saved = IOSimpleLockLockDisableInterrupt(glock);
+	taken = (gQupClockController != NULL);
+	if (!taken) gQupClockController = this;
+	IOSimpleLockUnlockEnableInterrupt(glock, saved);
+	if (taken) {
+		IOLockLock(fLock);
+		fReady = false;
+		IOLockUnlock(fLock);
+		SWEET_LOG_WARN("SWEET QUPV3 CLK: planID=Q1 phase=start result=%d detail=already-owned\n",
+		    kIOReturnBusy);
+		releaseResources();
+		IOService::stop(provider);
+		fSuperStarted = false;
+		return false;
+	}
 
 	registerService();
 	SWEET_LOG_INFO(

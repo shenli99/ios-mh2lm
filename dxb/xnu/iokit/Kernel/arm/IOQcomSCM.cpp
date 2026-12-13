@@ -5,6 +5,7 @@
 
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 
+#include "IOQcomServiceReady.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <libkern/c++/OSData.h>
@@ -66,24 +67,7 @@ scmReadU32Prop(IOService *provider, const char *key, uint32_t *out)
 	return true;
 }
 
-static IOSimpleLock *
-scmGlobalLock(void)
-{
-	static IOSimpleLock *gLock = NULL;
-	IOSimpleLock *cur = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
-	if (cur) return cur;
-	IOSimpleLock *fresh = IOSimpleLockAlloc();
-	if (!fresh) return NULL;
-	IOSimpleLock *expected = NULL;
-	if (__atomic_compare_exchange_n(&gLock, &expected, fresh, false,
-	    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-		return fresh;
-	}
-	IOSimpleLockFree(fresh);
-	return expected;
-}
-
-static IOQcomSCM *gScmController = NULL;
+static IOQcomSingletonSlot<IOQcomSCM> gScmSlot = { NULL, NULL };
 
 } /* namespace */
 
@@ -92,13 +76,19 @@ OSDefineMetaClassAndStructors(IOQcomSCM, IOService);
 IOQcomSCM *
 IOQcomSCM::copyController(void)
 {
-	IOSimpleLock *glock = scmGlobalLock();
-	if (!glock) return NULL;
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-	IOQcomSCM *ctrl = gScmController;
-	if (ctrl) ctrl->retain();
-	IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	return ctrl;
+	return gScmSlot.copy();
+}
+
+IONotifier *
+IOQcomSCM::watchController(IOQcomScmReadyCallback cb, void *ctx)
+{
+	return ioQcomWatchService<IOQcomSCM>("IOQcomSCM", cb, ctx);
+}
+
+IOQcomSCM *
+IOQcomSCM::waitForController(uint64_t timeoutNs)
+{
+	return ioQcomWaitForService<IOQcomSCM>("IOQcomSCM", gScmSlot, timeoutNs);
 }
 
 void
@@ -231,19 +221,7 @@ IOQcomSCM::start(IOService *provider)
 		return false;
 	}
 
-	IOSimpleLock *glock = scmGlobalLock();
-	if (!glock) {
-		releaseResources();
-		IOService::stop(provider);
-		fSuperStarted = false;
-		return false;
-	}
-
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-	bool taken = (gScmController != NULL);
-	if (!taken) gScmController = this;
-	IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	if (taken) {
+	if (gScmSlot.isOwned()) {
 		SWEET_LOG_WARN("SWEET SCM: planID=H0 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
 		releaseResources();
@@ -259,9 +237,6 @@ IOQcomSCM::start(IOService *provider)
 	if (!bmd || !bmd->getBytesNoCopy() || bmd->getLength() < kScmDmaPageSize ||
 	    bmd->prepare(kIODirectionInOut) != kIOReturnSuccess) {
 		if (bmd) bmd->release();
-		saved = IOSimpleLockLockDisableInterrupt(glock);
-		if (gScmController == this) gScmController = NULL;
-		IOSimpleLockUnlockEnableInterrupt(glock, saved);
 		SWEET_LOG_ERROR("SWEET SCM: planID=H0 phase=start result=%d detail=dma-alloc-failed\n",
 		    kIOReturnNoMemory);
 		releaseResources();
@@ -274,9 +249,6 @@ IOQcomSCM::start(IOService *provider)
 	if (!segPa || segLen < kScmDmaPageSize || (segPa & 0x3full) != 0ULL) {
 		bmd->complete(kIODirectionInOut);
 		bmd->release();
-		saved = IOSimpleLockLockDisableInterrupt(glock);
-		if (gScmController == this) gScmController = NULL;
-		IOSimpleLockUnlockEnableInterrupt(glock, saved);
 		releaseResources();
 		IOService::stop(provider);
 		fSuperStarted = false;
@@ -298,6 +270,18 @@ IOQcomSCM::start(IOService *provider)
 
 	/* Purely read-only TZ capability probe (zero state mutation). */
 	runReadOnlyBootProbe();
+
+	if (!gScmSlot.publish(this)) {
+		IOLockLock(fLock);
+		fReady = false;
+		IOLockUnlock(fLock);
+		SWEET_LOG_WARN("SWEET SCM: planID=H0 phase=start result=%d detail=already-owned\n",
+		    kIOReturnBusy);
+		releaseResources();
+		IOService::stop(provider);
+		fSuperStarted = false;
+		return false;
+	}
 
 	setProperty("SweetScmABI", (unsigned long long)kIOQcomScmAbiVersion, 32);
 	setProperty("SweetScm64", fSmc64 ? kOSBooleanTrue : kOSBooleanFalse);
@@ -634,17 +618,12 @@ IOQcomSCM::copySnapshot(IOQcomScmSnapshot *out)
 void
 IOQcomSCM::shutdown(void)
 {
+	gScmSlot.unpublish(this);
 	if (fLock) {
 		IOLockLock(fLock);
 		fStopping = true;
 		fReady = false;
 		IOLockUnlock(fLock);
-	}
-	IOSimpleLock *glock = scmGlobalLock();
-	if (glock) {
-		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-		if (gScmController == this) gScmController = NULL;
-		IOSimpleLockUnlockEnableInterrupt(glock, saved);
 	}
 }
 

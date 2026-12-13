@@ -376,7 +376,6 @@ IOQcomDWC3::start(IOService *provider)
 
 	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
 	bool taken = (gDwc3Controller != NULL);
-	if (!taken) gDwc3Controller = this;
 	IOSimpleLockUnlockEnableInterrupt(glock, saved);
 	if (taken) {
 		SWEET_LOG_WARN("SWEET DWC3: planID=L2-3a phase=start result=%d detail=already-owned\n",
@@ -399,9 +398,6 @@ IOQcomDWC3::start(IOService *provider)
 	fGccPrimBase = dwc3MapMMIO(fGccPrimPa, kIOQcomDwc3GccPageSize);
 	fGccRefBase  = dwc3MapMMIO(fGccRefPa, kIOQcomDwc3GccPageSize);
 	if (!fGccPrimBase || !fGccRefBase) {
-		saved = IOSimpleLockLockDisableInterrupt(glock);
-		if (gDwc3Controller == this) gDwc3Controller = NULL;
-		IOSimpleLockUnlockEnableInterrupt(glock, saved);
 		SWEET_LOG_ERROR("SWEET DWC3: planID=L2-3a phase=start result=%d detail=gcc-map-failed\n",
 		    kIOReturnNoMemory);
 		releaseResources();
@@ -420,6 +416,23 @@ IOQcomDWC3::start(IOService *provider)
 	IOQcomDwc3PowerPlaneState pmState;
 	memset(&pmState, 0, sizeof(pmState));
 	copyPowerPlaneState(&pmState);
+
+	/* Ready-before-publish: expose singleton ONLY after MMIO map, fReady, and power plane. */
+	saved = IOSimpleLockLockDisableInterrupt(glock);
+	taken = (gDwc3Controller != NULL);
+	if (!taken) gDwc3Controller = this;
+	IOSimpleLockUnlockEnableInterrupt(glock, saved);
+	if (taken) {
+		IOLockLock(fLock);
+		fReady = false;
+		IOLockUnlock(fLock);
+		SWEET_LOG_WARN("SWEET DWC3: planID=L2-3a phase=start result=%d detail=already-owned\n",
+		    kIOReturnBusy);
+		releaseResources();
+		IOService::stop(provider);
+		fSuperStarted = false;
+		return false;
+	}
 
 	setProperty("SweetDwc3ABI", (unsigned long long)kIOQcomDwc3AbiVersion, 32);
 	registerService();

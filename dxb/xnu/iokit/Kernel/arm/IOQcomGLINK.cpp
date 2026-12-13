@@ -5,6 +5,7 @@
 
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 
+#include "IOQcomServiceReady.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <libkern/c++/OSData.h>
@@ -78,24 +79,7 @@ glinkReadU32Prop(IOService *provider, const char *key, uint32_t *out)
 	return true;
 }
 
-static IOSimpleLock *
-glinkGlobalLock(void)
-{
-	static IOSimpleLock *gLock = NULL;
-	IOSimpleLock *cur = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
-	if (cur) return cur;
-	IOSimpleLock *fresh = IOSimpleLockAlloc();
-	if (!fresh) return NULL;
-	IOSimpleLock *expected = NULL;
-	if (__atomic_compare_exchange_n(&gLock, &expected, fresh, false,
-	    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-		return fresh;
-	}
-	IOSimpleLockFree(fresh);
-	return expected;
-}
-
-static IOQcomGLINK *gGlinkController = NULL;
+static IOQcomSingletonSlot<IOQcomGLINK> gGlinkSlot = { NULL, NULL };
 
 } /* namespace */
 
@@ -105,13 +89,19 @@ static_assert(sizeof(IOQcomGLINK) <= (16u * 1024u), "IOQcomGLINK exceeds XNU 16 
 IOQcomGLINK *
 IOQcomGLINK::copyController(void)
 {
-	IOSimpleLock *glock = glinkGlobalLock();
-	if (!glock) return NULL;
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-	IOQcomGLINK *ctrl = gGlinkController;
-	if (ctrl) ctrl->retain();
-	IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	return ctrl;
+	return gGlinkSlot.copy();
+}
+
+IONotifier *
+IOQcomGLINK::watchController(IOQcomGlinkReadyCallback cb, void *ctx)
+{
+	return ioQcomWatchService<IOQcomGLINK>("IOQcomGLINK", cb, ctx);
+}
+
+IOQcomGLINK *
+IOQcomGLINK::waitForController(uint64_t timeoutNs)
+{
+	return ioQcomWaitForService<IOQcomGLINK>("IOQcomGLINK", gGlinkSlot, timeoutNs);
 }
 
 const IOQcomGlinkEdgeConfig *
@@ -1633,26 +1623,35 @@ IOQcomGLINK::teardownInterrupts(void)
 }
 
 bool
-IOQcomGLINK::depMatchedHandler(void *target, void *refCon,
-    IOService *newService, IONotifier *notifier)
+IOQcomGLINK::smemMatchedHandler(void *ctx, IOQcomSMEM *smem)
 {
-	(void)notifier;
-	IOQcomGLINK *self = (IOQcomGLINK *)target;
-	if (!self || !newService || !self->fStateLock) return true;
-	uintptr_t which = (uintptr_t)refCon;
+	IOQcomGLINK *self = (IOQcomGLINK *)ctx;
+	if (!self || !smem || !self->fStateLock) return true;
 
 	IOLockLock(self->fStateLock);
 	if (self->fStopping) {
 		IOLockUnlock(self->fStateLock);
 		return false;
 	}
-	if (which == 0u) {
-		IOQcomSMEM *smem = OSDynamicCast(IOQcomSMEM, newService);
-		if (smem && !self->fSmem) { smem->retain(); self->fSmem = smem; }
-	} else {
-		IOQcomAPCS *apcs = OSDynamicCast(IOQcomAPCS, newService);
-		if (apcs && !self->fApcs) { apcs->retain(); self->fApcs = apcs; }
+	if (!self->fSmem) { smem->retain(); self->fSmem = smem; }
+	IOLockUnlock(self->fStateLock);
+
+	self->tryScheduleInitWork();
+	return false;
+}
+
+bool
+IOQcomGLINK::apcsMatchedHandler(void *ctx, IOQcomAPCS *apcs)
+{
+	IOQcomGLINK *self = (IOQcomGLINK *)ctx;
+	if (!self || !apcs || !self->fStateLock) return true;
+
+	IOLockLock(self->fStateLock);
+	if (self->fStopping) {
+		IOLockUnlock(self->fStateLock);
+		return false;
 	}
+	if (!self->fApcs) { apcs->retain(); self->fApcs = apcs; }
 	IOLockUnlock(self->fStateLock);
 
 	self->tryScheduleInitWork();
@@ -1759,18 +1758,7 @@ IOQcomGLINK::start(IOService *provider)
 		}
 	}
 
-	IOSimpleLock *glock = glinkGlobalLock();
-	if (!glock) {
-		releaseResources();
-		IOService::stop(provider);
-		fSuperStarted = false;
-		return false;
-	}
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-	bool taken = (gGlinkController != NULL);
-	if (!taken) gGlinkController = this;
-	IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	if (taken) {
+	if (gGlinkSlot.isOwned()) {
 		SWEET_LOG_WARN("SWEET GLINK: planID=H4 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
 		releaseResources();
@@ -1794,23 +1782,23 @@ IOQcomGLINK::start(IOService *provider)
 	bool needApcs = (fApcs == NULL);
 	IOLockUnlock(fStateLock);
 
+	if (!gGlinkSlot.publish(this)) {
+		shutdown();
+		SWEET_LOG_WARN("SWEET GLINK: planID=H4 phase=start result=%d detail=already-owned\n",
+		    kIOReturnBusy);
+		releaseResources();
+		IOService::stop(provider);
+		fSuperStarted = false;
+		return false;
+	}
+
 	if (needSmem) {
-		OSDictionary *m = IOService::serviceMatching("IOQcomSMEM");
-		if (m) {
-			fSmemNotifier = IOService::addMatchingNotification(
-			    gIOFirstPublishNotification, m,
-			    &IOQcomGLINK::depMatchedHandler, this, (void *)(uintptr_t)0u);
-			m->release();
-		}
+		fSmemNotifier = IOQcomSMEM::watchController(
+		    &IOQcomGLINK::smemMatchedHandler, this);
 	}
 	if (needApcs) {
-		OSDictionary *m = IOService::serviceMatching("IOQcomAPCS");
-		if (m) {
-			fApcsNotifier = IOService::addMatchingNotification(
-			    gIOFirstPublishNotification, m,
-			    &IOQcomGLINK::depMatchedHandler, this, (void *)(uintptr_t)1u);
-			m->release();
-		}
+		fApcsNotifier = IOQcomAPCS::watchController(
+		    &IOQcomGLINK::apcsMatchedHandler, this);
 	}
 
 	tryScheduleInitWork();
@@ -1863,6 +1851,7 @@ IOQcomGLINK::copyEdgeSnapshot(uint32_t edgeIdx, IOQcomGlinkEdgeSnapshot *out)
 void
 IOQcomGLINK::shutdown(void)
 {
+	gGlinkSlot.unpublish(this);
 	__atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
 	if (fStateLock) {
 		IOLockLock(fStateLock);
@@ -1878,13 +1867,6 @@ IOQcomGLINK::shutdown(void)
 		if (fEdges[i].deliverCall) thread_call_cancel_wait(fEdges[i].deliverCall);
 	}
 	if (fInitCall) thread_call_cancel_wait(fInitCall);
-
-	IOSimpleLock *glock = glinkGlobalLock();
-	if (glock) {
-		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-		if (gGlinkController == this) gGlinkController = NULL;
-		IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	}
 }
 
 void

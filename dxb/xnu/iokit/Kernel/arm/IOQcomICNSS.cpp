@@ -5,6 +5,7 @@
 
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 
+#include "IOQcomServiceReady.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -72,24 +73,7 @@ icnssReadU64Prop(IOService *provider, const char *key, uint64_t *out)
 	return true;
 }
 
-static IOSimpleLock *
-icnssGlobalLock(void)
-{
-	static IOSimpleLock *gLock = NULL;
-	IOSimpleLock *cur = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
-	if (cur) return cur;
-	IOSimpleLock *fresh = IOSimpleLockAlloc();
-	if (!fresh) return NULL;
-	IOSimpleLock *expected = NULL;
-	if (__atomic_compare_exchange_n(&gLock, &expected, fresh, false,
-	    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-		return fresh;
-	}
-	IOSimpleLockFree(fresh);
-	return expected;
-}
-
-static IOQcomICNSS *gIcnssController = NULL;
+static IOQcomSingletonSlot<IOQcomICNSS> gIcnssSlot = { NULL, NULL };
 
 } /* namespace */
 
@@ -309,13 +293,7 @@ static_assert(sizeof(IOQcomICNSS) <= (16u * 1024u), "IOQcomICNSS exceeds XNU 16 
 IOQcomICNSS *
 IOQcomICNSS::copyController(void)
 {
-	IOSimpleLock *glock = icnssGlobalLock();
-	if (!glock) return NULL;
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-	IOQcomICNSS *ctrl = gIcnssController;
-	if (ctrl) ctrl->retain();
-	IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	return ctrl;
+	return gIcnssSlot.copy();
 }
 
 const IOQcomIcnssVrmRailSpec *
@@ -992,14 +970,10 @@ IOQcomICNSS::pdrIndTrampoline(void *ctx, uint32_t srcNode, uint32_t srcPort,
 }
 
 bool
-IOQcomICNSS::depMatchedHandler(void *target, void *refCon,
-    IOService *newService, IONotifier *notifier)
+IOQcomICNSS::qrtrMatchedHandler(void *ctx, IOQcomQRTR *qrtr)
 {
-	(void)refCon; (void)notifier;
-	IOQcomICNSS *self = (IOQcomICNSS *)target;
-	if (!self || !newService || !self->fLock) return true;
-	IOQcomQRTR *qrtr = OSDynamicCast(IOQcomQRTR, newService);
-	if (!qrtr) return true;
+	IOQcomICNSS *self = (IOQcomICNSS *)ctx;
+	if (!self || !qrtr || !self->fLock) return true;
 
 	IOLockLock(self->fLock);
 	if (self->fStopping) {
@@ -1504,18 +1478,7 @@ IOQcomICNSS::start(IOService *provider)
 		return false;
 	}
 
-	IOSimpleLock *glock = icnssGlobalLock();
-	if (!glock) {
-		releaseResources();
-		IOService::stop(provider);
-		fSuperStarted = false;
-		return false;
-	}
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-	bool taken = (gIcnssController != NULL);
-	if (!taken) gIcnssController = this;
-	IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	if (taken) {
+	if (gIcnssSlot.isOwned()) {
 		SWEET_LOG_WARN("SWEET ICNSS: planID=W0 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
 		releaseResources();
@@ -1541,6 +1504,16 @@ IOQcomICNSS::start(IOService *provider)
 	bool needQrtr = (fQrtr == NULL);
 	IOLockUnlock(fLock);
 
+	if (!gIcnssSlot.publish(this)) {
+		shutdown();
+		SWEET_LOG_WARN("SWEET ICNSS: planID=W0 phase=start result=%d detail=already-owned\n",
+		    kIOReturnBusy);
+		releaseResources();
+		IOService::stop(provider);
+		fSuperStarted = false;
+		return false;
+	}
+
 	SWEET_LOG_INFO(
 	    "SWEET ICNSS: planID=W0 phase=ready result=0 mode=%u reg=%#llx/%#llx ce=%u(%u..%u) sid=%#x/%#x msa=%#llx/%#llx writes=0\n",
 	    fMode, (unsigned long long)fMmioBase, (unsigned long long)fMmioSize,
@@ -1554,13 +1527,8 @@ IOQcomICNSS::start(IOService *provider)
 	}
 
 	if (needQrtr) {
-		OSDictionary *m = IOService::serviceMatching("IOQcomQRTR");
-		if (m) {
-			fQrtrNotifier = IOService::addMatchingNotification(
-			    gIOFirstPublishNotification, m,
-			    &IOQcomICNSS::depMatchedHandler, this, NULL);
-			m->release();
-		}
+		fQrtrNotifier = IOQcomQRTR::watchController(
+		    &IOQcomICNSS::qrtrMatchedHandler, this);
 	}
 
 	tryScheduleBindWork();
@@ -1712,12 +1680,7 @@ IOQcomICNSS::shutdown(void)
 	(void)rpmh; (void)rpmhCid;
 #endif
 
-	IOSimpleLock *glock = icnssGlobalLock();
-	if (glock) {
-		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-		if (gIcnssController == this) gIcnssController = NULL;
-		IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	}
+	gIcnssSlot.unpublish(this);
 }
 
 void

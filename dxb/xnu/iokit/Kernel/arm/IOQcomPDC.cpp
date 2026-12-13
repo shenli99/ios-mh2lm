@@ -298,9 +298,6 @@ IOQcomPDC::start(IOService *provider)
 	/* Single hardware owner: refuse a competing instance before mapping MMIO. */
 	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
 	bool taken = (gPdcController != NULL);
-	if (!taken) {
-		gPdcController = this;
-	}
 	IOSimpleLockUnlockEnableInterrupt(glock, saved);
 	if (taken) {
 		SWEET_LOG_WARN("SWEET PDC: planID=P1P2 phase=start result=%d detail=already-owned\n",
@@ -318,9 +315,6 @@ IOQcomPDC::start(IOService *provider)
 		uint64_t pa = (uint64_t)mem->getPhysicalAddress();
 		uint64_t sz = (uint64_t)mem->getLength();
 		if (pa != kIOQcomPdcPa || sz < kIOQcomPdcSize) {
-			saved = IOSimpleLockLockDisableInterrupt(glock);
-			if (gPdcController == this) gPdcController = NULL;
-			IOSimpleLockUnlockEnableInterrupt(glock, saved);
 			SWEET_LOG_ERROR("SWEET PDC: planID=P1P2 phase=start result=%d detail=invalid-adt-reg pa=%#llx sz=%#llx\n",
 			    kIOReturnBadArgument, (unsigned long long)pa, (unsigned long long)sz);
 			releaseResources();
@@ -334,9 +328,6 @@ IOQcomPDC::start(IOService *provider)
 #endif
 	fBase = pdcMapMMIO(mapPa, mapSize);
 	if (!fBase) {
-		saved = IOSimpleLockLockDisableInterrupt(glock);
-		if (gPdcController == this) gPdcController = NULL;
-		IOSimpleLockUnlockEnableInterrupt(glock, saved);
 		SWEET_LOG_ERROR("SWEET PDC: planID=P1P2 phase=start result=%d detail=map-failed pa=%#x\n",
 		    kIOReturnNoMemory, (unsigned)kIOQcomPdcPa);
 		releaseResources();
@@ -362,6 +353,25 @@ IOQcomPDC::start(IOService *provider)
 	IOSimpleLockUnlockEnableInterrupt(fLock, fSaved);
 
 	(void)attachPowerPlane(provider);
+
+	/* Ready-before-publish: expose singleton ONLY after MMIO map and fReady = true. */
+	saved = IOSimpleLockLockDisableInterrupt(glock);
+	taken = (gPdcController != NULL);
+	if (!taken) {
+		gPdcController = this;
+	}
+	IOSimpleLockUnlockEnableInterrupt(glock, saved);
+	if (taken) {
+		fSaved = IOSimpleLockLockDisableInterrupt(fLock);
+		fReady = false;
+		IOSimpleLockUnlockEnableInterrupt(fLock, fSaved);
+		SWEET_LOG_WARN("SWEET PDC: planID=P1P2 phase=start result=%d detail=already-owned\n",
+		    kIOReturnBusy);
+		releaseResources();
+		IOService::stop(provider);
+		fSuperStarted = false;
+		return false;
+	}
 
 	IOQcomPdcPowerPlaneState pm = {};
 	fillPowerPlaneState(&pm);

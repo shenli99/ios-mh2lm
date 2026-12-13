@@ -5,6 +5,7 @@
 
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 
+#include "IOQcomServiceReady.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <libkern/c++/OSData.h>
@@ -32,24 +33,7 @@ qrtrReadU32Prop(IOService *provider, const char *key, uint32_t *out)
 	return true;
 }
 
-static IOSimpleLock *
-qrtrGlobalLock(void)
-{
-	static IOSimpleLock *gLock = NULL;
-	IOSimpleLock *cur = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
-	if (cur) return cur;
-	IOSimpleLock *fresh = IOSimpleLockAlloc();
-	if (!fresh) return NULL;
-	IOSimpleLock *expected = NULL;
-	if (__atomic_compare_exchange_n(&gLock, &expected, fresh, false,
-	    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-		return fresh;
-	}
-	IOSimpleLockFree(fresh);
-	return expected;
-}
-
-static IOQcomQRTR *gQrtrController = NULL;
+static IOQcomSingletonSlot<IOQcomQRTR> gQrtrSlot = { NULL, NULL };
 
 } /* namespace */
 
@@ -59,13 +43,19 @@ static_assert(sizeof(IOQcomQRTR) <= (16u * 1024u), "IOQcomQRTR exceeds XNU 16 Ki
 IOQcomQRTR *
 IOQcomQRTR::copyController(void)
 {
-	IOSimpleLock *glock = qrtrGlobalLock();
-	if (!glock) return NULL;
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-	IOQcomQRTR *ctrl = gQrtrController;
-	if (ctrl) ctrl->retain();
-	IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	return ctrl;
+	return gQrtrSlot.copy();
+}
+
+IONotifier *
+IOQcomQRTR::watchController(IOQcomQrtrReadyCallback cb, void *ctx)
+{
+	return ioQcomWatchService<IOQcomQRTR>("IOQcomQRTR", cb, ctx);
+}
+
+IOQcomQRTR *
+IOQcomQRTR::waitForController(uint64_t timeoutNs)
+{
+	return ioQcomWaitForService<IOQcomQRTR>("IOQcomQRTR", gQrtrSlot, timeoutNs);
 }
 
 bool
@@ -1077,14 +1067,10 @@ IOQcomQRTR::copyEdgeServices(uint32_t edgeIdx, IOQcomQrtrServiceInfo *out,
 /* ---- IOService Lifecycle & Async GLINK Binding ---- */
 
 bool
-IOQcomQRTR::depMatchedHandler(void *target, void *refCon,
-    IOService *newService, IONotifier *notifier)
+IOQcomQRTR::glinkMatchedHandler(void *ctx, IOQcomGLINK *gl)
 {
-	(void)refCon; (void)notifier;
-	IOQcomQRTR *self = (IOQcomQRTR *)target;
-	if (!self || !newService || !self->fLock) return true;
-	IOQcomGLINK *gl = OSDynamicCast(IOQcomGLINK, newService);
-	if (!gl) return true;
+	IOQcomQRTR *self = (IOQcomQRTR *)ctx;
+	if (!self || !gl || !self->fLock) return true;
 
 	IOLockLock(self->fLock);
 	if (self->fStopping) {
@@ -1208,18 +1194,7 @@ IOQcomQRTR::start(IOService *provider)
 		return false;
 	}
 
-	IOSimpleLock *glock = qrtrGlobalLock();
-	if (!glock) {
-		releaseResources();
-		IOService::stop(provider);
-		fSuperStarted = false;
-		return false;
-	}
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-	bool taken = (gQrtrController != NULL);
-	if (!taken) gQrtrController = this;
-	IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	if (taken) {
+	if (gQrtrSlot.isOwned()) {
 		SWEET_LOG_WARN("SWEET QRTR: planID=H5 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
 		releaseResources();
@@ -1237,14 +1212,19 @@ IOQcomQRTR::start(IOService *provider)
 	bool needGlink = (fGlink == NULL);
 	IOLockUnlock(fLock);
 
+	if (!gQrtrSlot.publish(this)) {
+		shutdown();
+		SWEET_LOG_WARN("SWEET QRTR: planID=H5 phase=start result=%d detail=already-owned\n",
+		    kIOReturnBusy);
+		releaseResources();
+		IOService::stop(provider);
+		fSuperStarted = false;
+		return false;
+	}
+
 	if (needGlink) {
-		OSDictionary *m = IOService::serviceMatching("IOQcomGLINK");
-		if (m) {
-			fGlinkNotifier = IOService::addMatchingNotification(
-			    gIOFirstPublishNotification, m,
-			    &IOQcomQRTR::depMatchedHandler, this, NULL);
-			m->release();
-		}
+		fGlinkNotifier = IOQcomGLINK::watchController(
+		    &IOQcomQRTR::glinkMatchedHandler, this);
 	}
 
 	tryScheduleBindWork();
@@ -1294,6 +1274,7 @@ IOQcomQRTR::copySnapshot(IOQcomQrtrSnapshot *out)
 void
 IOQcomQRTR::shutdown(void)
 {
+	gQrtrSlot.unpublish(this);
 	__atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
 	if (fLock) {
 		IOLockLock(fLock);
@@ -1306,12 +1287,6 @@ IOQcomQRTR::shutdown(void)
 	}
 	if (fBindCall) {
 		thread_call_cancel_wait(fBindCall);
-	}
-	IOSimpleLock *glock = qrtrGlobalLock();
-	if (glock) {
-		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-		if (gQrtrController == this) gQrtrController = NULL;
-		IOSimpleLockUnlockEnableInterrupt(glock, saved);
 	}
 }
 

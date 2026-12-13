@@ -5,6 +5,7 @@
 
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 
+#include "IOQcomServiceReady.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -114,24 +115,7 @@ pilReadU32Prop(IOService *provider, const char *key, uint32_t *out)
 	return true;
 }
 
-static IOSimpleLock *
-pilGlobalLock(void)
-{
-	static IOSimpleLock *gLock = NULL;
-	IOSimpleLock *cur = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
-	if (cur) return cur;
-	IOSimpleLock *fresh = IOSimpleLockAlloc();
-	if (!fresh) return NULL;
-	IOSimpleLock *expected = NULL;
-	if (__atomic_compare_exchange_n(&gLock, &expected, fresh, false,
-	    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-		return fresh;
-	}
-	IOSimpleLockFree(fresh);
-	return expected;
-}
-
-static IOQcomPIL *gPilController = NULL;
+static IOQcomSingletonSlot<IOQcomPIL> gPilSlot = { NULL, NULL };
 
 struct PilCarveMapHandle {
 	IOMemoryDescriptor *desc;
@@ -852,13 +836,7 @@ static_assert(sizeof(IOQcomPIL) <= (16u * 1024u), "IOQcomPIL exceeds XNU 16 KiB 
 IOQcomPIL *
 IOQcomPIL::copyController(void)
 {
-	IOSimpleLock *glock = pilGlobalLock();
-	if (!glock) return NULL;
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-	IOQcomPIL *ctrl = gPilController;
-	if (ctrl) ctrl->retain();
-	IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	return ctrl;
+	return gPilSlot.copy();
 }
 
 const IOQcomPilSubsysConfig *
@@ -2396,18 +2374,7 @@ IOQcomPIL::start(IOService *provider)
 		return false;
 	}
 
-	IOSimpleLock *glock = pilGlobalLock();
-	if (!glock) {
-		releaseResources();
-		IOService::stop(provider);
-		fSuperStarted = false;
-		return false;
-	}
-	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-	bool taken = (gPilController != NULL);
-	if (!taken) gPilController = this;
-	IOSimpleLockUnlockEnableInterrupt(glock, saved);
-	if (taken) {
+	if (gPilSlot.isOwned()) {
 		SWEET_LOG_WARN("SWEET PIL: planID=P0 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
 		releaseResources();
@@ -2423,6 +2390,16 @@ IOQcomPIL::start(IOService *provider)
 	fReady = true;
 	IOLockUnlock(fLock);
 
+	if (!gPilSlot.publish(this)) {
+		shutdown();
+		SWEET_LOG_WARN("SWEET PIL: planID=P0 phase=start result=%d detail=already-owned\n",
+		    kIOReturnBusy);
+		releaseResources();
+		IOService::stop(provider);
+		fSuperStarted = false;
+		return false;
+	}
+
 	if (sweet_ufs_ctrl_register_ready_callback(&IOQcomPIL::ufsReadyTrampoline, this) == 0) {
 		fUfsCbRegistered = true;
 	}
@@ -2436,6 +2413,7 @@ IOQcomPIL::start(IOService *provider)
 void
 IOQcomPIL::shutdown(void)
 {
+	gPilSlot.unpublish(this);
 	__atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
 	if (fUfsCbRegistered) {
 		sweet_ufs_ctrl_unregister_ready_callback(&IOQcomPIL::ufsReadyTrampoline, this);
@@ -2448,12 +2426,6 @@ IOQcomPIL::shutdown(void)
 	}
 	if (fDryRunCall) {
 		thread_call_cancel_wait(fDryRunCall);
-	}
-	IOSimpleLock *glock = pilGlobalLock();
-	if (glock) {
-		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-		if (gPilController == this) gPilController = NULL;
-		IOSimpleLockUnlockEnableInterrupt(glock, saved);
 	}
 }
 
