@@ -19,12 +19,19 @@
 #include <net/if_media.h>
 #include <net/if_types.h>
 #include <net/kpi_interface.h>
+#include <netinet/in.h>
 #include <sys/errno.h>
+#include <sys/fcntl.h>
 #include <sys/kern_event.h>
 #include <sys/kpi_mbuf.h>
+#include <sys/mount.h>
 #include <sys/proc.h>
 #include <sys/sockio.h>
 #include <sys/systm.h>
+#include <sys/uio.h>
+#include <sys/vnode.h>
+#include <sys/vnode_if.h>
+#include <sys/vnode_internal.h>
 #include "sweet_log_level.h"
 #include "sweet_wifi_bridge.h"
 
@@ -41,7 +48,89 @@ static struct {
 	uint64_t tx_drop;
 	uint64_t rx_ok;
 	uint64_t rx_drop;
+	uint32_t tx_trace_cnt;
+	uint32_t rx_trace_cnt;
+	uint32_t ioctl_log_cnt;
 } g_wifi_net;
+
+/*
+ * On iOS, configd's InterfaceNamer only creates a default Wi-Fi DHCP network service
+ * for interfaces appearing after first boot when com.apple.InterfaceNamer.control.plist
+ * sets ConfigureNewInterfaces = true. Because our HFS+ rootfs already has a pre-existing
+ * preferences.plist without en0 (and WCN3990 attaches en0 after configd starts), ensure
+ * the control plist exists right after rootfs mount (before launchd/configd launch).
+ */
+void
+sweet_wifi_ensure_ifnamer_control(void)
+{
+	static const char kPath[] =
+	    "/private/var/preferences/SystemConfiguration/com.apple.InterfaceNamer.control.plist";
+	static const char kPlist[] =
+	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+	    "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+	    "<plist version=\"1.0\">\n"
+	    "<dict>\n"
+	    "\t<key>ConfigureNewInterfaces</key>\n"
+	    "\t<true/>\n"
+	    "</dict>\n"
+	    "</plist>\n";
+
+	vfs_context_t ctx = vfs_context_kernel();
+	vnode_t vp = NULLVP;
+	int err = vnode_open(kPath, (FREAD | O_NOFOLLOW), 0, 0, &vp, ctx);
+	if (err == 0 && vp != NULLVP) {
+		(void)vnode_close(vp, FREAD, ctx);
+		SWEET_LOG_INFO("SWEET WIFI: planID=W5 phase=ifnamer-ctl result=0 action=exists\n");
+		return;
+	}
+
+	vp = NULLVP;
+	err = vnode_open(kPath, (O_CREAT | FWRITE | O_NOFOLLOW), 0644, 0, &vp, ctx);
+	if (err != 0 || vp == NULLVP) {
+		SWEET_LOG_INFO("SWEET WIFI: planID=W5 phase=ifnamer-ctl result=%d action=open-fail\n", err);
+		return;
+	}
+	(void)vnode_setsize(vp, (off_t)0, 0, ctx);
+	int resid = 0;
+	int wrLen = (int)(sizeof(kPlist) - 1u);
+	err = vn_rdwr(UIO_WRITE, vp, __DECONST(caddr_t, kPlist), wrLen, (off_t)0,
+	    UIO_SYSSPACE, IO_UNIT | IO_NOAUTH, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+	(void)VNOP_FSYNC(vp, MNT_WAIT, ctx);
+	(void)vnode_close(vp, FWRITE, ctx);
+	SWEET_LOG_INFO("SWEET WIFI: planID=W5 phase=ifnamer-ctl result=%d action=created bytes=%d\n",
+	    err, wrLen - resid);
+}
+
+static void
+sweet_wifi_trace_eth(const char *dir, const uint8_t *frame, uint32_t len, uint32_t *counter, bool ok)
+{
+	uint32_t idx = __atomic_fetch_add(counter, 1u, __ATOMIC_RELAXED);
+	if (idx >= 24u || !frame || len < ETHER_HDR_LEN) return;
+	uint16_t ethType = (uint16_t)(((uint16_t)frame[12] << 8) | frame[13]);
+	if (ethType == ETHERTYPE_IP && len >= ETHER_HDR_LEN + 20u) {
+		const uint8_t *ip = frame + ETHER_HDR_LEN;
+		uint32_t ihl = (uint32_t)(ip[0] & 0x0fu) * 4u;
+		uint8_t proto = ip[9];
+		uint16_t sp = 0u, dp = 0u;
+		if ((proto == IPPROTO_UDP || proto == IPPROTO_TCP) && ihl >= 20u &&
+		    ETHER_HDR_LEN + ihl + 4u <= len) {
+			const uint8_t *l4 = ip + ihl;
+			sp = (uint16_t)(((uint16_t)l4[0] << 8) | l4[1]);
+			dp = (uint16_t)(((uint16_t)l4[2] << 8) | l4[3]);
+		}
+		SWEET_LOG_INFO(
+		    "SWEET WIFI: planID=W4b phase=en0-pkt dir=%s ok=%u len=%u IPv4 p=%u %u.%u.%u.%u:%u->%u.%u.%u.%u:%u\n",
+		    dir, ok ? 1u : 0u, (unsigned)len, (unsigned)proto,
+		    ip[12], ip[13], ip[14], ip[15], (unsigned)sp,
+		    ip[16], ip[17], ip[18], ip[19], (unsigned)dp);
+	} else {
+		SWEET_LOG_INFO(
+		    "SWEET WIFI: planID=W4b phase=en0-pkt dir=%s ok=%u len=%u et=%#x dst=%02x:%02x:%02x:%02x:%02x:%02x\n",
+		    dir, ok ? 1u : 0u, (unsigned)len, (unsigned)ethType,
+		    frame[0], frame[1], frame[2], frame[3], frame[4], frame[5]);
+	}
+}
 
 static void
 sweet_wifi_post_dl_link_event(ifnet_t ifp, uint32_t code)
@@ -76,6 +165,7 @@ sweet_wifi_net_output(ifnet_t ifp, mbuf_t packet)
 			lck_mtx_lock(&g_wifi_net_tx_lock);
 			sent = (sweet_wcn3990_tx_eth(frame, (uint32_t)len) == 0);
 			lck_mtx_unlock(&g_wifi_net_tx_lock);
+			sweet_wifi_trace_eth("tx", frame, (uint32_t)len, &g_wifi_net.tx_trace_cnt, sent);
 		}
 	}
 
@@ -123,6 +213,7 @@ sweet_wifi_net_input(const uint8_t *ethFrame, uint32_t len)
 	stats.packets_in = 1;
 	stats.bytes_in   = len;
 	__atomic_fetch_add(&g_wifi_net.rx_ok, 1ULL, __ATOMIC_RELAXED);
+	sweet_wifi_trace_eth("rx", ethFrame, len, &g_wifi_net.rx_trace_cnt, true);
 	ifnet_input(ifp, packet, &stats);
 }
 
@@ -134,10 +225,13 @@ sweet_wifi_net_set_link(bool up)
 	bool prev = __atomic_exchange_n(&g_wifi_net.link_up, up, __ATOMIC_ACQ_REL);
 	if (prev == up) return;
 
-	SWEET_LOG_INFO("SWEET WIFI: planID=W4b phase=en0-link up=%u tx=%llu rx=%llu\n",
-	    up ? 1u : 0u,
+	SWEET_LOG_INFO(
+	    "SWEET WIFI: planID=W4b phase=en0-link up=%u flags=%#x tx=%llu tx_drop=%llu rx=%llu rx_drop=%llu\n",
+	    up ? 1u : 0u, (unsigned)ifnet_flags(ifp),
 	    (unsigned long long)__atomic_load_n(&g_wifi_net.tx_ok, __ATOMIC_RELAXED),
-	    (unsigned long long)__atomic_load_n(&g_wifi_net.rx_ok, __ATOMIC_RELAXED));
+	    (unsigned long long)__atomic_load_n(&g_wifi_net.tx_drop, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&g_wifi_net.rx_ok, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&g_wifi_net.rx_drop, __ATOMIC_RELAXED));
 	sweet_wifi_post_dl_link_event(ifp, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
 }
 
@@ -188,7 +282,21 @@ sweet_wifi_net_ioctl(ifnet_t ifp, u_long command, void *data)
 		break;
 	default:
 		error = sweet_apple80211_ioctl(command, data);
-		break;
+		return error;
+	}
+	if (command == SIOCSIFADDR || command == SIOCSIFFLAGS ||
+	    command == SIOCGIFMEDIA32 || command == SIOCGIFMEDIA64) {
+		uint32_t cnt = __atomic_fetch_add(&g_wifi_net.ioctl_log_cnt, 1u, __ATOMIC_RELAXED);
+		if (cnt < 32u) {
+			char who[24];
+			memset(who, 0, sizeof(who));
+			proc_selfname(who, sizeof(who));
+			SWEET_LOG_INFO(
+			    "SWEET WIFI: planID=W4b phase=en0-ioctl cmd=%#lx flags=%#x link=%u err=%d proc=%s\n",
+			    (unsigned long)command, (unsigned)ifnet_flags(ifp),
+			    __atomic_load_n(&g_wifi_net.link_up, __ATOMIC_ACQUIRE) ? 1u : 0u,
+			    error, who);
+		}
 	}
 	return error;
 }

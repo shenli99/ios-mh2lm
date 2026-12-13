@@ -337,10 +337,11 @@ enum WcnStaState : uint8_t {
 };
 
 enum WcnLinkEventType : uint8_t {
-	kWcnLinkEvScanDone  = 1u,
-	kWcnLinkEvAssocDone = 2u,
-	kWcnLinkEvLinkUp    = 3u,
-	kWcnLinkEvLinkDown  = 4u,
+	kWcnLinkEvScanDone     = 1u,
+	kWcnLinkEvAssocDone    = 2u,
+	kWcnLinkEvLinkUp       = 3u,
+	kWcnLinkEvLinkDown     = 4u,
+	kWcnLinkEvPowerChanged = 5u,
 };
 
 typedef void (*WcnRxDataFn)(void *ctx, const uint8_t *ethFrame, uint32_t len);
@@ -522,7 +523,8 @@ bool ioQcomWcnEncodeWmiScanChanList(const uint16_t *freqsMhz, uint32_t count,
     uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 bool ioQcomWcnEncodeWmiStartScan(uint32_t vdevId, uint32_t scanId,
     const uint16_t *freqsMhz, uint32_t count, const uint8_t mac[6],
-    uint8_t *buf, uint32_t cap, uint32_t *lenOut, bool passive = false);
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut, bool passive = false,
+    const uint8_t *ssid = NULL, uint32_t ssidLen = 0u, bool connected = false);
 bool ioQcomWcnEncodeWmiStopScan(uint32_t vdevId, uint32_t scanId,
     uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 bool ioQcomWcnEncodeWmiRequestStats(uint32_t statsMask, uint32_t vdevId,
@@ -600,12 +602,14 @@ public:
 	virtual ~IOQcomWcn3990(void);
 
 	IOReturn runBringupAndScan(IOQcomICNSS *icnss);
-	IOReturn startRuntime(IOQcomICNSS *icnss);
-	void     stop(void);
+	IOReturn startRuntime(IOQcomICNSS *icnss, bool isRecovery = false);
+	void     stop(bool forRecovery = false);
+	void     abortForRecovery(void);
 	void     copySnapshot(Wcn3990Snapshot *out);
 	uint32_t copyScanResults(WcnScanBss *out, uint32_t maxCount);
 	IOReturn triggerScan(const uint16_t *freqsMhz, uint32_t count,
 	    const uint8_t *ssid = NULL, uint32_t ssidLen = 0u, bool passive = false);
+	void     cancelScan(void);
 	void     clearScanCache(void);
 	bool     copyScanBssAt(uint32_t index, WcnScanBss *out, uint32_t *ageMsOut = NULL);
 	IOReturn joinNetwork(const WcnJoinConfig &cfg);
@@ -684,6 +688,7 @@ private:
 	thread_call_t  fCeWorkCall;
 	uint32_t       fCePendingMask;
 	bool           fStopping;
+	bool           fStopped;
 
 	IOQcomIcnssDmaBuf fRriDma;
 	CePipe            fPipes[kWcnCePipeMax];
@@ -729,8 +734,13 @@ private:
 	bool           fWmiReady;
 	WcnWmiReadyInfo fReadyInfo;
 	bool           fVdevCreated;
+	bool           fScanInProgress;
 	bool           fScanStarted;
 	bool           fScanCompleted;
+	bool           fScanHwDone;
+	bool           fScanAborted;
+	uint32_t       fActiveScanId;
+	uint64_t       fLastScanDoneMs;
 	uint32_t       fScanReason;
 	bool           fW3bReady;
 
@@ -837,9 +847,11 @@ private:
 };
 
 IOReturn      sweet_wcn3990_run_scan(IOQcomICNSS *icnss);
-IOReturn      sweet_wcn3990_start_runtime(IOQcomICNSS *icnss);
+IOReturn      sweet_wcn3990_start_runtime(IOQcomICNSS *icnss, bool isRecovery = false);
 IOQcomWcn3990 *sweet_wcn3990_get_active(void);
 void          sweet_wcn3990_stop(void);
+void          sweet_wcn3990_on_pdr_down(void);
+void          sweet_wcn3990_stop_for_recovery(void);
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */
 #endif /* __cplusplus */

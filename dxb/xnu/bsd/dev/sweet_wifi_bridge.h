@@ -20,10 +20,11 @@ extern "C" {
 #endif
 
 enum {
-	kSweetWifiLinkEvScanDone  = 1,
-	kSweetWifiLinkEvAssocDone = 2,
-	kSweetWifiLinkEvLinkUp    = 3,
-	kSweetWifiLinkEvLinkDown  = 4,
+	kSweetWifiLinkEvScanDone     = 1,
+	kSweetWifiLinkEvAssocDone    = 2,
+	kSweetWifiLinkEvLinkUp       = 3,
+	kSweetWifiLinkEvLinkDown     = 4,
+	kSweetWifiLinkEvPowerChanged = 5,
 };
 
 enum {
@@ -78,6 +79,7 @@ typedef struct {
 void sweet_wlan_iokit_publish(const char *ifname, const uint8_t mac[6]);
 
 /* ---- Implemented by bsd/dev/sweet_wifi_net.c ---- */
+void sweet_wifi_ensure_ifnamer_control(void);
 bool sweet_wifi_net_attach(const uint8_t mac[6]);
 void sweet_wifi_net_detach(void);
 void sweet_wifi_net_input(const uint8_t *ethFrame, uint32_t len);
@@ -97,7 +99,9 @@ bool     sweet_wcn3990_copy_bss(uint32_t index, SweetWifiBss *out);
 bool     sweet_wcn3990_copy_joined(SweetWifiBss *out);
 void     sweet_wcn3990_clear_scan_cache(void);
 int      sweet_wcn3990_tx_eth(const uint8_t *ethFrame, uint32_t len);
-int      sweet_wcn3990_do_scan(const uint16_t *freqsMhz, uint32_t count, bool passive);
+int      sweet_wcn3990_do_scan(const uint16_t *freqsMhz, uint32_t count,
+             const uint8_t *ssid, uint32_t ssidLen, bool passive);
+void     sweet_wcn3990_cancel_scan(void);
 int      sweet_wcn3990_do_join(const SweetWifiJoinReq *req);
 int      sweet_wcn3990_do_leave(void);
 

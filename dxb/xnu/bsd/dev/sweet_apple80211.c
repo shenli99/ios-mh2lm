@@ -351,6 +351,32 @@ sweet_a80211_parse_scan_req(const struct sweet_a80211_scan_request *asked,
 }
 
 A80211_TESTABLE uint32_t
+sweet_a80211_extract_scan_ssid(const struct sweet_a80211_scan_request *asked, uint8_t ssidOut[32])
+{
+	if (!asked || !ssidOut) return 0u;
+	memset(ssidOut, 0, 32u);
+	if (asked->ssid_length > 0u && asked->ssid_length <= 32u) {
+		memcpy(ssidOut, asked->ssid, asked->ssid_length);
+		return asked->ssid_length;
+	}
+	/* Fallback: iOS multi-SSID scan list names[0][56] (either {len, ssid[32]} or {ver=1, len, ssid[32]}). */
+	if (asked->name_count > 0u) {
+		const uint8_t *e = asked->names[0];
+		uint32_t w0 = (uint32_t)e[0] | ((uint32_t)e[1] << 8) | ((uint32_t)e[2] << 16) | ((uint32_t)e[3] << 24);
+		uint32_t w1 = (uint32_t)e[4] | ((uint32_t)e[5] << 8) | ((uint32_t)e[6] << 16) | ((uint32_t)e[7] << 24);
+		if (w0 == 1u && w1 > 0u && w1 <= 32u && e[8] != 0u) {
+			memcpy(ssidOut, e + 8u, w1);
+			return w1;
+		}
+		if (w0 > 0u && w0 <= 32u && e[4] != 0u) {
+			memcpy(ssidOut, e + 4u, w0);
+			return w0;
+		}
+	}
+	return 0u;
+}
+
+A80211_TESTABLE uint32_t
 sweet_a80211_map_join_result(int err)
 {
 	if (err == 0) return 1u;          /* APPLE80211_RESULT_SUCCESS */
@@ -404,8 +430,11 @@ static uint32_t g_sta_work_chan      = 0u;
 static uint16_t g_sta_scan_freqs[64];
 static uint32_t g_sta_scan_count     = 0u;
 static bool     g_sta_scan_passive   = false;
+static uint8_t  g_sta_scan_ssid[32];
+static uint32_t g_sta_scan_ssid_len  = 0u;
 static SweetWifiJoinReq g_sta_join_req;
-static uint32_t g_a80211_log_count   = 0u;
+static uint32_t g_a80211_get_log_cnt = 0u;
+static uint32_t g_a80211_set_log_cnt = 0u;
 
 static void
 a80211_post_event(uint32_t code, const void *data, uint32_t length)
@@ -464,6 +493,8 @@ sweet_apple80211_on_driver_event(uint8_t evType, int32_t statusOrReason)
 		a80211_post_event(kSweetA80211EvSsidChanged, NULL, 0u);
 		a80211_post_event(kSweetA80211EvBssidChanged, NULL, 0u);
 		a80211_post_event(kSweetA80211EvLinkChanged, &lc, (uint32_t)sizeof(lc));
+	} else if (evType == kSweetWifiLinkEvPowerChanged) {
+		a80211_post_event(kSweetA80211EvPowerChanged, NULL, 0u);
 	}
 }
 
@@ -524,15 +555,20 @@ sweet_wifi_sta_worker(void *arg, __unused wait_result_t wr)
 		}
 		if ((work & kStaWorkScan) != 0u) {
 			uint16_t freqs[64];
+			uint8_t  scanSsid[32];
 			uint32_t cnt = g_sta_scan_count;
 			bool passive = g_sta_scan_passive;
+			uint32_t ssidLen = g_sta_scan_ssid_len;
 			if (cnt > 64u) cnt = 64u;
 			if (cnt > 0u) memcpy(freqs, g_sta_scan_freqs, cnt * sizeof(uint16_t));
+			if (ssidLen > 32u) ssidLen = 32u;
+			if (ssidLen > 0u) memcpy(scanSsid, g_sta_scan_ssid, ssidLen);
 			g_sta_work_mask &= ~kStaWorkScan;
 			bool powered = g_sta_powered;
 			lck_mtx_unlock(&g_a80211_lock);
 			if (powered) {
-				(void)sweet_wcn3990_do_scan(cnt > 0u ? freqs : NULL, cnt, passive);
+				(void)sweet_wcn3990_do_scan(cnt > 0u ? freqs : NULL, cnt,
+				    ssidLen > 0u ? scanSsid : NULL, ssidLen, passive);
 			} else {
 				a80211_post_event(kSweetA80211EvScanDone, NULL, 0u);
 			}
@@ -794,16 +830,31 @@ a80211_handle_set(const struct sweet_a80211_req *req)
 		uint16_t freqs[64];
 		uint32_t fcnt = 0u;
 		bool passive = false;
+		uint8_t scanSsid[32];
+		uint32_t scanSsidLen = 0u;
 		if (err == 0) {
 			err = sweet_a80211_parse_scan_req(asked, freqs, &fcnt, &passive);
+			if (err == 0) {
+				scanSsidLen = sweet_a80211_extract_scan_ssid(asked, scanSsid);
+				if (scanSsidLen > 0u) {
+					/* Directed hidden-SSID probe must always be active! */
+					passive = false;
+				}
+			}
 		}
 		kfree_data(asked, sizeof(*asked));
 		if (err != 0) return err;
 
 		lck_mtx_lock(&g_a80211_lock);
+		if (!g_sta_powered) {
+			lck_mtx_unlock(&g_a80211_lock);
+			return ENETDOWN;
+		}
 		g_a80211_result_next = 0u;
 		g_sta_scan_count     = fcnt;
 		g_sta_scan_passive   = passive;
+		g_sta_scan_ssid_len  = scanSsidLen;
+		if (scanSsidLen > 0u) memcpy(g_sta_scan_ssid, scanSsid, scanSsidLen);
 		if (fcnt > 0u) memcpy(g_sta_scan_freqs, freqs, fcnt * sizeof(uint16_t));
 		g_sta_work_mask |= kStaWorkScan;
 		thread_wakeup(&g_sta_work_chan);
@@ -815,11 +866,20 @@ a80211_handle_set(const struct sweet_a80211_req *req)
 		if (req->req_len < sizeof(asked)) return EINVAL;
 		int err = copyin(req->req_data, &asked, sizeof(asked));
 		if (err != 0) return err;
+		bool want = (asked.state[0] != 0u);
 		lck_mtx_lock(&g_a80211_lock);
-		g_sta_want_power = (asked.state[0] != 0u);
+		/* Update g_sta_powered immediately so GET POWER never bounces during async worker latency! */
+		g_sta_want_power = want;
+		g_sta_powered    = want;
+		if (!want) {
+			g_sta_work_mask &= ~(kStaWorkJoin | kStaWorkScan);
+		}
 		g_sta_work_mask |= kStaWorkPower;
 		thread_wakeup(&g_sta_work_chan);
 		lck_mtx_unlock(&g_a80211_lock);
+		if (!want) {
+			sweet_wcn3990_cancel_scan();
+		}
 		return 0;
 	}
 	case 20: { /* ASSOCIATE */
@@ -842,17 +902,22 @@ a80211_handle_set(const struct sweet_a80211_req *req)
 		lck_mtx_lock(&g_a80211_lock);
 		g_a80211_join_result = 0u;
 		g_sta_join_req       = jreq;
+		g_sta_work_mask     &= ~(kStaWorkLeave | kStaWorkScan);
 		g_sta_work_mask     |= kStaWorkJoin;
 		thread_wakeup(&g_sta_work_chan);
 		lck_mtx_unlock(&g_a80211_lock);
 		a80211_zero_mem((volatile uint8_t *)&jreq, sizeof(jreq));
+		/* Abort any in-flight scan immediately so tapping a network never freezes Settings. */
+		sweet_wcn3990_cancel_scan();
 		return 0;
 	}
 	case 22: /* DISASSOCIATE */
 		lck_mtx_lock(&g_a80211_lock);
+		g_sta_work_mask &= ~kStaWorkJoin;
 		g_sta_work_mask |= kStaWorkLeave;
 		thread_wakeup(&g_sta_work_chan);
 		lck_mtx_unlock(&g_a80211_lock);
+		sweet_wcn3990_cancel_scan();
 		return 0;
 	case 90: /* SCANCACHE_CLEAR */
 		sweet_wcn3990_clear_scan_cache();
@@ -875,8 +940,10 @@ sweet_apple80211_ioctl(unsigned long command, void *data)
 	bool isSet = (command == SWEET_SIOCSA80211);
 	int err = isSet ? a80211_handle_set(req) : a80211_handle_get(req);
 
-	uint32_t cnt = __atomic_fetch_add(&g_a80211_log_count, 1u, __ATOMIC_RELAXED);
-	if (cnt < 256u || (isSet && cnt < 512u)) {
+	uint32_t cnt = isSet
+	    ? __atomic_fetch_add(&g_a80211_set_log_cnt, 1u, __ATOMIC_RELAXED)
+	    : __atomic_fetch_add(&g_a80211_get_log_cnt, 1u, __ATOMIC_RELAXED);
+	if ((isSet && cnt < 256u) || (!isSet && cnt < 192u)) {
 		char who[24];
 		memset(who, 0, sizeof(who));
 		proc_selfname(who, sizeof(who));

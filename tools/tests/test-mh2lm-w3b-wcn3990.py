@@ -41,7 +41,9 @@ wcn_cpp = (arm_dir / "IOQcomWcn3990.cpp").read_text()
 # ---- 1. Static architectural invariants ----
 assert "iokit/Kernel/arm/IOQcomWcn3990.cpp" in files_arm64
 assert "iokit/Kernel/arm/IOQcomWpaCrypto.cpp" in files_arm64
-assert "sweet_wcn3990_start_runtime(this)" in icnss_cpp
+assert "sweet_wcn3990_start_runtime(this, isRecovery)" in icnss_cpp
+assert "sweet_wcn3990_stop_for_recovery();" in icnss_cpp
+assert "sweet_wcn3990_on_pdr_down();" in icnss_cpp
 assert "sweet_wcn3990_run_scan(this)" in icnss_cpp
 assert "sweet_wcn3990_stop();" in icnss_cpp
 assert "IOSleep(" not in wcn_cpp, "IOQcomWcn3990.cpp must not poll with IOSleep()"
@@ -613,6 +615,18 @@ static void runT1Codecs(void)
 	assert(ioQcomWcnEncodeWmiStartScan(0u, 2u, freqs, 2u, b1, buf, sizeof(buf), &outLen, true));
 	assert(rdLe32(buf + 4 + 56) == ((kWcnWmiScanCtrlChanStat | kWcnWmiScanCtrlPassive | kWcnWmiScanCtrlPromisc | kWcnWmiScanCtrlCapPhyErr) ^ kWcnWmiScanCtrlFilterProbe));
 	assert(rdLe32(buf + 4 + 72) == 0u); /* num_ssids = 0 for passive */
+
+	/* Directed hidden-SSID + connected scan: num_ssids=2 ([directed, wildcard]), dwell=30, rest=100, probes=2 */
+	const uint8_t hSsid[] = "_123asd";
+	assert(ioQcomWcnEncodeWmiStartScan(0u, 3u, freqs, 2u, b1, buf, sizeof(buf), &outLen, true, hSsid, 7u, true));
+	assert(rdLe32(buf + 4 + 20) == 30u);  /* connected dwell_time_active */
+	assert(rdLe32(buf + 4 + 28) == 100u); /* connected min_rest_time */
+	assert(rdLe32(buf + 4 + 72) == 2u);   /* num_ssids = 2 (directed + wildcard) */
+	assert(rdLe32(buf + 4 + 80) == 2u);   /* connected num_probes */
+	/* TLV3 offset = (4 + 100) + (4 + 8) = 116; payload at 120: wmi_ssid[0] = {len=7, "_123asd"}, wmi_ssid[1] = {len=0} */
+	assert(rdLe16(buf + 116) == 72u && rdLe16(buf + 118) == kWcnWmiTagArrayFixedStruct);
+	assert(rdLe32(buf + 120) == 7u && memcmp(buf + 124, "_123asd", 7u) == 0);
+	assert(rdLe32(buf + 156) == 0u); /* wildcard second entry */
 
 	/* Negative WMI decode tests */
 	WcnWmiSvcReadyInfo sri;

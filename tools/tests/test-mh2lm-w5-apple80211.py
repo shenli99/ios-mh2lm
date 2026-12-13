@@ -42,7 +42,9 @@ master_mh2lm = (XNU / "config/MASTER.arm64.mh2lm").read_text()
 assert "no_kextd" in master_mh2lm, "MASTER.arm64.mh2lm must enable no_kextd so IOKit busyState drops to 0!"
 assert 'IFNET_SUBFAMILY_WIFI' in net_c and 'IFM_IEEE80211' in net_c
 assert 'KEV_DL_LINK_ON' in net_c and 'sweet_apple80211_ioctl(' in net_c
+assert 'ConfigureNewInterfaces' in net_c and 'sweet_wifi_ensure_ifnamer_control' in (XNU / "bsd/kern/bsd_init.c").read_text()
 assert 'lck_mtx_sleep(&g_a80211_lock' in a80211_c and 'KEV_IEEE80211_CLASS' in a80211_c
+assert 'sweet_wcn3990_cancel_scan()' in a80211_c
 assert 'fJoinM4TxDone' in wcn_cpp, "M4 completion must be event-driven via HTT_T2H_TX_COMPL_IND!"
 print("PASS: W4b+W5 static invariants (files registered, zero sleep/polling, IO80211/en0/KEV wiring)")
 
@@ -143,6 +145,19 @@ int main(void) {
 
     sreq.channel_count = 80;
     assert(sweet_a80211_parse_scan_req(&sreq, freqs, &fcnt, &passive) == 0 && fcnt == 0);
+
+    /* 5b. Hidden SSID extraction (primary ssid + names[0] fallback) */
+    uint8_t extracted[32];
+    memset(&sreq, 0, sizeof(sreq));
+    sreq.ssid_length = 7;
+    memcpy(sreq.ssid, "_123asd", 7);
+    assert(sweet_a80211_extract_scan_ssid(&sreq, extracted) == 7u && memcmp(extracted, "_123asd", 7) == 0);
+    memset(&sreq, 0, sizeof(sreq));
+    sreq.name_count = 1;
+    sreq.names[0][0] = 1; /* version=1 */
+    sreq.names[0][4] = 7; /* len=7 */
+    memcpy(sreq.names[0] + 8, "_123asd", 7);
+    assert(sweet_a80211_extract_scan_ssid(&sreq, extracted) == 7u && memcmp(extracted, "_123asd", 7) == 0);
 
     /* 6. Result & state mapping */
     assert(sweet_a80211_map_join_result(0) == 1u);

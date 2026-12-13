@@ -2136,6 +2136,9 @@ IOQcomICNSS::powerRailsAndQdss(bool enable)
 		return (qrc != kIOReturnSuccess) ? qrc : vrc;
 	}
 
+	if (fVrmPowered && fQdssOn) {
+		return kIOReturnSuccess;
+	}
 	/* Enable strictly the 4 LG G8X rails in DT order: ldoa1 -> ldoa7 -> ldoc2 -> ldoc11. */
 	fVrmTouched = true;
 	for (uint32_t i = 0u; i < kIOQcomIcnssVrmRailCount; ++i) {
@@ -2204,6 +2207,14 @@ IOQcomICNSS::pdrWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1)
 	(void)p1;
 	IOQcomICNSS *self = (IOQcomICNSS *)p0;
 	if (self) self->runPdrWork();
+}
+
+void
+IOQcomICNSS::recoverWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1)
+{
+	(void)p1;
+	IOQcomICNSS *self = (IOQcomICNSS *)p0;
+	if (self) self->runPdrRecoverWork();
 }
 
 void
@@ -2388,11 +2399,16 @@ IOQcomICNSS::handlePdrIndication(uint32_t srcNode, uint32_t srcPort,
 	if (!ioQcomPdrDecodeStateInd(tlvData, tlvLen, kWlanPdrDomain, &st, &txnId)) return;
 
 	bool shouldAck = false;
+	bool wentDown = false;
 	IOLockLock(fLock);
 	if (!fStopping && srcNode == fPdrNode && srcPort == fPdrPort) {
 		fPdrState      = st;
 		fPdrAckPending = true;
 		fPdrAckTxnId   = txnId;
+		if (st == 0x0fffffffu && fW3aReady) {
+			fPdrRecoveryNeeded = true;
+			wentDown = true;
+		}
 		if (fPdrCall != NULL) {
 			shouldAck = true;
 		}
@@ -2401,6 +2417,13 @@ IOQcomICNSS::handlePdrIndication(uint32_t srcNode, uint32_t srcPort,
 
 	SWEET_LOG_INFO("SWEET ICNSS: planID=W1 phase=pdr-ind domain=%s state=%#x txn=%u\n",
 	    kWlanPdrDomain, st, (unsigned)txnId);
+
+	if (wentDown) {
+		SWEET_LOG_WARN("SWEET ICNSS: planID=W6 phase=pdr-down txn=%u\n", (unsigned)txnId);
+#if !defined(SWEET_ICNSS_HOST_TEST)
+		sweet_wcn3990_on_pdr_down();
+#endif
+	}
 
 	if (shouldAck) {
 		thread_call_enter(fPdrCall);
@@ -2486,13 +2509,18 @@ IOQcomICNSS::handleWlfwServiceEvent(bool arrived, uint32_t service, uint32_t ins
 	if (!fLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
 
 	bool shouldProbe = false;
+	bool shouldRecover = false;
 	IOLockLock(fLock);
 	if (!fStopping) {
 		fWlfwArrived  = arrived;
 		fWlfwInstance = instance;
 		fWlfwNode     = node;
 		fWlfwPort     = port;
-		if (arrived && !fProbeScheduled && fProbeCall != NULL) {
+		if (arrived && fPdrRecoveryNeeded && !fPdrRecoverScheduled && fRecoverCall != NULL) {
+			fPdrRecoveryNeeded   = false;
+			fPdrRecoverScheduled = true;
+			shouldRecover = true;
+		} else if (arrived && !fProbeScheduled && fProbeCall != NULL) {
 			fProbeScheduled = true;
 			shouldProbe = true;
 		}
@@ -2503,14 +2531,73 @@ IOQcomICNSS::handleWlfwServiceEvent(bool arrived, uint32_t service, uint32_t ins
 	    "SWEET ICNSS: planID=W0 phase=wlfw-svc arrived=%u svc=%u inst=%#x node=%u port=%u\n",
 	    arrived ? 1u : 0u, service, instance, node, port);
 
-	if (shouldProbe) {
+	if (shouldRecover) {
+		thread_call_enter(fRecoverCall);
+	} else if (shouldProbe) {
 		thread_call_enter(fProbeCall);
 	}
 }
 
 void
-IOQcomICNSS::runWlfwProbeWork(void)
+IOQcomICNSS::runPdrRecoverWork(void)
 {
+	if (!fLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+
+	uint32_t recNum = 0u;
+	IOLockLock(fLock);
+	recNum = ++fPdrRecoveryCount;
+	IOLockUnlock(fLock);
+
+	SWEET_LOG_INFO("SWEET ICNSS: planID=W6 phase=pdr-recover-start attempt=%u node=%u port=%u\n",
+	    recNum, fWlfwNode, fWlfwPort);
+
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	/* 1. Cleanly stop & destroy dead WCN3990 runtime (preserves en0 & sta worker!). */
+	sweet_wcn3990_stop_for_recovery();
+#endif
+
+	/* 2. Reset per-boot WLFW/SNOC state while preserving SMMU, MSA assignment, VRM & QDSS. */
+	teardownCeInterrupts();
+	unmapSnocMmio();
+	IOLockLock(fLock);
+	fIndRegAttempted = false;
+	fIndRegOk        = false;
+	fHasFwStatus     = false;
+	fFwStatus        = 0ULL;
+	fMsaReadySent    = false;
+	fCapOk           = false;
+	fHostCapOk       = false;
+	fDynFeatOk       = false;
+	fMsaReadyInd     = false;
+	fBdfDownloaded   = false;
+	fCalReportOk     = false;
+	fPinConnectSeen  = false;
+	fFwReadyInd      = false;
+	fMacAddrSent     = false;
+	fW2Ready         = false;
+	fWlanCfgOk       = false;
+	fWlanModeMission = false;
+	fDmaSelfTestOk   = false;
+	fW3aReady        = false;
+	IOLockUnlock(fLock);
+
+	/* 3. Re-run WLFW QMI + WCN3990 bring-up on the new restarted wlfw-svc port. */
+	runWlfwProbeWork(true);
+
+	bool ok = false;
+	IOLockLock(fLock);
+	ok = fW3aReady;
+	fPdrRecoverScheduled = false;
+	IOLockUnlock(fLock);
+
+	SWEET_LOG_INFO("SWEET ICNSS: planID=W6 phase=pdr-recover-done attempt=%u result=%d\n",
+	    recNum, ok ? kIOReturnSuccess : kIOReturnError);
+}
+
+void
+IOQcomICNSS::runWlfwProbeWork(bool isRecovery)
+{
+	(void)isRecovery;
 	if (!fLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
 
 	uint32_t node = 0u, port = 0u, mode = 1u;
@@ -2631,30 +2718,34 @@ IOQcomICNSS::runWlfwProbeWork(void)
 	}
 
 	const uint32_t hlosMask = (1u << 3u);
-	for (uint32_t i = 0u; i < regionCount; ++i) {
-		uint32_t owners = (1u << 15u) | (1u << 24u) |
-		                  (regions[i].secureFlag ? 0u : (1u << 25u));
-		IOReturn arc = scmAssignMsaRegion(regions[i].addr, regions[i].size,
-		    hlosMask, owners, 6u /* RW */);
-		SWEET_LOG_INFO(
-		    "SWEET ICNSS: planID=W1 phase=msa-assign idx=%u addr=%#llx sz=%#x sec=%u owners=%#x result=%d\n",
-		    i, (unsigned long long)regions[i].addr, regions[i].size,
-		    (unsigned)regions[i].secureFlag, owners, arc);
-		if (arc != kIOReturnSuccess) {
-			fMsaRegionCount = i;
-			for (uint32_t j = 0u; j < i; ++j) fMsaRegions[j] = regions[j];
-			revokeMsaRegions();
-			teardownSmmuStage1();
-			return;
+	if (!fMsaAssigned) {
+		for (uint32_t i = 0u; i < regionCount; ++i) {
+			uint32_t owners = (1u << 15u) | (1u << 24u) |
+			                  (regions[i].secureFlag ? 0u : (1u << 25u));
+			IOReturn arc = scmAssignMsaRegion(regions[i].addr, regions[i].size,
+			    hlosMask, owners, 6u /* RW */);
+			SWEET_LOG_INFO(
+			    "SWEET ICNSS: planID=W1 phase=msa-assign idx=%u addr=%#llx sz=%#x sec=%u owners=%#x result=%d\n",
+			    i, (unsigned long long)regions[i].addr, regions[i].size,
+			    (unsigned)regions[i].secureFlag, owners, arc);
+			if (arc != kIOReturnSuccess) {
+				fMsaRegionCount = i;
+				for (uint32_t j = 0u; j < i; ++j) fMsaRegions[j] = regions[j];
+				revokeMsaRegions();
+				teardownSmmuStage1();
+				return;
+			}
+			regions[i].assignedOwnersMask = owners;
 		}
-		regions[i].assignedOwnersMask = owners;
-	}
 
-	IOLockLock(fLock);
-	fMsaRegionCount = regionCount;
-	for (uint32_t i = 0u; i < regionCount; ++i) fMsaRegions[i] = regions[i];
-	fMsaAssigned = true;
-	IOLockUnlock(fLock);
+		IOLockLock(fLock);
+		fMsaRegionCount = regionCount;
+		for (uint32_t i = 0u; i < regionCount; ++i) fMsaRegions[i] = regions[i];
+		fMsaAssigned = true;
+		IOLockUnlock(fLock);
+	} else {
+		SWEET_LOG_INFO("SWEET ICNSS: planID=W6 phase=msa-reuse regions=%u\n", fMsaRegionCount);
+	}
 
 	/* Step 4: WLFW_MSA_READY_REQ (0x002e). */
 	uint8_t readyResp[64];
@@ -3038,8 +3129,9 @@ IOQcomICNSS::runWlfwProbeWork(void)
 	uint32_t wifiMode = 1u;
 	(void)PE_parse_boot_argn("sweetwifi", &wifiMode, sizeof(wifiMode));
 	if (wifiMode == 1u && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
-		IOReturn w4aRc = sweet_wcn3990_start_runtime(this);
-		SWEET_LOG_INFO("SWEET ICNSS: planID=W4a phase=wcn3990-runtime result=%d\n", w4aRc);
+		IOReturn w4aRc = sweet_wcn3990_start_runtime(this, isRecovery);
+		SWEET_LOG_INFO("SWEET ICNSS: planID=W4a phase=wcn3990-runtime result=%d rec=%u\n",
+		    w4aRc, isRecovery ? 1u : 0u);
 		if (w4aRc == kIOReturnSuccess) {
 			keepMissionLive = true;
 		}
@@ -3144,7 +3236,8 @@ IOQcomICNSS::start(IOService *provider)
 	fBindCall    = thread_call_allocate(&IOQcomICNSS::bindWorkTrampoline, (thread_call_param_t)this);
 	fProbeCall   = thread_call_allocate(&IOQcomICNSS::probeWorkTrampoline, (thread_call_param_t)this);
 	fPdrCall     = thread_call_allocate(&IOQcomICNSS::pdrWorkTrampoline, (thread_call_param_t)this);
-	if (!fLock || !fIndWaitLock || !fBindCall || !fProbeCall || !fPdrCall) {
+	fRecoverCall = thread_call_allocate(&IOQcomICNSS::recoverWorkTrampoline, (thread_call_param_t)this);
+	if (!fLock || !fIndWaitLock || !fBindCall || !fProbeCall || !fPdrCall || !fRecoverCall) {
 		releaseResources();
 		IOService::stop(provider);
 		fSuperStarted = false;
@@ -3332,9 +3425,10 @@ IOQcomICNSS::shutdown(void)
 		fQrtrNotifier->remove();
 		fQrtrNotifier = NULL;
 	}
-	if (fBindCall)  thread_call_cancel_wait(fBindCall);
-	if (fProbeCall) thread_call_cancel_wait(fProbeCall);
-	if (fPdrCall)   thread_call_cancel_wait(fPdrCall);
+	if (fBindCall)    thread_call_cancel_wait(fBindCall);
+	if (fProbeCall)   thread_call_cancel_wait(fProbeCall);
+	if (fPdrCall)     thread_call_cancel_wait(fPdrCall);
+	if (fRecoverCall) thread_call_cancel_wait(fRecoverCall);
 
 	/* Symmetric W3a -> W1 teardown: WLAN_MODE=OFF -> CE IRQs -> MMIO -> QDSS -> 4-rail VRM -> MSA -> SMMU. */
 	if (fWlanModeMission) {
@@ -3399,9 +3493,10 @@ IOQcomICNSS::shutdown(void)
 void
 IOQcomICNSS::releaseResources(void)
 {
-	if (fBindCall)  { thread_call_free(fBindCall);  fBindCall  = NULL; }
-	if (fProbeCall) { thread_call_free(fProbeCall); fProbeCall = NULL; }
-	if (fPdrCall)   { thread_call_free(fPdrCall);   fPdrCall   = NULL; }
+	if (fBindCall)    { thread_call_free(fBindCall);    fBindCall    = NULL; }
+	if (fProbeCall)   { thread_call_free(fProbeCall);   fProbeCall   = NULL; }
+	if (fPdrCall)     { thread_call_free(fPdrCall);     fPdrCall     = NULL; }
+	if (fRecoverCall) { thread_call_free(fRecoverCall); fRecoverCall = NULL; }
 	if (fProvider)    { fProvider->release();              fProvider    = NULL; }
 	if (fIndWaitLock) { IOSimpleLockFree(fIndWaitLock);    fIndWaitLock = NULL; }
 	if (fLock)        { IOLockFree(fLock);                 fLock        = NULL; }

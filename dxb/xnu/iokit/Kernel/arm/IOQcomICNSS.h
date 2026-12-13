@@ -393,6 +393,7 @@ protected:
 	static void bindWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 	static void probeWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 	static void pdrWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
+	static void recoverWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 	static void wlfwWatcherTrampoline(void *ctx, bool arrived, uint32_t service,
 	    uint32_t instance, uint32_t node, uint32_t port);
 	static void pdrWatcherTrampoline(void *ctx, bool arrived, uint32_t service,
@@ -408,7 +409,8 @@ protected:
 	void     tryScheduleBindWork(void);
 	void     runBindWork(void);
 	void     runPdrWork(void);
-	void     runWlfwProbeWork(void);
+	void     runWlfwProbeWork(bool isRecovery = false);
+	void     runPdrRecoverWork(void);
 	void     wakeIndicationWaiters(void);
 	IOReturn setupCeInterrupts(void);
 	void     teardownCeInterrupts(void);
@@ -429,6 +431,7 @@ protected:
 	thread_call_t   fBindCall;
 	thread_call_t   fProbeCall;
 	thread_call_t   fPdrCall;
+	thread_call_t   fRecoverCall;
 	IOQcomQmiClient fWlfwClient;
 	IOQcomQmiClient fPdrClient;
 
@@ -439,6 +442,9 @@ protected:
 	bool            fBindScheduled;
 	bool            fProbeScheduled;
 	bool            fPdrScheduled;
+	bool            fPdrRecoveryNeeded;
+	bool            fPdrRecoverScheduled;
+	uint32_t        fPdrRecoveryCount;
 
 	/* Validated ADT hardware description. */
 	uint64_t        fMmioBase;

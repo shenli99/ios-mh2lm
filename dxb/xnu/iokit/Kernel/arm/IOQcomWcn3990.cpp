@@ -11,6 +11,7 @@
 #include <kern/sched_prim.h>
 #include <string.h>
 #if !defined(SWEET_ICNSS_HOST_TEST)
+#include <kern/locks.h>
 #include <pexpert/pexpert.h>
 #include "../../../bsd/dev/sweet_wifi_bridge.h"
 extern "C" void read_random(void *buffer, unsigned int numBytes);
@@ -142,6 +143,33 @@ wcnNowMs(void)
 
 static IOQcomWcn3990 *gActiveWcn3990 = NULL;
 static bool gActiveWcn3990Owned = false;
+#if !defined(SWEET_ICNSS_HOST_TEST)
+static LCK_GRP_DECLARE(gWcnRefLckGrp, "sweet-wcn-ref");
+static LCK_MTX_DECLARE(gWcnRefLock, &gWcnRefLckGrp);
+static uint32_t gActiveWcnRefs = 0u;
+static uint32_t gActiveWcnDrainChan = 0u;
+
+static IOQcomWcn3990 *
+wcnAcquireActive(void)
+{
+	lck_mtx_lock(&gWcnRefLock);
+	IOQcomWcn3990 *drv = gActiveWcn3990;
+	if (drv) gActiveWcnRefs++;
+	lck_mtx_unlock(&gWcnRefLock);
+	return drv;
+}
+
+static void
+wcnReleaseActive(IOQcomWcn3990 *drv)
+{
+	if (!drv) return;
+	lck_mtx_lock(&gWcnRefLock);
+	if (gActiveWcnRefs > 0u) gActiveWcnRefs--;
+	bool zero = (gActiveWcnRefs == 0u);
+	lck_mtx_unlock(&gWcnRefLock);
+	if (zero) thread_wakeup((event_t)&gActiveWcnDrainChan);
+}
+#endif
 
 } /* namespace */
 
@@ -751,16 +779,21 @@ ioQcomWcnEncodeWmiScanChanList(const uint16_t *freqsMhz, uint32_t count,
 bool
 ioQcomWcnEncodeWmiStartScan(uint32_t vdevId, uint32_t scanId,
     const uint16_t *freqsMhz, uint32_t count, const uint8_t mac[6],
-    uint8_t *buf, uint32_t cap, uint32_t *lenOut, bool passive)
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut, bool passive,
+    const uint8_t *ssid, uint32_t ssidLen, bool connected)
 {
 	(void)mac;
 	if (!freqsMhz || count == 0u || count > 64u || !buf || !lenOut) return false;
+	if (ssidLen > 32u || (ssidLen > 0u && !ssid)) return false;
+	const bool hasDirected   = (ssid != NULL && ssidLen > 0u);
+	if (hasDirected) passive = false; /* Directed hidden-SSID scan must send active Probe Req. */
 	const uint32_t kCmdLen   = 100u; /* common(60) + 6*u32(24) + mac(8) + mask(8) */
 	const uint32_t chanLen   = count * 4u;
-	const uint32_t numSsids  = passive ? 0u : 1u;
-	const uint32_t ssidLen   = numSsids * 36u; /* 1 wildcard empty SSID (active) or 0 (passive) */
+	/* Active directed scan sends [directed SSID, wildcard empty SSID] so both hidden & visible APs reply. */
+	const uint32_t numSsids  = passive ? 0u : (hasDirected ? 2u : 1u);
+	const uint32_t ssidBytes = numSsids * 36u;
 	const uint32_t bssidLen  = 8u;   /* 1 broadcast BSSID ff:ff:ff:ff:ff:ff */
-	const uint32_t total     = (4u + kCmdLen) + (4u + chanLen) + (4u + ssidLen) +
+	const uint32_t total     = (4u + kCmdLen) + (4u + chanLen) + (4u + ssidBytes) +
 	                           (4u + bssidLen) + 4u;
 	if (total > cap) return false;
 	memset(buf, 0, total);
@@ -777,9 +810,10 @@ ioQcomWcnEncodeWmiStartScan(uint32_t vdevId, uint32_t scanId,
 	wcnPutLe32(c + 16u, kWcnWmiScanEvStarted | kWcnWmiScanEvCompleted |
 	                    kWcnWmiScanEvBssChan | kWcnWmiScanEvForeignChan |
 	                    kWcnWmiScanEvDequeued | kWcnWmiScanEvForeignExit);
-	wcnPutLe32(c + 20u, 50u);                                      /* dwell_time_active */
-	wcnPutLe32(c + 24u, 150u);                                     /* dwell_time_passive */
-	wcnPutLe32(c + 28u, 50u);                                      /* min_rest_time */
+	/* Conservative off-channel dwell/rest when STA is associated to keep wlan_pd healthy. */
+	wcnPutLe32(c + 20u, connected ? 30u : 50u);                    /* dwell_time_active */
+	wcnPutLe32(c + 24u, connected ? 110u : 150u);                  /* dwell_time_passive */
+	wcnPutLe32(c + 28u, connected ? 100u : 50u);                   /* min_rest_time */
 	wcnPutLe32(c + 32u, 500u);                                     /* max_rest_time */
 	wcnPutLe32(c + 36u, 0u);                                       /* repeat_probe_time */
 	wcnPutLe32(c + 40u, 0u);                                       /* probe_spacing_time */
@@ -798,7 +832,7 @@ ioQcomWcnEncodeWmiStartScan(uint32_t vdevId, uint32_t scanId,
 	wcnPutLe32(c + 68u, 1u);                                       /* num_bssids */
 	wcnPutLe32(c + 72u, numSsids);                                 /* num_ssids */
 	wcnPutLe32(c + 76u, 0u);                                       /* ie_len */
-	wcnPutLe32(c + 80u, 3u);                                       /* num_probes */
+	wcnPutLe32(c + 80u, connected ? 2u : 3u);                      /* num_probes */
 	/* Leave mac_addr (c+84) & mac_mask (c+92) zeroed unless RANDOM_ADDR is set (matches ath10k). */
 	pos += kCmdLen;
 
@@ -810,9 +844,15 @@ ioQcomWcnEncodeWmiStartScan(uint32_t vdevId, uint32_t scanId,
 		pos += 4u;
 	}
 
-	/* TLV 3: ssids (ARRAY_FIXED_STRUCT, 1 wildcard empty SSID) */
-	wcnPutTlvHdr(buf + pos, kWcnWmiTagArrayFixedStruct, (uint16_t)ssidLen);
-	pos += 4u + ssidLen;
+	/* TLV 3: ssids (ARRAY_FIXED_STRUCT: each wmi_ssid is le32 ssid_len + u8 ssid[32] = 36B) */
+	wcnPutTlvHdr(buf + pos, kWcnWmiTagArrayFixedStruct, (uint16_t)ssidBytes);
+	pos += 4u;
+	if (hasDirected) {
+		wcnPutLe32(buf + pos, ssidLen);
+		memcpy(buf + pos + 4u, ssid, ssidLen);
+		/* Second entry (pos + 36) remains zeroed = wildcard broadcast SSID. */
+	}
+	pos += ssidBytes;
 
 	/* TLV 4: bssids (ARRAY_FIXED_STRUCT, 1 broadcast BSSID) */
 	wcnPutTlvHdr(buf + pos, kWcnWmiTagArrayFixedStruct, (uint16_t)bssidLen);
@@ -1543,6 +1583,7 @@ IOQcomWcn3990::IOQcomWcn3990(void)
       fCeWorkCall(thread_call_allocate(&IOQcomWcn3990::ceWorkTrampoline, (thread_call_param_t)this)),
       fCePendingMask(0u),
       fStopping(false),
+      fStopped(false),
       fHostChunkCount(0u),
       fHttRxWriteIdx(0u),
       fHttTxInFlightMask(0ULL),
@@ -1571,8 +1612,13 @@ IOQcomWcn3990::IOQcomWcn3990(void)
       fWmiSvcReady(false),
       fWmiReady(false),
       fVdevCreated(false),
+      fScanInProgress(false),
       fScanStarted(false),
       fScanCompleted(false),
+      fScanHwDone(false),
+      fScanAborted(false),
+      fActiveScanId(0u),
+      fLastScanDoneMs(0ULL),
       fScanReason(0u),
       fW3bReady(false),
       fCeIrqs(0u),
@@ -2564,16 +2610,31 @@ IOQcomWcn3990::recordScanBss(const WcnScanBss &bss)
 			fBssList[i].seenCount++;
 			fBssList[i].lastSeenMs = nowMs;
 			if (bss.rssiDbm > fBssList[i].rssiDbm) fBssList[i].rssiDbm = bss.rssiDbm;
-			if (bss.ieLen > fBssList[i].ieLen) {
-				fBssList[i].ieLen = bss.ieLen;
-				memcpy(fBssList[i].ies, bss.ies, bss.ieLen);
-			}
+			bool revealed = false;
 			if (fBssList[i].ssidLen == 0u && bss.ssidLen > 0u) {
 				fBssList[i].ssidLen = bss.ssidLen;
 				memcpy(fBssList[i].ssid, bss.ssid, sizeof(fBssList[i].ssid));
 				memcpy(fBssList[i].ssidRaw, bss.ssidRaw, bss.ssidLen);
+				/* Also adopt Probe Response IEs (which contain the revealed SSID IE!). */
+				if (bss.ieLen > 0u) {
+					fBssList[i].ieLen = bss.ieLen;
+					memcpy(fBssList[i].ies, bss.ies, bss.ieLen);
+				}
+				if (bss.security != kWcnSecOpen) fBssList[i].security = bss.security;
+				revealed = true;
+			} else if (bss.ieLen > fBssList[i].ieLen) {
+				fBssList[i].ieLen = bss.ieLen;
+				memcpy(fBssList[i].ies, bss.ies, bss.ieLen);
 			}
 			IOLockUnlock(fLock);
+			if (revealed) {
+				SWEET_LOG_INFO(
+				    "SWEET WIFI: planID=W3b phase=scan-bss-reveal idx=%u ch=%u(%uMHz) rssi=%ddBm sec=%s bssid=%02x:%02x:%02x:%02x:%02x:%02x ssid=\"%s\"\n",
+				    i, (unsigned)bss.channel, (unsigned)bss.freqMhz, (int)bss.rssiDbm,
+				    ioQcomWcnSecurityName(bss.security),
+				    bss.bssid[0], bss.bssid[1], bss.bssid[2],
+				    bss.bssid[3], bss.bssid[4], bss.bssid[5], bss.ssid);
+			}
 			return;
 		}
 	}
@@ -2734,6 +2795,7 @@ IOQcomWcn3990::handleWmiEventRx(const uint8_t *payload, uint32_t len)
 			if ((evType & (kWcnWmiScanEvCompleted | kWcnWmiScanEvStartFailed)) != 0u) {
 				fScanReason    = reason;
 				fScanCompleted = true;
+				fScanHwDone    = true;
 				wake = true;
 			}
 			IOLockUnlock(fLock);
@@ -3160,6 +3222,7 @@ IOQcomWcn3990::bringupCore(IOQcomICNSS *icnss)
 	if (!icnss || !fLock || !fWaitLock || !fCeWorkCall) return kIOReturnBadArgument;
 	fIcnss = icnss;
 	__atomic_store_n(&fStopping, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&fStopped, false, __ATOMIC_RELEASE);
 
 	uint8_t mac[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
 	(void)icnss->copyWlanMac(mac);
@@ -3367,54 +3430,97 @@ IOQcomWcn3990::bringupCore(IOQcomICNSS *icnss)
 	return kIOReturnSuccess;
 }
 
+void
+IOQcomWcn3990::cancelScan(void)
+{
+	if (!fLock) return;
+	bool woke = false;
+	IOLockLock(fLock);
+	if (fScanInProgress && !fScanAborted) {
+		fScanAborted   = true;
+		fScanCompleted = true;
+		woke = true;
+	}
+	IOLockUnlock(fLock);
+	if (woke) wakeWaiters();
+}
+
 IOReturn
 IOQcomWcn3990::triggerScan(const uint16_t *freqsMhz, uint32_t count,
     const uint8_t *ssid, uint32_t ssidLen, bool passive)
 {
-	(void)ssid;
-	(void)ssidLen;
 	if (!fVdevCreated || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
+	if (ssidLen > 32u) ssidLen = 32u;
+	bool hasDirected = (ssid != NULL && ssidLen > 0u);
 	const uint16_t *useFreqs = (freqsMhz && count > 0u) ? freqsMhz : kDefaultScanFreqsMhz;
 	uint32_t useCount = (freqsMhz && count > 0u) ? count : kWcnScanChanCount;
 	if (useCount > 64u) useCount = 64u;
 
-	uint32_t scanId = __atomic_fetch_add(&fScanNextId, 1u, __ATOMIC_RELAXED);
+	uint64_t nowMs = wcnNowMs();
+	bool connected = false;
 	IOLockLock(fLock);
-	fScanStarted   = false;
-	fScanCompleted = false;
-	fScanReason    = 0u;
+	connected = (fStaState == kWcnStaRun);
+	/* Prevent wifid from hammering firmware with rapid back-to-back off-channel scans while connected! */
+	if (connected && !hasDirected && fBssCount > 0u &&
+	    fLastScanDoneMs > 0ULL && nowMs >= fLastScanDoneMs && (nowMs - fLastScanDoneMs) < 4000ULL) {
+		IOLockUnlock(fLock);
+		emitLinkEvent(kWcnLinkEvScanDone, 0);
+		return kIOReturnSuccess;
+	}
+	uint32_t scanId = __atomic_fetch_add(&fScanNextId, 1u, __ATOMIC_RELAXED);
+	fScanInProgress = true;
+	fScanStarted    = false;
+	fScanCompleted  = false;
+	fScanHwDone     = false;
+	fScanAborted    = false;
+	fActiveScanId   = scanId;
+	fScanReason     = 0u;
 	if (fStaState == kWcnStaInit) fStaState = kWcnStaScan;
 	IOLockUnlock(fLock);
 
-	uint8_t scanTlv[512];
+	uint8_t scanTlv[1024];
 	uint32_t scanLen = 0u;
 	IOReturn rc = kIOReturnBadArgument;
 	if (!ioQcomWcnEncodeWmiStartScan(0u, scanId, useFreqs, useCount, fWlanMac,
-	    scanTlv, (uint32_t)sizeof(scanTlv), &scanLen, passive) ||
+	    scanTlv, (uint32_t)sizeof(scanTlv), &scanLen, passive, ssid, ssidLen, connected) ||
 	    (rc = wmiSendCmd(kWcnWmiCmdStartScan, scanTlv, scanLen)) != kIOReturnSuccess) {
 		IOLockLock(fLock);
+		fScanInProgress = false;
 		if (fStaState == kWcnStaScan) fStaState = kWcnStaInit;
 		IOLockUnlock(fLock);
 		return rc;
 	}
-	SWEET_LOG_INFO("SWEET WIFI: planID=W3b phase=scan-start result=0 chans=%u (13x2.4G+%ux5G)\n",
-	    useCount, (useCount > 13u) ? (useCount - 13u) : 0u);
+	SWEET_LOG_INFO(
+	    "SWEET WIFI: planID=W3b phase=scan-start result=0 chans=%u directed=%u conn=%u\n",
+	    useCount, hasDirected ? 1u : 0u, connected ? 1u : 0u);
 
 	bool scanDone = waitFlag(&fScanCompleted, 9000u);
-	if (!scanDone) {
+	bool aborted = false;
+	bool hwDone = false;
+	IOLockLock(fLock);
+	aborted = fScanAborted;
+	hwDone  = fScanHwDone;
+	IOLockUnlock(fLock);
+
+	if (!hwDone && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
 		uint8_t stopTlv[24];
 		uint32_t stopLen = 0u;
-		if (ioQcomWcnEncodeWmiStopScan(0u, scanId, stopTlv, (uint32_t)sizeof(stopTlv), &stopLen)) {
-			(void)wmiSendCmd(kWcnWmiCmdStopScan, stopTlv, stopLen);
+		if (ioQcomWcnEncodeWmiStopScan(0u, scanId, stopTlv, (uint32_t)sizeof(stopTlv), &stopLen) &&
+		    wmiSendCmd(kWcnWmiCmdStopScan, stopTlv, stopLen) == kIOReturnSuccess) {
+			/* Wait briefly event-driven for WMI_SCAN_EVENT_COMPLETED so next WMI cmd starts clean. */
+			(void)waitFlag(&fScanHwDone, 500u);
 		}
 	}
 	IOLockLock(fLock);
+	fScanInProgress = false;
 	if (fStaState == kWcnStaScan) fStaState = kWcnStaInit;
 	uint32_t bssCount = fBssCount;
-	fW3bReady = scanDone || (bssCount > 0u);
+	fLastScanDoneMs = wcnNowMs();
+	fW3bReady = (scanDone && !aborted) || (bssCount > 0u);
 	IOLockUnlock(fLock);
 
-	emitLinkEvent(kWcnLinkEvScanDone, scanDone ? 0 : kIOReturnTimeout);
+	emitLinkEvent(kWcnLinkEvScanDone, aborted ? kIOReturnAborted : (scanDone ? 0 : kIOReturnTimeout));
+	if (aborted) return kIOReturnAborted;
 	return (scanDone || bssCount > 0u) ? kIOReturnSuccess : kIOReturnTimeout;
 }
 
@@ -3516,6 +3622,28 @@ IOQcomWcn3990::joinNetwork(const WcnJoinConfig &cfg)
 		}
 	}
 	IOLockUnlock(fLock);
+
+	if (!found && cfg.ssidLen > 0u && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		/* Hidden-SSID on-demand directed probe before failing join! */
+		(void)triggerScan(kDefaultScanFreqsMhz, kWcnScanChanCount, cfg.ssid, cfg.ssidLen, false);
+		IOLockLock(fLock);
+		for (uint32_t i = 0u; i < fBssCount; ++i) {
+			const WcnScanBss &b = fBssList[i];
+			if (cfg.hasBssid && memcmp(b.bssid, cfg.bssid, 6u) == 0) {
+				target = b;
+				found = true;
+				break;
+			}
+			if (!cfg.hasBssid && b.ssidLen == cfg.ssidLen &&
+			    memcmp(b.ssidRaw, cfg.ssid, cfg.ssidLen) == 0) {
+				if (!found || b.rssiDbm > target.rssiDbm) {
+					target = b;
+					found = true;
+				}
+			}
+		}
+		IOLockUnlock(fLock);
+	}
 
 	if (!found) {
 		if (!cfg.hasBssid || cfg.freqMhz < 2412u) return kIOReturnNotFound;
@@ -3797,7 +3925,7 @@ wcnBridgeLinkEvent(void *ctx, WcnLinkEventType ev, int32_t st)
 #endif
 
 IOReturn
-IOQcomWcn3990::startRuntime(IOQcomICNSS *icnss)
+IOQcomWcn3990::startRuntime(IOQcomICNSS *icnss, bool isRecovery)
 {
 	IOReturn rc = bringupCore(icnss);
 	if (rc != kIOReturnSuccess) return rc;
@@ -3826,14 +3954,17 @@ IOQcomWcn3990::startRuntime(IOQcomICNSS *icnss)
 	    fCeRxByPipe[1], fCeRxByPipe[2], fCeRxByPipe[8],
 	    fCeRxByPipe[9], fCeRxByPipe[10], fCeRxByPipe[11]);
 	SWEET_LOG_INFO(
-	    "SWEET WIFI: planID=W4a phase=w4a-ready result=0 live=1 aps=%u tx-slots=%u rx-ring=%u mgmt-wmi=%u\n",
-	    bssCount, kWcnHttTxSlots, kWcnHttRxRingEntries, fSvcInfo.hasMgmtTxWmi ? 1u : 0u);
+	    "SWEET WIFI: planID=W4a phase=w4a-ready result=0 live=1 rec=%u aps=%u tx-slots=%u rx-ring=%u mgmt-wmi=%u\n",
+	    isRecovery ? 1u : 0u, bssCount, kWcnHttTxSlots, kWcnHttRxRingEntries, fSvcInfo.hasMgmtTxWmi ? 1u : 0u);
 
 #if !defined(SWEET_ICNSS_HOST_TEST)
 	/* W4b+W5: Register BSD en0 + IO80211Controller/IONetworkInterface + Apple80211 station! */
 	setRxDataCallback(wcnBridgeRxData, NULL);
 	setLinkCallback(wcnBridgeLinkEvent, NULL);
 	(void)sweet_wifi_net_attach(fWlanMac);
+	if (isRecovery) {
+		emitLinkEvent(kWcnLinkEvPowerChanged, 1);
+	}
 
 	/* Optional boot-arg test join: sweetwifi_join=<SSID> [sweetwifi_psk=<PASSPHRASE>]. */
 	char joinSsid[36];
@@ -4030,31 +4161,55 @@ IOQcomWcn3990::runBringupAndScan(IOQcomICNSS *icnss)
 }
 
 void
-IOQcomWcn3990::stop(void)
+IOQcomWcn3990::abortForRecovery(void)
 {
-#if !defined(SWEET_ICNSS_HOST_TEST)
-	if (fRuntimeActive) {
-		sweet_wifi_net_detach();
-	}
-#endif
-	/* Best-effort STA leave & VDEV delete while CE/WMI are still alive. */
-	if (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) && fIcnss && fVdevCreated) {
-		if (fPeerCreated || fVdevStarted) {
-			(void)leaveNetwork();
-		}
-		uint8_t delTlv[16];
-		uint32_t delLen = 0u;
-		if (ioQcomWcnEncodeWmiVdevDelete(0u, delTlv, (uint32_t)sizeof(delTlv), &delLen)) {
-			(void)wmiSendCmd(kWcnWmiCmdVdevDelete, delTlv, delLen);
-		}
-		fVdevCreated = false;
-	}
-	if (__atomic_exchange_n(&fStopping, true, __ATOMIC_ACQ_REL)) return;
+	bool wasStopping = __atomic_exchange_n(&fStopping, true, __ATOMIC_ACQ_REL);
 	fRuntimeActive = false;
-	wakeWaiters();
-	/* 1. Mask & detach GIC CE0..CE3 IRQs, drain pending thread_call, and mask
-	 *    hardware HOST_IE / clear HOST_IS WHILE WLAN_MODE=MISSION (SNOC clocks ON).
-	 *    Do NOT zero SR_SIZE/DR_SIZE while firmware is active! */
+	if (fLock) {
+		IOLockLock(fLock);
+		bool wasJoined = (fStaState >= kWcnStaAssoc);
+		fStaState      = kWcnStaInit;
+		fScanAborted   = true;
+		fScanCompleted = true;
+		IOLockUnlock(fLock);
+		wakeWaiters();
+		if (!wasStopping && wasJoined) {
+			emitLinkEvent(kWcnLinkEvLinkDown, 4);
+		}
+	} else {
+		wakeWaiters();
+	}
+}
+
+void
+IOQcomWcn3990::stop(bool forRecovery)
+{
+	if (__atomic_exchange_n(&fStopped, true, __ATOMIC_ACQ_REL)) return;
+	if (forRecovery) {
+		abortForRecovery();
+	} else {
+#if !defined(SWEET_ICNSS_HOST_TEST)
+		if (fRuntimeActive) {
+			sweet_wifi_net_detach();
+		}
+#endif
+		/* Best-effort STA leave & VDEV delete while CE/WMI are still alive. */
+		if (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) && fIcnss && fVdevCreated) {
+			if (fPeerCreated || fVdevStarted) {
+				(void)leaveNetwork();
+			}
+			uint8_t delTlv[16];
+			uint32_t delLen = 0u;
+			if (ioQcomWcnEncodeWmiVdevDelete(0u, delTlv, (uint32_t)sizeof(delTlv), &delLen)) {
+				(void)wmiSendCmd(kWcnWmiCmdVdevDelete, delTlv, delLen);
+			}
+			fVdevCreated = false;
+		}
+		__atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
+		fRuntimeActive = false;
+		wakeWaiters();
+	}
+	/* 1. Mask & detach GIC CE0..CE3 IRQs and drain pending thread_call. */
 	if (fIcnss) {
 		for (uint32_t i = 0u; i < kWcnCePipeMax; ++i) {
 			if (!fPipes[i].initialized) continue;
@@ -4065,7 +4220,7 @@ IOQcomWcn3990::stop(void)
 	if (fCeWorkCall) {
 		thread_call_cancel_wait(fCeWorkCall);
 	}
-	if (fIcnss) {
+	if (fIcnss && !forRecovery) {
 		for (uint32_t i = 0u; i < kWcnCePipeMax; ++i) {
 			if (fPipes[i].initialized) {
 				uint32_t base = wcnCeBase(i);
@@ -4240,18 +4395,22 @@ wcnFillBridgeBss(const WcnScanBss &src, uint32_t ageMs, SweetWifiBss *dst)
 extern "C" bool
 sweet_wcn3990_is_ready(void)
 {
-	IOQcomWcn3990 *drv = sweet_wcn3990_get_active();
+	IOQcomWcn3990 *drv = wcnAcquireActive();
 	if (!drv) return false;
 	Wcn3990Snapshot snap;
 	drv->copySnapshot(&snap);
+	wcnReleaseActive(drv);
 	return snap.runtimeActive;
 }
 
 extern "C" uint8_t
 sweet_wcn3990_get_state(void)
 {
-	IOQcomWcn3990 *drv = sweet_wcn3990_get_active();
-	return drv ? (uint8_t)drv->getStaState() : (uint8_t)kWcnStaInit;
+	IOQcomWcn3990 *drv = wcnAcquireActive();
+	if (!drv) return (uint8_t)kWcnStaInit;
+	uint8_t s = (uint8_t)drv->getStaState();
+	wcnReleaseActive(drv);
+	return s;
 }
 
 extern "C" uint32_t
@@ -4272,11 +4431,14 @@ sweet_wcn3990_get_channels(SweetWifiChan *out, uint32_t maxCount)
 extern "C" bool
 sweet_wcn3990_copy_bss(uint32_t index, SweetWifiBss *out)
 {
-	IOQcomWcn3990 *drv = sweet_wcn3990_get_active();
-	if (!drv || !out) return false;
+	if (!out) return false;
+	IOQcomWcn3990 *drv = wcnAcquireActive();
+	if (!drv) return false;
 	WcnScanBss bss;
 	uint32_t ageMs = 0u;
-	if (!drv->copyScanBssAt(index, &bss, &ageMs)) return false;
+	bool ok = drv->copyScanBssAt(index, &bss, &ageMs);
+	wcnReleaseActive(drv);
+	if (!ok) return false;
 	wcnFillBridgeBss(bss, ageMs, out);
 	return true;
 }
@@ -4284,10 +4446,13 @@ sweet_wcn3990_copy_bss(uint32_t index, SweetWifiBss *out)
 extern "C" bool
 sweet_wcn3990_copy_joined(SweetWifiBss *out)
 {
-	IOQcomWcn3990 *drv = sweet_wcn3990_get_active();
-	if (!drv || !out) return false;
+	if (!out) return false;
+	IOQcomWcn3990 *drv = wcnAcquireActive();
+	if (!drv) return false;
 	WcnScanBss bss;
-	if (!drv->copyJoinedBss(&bss)) return false;
+	bool ok = drv->copyJoinedBss(&bss);
+	wcnReleaseActive(drv);
+	if (!ok) return false;
 	uint64_t nowMs = wcnNowMs();
 	uint32_t ageMs = (nowMs >= bss.lastSeenMs) ? (uint32_t)(nowMs - bss.lastSeenMs) : 0u;
 	wcnFillBridgeBss(bss, ageMs, out);
@@ -4297,31 +4462,50 @@ sweet_wcn3990_copy_joined(SweetWifiBss *out)
 extern "C" void
 sweet_wcn3990_clear_scan_cache(void)
 {
-	IOQcomWcn3990 *drv = sweet_wcn3990_get_active();
-	if (drv) drv->clearScanCache();
+	IOQcomWcn3990 *drv = wcnAcquireActive();
+	if (drv) {
+		drv->clearScanCache();
+		wcnReleaseActive(drv);
+	}
 }
 
 extern "C" int
 sweet_wcn3990_tx_eth(const uint8_t *ethFrame, uint32_t len)
 {
-	IOQcomWcn3990 *drv = sweet_wcn3990_get_active();
+	IOQcomWcn3990 *drv = wcnAcquireActive();
 	if (!drv) return -1;
-	return (drv->sendEthernetFrame(ethFrame, len, false) == kIOReturnSuccess) ? 0 : -1;
+	int r = (drv->sendEthernetFrame(ethFrame, len, false) == kIOReturnSuccess) ? 0 : -1;
+	wcnReleaseActive(drv);
+	return r;
 }
 
 extern "C" int
-sweet_wcn3990_do_scan(const uint16_t *freqsMhz, uint32_t count, bool passive)
+sweet_wcn3990_do_scan(const uint16_t *freqsMhz, uint32_t count,
+    const uint8_t *ssid, uint32_t ssidLen, bool passive)
 {
-	IOQcomWcn3990 *drv = sweet_wcn3990_get_active();
+	IOQcomWcn3990 *drv = wcnAcquireActive();
 	if (!drv) return -1;
-	return (drv->triggerScan(freqsMhz, count, NULL, 0u, passive) == kIOReturnSuccess) ? 0 : -1;
+	int r = (drv->triggerScan(freqsMhz, count, ssid, ssidLen, passive) == kIOReturnSuccess) ? 0 : -1;
+	wcnReleaseActive(drv);
+	return r;
+}
+
+extern "C" void
+sweet_wcn3990_cancel_scan(void)
+{
+	IOQcomWcn3990 *drv = wcnAcquireActive();
+	if (drv) {
+		drv->cancelScan();
+		wcnReleaseActive(drv);
+	}
 }
 
 extern "C" int
 sweet_wcn3990_do_join(const SweetWifiJoinReq *req)
 {
-	IOQcomWcn3990 *drv = sweet_wcn3990_get_active();
-	if (!drv || !req) return -1;
+	if (!req) return -1;
+	IOQcomWcn3990 *drv = wcnAcquireActive();
+	if (!drv) return -1;
 	WcnJoinConfig cfg;
 	memset(&cfg, 0, sizeof(cfg));
 	memcpy(cfg.bssid, req->bssid, 6u);
@@ -4336,6 +4520,7 @@ sweet_wcn3990_do_join(const SweetWifiJoinReq *req)
 	cfg.hasPmk        = req->hasPmk;
 	cfg.useSha256Akm  = req->useSha256Akm;
 	IOReturn rc = drv->joinNetwork(cfg);
+	wcnReleaseActive(drv);
 	if (rc == kIOReturnSuccess) return 0;
 	if (rc == kIOReturnTimeout) return 60;      /* ETIMEDOUT */
 	if (rc == kIOReturnNotPermitted) return 80; /* EAUTH */
@@ -4345,9 +4530,11 @@ sweet_wcn3990_do_join(const SweetWifiJoinReq *req)
 extern "C" int
 sweet_wcn3990_do_leave(void)
 {
-	IOQcomWcn3990 *drv = sweet_wcn3990_get_active();
+	IOQcomWcn3990 *drv = wcnAcquireActive();
 	if (!drv) return 0;
-	return (drv->leaveNetwork() == kIOReturnSuccess) ? 0 : -1;
+	int r = (drv->leaveNetwork() == kIOReturnSuccess) ? 0 : -1;
+	wcnReleaseActive(drv);
+	return r;
 }
 #endif /* !SWEET_ICNSS_HOST_TEST */
 
@@ -4366,18 +4553,38 @@ sweet_wcn3990_run_scan(IOQcomICNSS *icnss)
 }
 
 IOReturn
-sweet_wcn3990_start_runtime(IOQcomICNSS *icnss)
+sweet_wcn3990_start_runtime(IOQcomICNSS *icnss, bool isRecovery)
 {
 	if (!icnss) return kIOReturnBadArgument;
 	if (__atomic_load_n(&gActiveWcn3990, __ATOMIC_ACQUIRE) != NULL) return kIOReturnSuccess;
 	IOQcomWcn3990 *drv = new IOQcomWcn3990();
 	if (!drv) return kIOReturnNoMemory;
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	lck_mtx_lock(&gWcnRefLock);
+	gActiveWcn3990Owned = true;
+	gActiveWcn3990      = drv;
+	lck_mtx_unlock(&gWcnRefLock);
+#else
 	__atomic_store_n(&gActiveWcn3990Owned, true, __ATOMIC_RELEASE);
 	__atomic_store_n(&gActiveWcn3990, drv, __ATOMIC_RELEASE);
-	IOReturn rc = drv->startRuntime(icnss);
+#endif
+	IOReturn rc = drv->startRuntime(icnss, isRecovery);
 	if (rc != kIOReturnSuccess) {
+#if !defined(SWEET_ICNSS_HOST_TEST)
+		drv->abortForRecovery();
+		lck_mtx_lock(&gWcnRefLock);
+		if (gActiveWcn3990 == drv) {
+			gActiveWcn3990      = NULL;
+			gActiveWcn3990Owned = false;
+		}
+		while (gActiveWcnRefs > 0u) {
+			lck_mtx_sleep(&gWcnRefLock, LCK_SLEEP_DEFAULT, (event_t)&gActiveWcnDrainChan, THREAD_UNINT);
+		}
+		lck_mtx_unlock(&gWcnRefLock);
+#else
 		__atomic_store_n(&gActiveWcn3990, (IOQcomWcn3990 *)NULL, __ATOMIC_RELEASE);
 		__atomic_store_n(&gActiveWcn3990Owned, false, __ATOMIC_RELEASE);
+#endif
 		delete drv;
 	}
 	return rc;
@@ -4390,20 +4597,84 @@ sweet_wcn3990_get_active(void)
 }
 
 void
+sweet_wcn3990_on_pdr_down(void)
+{
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	IOQcomWcn3990 *drv = wcnAcquireActive();
+	if (drv) {
+		drv->abortForRecovery();
+		wcnReleaseActive(drv);
+	}
+#endif
+}
+
+void
+sweet_wcn3990_stop_for_recovery(void)
+{
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	IOQcomWcn3990 *drv = NULL;
+	bool owned = false;
+	lck_mtx_lock(&gWcnRefLock);
+	drv   = gActiveWcn3990;
+	owned = gActiveWcn3990Owned;
+	if (drv && owned) {
+		gActiveWcn3990      = NULL;
+		gActiveWcn3990Owned = false;
+	}
+	lck_mtx_unlock(&gWcnRefLock);
+	if (!drv || !owned) return;
+
+	drv->abortForRecovery();
+	lck_mtx_lock(&gWcnRefLock);
+	while (gActiveWcnRefs > 0u) {
+		lck_mtx_sleep(&gWcnRefLock, LCK_SLEEP_DEFAULT, (event_t)&gActiveWcnDrainChan, THREAD_UNINT);
+	}
+	lck_mtx_unlock(&gWcnRefLock);
+	drv->stop(true);
+	delete drv;
+#endif
+}
+
+void
 sweet_wcn3990_stop(void)
 {
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	IOQcomWcn3990 *drv = NULL;
+	bool owned = false;
+	lck_mtx_lock(&gWcnRefLock);
+	drv   = gActiveWcn3990;
+	owned = gActiveWcn3990Owned;
+	if (owned) {
+		gActiveWcn3990      = NULL;
+		gActiveWcn3990Owned = false;
+	}
+	lck_mtx_unlock(&gWcnRefLock);
+	if (owned && drv) {
+		drv->abortForRecovery();
+		lck_mtx_lock(&gWcnRefLock);
+		while (gActiveWcnRefs > 0u) {
+			lck_mtx_sleep(&gWcnRefLock, LCK_SLEEP_DEFAULT, (event_t)&gActiveWcnDrainChan, THREAD_UNINT);
+		}
+		lck_mtx_unlock(&gWcnRefLock);
+		drv->stop(false);
+		delete drv;
+	} else if (drv) {
+		drv->stop(false);
+	}
+#else
 	bool owned = __atomic_load_n(&gActiveWcn3990Owned, __ATOMIC_ACQUIRE);
 	if (owned) {
 		IOQcomWcn3990 *drv = __atomic_exchange_n(&gActiveWcn3990, (IOQcomWcn3990 *)NULL, __ATOMIC_ACQ_REL);
 		__atomic_store_n(&gActiveWcn3990Owned, false, __ATOMIC_RELEASE);
 		if (drv) {
-			drv->stop();
+			drv->stop(false);
 			delete drv;
 		}
 	} else {
 		IOQcomWcn3990 *drv = __atomic_load_n(&gActiveWcn3990, __ATOMIC_ACQUIRE);
-		if (drv) drv->stop();
+		if (drv) drv->stop(false);
 	}
+#endif
 }
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */
