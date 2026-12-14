@@ -53,6 +53,11 @@ assert "ldoc10" not in wcn_cpp and "ldoc10" not in wcn_h
 assert "fCeCtrlWorkCall" in wcn_cpp and "fCeDataWorkCall" in wcn_cpp
 assert "ceSendScatter(" in wcn_cpp and "htcSend2(" in wcn_cpp
 assert "fDataRxZeroCopy" in wcn_cpp and "WcnHeapBuf" in wcn_cpp
+# W5.5b: Fine-grained 3-lock hierarchy, 4 independent wait domains, unified WcnActiveRegistry.
+assert "fStateLock" in wcn_cpp and "fBssLock" in wcn_cpp and "fTxLock" in wcn_cpp
+assert not re.search(r"\bfLock\b", wcn_cpp) and not re.search(r"\bfLock\b", wcn_h)
+assert "kWcnWaitCtrl" in wcn_cpp and "kWcnWaitScan" in wcn_cpp and "kWcnWaitJoin" in wcn_cpp and "kWcnWaitTx" in wcn_cpp
+assert "class WcnActiveRegistry" in wcn_cpp and "struct WcnActiveRef" in wcn_cpp and "gActiveWcn3990" not in wcn_cpp
 wcn_lines = wcn_cpp.splitlines()
 for idx_l, ln in enumerate(wcn_lines, 1):
     st = ln.strip()

@@ -653,6 +653,14 @@ private:
 		bool     initialized;
 	};
 
+	enum WcnWaitDomain : uint32_t {
+		kWcnWaitCtrl  = 0u,
+		kWcnWaitScan  = 1u,
+		kWcnWaitJoin  = 2u,
+		kWcnWaitTx    = 3u,
+		kWcnWaitCount = 4u,
+	};
+
 	static const uint32_t kWcnCeDataPipeMask = (1u << 1) | (1u << 4);
 	static const uint32_t kWcnCeCtrlPipeMask = ((1u << kWcnCePipeMax) - 1u) & ~kWcnCeDataPipeMask;
 
@@ -696,13 +704,21 @@ private:
 	void     emitLinkEvent(WcnLinkEventType ev, int32_t statusOrReason);
 	IOReturn allocHostMemChunks(const WcnWmiSvcReadyInfo &svc);
 	void     freeHostMemChunks(void);
-	void     wakeWaiters(void);
+	void     resolveWaitTarget(const bool *flag, WcnWaitDomain *domOut, IOLock **lockOut) const;
+	void     wakeWaiters(WcnWaitDomain domain);
+	void     wakeAllWaiters(void);
 
+	/*
+	 * W5.5b fine-grained lock hierarchy (strict acyclic order if ever nested):
+	 *   fStateLock (STA/EAPOL/Scan/WMI control) -> fBssLock (scan BSS cache) -> fTxLock (CE/HTT TX & credits)
+	 */
 	IOQcomICNSS   *fIcnss;
-	IOLock        *fLock;
+	IOLock        *fStateLock;
+	IOLock        *fBssLock;
+	IOLock        *fTxLock;
 	IOSimpleLock  *fWaitLock;
-	uint32_t       fWaitEpoch;
-	uint32_t       fWaitChan;
+	uint32_t       fWaitEpochs[kWcnWaitCount];
+	uint32_t       fWaitChans[kWcnWaitCount];
 	thread_call_t  fCeCtrlWorkCall;
 	thread_call_t  fCeDataWorkCall;
 	uint32_t       fCeCtrlPendingMask;

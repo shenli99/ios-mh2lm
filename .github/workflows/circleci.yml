@@ -1120,6 +1120,10 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'fCeCtrlWorkCall'
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'fCeDataWorkCall'
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'fDataRxZeroCopy'
+            # W5.5b: fine-grained fStateLock/fBssLock/fTxLock + 4 wait domains + WcnActiveRegistry.
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'resolveWaitTarget('
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'class WcnActiveRegistry'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'struct WcnActiveRef'
             require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W6 phase=pdr-recover-done'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
