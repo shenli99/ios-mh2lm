@@ -1125,6 +1125,15 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'class WcnActiveRegistry'
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'struct WcnActiveRef'
             require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W6 phase=pdr-recover-done'
+            require_marker xnu/iokit/Kernel/arm/SweetKeyStoreCore.h 'sweet_aks_aes256_kw_wrap('
+            require_marker xnu/iokit/Kernel/arm/SweetKeyStoreCore.h 'sweet_aks_aes256_kw_unwrap('
+            require_marker xnu/iokit/Kernel/arm/SweetKeyStoreCore.h 'sweet_aks_crypto_selftest('
+            require_marker xnu/iokit/Kernel/arm/SweetKeyStoreCore.h '/private/var/sweet-keybag'
+            require_marker xnu/iokit/Kernel/arm/SweetKeyStore.cpp 'case kAKSWrapKey:'
+            require_marker xnu/iokit/Kernel/arm/SweetKeyStore.cpp 'case kAKSUnwrapKey:'
+            require_marker xnu/iokit/Kernel/arm/SweetKeyStore.cpp 'case kAKSGetConfiguration:'
+            require_marker xnu/iokit/Kernel/arm/SweetKeyStore.cpp 'VNODE_LOOKUP_NOFOLLOW'
+            require_marker xnu/iokit/Kernel/arm/SweetKeyStore.cpp 'F_FULLFSYNC'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

@@ -1,18 +1,24 @@
 /*
- * Built-in AppleKeyStore for SWEET: a device without a passcode whose
- * system keybag is always loaded and unlocked.
+ * Built-in AppleKeyStore for SWEET / MH2LM (iOS 16.7 / XNU-8796):
+ * passwordless system keybag with real RFC 3394 AES-256 Key Wrap and
+ * dual-slot persistence at /private/var/sweet-keybag.
  *
  * Apple's AppleKeyStore kext (closed, SEP-backed) owns the keybags behind
- * data protection. libaks (AppleKeyStore.framework, statically in keybagd)
- * opens IOServiceMatching("AppleKeyStore") with type 0, calls selector 0,
- * then one selector per aks_* function (iOS 16.7 numbering below). keybagd
- * --init asks for the system bag (14) and only loads systembag.kb when the
- * answer is kIOReturnNotFound; answering with a handle is the path a
- * userspace reboot takes, so no bag file is needed.
+ * data protection and the iOS Keychain (securityd). libaks opens
+ * IOServiceMatching("AppleKeyStore") with type 0, calls selector 0, then
+ * one selector per aks_* function (iOS 16.7 numbering below).
  *
- * Every call is logged (selector, caller, argument shapes, result) so the
- * next selectors the system needs show up on the console; unknown ones fail
- * with kIOReturnUnsupported.
+ * Safety & durability guarantees:
+ *   - Zero filesystem encryption (CONFIG_PROTECT stays disabled; /private/var
+ *     is never encrypted or locked out).
+ *   - Real RFC 3394 AES-256 Key Wrap (sel 10 / sel 11) with per-class KEKs
+ *     derived from persistent random tier roots (A/B/C/P/D), verified at boot
+ *     against RFC 3394 s4.6.
+ *   - Dual-slot 4 KiB persistence (/private/var/sweet-keybag, 0600 root:wheel,
+ *     VNODE_LOOKUP_NOFOLLOW, vnode_isreg, F_FULLFSYNC -> VNOP_FSYNC fallback).
+ *   - Boot-arg sweet_aks_reset=1 cleanly wipes & reinitializes both slots.
+ *   - Leaf lock discipline: gAksLock never nests with VM prepare/complete or
+ *     any other driver lock.
  */
 #include <pexpert/arm64/board_config.h>
 
@@ -21,43 +27,229 @@
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/c++/OSString.h>
+#include <pexpert/pexpert.h>
 #include <sys/proc.h>
+#include <sys/fcntl.h>
+#include <sys/vnode.h>
+#include <sys/mount.h>
+#include <sys/uio.h>
+#include <sys/random.h>
+#include <sys/errno.h>
+
+#include "SweetKeyStoreCore.h"
 
 /* libaks selectors (AppleKeyStore.framework, iOS 16.7). */
 enum {
-	kAKSOpen             = 0,
-	kAKSCreateBag        = 2,
-	kAKSSaveBag          = 3,
-	kAKSUnloadBag        = 4,
-	kAKSSetSystem        = 5,
-	kAKSLoadBag          = 6,
-	kAKSGetLockState     = 7,
-	kAKSUnlockDevice     = 9,
-	kAKSWrapKey          = 10,
-	kAKSUnwrapKey        = 11,
-	kAKSUnlockBag        = 12,
-	kAKSLockBag          = 13,
-	kAKSGetSystem        = 14,
-	kAKSGetDeviceState   = 17,
+	kAKSOpen              = 0,
+	kAKSCreateBag         = 2,
+	kAKSSaveBag           = 3,
+	kAKSUnloadBag         = 4,
+	kAKSSetSystem         = 5,
+	kAKSLoadBag           = 6,
+	kAKSGetLockState      = 7,
+	kAKSLockDevice        = 8,
+	kAKSUnlockDevice      = 9,
+	kAKSWrapKey           = 10,
+	kAKSUnwrapKey         = 11,
+	kAKSUnlockBag         = 12,
+	kAKSLockBag           = 13,
+	kAKSGetSystem         = 14,
+	kAKSGetDeviceState    = 17,
+	kAKSGetBagUUID        = 23,
+	kAKSAssertHold        = 26,
+	kAKSAssertDrop        = 27,
+	kAKSSetConfiguration  = 30,
+	kAKSGetConfiguration  = 31,
+	kAKSLockDeviceNow     = 32,
 	kAKSGetExtDeviceState = 35,     /* aks_get_extended_device_state */
-	kAKSAssertHold       = 26,
-	kAKSAssertDrop       = 27,
+	kAKSGeneration        = 40,
 	kAKSUnloadSessionBags = 55,
-	kAKSNotifyStateSet   = 102,
-	kAKSNotifyStateIsSet = 103,
-	kAKSAssertConsume    = 101,     /* aks_assert_consume */
+	kAKSAssertPromote     = 100,
+	kAKSAssertConsume     = 101,    /* aks_assert_consume */
+	kAKSNotifyStateSet    = 102,
+	kAKSNotifyStateIsSet  = 103,
+	kAKSPrewarm           = 115,
 };
 
-/* The system (device) bag handle. */
-#define SWEET_AKS_SYSTEM_HANDLE 0
+static IOLock               *gAksLock;
+static struct SweetAksEngine gAksEngine;
+static bool                  gAksLoadLogged;
+static bool                  gAksWriteErrLogged;
+static uint64_t              gAksLoggedSel[4];
+static uint64_t              gAksWrapLogCount;
+static uint64_t              gAksFullSyncOk;
+static uint64_t              gAksFullSyncFb;
+static uint64_t              gAksPermRepairs;
 
-/*
- * aks lock state bits (aks_get_lock_state): bit 2 is "unlocked since boot"
- * (MobileKeyBag MKBDeviceUnlockedSinceBoot); clear lock bits = unlocked.
- */
-#define SWEET_AKS_LOCK_STATE    0x4
+/* =========================================================================
+ * XNU VFS Persistence Callbacks (0600 root:wheel, NOFOLLOW, F_FULLFSYNC)
+ * ========================================================================= */
+
+static void
+sweetAksEnforcePermissions(vnode_t vp, vfs_context_t vctx)
+{
+	struct vnode_attr va;
+	VATTR_INIT(&va);
+	VATTR_WANTED(&va, va_mode);
+	VATTR_WANTED(&va, va_uid);
+	VATTR_WANTED(&va, va_gid);
+	if (vnode_getattr(vp, &va, vctx) != 0) {
+		return;
+	}
+	uint16_t curMode = VATTR_IS_SUPPORTED(&va, va_mode) ? (uint16_t)va.va_mode : (uint16_t)SWEET_AKS_EXPECTED_MODE;
+	uint32_t curUid  = VATTR_IS_SUPPORTED(&va, va_uid)  ? (uint32_t)va.va_uid  : SWEET_AKS_EXPECTED_UID;
+	uint32_t curGid  = VATTR_IS_SUPPORTED(&va, va_gid)  ? (uint32_t)va.va_gid  : SWEET_AKS_EXPECTED_GID;
+	if (!sweet_aks_perm_needs_repair(curMode, curUid, curGid)) {
+		return;
+	}
+
+	struct vnode_attr setva;
+	VATTR_INIT(&setva);
+	VATTR_SET(&setva, va_mode, (mode_t)SWEET_AKS_EXPECTED_MODE);
+	VATTR_SET(&setva, va_uid,  (uid_t)SWEET_AKS_EXPECTED_UID);
+	VATTR_SET(&setva, va_gid,  (gid_t)SWEET_AKS_EXPECTED_GID);
+	if (vnode_setattr(vp, &setva, vctx) == 0) {
+		gAksPermRepairs++;
+	}
+}
+
+static bool
+sweetAksIsStorageWritable(__unused void *ctx)
+{
+	vfs_context_t vctx = vfs_context_kernel();
+	vnode_t vp = NULL;
+	if (vnode_lookup("/private/var", 0, &vp, vctx) != 0 || vp == NULL) {
+		return false;
+	}
+	mount_t mp = vnode_mount(vp);
+	bool writable = (mp != NULL && (vfs_flags(mp) & MNT_RDONLY) == 0u);
+	vnode_put(vp);
+	return writable;
+}
+
+static int
+sweetAksReadSlot(__unused void *ctx, uint32_t slotIdx, uint8_t buf[SWEET_AKS_SLOT_SIZE])
+{
+	vfs_context_t vctx = vfs_context_kernel();
+	vnode_t vp = NULL;
+	int resid = 0;
+
+	int err = vnode_open(SWEET_AKS_BAG_PATH, FREAD, 0, VNODE_LOOKUP_NOFOLLOW, &vp, vctx);
+	if (err == ENOENT) {
+		return 1;
+	}
+	if (err != 0 || vp == NULL) {
+		return -1;
+	}
+	if (!vnode_isreg(vp)) {
+		vnode_close(vp, FREAD, vctx);
+		return -1;
+	}
+	err = vn_rdwr(UIO_READ, vp, (caddr_t)buf, (int)SWEET_AKS_SLOT_SIZE,
+	    (off_t)slotIdx * (off_t)SWEET_AKS_SLOT_SIZE, UIO_SYSSPACE, 0,
+	    vfs_context_ucred(vctx), &resid, vfs_context_proc(vctx));
+	vnode_close(vp, FREAD, vctx);
+	if (err == 0 && resid == 0) {
+		return 0;
+	}
+	if (err == 0 && resid == (int)SWEET_AKS_SLOT_SIZE && slotIdx > 0u) {
+		/* Secondary slot not yet written on first boot; slot 0 0-byte EOF still fails closed. */
+		return 1;
+	}
+	return -1;
+}
+
+static int
+sweetAksWriteSlot(__unused void *ctx, uint32_t slotIdx, const uint8_t buf[SWEET_AKS_SLOT_SIZE])
+{
+	vfs_context_t vctx = vfs_context_kernel();
+	vnode_t vp = NULL;
+	int resid = 0;
+
+	int err = vnode_open(SWEET_AKS_BAG_PATH, O_CREAT | FREAD | FWRITE,
+	    (int)SWEET_AKS_EXPECTED_MODE, VNODE_LOOKUP_NOFOLLOW, &vp, vctx);
+	if (err != 0 || vp == NULL) {
+		if (!gAksWriteErrLogged) {
+			gAksWriteErrLogged = true;
+			IOLog("SWEET AKS: cannot open %s for write (err=%d)\n", SWEET_AKS_BAG_PATH, err);
+		}
+		return -1;
+	}
+	if (!vnode_isreg(vp)) {
+		vnode_close(vp, FREAD | FWRITE, vctx);
+		if (!gAksWriteErrLogged) {
+			gAksWriteErrLogged = true;
+			IOLog("SWEET AKS: refusing non-regular store %s\n", SWEET_AKS_BAG_PATH);
+		}
+		return -1;
+	}
+	sweetAksEnforcePermissions(vp, vctx);
+
+	err = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)buf, (int)SWEET_AKS_SLOT_SIZE,
+	    (off_t)slotIdx * (off_t)SWEET_AKS_SLOT_SIZE, UIO_SYSSPACE, IO_SYNC,
+	    vfs_context_ucred(vctx), &resid, vfs_context_proc(vctx));
+	if (err == 0 && resid == 0) {
+		int fullErr = VNOP_IOCTL(vp, F_FULLFSYNC, (caddr_t)NULL, 0, vctx);
+		int policy = sweet_aks_select_sync_policy(fullErr);
+		if (policy == SWEET_AKS_SYNC_FULL_OK) {
+			gAksFullSyncOk++;
+		} else {
+			int fsErr = VNOP_FSYNC(vp, MNT_WAIT, vctx);
+			if (policy == SWEET_AKS_SYNC_FALLBACK_FSYNC && fsErr == 0) {
+				gAksFullSyncFb++;
+			} else if (fsErr != 0) {
+				err = fsErr;
+			} else if (policy == SWEET_AKS_SYNC_ERR) {
+				err = fullErr;
+			}
+		}
+	}
+	vnode_close(vp, FREAD | FWRITE, vctx);
+	if (err != 0 || resid != 0) {
+		if (!gAksWriteErrLogged) {
+			gAksWriteErrLogged = true;
+			IOLog("SWEET AKS: write slot %u failed (err=%d resid=%d)\n", slotIdx, err, resid);
+		}
+		return -1;
+	}
+	gAksWriteErrLogged = false;
+	return 0;
+}
+
+static void
+sweetAksRandomBytes(__unused void *ctx, uint8_t *buf, size_t len)
+{
+	read_random(buf, (u_int)len);
+}
+
+static void
+sweetAksLogLoadStateLocked(bool created)
+{
+	if (!gAksEngine.loaded || gAksLoadLogged) {
+		return;
+	}
+	gAksLoadLogged = true;
+	if (gAksEngine.damaged) {
+		IOLog("SWEET AKS: keybag DAMAGED (fail-closed; boot with sweet_aks_reset=1 to recover)\n");
+	} else {
+		IOLog("SWEET AKS: keybag %s slot=%d gen=%llu uuid=%02x%02x%02x%02x fsync=%llu/%llu perm=%llu\n",
+		    created ? "created" : "loaded",
+		    gAksEngine.newestSlot,
+		    (unsigned long long)gAksEngine.record.generation,
+		    gAksEngine.record.bagUUID[0], gAksEngine.record.bagUUID[1],
+		    gAksEngine.record.bagUUID[2], gAksEngine.record.bagUUID[3],
+		    (unsigned long long)gAksFullSyncOk,
+		    (unsigned long long)gAksFullSyncFb,
+		    (unsigned long long)gAksPermRepairs);
+	}
+}
+
+/* =========================================================================
+ * IOKit Service & UserClient
+ * ========================================================================= */
 
 class AppleKeyStore : public IOService {
 	OSDeclareDefaultStructors(AppleKeyStore);
@@ -74,9 +266,35 @@ AppleKeyStore::start(IOService *provider)
 	if (!IOService::start(provider)) {
 		return false;
 	}
+	if (gAksLock == NULL) {
+		gAksLock = IOLockAlloc();
+		if (gAksLock == NULL) {
+			return false;
+		}
+	}
+
+	uint32_t resetArg = 0u;
+	PE_parse_boot_argn("sweet_aks_reset", &resetArg, sizeof(resetArg));
+
+	struct SweetAksOps ops;
+	memset(&ops, 0, sizeof(ops));
+	ops.readSlot          = sweetAksReadSlot;
+	ops.writeSlot         = sweetAksWriteSlot;
+	ops.randomBytes       = sweetAksRandomBytes;
+	ops.isStorageWritable = sweetAksIsStorageWritable;
+
+	IOLockLock(gAksLock);
+	gAksLoadLogged = false;
+	gAksWriteErrLogged = false;
+	sweet_aks_engine_init(&gAksEngine, &ops, resetArg != 0u);
+	bool cryptoGood = gAksEngine.cryptoGood;
+	IOLockUnlock(gAksLock);
+
 	setProperty(kIOUserClientClassKey, "AppleKeyStoreUserClient");
 	registerService();
-	IOLog("SWEET AKS: AppleKeyStore registered (no passcode, unlocked)\n");
+	IOLog("SWEET AKS: AppleKeyStore registered (rfc3394=%s, path=%s%s)\n",
+	    cryptoGood ? "ok" : "FAIL", SWEET_AKS_BAG_PATH,
+	    resetArg != 0u ? ", reset=1" : "");
 	return true;
 }
 
@@ -95,19 +313,63 @@ OSDefineMetaClassAndStructors(AppleKeyStoreUserClient, IOUserClient);
 IOReturn
 AppleKeyStoreUserClient::clientClose(void)
 {
-	terminate();
+	if (!isInactive()) {
+		terminate();
+	}
 	return kIOReturnSuccess;
 }
 
-/* Copy len bytes to the caller's output structure (inband or descriptor). */
+/* Read caller's structure input (inline or OOL descriptor). Called OUTSIDE gAksLock. */
+static IOReturn
+sweet_aks_struct_in(IOExternalMethodArguments *args, uint8_t *buf, size_t maxLen, size_t *outLen)
+{
+	*outLen = 0u;
+	if (args->structureInputDescriptor != NULL) {
+		IOMemoryDescriptor *in = args->structureInputDescriptor;
+		size_t len = (size_t)in->getLength();
+		if (len == 0u || len > maxLen) {
+			return kIOReturnBadArgument;
+		}
+		IOReturn ret = in->prepare();
+		if (ret != kIOReturnSuccess) {
+			return ret;
+		}
+		IOByteCount got = in->readBytes(0, buf, len);
+		in->complete();
+		if (got != len) {
+			sweet_aks_wipe(buf, maxLen);
+			return kIOReturnError;
+		}
+		*outLen = len;
+		return kIOReturnSuccess;
+	}
+	if (args->structureInput == NULL || args->structureInputSize == 0u ||
+	    args->structureInputSize > maxLen) {
+		return kIOReturnBadArgument;
+	}
+	memcpy(buf, args->structureInput, args->structureInputSize);
+	*outLen = args->structureInputSize;
+	return kIOReturnSuccess;
+}
+
+/* Write len bytes to caller's structure output (inline or OOL descriptor). Called OUTSIDE gAksLock. */
 static IOReturn
 sweet_aks_struct_out(IOExternalMethodArguments *args, const void *buf, uint32_t len)
 {
 	if (args->structureOutputDescriptor != NULL) {
-		if (len > args->structureOutputDescriptor->getLength()) {
+		IOMemoryDescriptor *out = args->structureOutputDescriptor;
+		if (len > out->getLength()) {
 			return kIOReturnNoSpace;
 		}
-		args->structureOutputDescriptor->writeBytes(0, buf, len);
+		IOReturn ret = out->prepare();
+		if (ret != kIOReturnSuccess) {
+			return ret;
+		}
+		IOByteCount wrote = out->writeBytes(0, buf, len);
+		out->complete();
+		if (wrote != len) {
+			return kIOReturnError;
+		}
 		args->structureOutputDescriptorSize = len;
 		return kIOReturnSuccess;
 	}
@@ -117,50 +379,6 @@ sweet_aks_struct_out(IOExternalMethodArguments *args, const void *buf, uint32_t 
 	memcpy(args->structureOutput, buf, len);
 	args->structureOutputSize = len;
 	return kIOReturnSuccess;
-}
-
-/* Append SEQUENCE { UTF8String key, INTEGER value } (short forms only). */
-static uint32_t
-sweet_aks_der_pair(uint8_t *p, const char *key, uint8_t value)
-{
-	uint32_t klen = (uint32_t)strlen(key);
-	uint32_t n = 0;
-	p[n++] = 0x30;
-	p[n++] = (uint8_t)(2 + klen + 3);
-	p[n++] = 0x0c;
-	p[n++] = (uint8_t)klen;
-	memcpy(p + n, key, klen);
-	n += klen;
-	p[n++] = 0x02;
-	p[n++] = 0x01;
-	p[n++] = value;
-	return n;
-}
-
-/*
- * Device state (selector 17): a DER SET of key/INTEGER pairs that libaks
- * decode_extended_state reads: ss state, sls lock state (MKBGetDeviceLockState:
- * 0 = unlocked), sb backoff, sfa failed attempts, sgs generation, sas
- * assertions, sgpe grace period, srcd recovery countdown.
- */
-static IOReturn
-sweet_aks_device_state(IOExternalMethodArguments *args)
-{
-	static const struct {
-		const char *key;
-		uint8_t value;
-	} fields[] = {
-		{ "ss", SWEET_AKS_LOCK_STATE }, { "sls", 0 }, { "sb", 0 }, { "sfa", 0 },
-		{ "sgs", 0 }, { "sas", 0 }, { "sgpe", 0 }, { "srcd", 0 },
-	};
-	uint8_t buf[128];
-	uint32_t n = 2;
-	for (unsigned int i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
-		n += sweet_aks_der_pair(buf + n, fields[i].key, fields[i].value);
-	}
-	buf[0] = 0x31;
-	buf[1] = (uint8_t)(n - 2);
-	return sweet_aks_struct_out(args, buf, n);
 }
 
 static uint32_t
@@ -181,61 +399,239 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	    (uint32_t)args->structureInputDescriptor->getLength() : args->structureInputSize;
 	uint32_t out_scalars = args->scalarOutputCount;
 	uint32_t out_struct = sweet_aks_struct_out_size(args);
-	uint64_t arg0 = in_scalars > 0 ? args->scalarInput[0] : 0;
+	uint64_t arg0 = in_scalars > 0u ? args->scalarInput[0] : 0u;
+	uint64_t arg1 = in_scalars > 1u ? args->scalarInput[1] : 0u;
+
+	uint8_t inBuf[256];
+	uint8_t outBuf[160];
+	size_t inLen = 0u;
+	size_t outLen = 0u;
+	bool hasStructOut = false;
+
+	/* Read OOL/inline inputs BEFORE acquiring gAksLock (zero lock nesting with VM prepare). */
+	if (selector == kAKSWrapKey || selector == kAKSUnwrapKey || selector == kAKSSetConfiguration) {
+		ret = sweet_aks_struct_in(args, inBuf, sizeof(inBuf), &inLen);
+	}
+
+	uint64_t wrapOk = 0u, wrapErr = 0u, unwOk = 0u, unwErr = 0u;
+	bool shouldLogWrap = false;
+	bool firstSeenSel = false;
+
+	IOLockLock(gAksLock);
 
 	switch (selector) {
 	case kAKSOpen:
 	case kAKSUnloadBag:
 	case kAKSSetSystem:
+	case kAKSLockDevice:
 	case kAKSUnlockDevice:
 	case kAKSUnlockBag:
 	case kAKSLockBag:
 	case kAKSAssertHold:
 	case kAKSAssertDrop:
-	case kAKSAssertConsume:
+	case kAKSLockDeviceNow:
 	case kAKSUnloadSessionBags:
-	case kAKSNotifyStateSet:
+	case kAKSAssertPromote:
+	case kAKSAssertConsume:
+	case kAKSPrewarm:
 		args->scalarOutputCount = 0;
 		break;
+
+	case kAKSNotifyStateSet:
+		gAksEngine.notifyState = true;
+		args->scalarOutputCount = 0;
+		break;
+
+	case kAKSNotifyStateIsSet:
+		if (out_scalars < 1u) {
+			ret = kIOReturnBadArgument;
+			break;
+		}
+		args->scalarOutput[0] = gAksEngine.notifyState ? 1u : 0u;
+		args->scalarOutputCount = 1;
+		break;
+
 	case kAKSGetSystem:
-		if (out_scalars < 1) {
+		if (out_scalars < 1u) {
 			ret = kIOReturnBadArgument;
 			break;
 		}
 		args->scalarOutput[0] = SWEET_AKS_SYSTEM_HANDLE;
 		args->scalarOutputCount = 1;
 		break;
+
 	case kAKSGetLockState:
-		if (out_scalars < 1) {
+		if (out_scalars < 1u) {
 			ret = kIOReturnBadArgument;
 			break;
 		}
 		args->scalarOutput[0] = SWEET_AKS_LOCK_STATE;
 		args->scalarOutputCount = 1;
 		break;
-	case kAKSNotifyStateIsSet:
-		/* Nothing was ever set: answer "not set". */
-		if (out_scalars < 1) {
+
+	case kAKSGeneration: {
+		bool created = false;
+		(void)sweet_aks_engine_ensure_loaded(&gAksEngine, &created);
+		sweetAksLogLoadStateLocked(created);
+		if (out_scalars >= 1u) {
+			args->scalarOutput[0] = (gAksEngine.loaded && !gAksEngine.damaged)
+			    ? gAksEngine.record.generation : 0u;
+			args->scalarOutputCount = 1;
+		}
+		break;
+	}
+
+	case kAKSGetDeviceState:
+	case kAKSGetExtDeviceState: {
+		bool graceSet = (gAksEngine.loaded && !gAksEngine.damaged && gAksEngine.record.gracePeriod > 0u);
+		outLen = sweet_aks_der_device_state(outBuf, SWEET_AKS_LOCK_STATE, 0u, graceSet);
+		hasStructOut = true;
+		args->scalarOutputCount = 0;
+		break;
+	}
+
+	case kAKSGetConfiguration: {
+		uint32_t gp = (gAksEngine.loaded && !gAksEngine.damaged) ? gAksEngine.record.gracePeriod : 0u;
+		outLen = sweet_aks_der_configuration(outBuf, gp);
+		hasStructOut = true;
+		args->scalarOutputCount = 0;
+		break;
+	}
+
+	case kAKSSetConfiguration: {
+		args->scalarOutputCount = 0;
+		if (ret == kIOReturnSuccess) {
+			bool created = false;
+			int lrc = sweet_aks_engine_ensure_loaded(&gAksEngine, &created);
+			sweetAksLogLoadStateLocked(created);
+			uint32_t grace = 0u;
+			if (lrc == 0 && sweet_aks_parse_grace_der(inBuf, inLen, &grace) &&
+			    gAksEngine.record.gracePeriod != grace) {
+				gAksEngine.record.gracePeriod = grace;
+				(void)sweet_aks_persist_next(&gAksEngine);
+			}
+		}
+		break;
+	}
+
+	case kAKSGetBagUUID: {
+		args->scalarOutputCount = 0;
+		bool created = false;
+		int lrc = sweet_aks_engine_ensure_loaded(&gAksEngine, &created);
+		sweetAksLogLoadStateLocked(created);
+		if (lrc == 1) {
+			ret = kIOReturnNotReady;
+		} else if (lrc < 0) {
+			ret = kIOReturnNotPermitted;
+		} else {
+			memcpy(outBuf, gAksEngine.record.bagUUID, sizeof(gAksEngine.record.bagUUID));
+			outLen = sizeof(gAksEngine.record.bagUUID);
+			hasStructOut = true;
+		}
+		break;
+	}
+
+	case kAKSWrapKey: {
+		if (in_scalars < 2u) {
+			ret = kIOReturnBadArgument;
+			args->scalarOutputCount = 0;
+			break;
+		}
+		if (ret == kIOReturnSuccess) {
+			bool created = false;
+			(void)sweet_aks_engine_ensure_loaded(&gAksEngine, &created);
+			sweetAksLogLoadStateLocked(created);
+			ret = (IOReturn)sweet_aks_bag_wrap(&gAksEngine, (uint32_t)arg1,
+			    inBuf, inLen, outBuf);
+			if (ret == kIOReturnSuccess) {
+				outLen = inLen + SWEET_AKS_KW_OVERHEAD;
+				hasStructOut = true;
+				if (out_scalars >= 1u) {
+					args->scalarOutput[0] = arg1;
+					args->scalarOutputCount = 1;
+				}
+			} else {
+				args->scalarOutputCount = 0;
+			}
+		} else {
+			args->scalarOutputCount = 0;
+		}
+		gAksWrapLogCount++;
+		shouldLogWrap = (ret != kIOReturnSuccess) || (gAksWrapLogCount <= 24u) || ((gAksWrapLogCount % 100u) == 0u);
+		break;
+	}
+
+	case kAKSUnwrapKey: {
+		args->scalarOutputCount = 0;
+		if (in_scalars < 2u) {
 			ret = kIOReturnBadArgument;
 			break;
 		}
-		args->scalarOutput[0] = 0;
-		args->scalarOutputCount = 1;
+		if (ret == kIOReturnSuccess) {
+			bool created = false;
+			(void)sweet_aks_engine_ensure_loaded(&gAksEngine, &created);
+			sweetAksLogLoadStateLocked(created);
+			ret = (IOReturn)sweet_aks_bag_unwrap(&gAksEngine, (uint32_t)arg1,
+			    inBuf, inLen, outBuf);
+			if (ret == kIOReturnSuccess) {
+				outLen = inLen - SWEET_AKS_KW_OVERHEAD;
+				hasStructOut = true;
+			}
+		}
+		gAksWrapLogCount++;
+		shouldLogWrap = (ret != kIOReturnSuccess) || (gAksWrapLogCount <= 24u) || ((gAksWrapLogCount % 100u) == 0u);
 		break;
-	case kAKSGetDeviceState:
-	case kAKSGetExtDeviceState:
-		args->scalarOutputCount = 0;
-		ret = sweet_aks_device_state(args);
-		break;
+	}
+
 	default:
+		args->scalarOutputCount = 0;
 		ret = kIOReturnUnsupported;
 		break;
 	}
 
-	char name[32];
-	proc_selfname(name, sizeof(name));
-	IOLog("SWEET AKS: %s sel %u arg0 %llu in %u/%u out %u/%u -> 0x%x\n", name, selector,
-	    arg0, in_scalars, in_struct, out_scalars, out_struct, ret);
+	wrapOk  = gAksEngine.stats.wrapOk;
+	wrapErr = gAksEngine.stats.wrapErr;
+	unwOk   = gAksEngine.stats.unwrapOk;
+	unwErr  = gAksEngine.stats.unwrapErr;
+
+	if (selector < 256u && !(gAksLoggedSel[selector / 64u] & (1ULL << (selector % 64u)))) {
+		gAksLoggedSel[selector / 64u] |= (1ULL << (selector % 64u));
+		firstSeenSel = true;
+	}
+
+	IOLockUnlock(gAksLock);
+
+	/* Write OOL/inline output AFTER releasing gAksLock. */
+	if (ret == kIOReturnSuccess && hasStructOut) {
+		ret = sweet_aks_struct_out(args, outBuf, (uint32_t)outLen);
+	}
+	if (ret != kIOReturnSuccess) {
+		if (args->structureOutputDescriptor != NULL) {
+			args->structureOutputDescriptorSize = 0;
+		} else {
+			args->structureOutputSize = 0;
+		}
+	}
+
+	/* Always wipe stack key material before returning. */
+	sweet_aks_wipe(inBuf, sizeof(inBuf));
+	sweet_aks_wipe(outBuf, sizeof(outBuf));
+
+	if (selector == kAKSWrapKey || selector == kAKSUnwrapKey) {
+		if (shouldLogWrap || ret != kIOReturnSuccess) {
+			char name[32];
+			proc_selfname(name, sizeof(name));
+			IOLog("SWEET AKS: %s sel %u handle=%llu cls=%llu in=%u/%u out=%u/%u -> 0x%x (wrap=%llu/%llu unw=%llu/%llu)\n",
+			    name, selector, arg0, arg1, in_scalars, in_struct, out_scalars, out_struct, ret,
+			    (unsigned long long)wrapOk, (unsigned long long)wrapErr,
+			    (unsigned long long)unwOk, (unsigned long long)unwErr);
+		}
+	} else if (ret != kIOReturnSuccess || firstSeenSel) {
+		char name[32];
+		proc_selfname(name, sizeof(name));
+		IOLog("SWEET AKS: %s sel %u arg0 %llu in %u/%u out %u/%u -> 0x%x\n",
+		    name, selector, arg0, in_scalars, in_struct, out_scalars, out_struct, ret);
+	}
 	return ret;
 }
 #endif /* SWEET */
