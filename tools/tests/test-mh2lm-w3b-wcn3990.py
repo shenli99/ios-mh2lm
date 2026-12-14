@@ -1855,11 +1855,25 @@ static void runT4W4aStaJoinAndDataPlane(void)
 	assert(drv.sawDeauthTx && drv.sawVdevDown && drv.sawPeerFlush && drv.sawPeerDelete && drv.sawVdevStop);
 	assert(drv.getStaState() == kWcnStaInit && linkDowns == 1u);
 
-	drv.stop();
+	drv.stop(false, true);
 	assert(drv.sawVdevDelete);
 	IOQcomIcnssSnapshot isnap;
 	assert(icnss->copySnapshot(&isnap) == kIOReturnSuccess);
 	assert(isnap.dmaLiveCount == 0u && isnap.dmaLiveBytes == 0u);
+
+	/* 6. W7b Radio ON resume (skipInitialScan=true -> instant ready, 0 DMA leaks on 2nd OFF!) */
+	{
+		SimWcn3990 drv2;
+		drv2.sim = icnss;
+		assert(drv2.startRuntime(icnss, true, true) == kIOReturnSuccess);
+		Wcn3990Snapshot snap2;
+		drv2.copySnapshot(&snap2);
+		assert(snap2.runtimeActive && !drv2.sawStartScan);
+		drv2.stop(false, true);
+		assert(drv2.sawVdevDelete);
+		assert(icnss->copySnapshot(&isnap) == kIOReturnSuccess);
+		assert(isnap.dmaLiveCount == 0u && isnap.dmaLiveBytes == 0u);
+	}
 
 	icnss->stopForSim();
 	icnss->release();
@@ -2108,6 +2122,9 @@ MUTATIONS = [
     ("M36_wrong_vht80_phymode",
      "out->phyMode     = (uint8_t)kWcnWmiMode11AcVht80;",
      "out->phyMode     = (uint8_t)kWcnWmiMode11NaHt20;"),
+    ("M37_skip_skipInitialScan_guard",
+     "if (!skipInitialScan) {\n\t\t/* Run initial 2.4G/5G scan",
+     "if (true || !skipInitialScan) {\n\t\t/* Run initial 2.4G/5G scan"),
 ]
 
 killed = 0

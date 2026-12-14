@@ -1591,6 +1591,14 @@ int main(void) {
         assert(icnss->copySnapshot(&snap) == kIOReturnSuccess);
         assert(!snap.systemSleeping && snap.sleepCount == 1u && snap.wakeCount == 1u);
 
+        /* 1b. W7b True Wi-Fi OFF (WLAN_MODE=OFF) -> ON resume (WLAN_CFG -> WLAN_MODE=MISSION) */
+        qrtr->sawWlanCfg = false;
+        assert(icnss->disableWlanForTeardown() == kIOReturnSuccess);
+        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess && !snap.wlanModeMission);
+        assert(icnss->enableWlanForResume() == kIOReturnSuccess);
+        assert(qrtr->sawWlanCfg);
+        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess && snap.wlanModeMission);
+
         /* 2. SMP2P negative checks (wrong edge / unknown entry / non-fatal bit / already-set bit) */
         icnss->handleSmp2pInbound(1u, "slave-kernel", 0u, 1u);
         icnss->handleSmp2pInbound(0u, "other-entry", 0u, 1u);
@@ -1801,6 +1809,10 @@ with tempfile.TemporaryDirectory(prefix="w1-icnss-") as tmp:
          icnss_h,
          icnss_cpp.replace("onSleepPowerSave(wantSleep);",
                            "onSleepPowerSave(!wantSleep);")),
+        ("M23_skip_wlan_cfg_on_resume",
+         icnss_h,
+         icnss_cpp.replace("IOReturn rc = sendWlanConfigDefault(&qerr);",
+                           "IOReturn rc = kIOReturnSuccess;")),
     ]
     for name, mh, mc in mutations:
         assert mh != icnss_h or mc != icnss_cpp, f"Mutation {name} did not apply!"

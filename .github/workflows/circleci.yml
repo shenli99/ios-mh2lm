@@ -1152,6 +1152,10 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.h 'kWcnWmiMode11AcVht80        = 10u,'
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990Codec.cpp 'ioQcomWcnSelectChannelMode('
             require_marker xnu/bsd/dev/sweet_wifi_net.c 'g_wifi_net.tx_frame_buf'
+            # W7b: True Wi-Fi OFF (WLAN_MODE=OFF + 0 DMA) & seamless resume (WLAN_CFG -> WLAN_MODE=MISSION).
+            require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'IOQcomICNSS::enableWlanForResume('
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990Bridge.cpp 'sweet_wcn3990_set_radio_power('
+            require_marker xnu/bsd/dev/sweet_apple80211.c 'sweet_wcn3990_set_radio_power(false)'
             require_marker xnu/iokit/Kernel/arm/SweetKeyStoreCore.h 'sweet_aks_aes256_kw_wrap('
             require_marker xnu/iokit/Kernel/arm/SweetKeyStoreCore.h 'sweet_aks_aes256_kw_unwrap('
             require_marker xnu/iokit/Kernel/arm/SweetKeyStoreCore.h 'sweet_aks_crypto_selftest('

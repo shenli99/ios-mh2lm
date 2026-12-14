@@ -118,6 +118,7 @@ int      sweet_wcn3990_do_scan(const uint16_t *freqsMhz, uint32_t count,
 void     sweet_wcn3990_cancel_scan(void);
 int      sweet_wcn3990_do_join(const SweetWifiJoinReq *req);
 int      sweet_wcn3990_do_leave(void);
+int      sweet_wcn3990_set_radio_power(bool enable);
 
 #ifdef __cplusplus
 }

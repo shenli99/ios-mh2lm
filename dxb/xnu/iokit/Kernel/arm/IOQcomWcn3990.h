@@ -666,8 +666,8 @@ public:
 	virtual ~IOQcomWcn3990(void);
 
 	IOReturn runBringupAndScan(IOQcomICNSS *icnss);
-	IOReturn startRuntime(IOQcomICNSS *icnss, bool isRecovery = false);
-	void     stop(bool forRecovery = false);
+	IOReturn startRuntime(IOQcomICNSS *icnss, bool isRecovery = false, bool skipInitialScan = false);
+	void     stop(bool forRecovery = false, bool keepNetAlive = false);
 	void     abortForRecovery(void);
 	void     copySnapshot(Wcn3990Snapshot *out);
 	uint32_t copyScanResults(WcnScanBss *out, uint32_t maxCount);
@@ -963,7 +963,7 @@ private:
 };
 
 IOReturn      sweet_wcn3990_run_scan(IOQcomICNSS *icnss);
-IOReturn      sweet_wcn3990_start_runtime(IOQcomICNSS *icnss, bool isRecovery = false);
+IOReturn      sweet_wcn3990_start_runtime(IOQcomICNSS *icnss, bool isRecovery = false, bool skipInitialScan = false);
 IOQcomWcn3990 *sweet_wcn3990_get_active(void);
 void          sweet_wcn3990_stop(void);
 void          sweet_wcn3990_on_pdr_down(void);

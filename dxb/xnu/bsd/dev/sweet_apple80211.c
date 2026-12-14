@@ -704,8 +704,9 @@ sweet_wifi_sta_worker(void *arg, __unused wait_result_t wr)
 			g_sta_powered = want;
 			lck_mtx_unlock(&g_a80211_lock);
 			if (!want) {
-				(void)sweet_wcn3990_do_leave();
-				sweet_wcn3990_clear_scan_cache();
+				(void)sweet_wcn3990_set_radio_power(false);
+			} else {
+				(void)sweet_wcn3990_set_radio_power(true);
 			}
 			struct sweet_a80211_power_changed pc = { 1u, want ? 1u : 0u };
 			a80211_post_event(kSweetA80211EvPowerChanged, &pc, (uint32_t)sizeof(pc));

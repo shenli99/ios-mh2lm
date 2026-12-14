@@ -1575,7 +1575,7 @@ fail:
 }
 
 IOReturn
-IOQcomWcn3990::startRuntime(IOQcomICNSS *icnss, bool isRecovery)
+IOQcomWcn3990::startRuntime(IOQcomICNSS *icnss, bool isRecovery, bool skipInitialScan)
 {
 	IOReturn rc = bringupCore(icnss);
 	if (rc != kIOReturnSuccess) return rc;
@@ -1584,25 +1584,28 @@ IOQcomWcn3990::startRuntime(IOQcomICNSS *icnss, bool isRecovery)
 	fRuntimeActive = true;
 	IOLockUnlock(fStateLock);
 
-	/* Run initial 2.4G/5G scan while keeping WCN3990 alive in MISSION mode. */
-	IOReturn scanRc = triggerScan(kDefaultScanFreqsMhz, kWcnScanChanCount);
-	IOLockLock(fBssLock);
-	uint32_t bssCount = fBssCount;
-	IOLockUnlock(fBssLock);
+	uint32_t bssCount = 0u;
+	if (!skipInitialScan) {
+		/* Run initial 2.4G/5G scan while keeping WCN3990 alive in MISSION mode. */
+		IOReturn scanRc = triggerScan(kDefaultScanFreqsMhz, kWcnScanChanCount);
+		IOLockLock(fBssLock);
+		bssCount = fBssCount;
+		IOLockUnlock(fBssLock);
 
-	SWEET_LOG_INFO(
-	    "SWEET WIFI: planID=W3b phase=w3b-scan-done result=%d completed=%u reason=%u aps=%u mgmt-rx=%u ce-irqs=%u rx=%u tx=%u pas=0\n",
-	    scanRc, fScanCompleted ? 1u : 0u, fScanReason, bssCount,
-	    __atomic_load_n(&fMgmtRxCount, __ATOMIC_RELAXED),
-	    __atomic_load_n(&fCeIrqs, __ATOMIC_RELAXED),
-	    fCeRxFrames, fCeTxFrames);
-	SWEET_LOG_INFO(
-	    "SWEET WIFI: planID=W3b phase=w3b-rf-bands 2g=%d/%u/%u/%u 5g=%d/%u/%u/%u clk=%u ce=%u,%u,%u,%u,%u,%u\n",
-	    fChan2gNf, fChan2gMaxClr, fChan2gSumRxFrm, fChan2gSumTxFrm,
-	    fChan5gNf, fChan5gMaxClr, fChan5gSumRxFrm, fChan5gSumTxFrm,
-	    fChanMacClkMhz,
-	    fCeRxByPipe[1], fCeRxByPipe[2], fCeRxByPipe[8],
-	    fCeRxByPipe[9], fCeRxByPipe[10], fCeRxByPipe[11]);
+		SWEET_LOG_INFO(
+		    "SWEET WIFI: planID=W3b phase=w3b-scan-done result=%d completed=%u reason=%u aps=%u mgmt-rx=%u ce-irqs=%u rx=%u tx=%u pas=0\n",
+		    scanRc, fScanCompleted ? 1u : 0u, fScanReason, bssCount,
+		    __atomic_load_n(&fMgmtRxCount, __ATOMIC_RELAXED),
+		    __atomic_load_n(&fCeIrqs, __ATOMIC_RELAXED),
+		    fCeRxFrames, fCeTxFrames);
+		SWEET_LOG_INFO(
+		    "SWEET WIFI: planID=W3b phase=w3b-rf-bands 2g=%d/%u/%u/%u 5g=%d/%u/%u/%u clk=%u ce=%u,%u,%u,%u,%u,%u\n",
+		    fChan2gNf, fChan2gMaxClr, fChan2gSumRxFrm, fChan2gSumTxFrm,
+		    fChan5gNf, fChan5gMaxClr, fChan5gSumRxFrm, fChan5gSumTxFrm,
+		    fChanMacClkMhz,
+		    fCeRxByPipe[1], fCeRxByPipe[2], fCeRxByPipe[8],
+		    fCeRxByPipe[9], fCeRxByPipe[10], fCeRxByPipe[11]);
+	}
 	SWEET_LOG_INFO(
 	    "SWEET WIFI: planID=W4a phase=w4a-ready result=0 live=1 rec=%u aps=%u tx-slots=%u rx-ring=%u mgmt-wmi=%u\n",
 	    isRecovery ? 1u : 0u, bssCount, kWcnHttTxSlots, kWcnHttRxRingEntries, fSvcInfo.hasMgmtTxWmi ? 1u : 0u);
@@ -1612,10 +1615,12 @@ IOQcomWcn3990::startRuntime(IOQcomICNSS *icnss, bool isRecovery)
 	 * en0 is already attached early before configd so notify wifid that radio & initial scan are ready. */
 	setRxDataCallback(wcnBridgeRxData, NULL);
 	setLinkCallback(wcnBridgeLinkEvent, NULL);
-	(void)sweet_wifi_net_attach(fWlanMac);
-	emitLinkEvent(kWcnLinkEvPowerChanged, 1);
-	if (!isRecovery && bssCount > 0u) {
-		emitLinkEvent(kWcnLinkEvScanDone, 0);
+	if (!skipInitialScan) {
+		(void)sweet_wifi_net_attach(fWlanMac);
+		emitLinkEvent(kWcnLinkEvPowerChanged, 1);
+		if (!isRecovery && bssCount > 0u) {
+			emitLinkEvent(kWcnLinkEvScanDone, 0);
+		}
 	}
 
 	/* Optional boot-arg test join: sweetwifi_join=<SSID> [sweetwifi_psk=<PASSPHRASE>]. */
@@ -1837,7 +1842,7 @@ IOQcomWcn3990::abortForRecovery(void)
 }
 
 void
-IOQcomWcn3990::stop(bool forRecovery)
+IOQcomWcn3990::stop(bool forRecovery, bool keepNetAlive)
 {
 	if (__atomic_exchange_n(&fStopped, true, __ATOMIC_ACQ_REL)) return;
 	if (forRecovery) {
@@ -1845,8 +1850,14 @@ IOQcomWcn3990::stop(bool forRecovery)
 	} else {
 #if !defined(SWEET_ICNSS_HOST_TEST)
 		if (fRuntimeActive) {
-			sweet_wifi_net_detach();
+			if (keepNetAlive) {
+				sweet_wifi_net_set_link(false);
+			} else {
+				sweet_wifi_net_detach();
+			}
 		}
+#else
+		(void)keepNetAlive;
 #endif
 		/* Best-effort STA leave & VDEV delete while CE/WMI are still alive. */
 		if (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) && fIcnss && fVdevCreated) {

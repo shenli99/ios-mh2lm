@@ -2147,6 +2147,30 @@ IOQcomICNSS::disableWlanForTeardown(uint16_t *qmiErrOut)
 	return rc;
 }
 
+IOReturn
+IOQcomICNSS::enableWlanForResume(uint16_t *qmiErrOut)
+{
+	if (qmiErrOut) *qmiErrOut = 0u;
+	if (!fLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
+	IOLockLock(fLock);
+	bool ok = fW3aReady && !fStopping;
+	bool alreadyMission = fWlanModeMission;
+	IOLockUnlock(fLock);
+	if (!ok) return kIOReturnNotReady;
+	if (alreadyMission) return kIOReturnSuccess;
+
+	/* Exact ath10k_qmi_wlan_enable() sequence: WLAN_CFG_REQ (0x23) -> WLAN_MODE_REQ (MISSION=0). */
+	uint16_t qerr = 0u;
+	IOReturn rc = sendWlanConfigDefault(&qerr);
+	if (rc == kIOReturnSuccess) {
+		rc = setWlanMode(kIOQcomWlfwModeMission, &qerr);
+	}
+	if (qmiErrOut) *qmiErrOut = qerr;
+	SWEET_LOG_INFO("SWEET ICNSS: planID=W7b phase=wlan-resume result=%d qmi-err=%u\n",
+	    rc, (unsigned)qerr);
+	return rc;
+}
+
 /* ---- Power & MSA Helpers ---- */
 
 IOReturn

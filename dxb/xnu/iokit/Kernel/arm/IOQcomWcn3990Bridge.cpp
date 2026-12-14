@@ -334,6 +334,44 @@ sweet_wcn3990_do_leave(void)
 	if (!drv) return 0;
 	return (drv->leaveNetwork() == kIOReturnSuccess) ? 0 : -1;
 }
+
+extern "C" int
+sweet_wcn3990_set_radio_power(bool enable)
+{
+	if (!enable) {
+		bool owned = false;
+		IOQcomWcn3990 *drv = gWcnRegistry.detachAndDrain(NULL, false, true, &owned);
+		if (drv) {
+			/* W7b: True power-down: leave STA, delete VDEV, mask/detach CE IRQs,
+			 * send QMI WLFW_WLAN_MODE=OFF (gates SNOC clocks), free all Stage-1 DMA,
+			 * while keeping en0 & Apple80211 station worker alive! */
+			drv->stop(false, true);
+			if (owned) delete drv;
+		}
+		SWEET_LOG_INFO("SWEET WIFI: planID=W7b phase=radio-power enable=0 result=0\n");
+		return 0;
+	}
+
+	if (gWcnRegistry.peek() != NULL) {
+		return 0;
+	}
+	IOQcomICNSS *icnss = IOQcomICNSS::copyController();
+	if (!icnss) {
+		SWEET_LOG_WARN("SWEET WIFI: planID=W7b phase=radio-power enable=1 result=%d detail=no-icnss\n",
+		    kIOReturnNotReady);
+		return -1;
+	}
+	IOReturn rc = icnss->enableWlanForResume();
+	if (rc == kIOReturnSuccess) {
+		rc = sweet_wcn3990_start_runtime(icnss, true, true);
+		if (rc != kIOReturnSuccess) {
+			(void)icnss->disableWlanForTeardown();
+		}
+	}
+	icnss->release();
+	SWEET_LOG_INFO("SWEET WIFI: planID=W7b phase=radio-power enable=1 result=%d\n", rc);
+	return (rc == kIOReturnSuccess) ? 0 : -1;
+}
 #endif /* !SWEET_ICNSS_HOST_TEST */
 
 IOReturn
@@ -350,7 +388,7 @@ sweet_wcn3990_run_scan(IOQcomICNSS *icnss)
 }
 
 IOReturn
-sweet_wcn3990_start_runtime(IOQcomICNSS *icnss, bool isRecovery)
+sweet_wcn3990_start_runtime(IOQcomICNSS *icnss, bool isRecovery, bool skipInitialScan)
 {
 	if (!icnss) return kIOReturnBadArgument;
 	if (gWcnRegistry.peek() != NULL) return kIOReturnSuccess;
@@ -360,7 +398,7 @@ sweet_wcn3990_start_runtime(IOQcomICNSS *icnss, bool isRecovery)
 		delete drv;
 		return kIOReturnSuccess;
 	}
-	IOReturn rc = drv->startRuntime(icnss, isRecovery);
+	IOReturn rc = drv->startRuntime(icnss, isRecovery, skipInitialScan);
 	if (rc != kIOReturnSuccess) {
 		(void)gWcnRegistry.detachAndDrain(drv, false, true, NULL);
 		delete drv;
