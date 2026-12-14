@@ -893,6 +893,30 @@ sweet_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subc
 		vm_map_unlock_read(map);
 	}
 	if (sig == 6 || sig == 5) {
+		uint64_t far = (uint64_t)saved_state64(ss)->far;
+		if (sig == 6 && far >= 0x100000000ULL && (far & 7ULL) == 0ULL) {
+			uint64_t ptrs[4] = { 0, 0, 0, 0 };
+			if (copyin((user_addr_t)far, ptrs, sizeof(ptrs)) == 0) {
+				for (int pi = 0; pi < 4; ++pi) {
+					if (ptrs[pi] < 0x100000000ULL) continue;
+					char mbuf[224];
+					memset(mbuf, 0, sizeof(mbuf));
+					if (copyin((user_addr_t)ptrs[pi], mbuf, sizeof(mbuf) - 1) == 0) {
+						size_t k = 0;
+						while (k < sizeof(mbuf) - 1 && mbuf[k] != '\0') {
+							if ((unsigned char)mbuf[k] < 0x20 || (unsigned char)mbuf[k] >= 0x7f) {
+								mbuf[k] = ' ';
+							}
+							++k;
+						}
+						mbuf[k] = '\0';
+						if (k >= 8) {
+							printf("CRASH %s cr[%d]: %s\n", name, pi, mbuf);
+						}
+					}
+				}
+			}
+		}
 		sweet_crash_strings(name);
 	}
 }
@@ -917,7 +941,7 @@ sweet_crash_strings(const char *name)
 	char last[96] = "";
 
 	if (!PE_parse_boot_argn("sweetscan", names, sizeof(names))) {
-		strlcpy(names, "backboardd,SpringBoard", sizeof(names));
+		strlcpy(names, "backboardd,SpringBoard,wifid", sizeof(names));
 	}
 	size_t n = strlen(name), found = 0;
 	for (const char *t = names; *t;) {

@@ -2,9 +2,12 @@
  * Sweet MH2LM Wi-Fi IOKit Registry Facade (IOQcomWlanInterface) — W4b/W5.
  *
  * Publishes the exact IOKit hierarchy expected by iOS 16.7.16 wifid, IO80211.framework,
- * and SystemConfiguration / configd (SCNetworkInterfaceCopyAll):
+ * libMobileGestalt.dylib (MGCopyAnswer("WifiAddressData") / "WifiAddress"), and
+ * SystemConfiguration / configd (SCNetworkInterfaceCopyAll):
+ *   IODeviceTree:/arm-io/wlan (local-mac-address=<6-byte factory MAC>)
+ *   IODeviceTree:/chosen      (mac-address-wifi0=<6-byte factory MAC>)
  *   IOPlatformExpertDevice
- *     └── IO80211Controller ("SweetWLANController": IOMACAddress, IOBuiltin)
+ *     └── IO80211Controller : IONetworkController ("SweetWLANController": IOMACAddress, IOBuiltin)
  *           └── SweetWLANInterface : IONetworkInterface ("SweetWLAN":
  *                 IOInterfaceName="en0", BSD Name="en0", IOInterfaceNamePrefix="en",
  *                 IOInterfaceType=6, IOInterfaceUnit=0, IOBuiltin=true,
@@ -83,6 +86,55 @@ sweetEnsureDeviceTreeWlanNode(void)
 	    found ? 0 : kIOReturnNotFound, found ? 1u : 0u);
 }
 
+/*
+ * Publish the 6-byte Wi-Fi factory MAC to IODeviceTree so iOS 16.7.16 libMobileGestalt.dylib
+ * resolves MGCopyAnswer(CFSTR("WifiAddressData")) / CFSTR("WifiAddress") before wifid runs
+ * WiFiManagerCreate() (otherwise WiFiManager->wifiAddressData == NULL and wifid aborts with
+ * NSInvalidArgumentException setting PRIVATE_MAC_ADDRESS_VALUE in __WiFiManagerWillAssociateCallback).
+ *
+ * MobileGestalt lookup order in iOS 16.7.16 (20H392):
+ *   1. IODeviceTree:/chosen          property "mac-address-wifi0" (6-byte OSData)
+ *   2. IODeviceTree node "wlan"      property "local-mac-address" (6-byte OSData)
+ *   3. IOService IONetworkController property "IOMACAddress"      (6-byte OSData)
+ */
+static void
+sweetPublishDeviceTreeWlanMac(const uint8_t mac[6])
+{
+	OSData *macData = OSData::withBytes(mac, 6u);
+	if (!macData) {
+		SWEET_LOG_ERROR("SWEET WIFI: planID=W5 phase=dt-wlan-mac result=%d\n", kIOReturnNoMemory);
+		return;
+	}
+
+	bool dtWlan = false;
+	OSCollectionIterator *iter =
+	    IODTFindMatchingEntries(IORegistryEntry::getRegistryRoot(), kIODTRecursive, "wlan");
+	IORegistryEntry *wlanNode = iter ? OSDynamicCast(IORegistryEntry, iter->getNextObject()) : NULL;
+	if (!wlanNode) {
+		OSSafeReleaseNULL(iter);
+		sweetEnsureDeviceTreeWlanNode();
+		iter = IODTFindMatchingEntries(IORegistryEntry::getRegistryRoot(), kIODTRecursive, "wlan");
+		wlanNode = iter ? OSDynamicCast(IORegistryEntry, iter->getNextObject()) : NULL;
+	}
+	if (wlanNode) {
+		dtWlan = wlanNode->setProperty("local-mac-address", macData);
+	}
+	OSSafeReleaseNULL(iter);
+
+	bool dtChosen = false;
+	IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+	if (chosen) {
+		dtChosen = chosen->setProperty("mac-address-wifi0", macData);
+		OSSafeReleaseNULL(chosen);
+	}
+
+	OSSafeReleaseNULL(macData);
+	SWEET_LOG_INFO(
+	    "SWEET WIFI: planID=W5 phase=dt-wlan-mac result=%d dt-wlan=%u dt-chosen=%u mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
+	    (dtWlan || dtChosen) ? 0 : kIOReturnNotFound, dtWlan ? 1u : 0u, dtChosen ? 1u : 0u,
+	    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
 class IONetworkStack : public IOService {
 	OSDeclareDefaultStructors(IONetworkStack);
 
@@ -145,10 +197,15 @@ IONetworkStackUserClient::setProperties(OSObject *properties)
 	return kIOReturnUnsupported;
 }
 
-class IO80211Controller : public IOService {
+class IONetworkController : public IOService {
+	OSDeclareDefaultStructors(IONetworkController);
+};
+OSDefineMetaClassAndStructors(IONetworkController, IOService);
+
+class IO80211Controller : public IONetworkController {
 	OSDeclareDefaultStructors(IO80211Controller);
 };
-OSDefineMetaClassAndStructors(IO80211Controller, IOService);
+OSDefineMetaClassAndStructors(IO80211Controller, IONetworkController);
 
 class IONetworkInterface : public IOService {
 	OSDeclareDefaultStructors(IONetworkInterface);
@@ -200,12 +257,24 @@ sweetWlanPublishChild(IOService *service, IOService *provider, const char *name)
 }
 
 static uint32_t gSweetWlanPublished = 0u;
+static IO80211Controller *gSweetWlanController = NULL;
 
 extern "C" void
 sweet_wlan_iokit_publish(const char *ifname, const uint8_t mac[6])
 {
 	if (!ifname || !mac) return;
-	if (__atomic_exchange_n(&gSweetWlanPublished, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+	sweetPublishDeviceTreeWlanMac(mac);
+	if (__atomic_exchange_n(&gSweetWlanPublished, 1u, __ATOMIC_ACQ_REL) != 0u) {
+		IO80211Controller *existing = __atomic_load_n(&gSweetWlanController, __ATOMIC_ACQUIRE);
+		if (existing) {
+			OSData *macData = OSData::withBytes(mac, 6u);
+			if (macData) {
+				existing->setProperty("IOMACAddress", macData);
+				macData->release();
+			}
+		}
+		return;
+	}
 
 	IOService *platform = IOService::getPlatform();
 	IO80211Controller *controller = OSTypeAlloc(IO80211Controller);
@@ -258,6 +327,8 @@ sweet_wlan_iokit_publish(const char *ifname, const uint8_t mac[6])
 		SWEET_LOG_ERROR("SWEET WIFI: planID=W4b phase=iokit-publish result=%d detail=iface\n", kIOReturnError);
 	} else {
 		wlan->release();
+		controller->retain();
+		__atomic_store_n(&gSweetWlanController, controller, __ATOMIC_RELEASE);
 		SWEET_LOG_INFO(
 		    "SWEET WIFI: planID=W4b phase=iokit-publish result=0 if=%s role=Infrastructure mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
 		    ifname, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);

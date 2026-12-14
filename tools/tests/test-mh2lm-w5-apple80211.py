@@ -36,6 +36,8 @@ assert 'IO80211InterfaceRole' in wlan_cpp and '"Infrastructure"' in wlan_cpp
 assert 'kIOReturnUnsupported' in wlan_cpp
 assert 'IONetworkStackUserClient' in wlan_cpp and 'IODTFindMatchingEntries' in wlan_cpp
 assert 'phase=dt-wlan-node' in wlan_cpp and 'phase=netstack-ready' in wlan_cpp
+assert 'phase=dt-wlan-mac' in wlan_cpp and '"local-mac-address"' in wlan_cpp and '"mac-address-wifi0"' in wlan_cpp
+assert 'class IONetworkController' in wlan_cpp and 'IO80211Controller : public IONetworkController' in wlan_cpp
 kct = (XNU / "iokit/KernelConfigTables.cpp").read_text()
 assert "'IOClass'         = IONetworkStack;" in kct
 master_mh2lm = (XNU / "config/MASTER.arm64.mh2lm").read_text()

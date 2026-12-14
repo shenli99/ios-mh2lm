@@ -349,6 +349,7 @@ sweet_wifi_net_attach(const uint8_t mac[6])
 		if (existing) {
 			ifnet_set_lladdr(existing, mac, ETHER_ADDR_LEN);
 		}
+		sweet_wlan_iokit_publish("en0", mac);
 		return true;
 	}
 
