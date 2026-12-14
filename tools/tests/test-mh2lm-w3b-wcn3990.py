@@ -771,6 +771,79 @@ static void runT1Codecs(void)
 		assert(outLen == 108u && rdLe16(buf + 0) == 72u && rdLe16(buf + 2) == kWcnWmiTagVdevStartCmd);
 		assert(rdLe16(buf + 76) == 24u && rdLe16(buf + 78) == kWcnWmiTagChannel && rdLe32(buf + 80) == 2437u);
 
+		/* W7a: 5 GHz 2x2 VHT80 (ch 149 / 5745 MHz -> seg0=155 / 5775 MHz) & 2.4 GHz HT40+ codecs */
+		{
+			std::vector<uint8_t> bcn5g(36u, 0u);
+			bcn5g[0] = 0x80u;
+			memcpy(bcn5g.data() + 16, bssid, 6);
+			wrLe16(bcn5g.data() + 32, 100u);
+			wrLe16(bcn5g.data() + 34, 0x0431u);
+			/* SSID "Fast5G" */
+			bcn5g.push_back(0u); bcn5g.push_back(6u);
+			bcn5g.insert(bcn5g.end(), {'F','a','s','t','5','G'});
+			/* IE 45: HT Cap (26 B: 40MHz + SGI20/40 + 2x2 MCS 0..15) */
+			bcn5g.push_back(45u); bcn5g.push_back(26u);
+			uint8_t htCap[26] = {};
+			wrLe16(htCap + 0, 0x016fu); htCap[3] = 0xffu; htCap[4] = 0xffu;
+			bcn5g.insert(bcn5g.end(), htCap, htCap + 26);
+			/* IE 61: HT Op (22 B: primary=149, sec=ABOVE(1) | STA_WIDTH_40(4) = 0x05) */
+			bcn5g.push_back(61u); bcn5g.push_back(22u);
+			uint8_t htOp[22] = {};
+			htOp[0] = 149u; htOp[1] = 0x05u;
+			bcn5g.insert(bcn5g.end(), htOp, htOp + 22);
+			/* IE 191: VHT Cap (12 B: RXLDPC|SGI80|TXSTBC|RXSTBC1|AMPDU_EXP_7, 2x2 MCS 0..9 = 0xfffa) */
+			bcn5g.push_back(191u); bcn5g.push_back(12u);
+			uint8_t vhtCap[12] = {};
+			wrLe32(vhtCap + 0, 0x038001b2u);
+			wrLe16(vhtCap + 4, 0xfffau);
+			wrLe16(vhtCap + 8, 0xfffau);
+			bcn5g.insert(bcn5g.end(), vhtCap, vhtCap + 12);
+			/* IE 192: VHT Op (5 B: width=1 (80MHz), seg0=155 -> 5775 MHz) */
+			bcn5g.push_back(192u); bcn5g.push_back(5u);
+			uint8_t vhtOp[5] = { 1u, 155u, 0u, 0xfcu, 0xffu };
+			bcn5g.insert(bcn5g.end(), vhtOp, vhtOp + 5);
+
+			WcnScanBss b5 = {};
+			assert(ioQcomWcnParseBeaconOrProbe(bcn5g.data(), (uint32_t)bcn5g.size(), 5745u, -45, &b5));
+			assert(b5.hasHt && b5.hasVht && b5.vhtOpWidth == 1u && b5.vhtCenterSeg0 == 155u);
+			WcnChanModeSel sel5 = {};
+			ioQcomWcnSelectChannelMode(b5, 2u, &sel5);
+			assert(sel5.useVht && sel5.bwMhz == 80u && sel5.centerFreq1 == 5775u);
+			assert(sel5.phyMode == kWcnWmiMode11AcVht80 && sel5.nss == 2u && sel5.rateMbps == 866u);
+			assert((sel5.peerFlags & (kWcnWmiPeerFlagVht | kWcnWmiPeerFlag80Mhz | kWcnWmiPeerFlag40Mhz)) ==
+			       (kWcnWmiPeerFlagVht | kWcnWmiPeerFlag80Mhz | kWcnWmiPeerFlag40Mhz));
+			assert(sel5.vhtRxMcsMap == 0xfffau && sel5.vhtTxMcsMap == 0xfffau);
+			/* Verify VDEV_START encodes band_center_freq1=5775 and MODE_11AC_VHT80=10 */
+			assert(ioQcomWcnEncodeWmiVdevStart(0u, 5745u, 100u, 1u, (const uint8_t *)"Fast5G", 6u,
+			    buf, sizeof(buf), &outLen, sel5.centerFreq1, sel5.phyMode, sel5.ht40Plus));
+			assert(rdLe32(buf + 80) == 5745u && rdLe32(buf + 84) == 5775u);
+			assert((rdLe32(buf + 92) & 0x3fu) == kWcnWmiMode11AcVht80);
+			assert((rdLe32(buf + 92) & kWcnWmiChanFlagHt40Plus) != 0u);
+			/* Verify 5 GHz AssocReq includes IE 191 (VHT Cap, len=12) */
+			uint8_t ar[256]; uint32_t arLen = 0u;
+			assert(ioQcomWcnBuildAssocReq(bssid, sta, 1u, (const uint8_t *)"Fast5G", 6u, true,
+			    nullptr, 0u, ar, sizeof(ar), &arLen, true, 2u));
+			bool sawVhtIe = false;
+			for (uint32_t p = 28u; p + 2u <= arLen; ) {
+				uint8_t id = ar[p], il = ar[p + 1u];
+				if (id == 191u && il == 12u) { sawVhtIe = true; break; }
+				p += 2u + il;
+			}
+			assert(sawVhtIe);
+
+			/* 2.4 GHz HT40+ (ch 1 / 2412 MHz -> center 2422 MHz, 2x2 = 300 Mbps) */
+			WcnScanBss b2 = {};
+			b2.freqMhz = 2412u; b2.hasHt = true; b2.htCapInfo = 0x016eu;
+			b2.htSecOffset = 1u; b2.htStaWidth40 = true; b2.htMaxNss = 2u;
+			WcnChanModeSel sel2 = {};
+			ioQcomWcnSelectChannelMode(b2, 2u, &sel2);
+			assert(!sel2.useVht && sel2.useHt && sel2.bwMhz == 40u && sel2.centerFreq1 == 2422u);
+			assert(sel2.phyMode == kWcnWmiMode11NgHt40 && sel2.ht40Plus && sel2.rateMbps == 300u);
+			/* Verify exact WMI-TLV peer flags match ath10k/wmi-tlv.h */
+			assert(kWcnWmiPeerFlagVht == 0x02000000u && kWcnWmiPeerFlag80Mhz == 0x04000000u &&
+			       kWcnWmiPeerFlagPmf == 0x08000000u && kWcnWmiMode11NaHt20 == 4u && kWcnWmiMode11NgHt20 == 5u);
+		}
+
 		assert(ioQcomWcnEncodeWmiPeerCreate(0u, bssid, 0u, buf, sizeof(buf), &outLen));
 		assert(outLen == 20u && rdLe16(buf + 0) == 16u && rdLe16(buf + 2) == kWcnWmiTagPeerCreateCmd);
 
@@ -2026,6 +2099,15 @@ MUTATIONS = [
     ("M33_skip_sta_ps_dedup",
      "bool already = (fPowerSaveActive == enable);",
      "bool already = false;"),
+    ("M34_skip_vht80_center_freq",
+     "wcnPutLe32(buf + pos +  4u, (uint32_t)cf1);",
+     "wcnPutLe32(buf + pos +  4u, (uint32_t)freqMhz);"),
+    ("M35_skip_assoc_vht_ie191",
+     "if (is5g && allowVht) {",
+     "if (false && is5g && allowVht) {"),
+    ("M36_wrong_vht80_phymode",
+     "out->phyMode     = (uint8_t)kWcnWmiMode11AcVht80;",
+     "out->phyMode     = (uint8_t)kWcnWmiMode11NaHt20;"),
 ]
 
 killed = 0

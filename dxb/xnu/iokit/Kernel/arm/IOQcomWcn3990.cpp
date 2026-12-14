@@ -326,6 +326,21 @@ IOQcomWcn3990::recordScanBss(const WcnScanBss &bss)
 			if (bss.rssiDbm > fBssList[i].rssiDbm) fBssList[i].rssiDbm = bss.rssiDbm;
 			if (bss.fromProbeResp) fBssList[i].fromProbeResp = true;
 			if (bss.ssidLen == 0u) fBssList[i].hiddenBeacon = true;
+			if (bss.hasHt && !fBssList[i].hasHt) {
+				fBssList[i].hasHt        = true;
+				fBssList[i].htCapInfo    = bss.htCapInfo;
+				fBssList[i].htSecOffset  = bss.htSecOffset;
+				fBssList[i].htStaWidth40 = bss.htStaWidth40;
+				fBssList[i].htMaxNss     = bss.htMaxNss;
+			}
+			if (bss.hasVht && !fBssList[i].hasVht) {
+				fBssList[i].hasVht        = true;
+				fBssList[i].vhtCapInfo    = bss.vhtCapInfo;
+				fBssList[i].vhtOpWidth    = bss.vhtOpWidth;
+				fBssList[i].vhtCenterSeg0 = bss.vhtCenterSeg0;
+				fBssList[i].vhtRxMcsMap   = bss.vhtRxMcsMap;
+				fBssList[i].vhtTxMcsMap   = bss.vhtTxMcsMap;
+			}
 			bool revealed = false;
 			if (fBssList[i].ssidLen == 0u && bss.ssidLen > 0u) {
 				fBssList[i].ssidLen = bss.ssidLen;
@@ -1345,6 +1360,17 @@ IOQcomWcn3990::joinNetwork(const WcnJoinConfig &cfg)
 	uint32_t tlvCap = (uint32_t)sizeof(js->tlv);
 	uint32_t tlen = 0u;
 	IOReturn rc = kIOReturnError;
+	uint32_t localChains = (fSvcInfo.numRfChains >= 1u && fSvcInfo.numRfChains <= 2u) ? fSvcInfo.numRfChains : 2u;
+	WcnChanModeSel chanSel;
+	ioQcomWcnSelectChannelMode(target, localChains, &chanSel);
+	target.negotiatedRateMbps = chanSel.rateMbps;
+	target.negotiatedBwMhz    = chanSel.bwMhz;
+	target.negotiatedPhyMode  = chanSel.phyMode;
+	IOLockLock(fStateLock);
+	fJoinedBss.negotiatedRateMbps = chanSel.rateMbps;
+	fJoinedBss.negotiatedBwMhz    = chanSel.bwMhz;
+	fJoinedBss.negotiatedPhyMode  = chanSel.phyMode;
+	IOLockUnlock(fStateLock);
 
 	/* 1. WMI_PEER_CREATE for AP BSSID -> wait HTT PEER_MAP. */
 	if (!ioQcomWcnEncodeWmiPeerCreate(0u, target.bssid, 0u, tlv, tlvCap, &tlen) ||
@@ -1354,9 +1380,10 @@ IOQcomWcn3990::joinNetwork(const WcnJoinConfig &cfg)
 	fPeerCreated = true;
 	if (!waitFlag(&fPeerMapSeen, 2000u)) { rc = kIOReturnTimeout; goto fail; }
 
-	/* 2. WMI_VDEV_START_REQUEST on target channel -> wait WMI_VDEV_START_RESP. */
+	/* 2. WMI_VDEV_START_REQUEST on target channel (with 40/80 MHz centerFreq1 & phyMode) -> wait RESP. */
 	if (!ioQcomWcnEncodeWmiVdevStart(0u, target.freqMhz, target.beaconInterval, 1u,
-	    target.ssidRaw, target.ssidLen, tlv, tlvCap, &tlen) ||
+	    target.ssidRaw, target.ssidLen, tlv, tlvCap, &tlen,
+	    chanSel.centerFreq1, chanSel.phyMode, chanSel.ht40Plus) ||
 	    (rc = wmiSendCmd(kWcnWmiCmdVdevStartRequest, tlv, tlen)) != kIOReturnSuccess) {
 		goto fail;
 	}
@@ -1391,7 +1418,8 @@ IOQcomWcn3990::joinNetwork(const WcnJoinConfig &cfg)
 		if (!ioQcomWcnBuildAssocReq(target.bssid, fWlanMac, fMgmtSeqNum++,
 		    target.ssidRaw, target.ssidLen, is5g,
 		    secured ? rsnIe : NULL, secured ? rsnIeLen : 0u,
-		    js->assocReq, (uint32_t)sizeof(js->assocReq), &alen) ||
+		    js->assocReq, (uint32_t)sizeof(js->assocReq), &alen,
+		    chanSel.useVht, (uint8_t)localChains) ||
 		    (rc = sendMgmtFrame(js->assocReq, alen, target.freqMhz)) != kIOReturnSuccess) {
 			goto fail;
 		}
@@ -1414,14 +1442,18 @@ IOQcomWcn3990::joinNetwork(const WcnJoinConfig &cfg)
 		memcpy(pa.bssid, target.bssid, 6u);
 		pa.vdevId       = 0u;
 		pa.assocId      = fAssocAid ? fAssocAid : 1u;
-		pa.flags        = kWcnWmiPeerFlagAuth | kWcnWmiPeerFlagQos | kWcnWmiPeerFlagHt |
+		pa.flags        = kWcnWmiPeerFlagAuth | kWcnWmiPeerFlagQos | chanSel.peerFlags |
 		                  (secured ? (kWcnWmiPeerFlagNeedPtk4Way | kWcnWmiPeerFlagNeedGtk2Way) : 0u);
 		pa.caps         = target.capInfo ? target.capInfo : 0x0421u;
 		pa.listenIntval = 10u;
-		pa.htCaps       = 0x016eu;
-		pa.nss          = (fSvcInfo.numRfChains >= 1u && fSvcInfo.numRfChains <= 2u) ? fSvcInfo.numRfChains : 2u;
+		pa.htCaps       = chanSel.htCaps;
+		pa.maxMpdu      = chanSel.maxMpdu;
+		pa.vhtCaps      = chanSel.vhtCaps;
+		pa.vhtRxMcsMap  = chanSel.vhtRxMcsMap;
+		pa.vhtTxMcsMap  = chanSel.vhtTxMcsMap;
+		pa.nss          = chanSel.nss;
 		bool is5g       = (target.freqMhz >= 5000u);
-		pa.phyMode      = is5g ? 5u /* 11NA_HT20 */ : 4u /* 11NG_HT20 */;
+		pa.phyMode      = chanSel.phyMode;
 		if (is5g) {
 			static const uint8_t kLeg5g[8] = { 12, 18, 24, 36, 48, 72, 96, 108 };
 			memcpy(pa.legacyRates, kLeg5g, 8u);
@@ -1431,7 +1463,7 @@ IOQcomWcn3990::joinNetwork(const WcnJoinConfig &cfg)
 			memcpy(pa.legacyRates, kLeg2g, 12u);
 			pa.numLegacyRates = 12u;
 		}
-		uint32_t mcsCnt = (pa.nss >= 2u) ? 16u : 8u;
+		uint32_t mcsCnt = chanSel.useHt ? ((pa.nss >= 2u) ? 16u : 8u) : 0u;
 		for (uint32_t i = 0u; i < mcsCnt; ++i) pa.htRates[i] = (uint8_t)i;
 		pa.numHtRates = mcsCnt;
 
@@ -1516,8 +1548,10 @@ IOQcomWcn3990::joinNetwork(const WcnJoinConfig &cfg)
 	IOLockUnlock(fStateLock);
 
 	SWEET_LOG_INFO(
-	    "SWEET WIFI: planID=W4a phase=sta-join result=0 ch=%u(%uMHz) aid=%u peer=%u sec=%s keys=%u m1=%u(%u) m2=%u m3=%u bssid=%02x:%02x:%02x:%02x:%02x:%02x\n",
-	    (unsigned)target.channel, (unsigned)target.freqMhz, (unsigned)fAssocAid,
+	    "SWEET WIFI: planID=W4a phase=sta-join result=0 ch=%u(%uMHz/%uMHz m=%u %ux%u %uMbps) aid=%u peer=%u sec=%s keys=%u m1=%u(%u) m2=%u m3=%u bssid=%02x:%02x:%02x:%02x:%02x:%02x\n",
+	    (unsigned)target.channel, (unsigned)target.freqMhz, (unsigned)chanSel.bwMhz,
+	    (unsigned)chanSel.phyMode, (unsigned)chanSel.nss, (unsigned)chanSel.nss,
+	    (unsigned)chanSel.rateMbps, (unsigned)fAssocAid,
 	    (unsigned)fApPeerId, ioQcomWcnSecurityName(target.security),
 	    fKeysInstalled ? 1u : 0u,
 	    (unsigned)fJoinM1Rx, (unsigned)fJoinM1Deferred, (unsigned)fJoinM2Tx, (unsigned)fJoinM3Rx,

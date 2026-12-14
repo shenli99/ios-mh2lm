@@ -53,6 +53,7 @@ static struct {
 	uint32_t rx_trace_cnt;
 	uint32_t ioctl_log_cnt;
 	uint32_t flags_log_cnt;
+	uint8_t  tx_frame_buf[SWEET_WIFI_FRAME_MAX];
 } g_wifi_net;
 
 /*
@@ -161,14 +162,14 @@ sweet_wifi_net_output(ifnet_t ifp, mbuf_t packet)
 
 	if (len >= ETHER_HDR_LEN && len <= SWEET_WIFI_FRAME_MAX &&
 	    __atomic_load_n(&g_wifi_net.link_up, __ATOMIC_ACQUIRE)) {
-		uint8_t frame[SWEET_WIFI_FRAME_MAX];
-		if (mbuf_copydata(packet, 0, len, frame) == 0) {
-			bpf_tap_out(ifp, DLT_EN10MB, packet, NULL, 0);
-			lck_mtx_lock(&g_wifi_net_tx_lock);
-			sent = (sweet_wcn3990_tx_eth(frame, (uint32_t)len) == 0);
-			lck_mtx_unlock(&g_wifi_net_tx_lock);
-			sweet_wifi_trace_eth("tx", frame, (uint32_t)len, &g_wifi_net.tx_trace_cnt, sent);
+		bpf_tap_out(ifp, DLT_EN10MB, packet, NULL, 0);
+		lck_mtx_lock(&g_wifi_net_tx_lock);
+		if (mbuf_copydata(packet, 0, len, g_wifi_net.tx_frame_buf) == 0) {
+			sent = (sweet_wcn3990_tx_eth(g_wifi_net.tx_frame_buf, (uint32_t)len) == 0);
+			sweet_wifi_trace_eth("tx", g_wifi_net.tx_frame_buf, (uint32_t)len,
+			    &g_wifi_net.tx_trace_cnt, sent);
 		}
+		lck_mtx_unlock(&g_wifi_net_tx_lock);
 	}
 
 	if (sent) {

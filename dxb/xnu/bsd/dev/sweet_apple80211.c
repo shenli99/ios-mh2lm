@@ -1019,7 +1019,7 @@ a80211_handle_get(struct sweet_a80211_req *req)
 		break;
 	}
 	case 8: /* RATE (Mbps) */
-		req->req_val = 72;
+		req->req_val = joined->rateMbps ? (uint32_t)joined->rateMbps : 72u;
 		err = 0;
 		break;
 	case 16: { /* RSSI */

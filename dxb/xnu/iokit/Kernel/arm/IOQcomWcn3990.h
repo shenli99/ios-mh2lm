@@ -224,16 +224,33 @@ enum : uint32_t {
 	kWcnWmiStatPdev             = (1u << 2),
 	kWcnWmiStatMib              = (1u << 7),
 
-	/* WMI-TLV STA peer/cipher/key constants (ath10k/wmi.h & wmi-tlv.h). */
+	/* WMI-TLV STA peer/cipher/key constants (verified against LG SM8150 ath10k/wmi-tlv.h:539-554). */
 	kWcnWmiPeerParamAuthorize   = 0x03u,
 	kWcnWmiPeerParamDummyVar    = 0xffu,
 	kWcnWmiPeerFlagAuth         = 0x00000001u,
 	kWcnWmiPeerFlagQos          = 0x00000002u,
 	kWcnWmiPeerFlagNeedPtk4Way  = 0x00000004u,
 	kWcnWmiPeerFlagNeedGtk2Way  = 0x00000010u,
-	kWcnWmiPeerFlagPmf          = 0x00000100u,
 	kWcnWmiPeerFlagHt           = 0x00001000u,
-	kWcnWmiPeerFlagVht          = 0x00004000u,
+	kWcnWmiPeerFlag40Mhz        = 0x00002000u,
+	kWcnWmiPeerFlagStbc         = 0x00008000u,
+	kWcnWmiPeerFlagLdpc         = 0x00010000u,
+	kWcnWmiPeerFlagVht          = 0x02000000u,
+	kWcnWmiPeerFlag80Mhz        = 0x04000000u,
+	kWcnWmiPeerFlagPmf          = 0x08000000u,
+	kWcnWmiChanFlagHt40Plus     = (1u << 6),
+	kWcnWmiChanFlagAllowHt      = (1u << 11),
+	kWcnWmiChanFlagAllowVht     = (1u << 12),
+	/* WMI PHY modes (verified against ath10k/wmi.h:1867-1886). */
+	kWcnWmiMode11A              = 0u,
+	kWcnWmiMode11G              = 1u,
+	kWcnWmiMode11NaHt20         = 4u,
+	kWcnWmiMode11NgHt20         = 5u,
+	kWcnWmiMode11NaHt40         = 6u,
+	kWcnWmiMode11NgHt40         = 7u,
+	kWcnWmiMode11AcVht20        = 8u,
+	kWcnWmiMode11AcVht40        = 9u,
+	kWcnWmiMode11AcVht80        = 10u,
 	kWcnWmiKeyFlagPairwise      = 0x00u,
 	kWcnWmiKeyFlagGroup         = 0x01u,
 	kWcnWmiKeyFlagTxUsage       = 0x02u,
@@ -327,6 +344,20 @@ struct WcnScanBss {
 	bool     hasPmfCapable;
 	bool     hasPmfRequired;
 	bool     hasSha256Akm;
+	bool     hasHt;
+	uint16_t htCapInfo;
+	uint8_t  htSecOffset;     /* 0=none, 1=above(+20), 3=below(-20) */
+	bool     htStaWidth40;
+	uint8_t  htMaxNss;
+	bool     hasVht;
+	uint32_t vhtCapInfo;
+	uint8_t  vhtOpWidth;      /* 0=20/40, 1=80, 2=160, 3=80+80 */
+	uint8_t  vhtCenterSeg0;   /* 5 GHz center channel index for 80 MHz */
+	uint16_t vhtRxMcsMap;
+	uint16_t vhtTxMcsMap;
+	uint16_t negotiatedRateMbps;
+	uint8_t  negotiatedBwMhz;
+	uint8_t  negotiatedPhyMode;
 	bool     fromProbeResp;
 	bool     hiddenBeacon;
 	uint64_t lastSeenMs;
@@ -367,6 +398,23 @@ struct WcnJoinConfig {
 	bool     useSha256Akm;
 };
 
+struct WcnChanModeSel {
+	uint16_t centerFreq1;
+	uint8_t  bwMhz;        /* 20, 40, or 80 */
+	uint8_t  phyMode;      /* kWcnWmiMode* */
+	bool     ht40Plus;
+	bool     useHt;
+	bool     useVht;
+	uint8_t  nss;          /* 1 or 2 */
+	uint32_t peerFlags;    /* HT / 40MHZ / VHT / 80MHZ / LDPC / STBC */
+	uint32_t htCaps;
+	uint32_t vhtCaps;
+	uint32_t maxMpdu;
+	uint16_t vhtRxMcsMap;
+	uint16_t vhtTxMcsMap;
+	uint16_t rateMbps;     /* Negotiated max PHY link rate (Mbps) */
+};
+
 struct WcnWmiPeerAssocParams {
 	uint8_t  bssid[6];
 	uint32_t vdevId;
@@ -375,6 +423,7 @@ struct WcnWmiPeerAssocParams {
 	uint32_t caps;
 	uint32_t listenIntval;
 	uint32_t htCaps;
+	uint32_t maxMpdu;
 	uint32_t vhtCaps;
 	uint32_t nss;
 	uint32_t phyMode;
@@ -382,7 +431,9 @@ struct WcnWmiPeerAssocParams {
 	uint32_t numLegacyRates;
 	uint8_t  htRates[16];
 	uint32_t numHtRates;
+	uint32_t vhtRxMaxRate;
 	uint32_t vhtRxMcsMap;
+	uint32_t vhtTxMaxRate;
 	uint32_t vhtTxMcsMap;
 };
 
@@ -546,10 +597,12 @@ bool ioQcomWcnEncodeHttRxRingCfg64(uint64_t idxShadowIova, uint64_t ringBaseIova
 bool ioQcomWcnEncodeHttAggrCfg(uint8_t maxAmpdu, uint8_t maxAmsdu,
     uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 
-/* W4a WMI-TLV STA codecs & 802.11 management frame builders/parsers (pure, host-testable). */
+/* W4a/W7a WMI-TLV STA codecs & 802.11 management frame builders/parsers (pure, host-testable). */
+void ioQcomWcnSelectChannelMode(const WcnScanBss &bss, uint32_t localChains, WcnChanModeSel *out);
 bool ioQcomWcnEncodeWmiVdevStart(uint32_t vdevId, uint16_t freqMhz, uint16_t bcnInterval,
     uint8_t dtimPeriod, const uint8_t *ssid, uint32_t ssidLen,
-    uint8_t *buf, uint32_t cap, uint32_t *lenOut);
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut,
+    uint16_t centerFreq1 = 0u, uint8_t phyMode = 0xffu, bool ht40Plus = false);
 bool ioQcomWcnEncodeWmiVdevUp(uint32_t vdevId, uint32_t assocId, const uint8_t bssid[6],
     uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 bool ioQcomWcnEncodeWmiVdevDown(uint32_t vdevId, uint8_t *buf, uint32_t cap, uint32_t *lenOut);
@@ -585,7 +638,8 @@ bool ioQcomWcnParseAuthResp(const uint8_t *frame, uint32_t frameLen,
 bool ioQcomWcnBuildAssocReq(const uint8_t da[6], const uint8_t sa[6], uint16_t seqNum,
     const uint8_t *ssid, uint32_t ssidLen, bool is5g,
     const uint8_t *rsnIe, uint32_t rsnIeLen,
-    uint8_t *out, uint32_t cap, uint32_t *lenOut);
+    uint8_t *out, uint32_t cap, uint32_t *lenOut,
+    bool allowVht = false, uint8_t localNss = 2u);
 bool ioQcomWcnParseAssocResp(const uint8_t *frame, uint32_t frameLen,
     const uint8_t expectBssid[6], uint16_t *statusOut, uint16_t *aidOut);
 bool ioQcomWcnBuildDeauthFrame(const uint8_t da[6], const uint8_t sa[6], uint16_t seqNum,

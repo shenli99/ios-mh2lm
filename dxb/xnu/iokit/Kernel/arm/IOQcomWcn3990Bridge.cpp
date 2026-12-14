@@ -199,6 +199,8 @@ wcnFillBridgeBss(const WcnScanBss &src, uint32_t ageMs, SweetWifiBss *dst)
 	if (src.ssidLen > 0u) memcpy(dst->ssidRaw, src.ssidRaw, src.ssidLen);
 	dst->beaconInterval = src.beaconInterval ? src.beaconInterval : 100u;
 	dst->capInfo        = src.capInfo;
+	dst->rateMbps       = src.negotiatedRateMbps;
+	dst->bwMhz          = src.negotiatedBwMhz ? src.negotiatedBwMhz : 20u;
 	dst->ageMs          = ageMs;
 	dst->ieLen          = src.ieLen;
 	if (src.ieLen > 0u) memcpy(dst->ies, src.ies, src.ieLen);

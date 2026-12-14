@@ -1146,6 +1146,12 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'sweet_icnss_on_display_sleep('
             require_marker xnu/iokit/Kernel/arm/SweetFBService.inc 'sweet_icnss_on_display_sleep('
             require_marker xnu/bsd/dev/sweet_wifi_net.c 'SWEET WIFI: planID=W6 phase=en0-stats'
+            # W7a: VHT 802.11ac (40/80 MHz, 2x2) + HT40 + real negotiated RATE + zero-stack en0 TX.
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.h 'kWcnWmiPeerFlagVht          = 0x02000000u,'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.h 'kWcnWmiPeerFlagPmf          = 0x08000000u,'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.h 'kWcnWmiMode11AcVht80        = 10u,'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990Codec.cpp 'ioQcomWcnSelectChannelMode('
+            require_marker xnu/bsd/dev/sweet_wifi_net.c 'g_wifi_net.tx_frame_buf'
             require_marker xnu/iokit/Kernel/arm/SweetKeyStoreCore.h 'sweet_aks_aes256_kw_wrap('
             require_marker xnu/iokit/Kernel/arm/SweetKeyStoreCore.h 'sweet_aks_aes256_kw_unwrap('
             require_marker xnu/iokit/Kernel/arm/SweetKeyStoreCore.h 'sweet_aks_crypto_selftest('

@@ -62,6 +62,8 @@ typedef struct {
 	uint8_t  ssidRaw[32];
 	uint16_t beaconInterval;
 	uint16_t capInfo;
+	uint16_t rateMbps;
+	uint8_t  bwMhz;
 	uint32_t ageMs;
 	uint16_t ieLen;
 	uint8_t  ies[512];

@@ -105,6 +105,24 @@ ioQcomWcnParseBeaconOrProbe(const uint8_t *frame, uint32_t frameLen,
 				out->channel = val[0];
 				out->freqMhz = ioQcomWcnChannelToFreq(val[0]);
 			}
+		} else if (ieId == 45u && ieLen >= 26u) { /* HT Capabilities (802.11n) */
+			out->hasHt = true;
+			out->htCapInfo = wcnLe16(val + 0u);
+			uint8_t nss = 0u;
+			if (val[3u] != 0u) nss = 1u;
+			if (val[4u] != 0u) nss = 2u;
+			out->htMaxNss = nss ? nss : 1u;
+		} else if (ieId == 61u && ieLen >= 2u) { /* HT Operation */
+			out->htSecOffset  = (uint8_t)(val[1u] & 0x3u);
+			out->htStaWidth40 = ((val[1u] & 0x4u) != 0u);
+		} else if (ieId == 191u && ieLen >= 12u) { /* VHT Capabilities (802.11ac) */
+			out->hasVht      = true;
+			out->vhtCapInfo  = wcnLe32(val + 0u);
+			out->vhtRxMcsMap = wcnLe16(val + 4u);
+			out->vhtTxMcsMap = wcnLe16(val + 8u);
+		} else if (ieId == 192u && ieLen >= 3u) { /* VHT Operation */
+			out->vhtOpWidth    = val[0u];
+			out->vhtCenterSeg0 = val[1u];
 		} else if (ieId == 48u && ieLen >= 8u) { /* RSN IE (0x30) */
 			hasRsn = true;
 			uint32_t totalRsn = 2u + (uint32_t)ieLen;
@@ -818,10 +836,155 @@ ioQcomWcnEncodeHttAggrCfg(uint8_t maxAmpdu, uint8_t maxAmsdu,
 
 /* ---- W4a Pure WMI-TLV STA Codecs, 802.11 Mgmt Codecs & 64-bit HTT Codecs ---- */
 
+void
+ioQcomWcnSelectChannelMode(const WcnScanBss &bss, uint32_t localChains, WcnChanModeSel *out)
+{
+	if (!out) return;
+	memset(out, 0, sizeof(*out));
+	const bool is5g = (bss.freqMhz >= 5000u);
+	const uint8_t myNss = (localChains >= 2u) ? 2u : 1u;
+	out->centerFreq1 = bss.freqMhz;
+	out->bwMhz       = 20u;
+	out->nss         = 1u;
+	out->maxMpdu     = 65535u;
+	out->phyMode     = is5g ? (uint8_t)kWcnWmiMode11A : (uint8_t)kWcnWmiMode11G;
+	out->rateMbps    = 54u;
+
+	const bool allow40 = bss.hasHt && ((bss.htCapInfo & 0x0002u) != 0u) &&
+	    bss.htStaWidth40 && (bss.htSecOffset == 1u || bss.htSecOffset == 3u);
+	uint16_t ht40Center = bss.freqMhz;
+	bool valid40 = false;
+	if (allow40) {
+		int32_t secFreq = (int32_t)bss.freqMhz + ((bss.htSecOffset == 1u) ? 20 : -20);
+		if ((is5g && secFreq >= 5180 && secFreq <= 5825) ||
+		    (!is5g && secFreq >= 2412 && secFreq <= 2472)) {
+			ht40Center = (uint16_t)((int32_t)bss.freqMhz + ((bss.htSecOffset == 1u) ? 10 : -10));
+			valid40 = true;
+		}
+	}
+
+	if (is5g && bss.hasVht) {
+		/* Compute AP max VHT NSS (1 or 2) from vhtRxMcsMap (2 bits/SS, 3 = unsupported). */
+		uint8_t apVhtNss = 0u;
+		uint8_t maxMcsCode = 0u;
+		for (uint8_t ss = 0u; ss < myNss; ++ss) {
+			uint8_t code = (uint8_t)((bss.vhtRxMcsMap >> (2u * ss)) & 0x3u);
+			if (code != 3u) {
+				apVhtNss = (uint8_t)(ss + 1u);
+				if (code > maxMcsCode) maxMcsCode = code;
+			}
+		}
+		if (apVhtNss == 0u) apVhtNss = 1u;
+		uint8_t nss = (apVhtNss < myNss) ? apVhtNss : myNss;
+
+		/* Clamp VHT MCS maps to local WCN3998 2x2 (0xfffa) or 1x1 (0xfffe). */
+		uint16_t myMcsMap = (nss >= 2u) ? 0xfffau : 0xfffeu;
+		auto intersectVhtMcs = [](uint16_t apMap, uint16_t locMap) -> uint16_t {
+			uint16_t res = 0xffffu;
+			for (uint32_t ss = 0u; ss < 8u; ++ss) {
+				uint32_t shift = ss * 2u;
+				uint16_t a = (uint16_t)((apMap >> shift) & 3u);
+				uint16_t l = (uint16_t)((locMap >> shift) & 3u);
+				uint16_t m = (a == 3u || l == 3u) ? 3u : ((a < l) ? a : l);
+				res = (uint16_t)((res & ~(3u << shift)) | (m << shift));
+			}
+			return res;
+		};
+
+		/* Check 80 MHz VHT operation (vhtOpWidth >= 1 -> downgrade 160/80+80 safely to 80 MHz). */
+		bool valid80 = false;
+		uint16_t vht80Center = bss.freqMhz;
+		if (bss.vhtOpWidth >= 1u && bss.vhtCenterSeg0 >= 36u && bss.vhtCenterSeg0 <= 165u) {
+			uint16_t cfreq = (uint16_t)(5000u + (uint16_t)bss.vhtCenterSeg0 * 5u);
+			int32_t diff = (int32_t)cfreq - (int32_t)bss.freqMhz;
+			if (diff >= -30 && diff <= 30 && (diff == -30 || diff == -10 || diff == 10 || diff == 30)) {
+				vht80Center = cfreq;
+				valid80 = true;
+			}
+		}
+
+		out->useHt   = true;
+		out->useVht  = true;
+		out->nss     = nss;
+		out->htCaps  = bss.hasHt ? (uint32_t)(bss.htCapInfo & 0x016fu) : 0x016eu;
+		out->vhtCaps = bss.vhtCapInfo;
+		uint32_t ampduExp = (bss.vhtCapInfo >> 23) & 0x7u;
+		uint32_t vhtMaxMpdu = (1u << (13u + ampduExp)) - 1u;
+		out->maxMpdu = (vhtMaxMpdu > 65535u) ? vhtMaxMpdu : 65535u;
+		out->vhtRxMcsMap = intersectVhtMcs(bss.vhtRxMcsMap ? bss.vhtRxMcsMap : myMcsMap, myMcsMap);
+		out->vhtTxMcsMap = intersectVhtMcs(bss.vhtTxMcsMap ? bss.vhtTxMcsMap : myMcsMap, myMcsMap);
+		out->peerFlags   = kWcnWmiPeerFlagHt | kWcnWmiPeerFlagVht;
+		if ((bss.vhtCapInfo & (1u << 4)) != 0u) out->peerFlags |= kWcnWmiPeerFlagLdpc;
+		if ((bss.vhtCapInfo & (1u << 7)) != 0u || (bss.vhtCapInfo & (3u << 8)) != 0u) {
+			out->peerFlags |= kWcnWmiPeerFlagStbc;
+		}
+
+		if (valid80) {
+			out->bwMhz       = 80u;
+			out->centerFreq1 = vht80Center;
+			out->phyMode     = (uint8_t)kWcnWmiMode11AcVht80;
+			out->ht40Plus    = (bss.htSecOffset == 1u);
+			out->peerFlags  |= kWcnWmiPeerFlag40Mhz | kWcnWmiPeerFlag80Mhz;
+			bool sgi80 = ((bss.vhtCapInfo & (1u << 5)) != 0u);
+			uint16_t base1ss = (maxMcsCode >= 2u) ? (sgi80 ? 433u : 390u)
+			                 : (maxMcsCode == 1u) ? (sgi80 ? 390u : 351u)
+			                                      : (sgi80 ? 325u : 292u);
+			out->rateMbps = (uint16_t)(base1ss * nss);
+		} else if (valid40) {
+			out->bwMhz       = 40u;
+			out->centerFreq1 = ht40Center;
+			out->phyMode     = (uint8_t)kWcnWmiMode11AcVht40;
+			out->ht40Plus    = (bss.htSecOffset == 1u);
+			out->peerFlags  |= kWcnWmiPeerFlag40Mhz;
+			bool sgi40 = ((bss.htCapInfo & (1u << 6)) != 0u);
+			uint16_t base1ss = (maxMcsCode >= 2u) ? (sgi40 ? 200u : 180u)
+			                 : (maxMcsCode == 1u) ? (sgi40 ? 180u : 162u)
+			                                      : (sgi40 ? 150u : 135u);
+			out->rateMbps = (uint16_t)(base1ss * nss);
+		} else {
+			out->bwMhz       = 20u;
+			out->centerFreq1 = bss.freqMhz;
+			out->phyMode     = (uint8_t)kWcnWmiMode11AcVht20;
+			bool sgi20 = ((bss.htCapInfo & (1u << 5)) != 0u);
+			uint16_t base1ss = (maxMcsCode >= 1u) ? (sgi20 ? 86u : 78u)
+			                                      : (sgi20 ? 72u : 65u);
+			out->rateMbps = (uint16_t)(base1ss * nss);
+		}
+		return;
+	}
+
+	if (bss.hasHt) {
+		uint8_t apHtNss = bss.htMaxNss ? bss.htMaxNss : 1u;
+		uint8_t nss = (apHtNss < myNss) ? apHtNss : myNss;
+		out->useHt     = true;
+		out->nss       = nss;
+		out->htCaps    = (uint32_t)(bss.htCapInfo & 0x016fu);
+		out->peerFlags = kWcnWmiPeerFlagHt;
+		if ((bss.htCapInfo & 0x0001u) != 0u) out->peerFlags |= kWcnWmiPeerFlagLdpc;
+		if ((bss.htCapInfo & 0x0380u) != 0u) out->peerFlags |= kWcnWmiPeerFlagStbc;
+		if (valid40) {
+			out->bwMhz       = 40u;
+			out->centerFreq1 = ht40Center;
+			out->ht40Plus    = (bss.htSecOffset == 1u);
+			out->phyMode     = is5g ? (uint8_t)kWcnWmiMode11NaHt40 : (uint8_t)kWcnWmiMode11NgHt40;
+			out->peerFlags  |= kWcnWmiPeerFlag40Mhz;
+			bool sgi40 = ((bss.htCapInfo & (1u << 6)) != 0u);
+			out->rateMbps = (uint16_t)((sgi40 ? 150u : 135u) * nss);
+		} else {
+			out->bwMhz       = 20u;
+			out->centerFreq1 = bss.freqMhz;
+			out->phyMode     = is5g ? (uint8_t)kWcnWmiMode11NaHt20 : (uint8_t)kWcnWmiMode11NgHt20;
+			bool sgi20 = ((bss.htCapInfo & (1u << 5)) != 0u);
+			out->rateMbps = (uint16_t)((sgi20 ? 72u : 65u) * nss);
+		}
+	}
+}
+
 bool
 ioQcomWcnEncodeWmiVdevStart(uint32_t vdevId, uint16_t freqMhz, uint16_t bcnInterval,
     uint8_t dtimPeriod, const uint8_t *ssid, uint32_t ssidLen,
-    uint8_t *buf, uint32_t cap, uint32_t *lenOut)
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut,
+    uint16_t centerFreq1, uint8_t phyMode, bool ht40Plus)
 {
 	if (!buf || !lenOut || freqMhz < 2412u || ssidLen > 32u || (ssidLen > 0u && !ssid)) {
 		return false;
@@ -846,12 +1009,15 @@ ioQcomWcnEncodeWmiVdevStart(uint32_t vdevId, uint16_t freqMhz, uint16_t bcnInter
 	pos += 72u;
 
 	bool is5g = (freqMhz >= 5000u);
-	/* MODE_11A=0 / MODE_11G=1 | ALLOW_HT(1<<11) | ALLOW_VHT(1<<12) */
-	uint32_t chFlags = (is5g ? 0u : 1u) | (1u << 11) | (1u << 12);
+	uint32_t mode = (phyMode != 0xffu) ? (uint32_t)(phyMode & 0x3fu)
+	                                   : (is5g ? (uint32_t)kWcnWmiMode11A : (uint32_t)kWcnWmiMode11G);
+	uint32_t chFlags = mode | kWcnWmiChanFlagAllowHt | (is5g ? kWcnWmiChanFlagAllowVht : 0u);
+	if (ht40Plus) chFlags |= kWcnWmiChanFlagHt40Plus;
+	uint16_t cf1 = centerFreq1 ? centerFreq1 : freqMhz;
 	wcnPutTlvHdr(buf + pos, kWcnWmiTagChannel, 24u);
 	pos += 4u;
 	wcnPutLe32(buf + pos +  0u, (uint32_t)freqMhz);
-	wcnPutLe32(buf + pos +  4u, (uint32_t)freqMhz);
+	wcnPutLe32(buf + pos +  4u, (uint32_t)cf1);
 	wcnPutLe32(buf + pos +  8u, 0u);
 	wcnPutLe32(buf + pos + 12u, chFlags);
 	buf[pos + 17u] = 40u; /* max_power (20 dBm) */
@@ -981,7 +1147,7 @@ ioQcomWcnEncodeWmiPeerAssoc(const WcnWmiPeerAssocParams &p,
 	wcnPutLe32(c + 24u, p.caps);
 	wcnPutLe32(c + 28u, p.listenIntval ? p.listenIntval : 10u);
 	wcnPutLe32(c + 32u, p.htCaps);
-	wcnPutLe32(c + 36u, 65535u); /* max_mpdu */
+	wcnPutLe32(c + 36u, p.maxMpdu ? p.maxMpdu : 65535u); /* max_mpdu */
 	wcnPutLe32(c + 40u, 0u);     /* mpdu_density */
 	wcnPutLe32(c + 44u, 0u);     /* rate_caps */
 	wcnPutLe32(c + 48u, p.nss ? p.nss : 1u);
@@ -1004,9 +1170,9 @@ ioQcomWcnEncodeWmiPeerAssoc(const WcnWmiPeerAssocParams &p,
 
 	wcnPutTlvHdr(buf + pos, kWcnWmiTagVhtRateSet, 16u);
 	pos += 4u;
-	wcnPutLe32(buf + pos +  0u, 0u);
+	wcnPutLe32(buf + pos +  0u, p.vhtRxMaxRate);
 	wcnPutLe32(buf + pos +  4u, p.vhtRxMcsMap);
-	wcnPutLe32(buf + pos +  8u, 0u);
+	wcnPutLe32(buf + pos +  8u, p.vhtTxMaxRate);
 	wcnPutLe32(buf + pos + 12u, p.vhtTxMcsMap);
 	pos += 16u;
 
@@ -1167,14 +1333,15 @@ bool
 ioQcomWcnBuildAssocReq(const uint8_t da[6], const uint8_t sa[6], uint16_t seqNum,
     const uint8_t *ssid, uint32_t ssidLen, bool is5g,
     const uint8_t *rsnIe, uint32_t rsnIeLen,
-    uint8_t *out, uint32_t cap, uint32_t *lenOut)
+    uint8_t *out, uint32_t cap, uint32_t *lenOut,
+    bool allowVht, uint8_t localNss)
 {
 	if (!da || !sa || !out || !lenOut || ssidLen > 32u || (ssidLen > 0u && !ssid) ||
 	    (rsnIeLen > 0u && !rsnIe) || rsnIeLen > 64u) {
 		return false;
 	}
 	uint32_t pos = 0u;
-	if (cap < 128u + rsnIeLen) return false;
+	if (cap < 144u + rsnIeLen) return false;
 	memset(out, 0, 28u);
 	/* 802.11 Association Request (subtype 0 = 0x00). */
 	out[0] = 0x00u;
@@ -1223,15 +1390,29 @@ ioQcomWcnBuildAssocReq(const uint8_t da[6], const uint8_t sa[6], uint16_t seqNum
 		pos += rsnIeLen;
 	}
 
-	/* IE 45: HT Capabilities (26 bytes: 20/40 MHz, SGI-20, 2x2 MCS 0..15) */
+	/* IE 45: HT Capabilities (26 bytes: 20/40 MHz, SGI-20/40, 1x1 or 2x2 MCS) */
 	out[pos++] = 45u;
 	out[pos++] = 26u;
 	memset(out + pos, 0, 26u);
 	wcnPutLe16(out + pos + 0u, 0x016eu); /* HT cap info: LDPC|40MHz|SMPS-off|SGI20|SGI40|RX-STBC1 */
 	out[pos + 2u] = 0x1bu;               /* A-MPDU params: max 64K, 8us */
 	out[pos + 3u] = 0xffu;               /* MCS 0..7 */
-	out[pos + 4u] = 0xffu;               /* MCS 8..15 */
+	out[pos + 4u] = (localNss >= 2u) ? 0xffu : 0x00u; /* MCS 8..15 */
 	pos += 26u;
+
+	/* IE 191: VHT Capabilities (12 bytes: 802.11ac 80 MHz, RXLDPC, SGI-80, STBC, 1x1/2x2 MCS 0..9) */
+	if (is5g && allowVht) {
+		uint16_t mcsMap = (localNss >= 2u) ? 0xfffau : 0xfffeu;
+		out[pos++] = 191u;
+		out[pos++] = 12u;
+		/* MAX_MPDU_11454(2) | RXLDPC(1<<4) | SGI80(1<<5) | TXSTBC(1<<7) | RXSTBC_1(1<<8) | AMPDU_EXP_7(7<<23) */
+		wcnPutLe32(out + pos + 0u, 0x038001b2u);
+		wcnPutLe16(out + pos + 4u, mcsMap); /* rx_mcs_map */
+		wcnPutLe16(out + pos + 6u, 0u);     /* rx_highest */
+		wcnPutLe16(out + pos + 8u, mcsMap); /* tx_mcs_map */
+		wcnPutLe16(out + pos + 10u, 0u);    /* tx_highest */
+		pos += 12u;
+	}
 
 	/* IE 221: WMM Info Element (7 bytes) */
 	static const uint8_t kWmmIe[9] = {
