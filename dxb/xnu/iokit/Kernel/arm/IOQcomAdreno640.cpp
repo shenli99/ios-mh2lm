@@ -1351,12 +1351,22 @@ IOQcomAdreno640::hwPowerOffGxForRecovery(void)
 #endif
 }
 
+IOReturn
+IOQcomAdreno640::hwPowerOffCxForRecovery(void)
+{
+#if !defined(SWEET_GPU_HOST_TEST)
+	return fGpuCc ? fGpuCc->powerOffCxForRecovery() : kIOReturnNotReady;
+#else
+	return kIOReturnSuccess;
+#endif
+}
+
 /* ---- G1 RSCC / V2 PDC / GMU / HFI Helpers ---- */
 
 void
-IOQcomAdreno640::loadRsccAndPdcUcode(void)
+IOQcomAdreno640::loadRsccUcode(void)
 {
-	/* Exact _load_gmu_rpmh_ucode() from adreno_a6xx_gmu.c:195-286 for SM8150 V2 A640. */
+	/* RSCC lives in gpu_cx and resets on every CX GDSC power collapse; program on every boot! */
 	hwWriteGmu32(kA6xxRsccRscStatus0Drv0, (1u << 24)); /* Disable SDE clock gating */
 
 	hwWriteGmu32(kA6xxRsccPdcSlaveIdDrv0, 1u);
@@ -1377,8 +1387,13 @@ IOQcomAdreno640::loadRsccAndPdcUcode(void)
 	hwWriteGmu32(kA6xxRsccSeqMem0Drv0 + 2u, 0xA2E081E1u);
 	hwWriteGmu32(kA6xxRsccSeqMem0Drv0 + 3u, 0xE9A982E2u);
 	hwWriteGmu32(kA6xxRsccSeqMem0Drv0 + 4u, 0x0020E8A8u);
+	hwDmaBarrier();
+}
 
-	/* SM8150 V2 PDC SEQ (0x0b490000) uCode */
+void
+IOQcomAdreno640::loadPdcUcode(void)
+{
+	/* SM8150 V2 PDC SEQ (0x0b490000) uCode (in AOSS; survives gpu_cx collapse once enabled). */
 	hwWritePdcSeq32(kPdcSeqMem0 + 0u, 0xFEBEA1E1u);
 	hwWritePdcSeq32(kPdcSeqMem0 + 1u, 0xA5A4A3A2u);
 	hwWritePdcSeq32(kPdcSeqMem0 + 2u, 0x8382A6E0u);
@@ -1588,12 +1603,13 @@ IOQcomAdreno640::bootGmuAndPowerGx(const uint8_t *gmuFwBuf, uint32_t gmuFwLen,
     void *icacheVa, void *dcacheVa, void *hfiVa,
     const void *perfCmd, uint32_t perfDwords,
     const void *bwCmd, uint32_t bwDwords,
-    uint32_t chipId, bool *oobHeldOut, bool *gmuRunningOut,
+    uint32_t chipId, bool *oobHeldOut, bool *gmuRunningOut, bool *gmuHfiReadyOut,
     uint32_t *initResOut, uint32_t *hfiVerOut, uint32_t *gmuFwVerOut,
     uint32_t *gxPwrOut, uint32_t *rpmhStOut)
 {
-	*oobHeldOut    = false;
-	*gmuRunningOut = false;
+	*oobHeldOut     = false;
+	*gmuRunningOut  = false;
+	*gmuHfiReadyOut = false;
 	uint32_t ack[16];
 
 	ioQcomGmuInitHfiQueueTable(hfiVa, kGmuVaHfiMem);
@@ -1605,8 +1621,9 @@ IOQcomAdreno640::bootGmuAndPowerGx(const uint8_t *gmuFwBuf, uint32_t gmuFwLen,
 	hwWriteGmu32(kA6xxGmuAoHostInterruptMask,~kGmuAoIntMask);
 	hwWriteGmu32(kA6xxGmuGeneral7,           1u);
 
+	loadRsccUcode();
 	if (!fPdcLoaded && hwReadPdcCfg32(kPdcGpuEnablePdc) != kPdcEnableRegValue) {
-		loadRsccAndPdcUcode();
+		loadPdcUcode();
 	} else {
 		fPdcLoaded = true;
 	}
@@ -1725,6 +1742,7 @@ IOQcomAdreno640::bootGmuAndPowerGx(const uint8_t *gmuFwBuf, uint32_t gmuFwLen,
 
 	hwWriteGmu32(kA6xxGmuAoAhbFenceCtrl, 0u);
 	hwWriteCore32(kA6xxGbifHalt, 0u);
+	*gmuHfiReadyOut = true;
 	return kIOReturnSuccess;
 }
 
@@ -2061,7 +2079,7 @@ IOQcomAdreno640::runG1BringupSelfTest(bool runG2)
 	IOReturn rc = kIOReturnSuccess;
 	IOReturn g2Rc = kIOReturnSuccess;
 	bool cxOn = false, smmuOn = false, userSmmuOn = false, mmioOn = false;
-	bool oobHeld = false, gmuRunning = false, gpuIrqOn = false;
+	bool oobHeld = false, gmuRunning = false, gmuHfiReady = false, gpuIrqOn = false;
 	void *persistVa = NULL, *icacheVa = NULL, *dcacheVa = NULL, *hfiVa = NULL, *logVa = NULL;
 	void *sqeVa = NULL, *ringVa = NULL, *scratchVa = NULL, *blitVa = NULL;
 	uint32_t initRes = 0u, hfiVer = 0u, gmuFwVer = 0u;
@@ -2127,7 +2145,7 @@ IOQcomAdreno640::runG1BringupSelfTest(bool runG2)
 	rc = bootGmuAndPowerGx(gmuFwBuf, gmuFwLen, icacheVa, dcacheVa, hfiVa,
 	    perfCmd, (uint32_t)(sizeof(*perfCmd) >> 2),
 	    bwCmd, (uint32_t)(sizeof(*bwCmd) >> 2),
-	    chipId, &oobHeld, &gmuRunning,
+	    chipId, &oobHeld, &gmuRunning, &gmuHfiReady,
 	    &initRes, &hfiVer, &gmuFwVer, &gxPwr, &rpmhSt);
 	if (rc != kIOReturnSuccess) goto cleanup;
 
@@ -2262,23 +2280,68 @@ IOQcomAdreno640::runG1BringupSelfTest(bool runG2)
 		SWEET_LOG_INFO("SWEET GPU: planID=G2 phase=blit-2d result=0 f=%u px=%u/%u sample=0x%08x irq=%u\n",
 		    fenceVal, blitOkPx, totalPx, px[0], fIrqCount);
 
-		/* G2.6 Hang Recovery Self-Test: GMU+GBIF+SW_RESET+GX collapse -> fresh cold boot -> Fence 3! */
+		/* G2.6 Hang Recovery Self-Test (verbatim kgsl_gmu.c gmu_suspend -> gmu_start):
+		 *   1. Mask RBBM/GMU IRQs, release oob_gpu, CM3_SYSRESET=1 + GBIF halt + SW_RESET + GX collapse.
+		 *   2. Unmap MMIO, teardown CB0 -> CB1, bypass skip-disable to collapse gpu_cx_gdsc (0x106c).
+		 *   3. Cold power-on CX -> re-bind CB1 -> remap MMIO -> boot GMU (reload RSCC, keep AOSS PDC) ->
+		 *      re-bind CB0 -> reload SQE -> CP_ME_INIT + CP_SET_SECURE_MODE(0) (no ZAP reload) -> Fence 3! */
 		hwWriteCore32(kA6xxRbbmInt0Mask, 0u);
+		hwWriteGmu32(kA6xxGmuGmu2HostIntrMask,    0xFFFFFFFFu);
+		hwWriteGmu32(kA6xxGmuAoHostInterruptMask, 0xFFFFFFFFu);
 		if (oobHeld) {
 			(void)setOobGpu(false, hfiVer);
 			oobHeld = false;
 		}
 		g2Rc = haltGbifAndResetCore();
 		gmuRunning = false;
+		gmuHfiReady = false;
+		if (g2Rc == kIOReturnSuccess) {
+			uint32_t preGfsr = 0u, preCb1Fsr = 0u, preCb0Fsr = 0u;
+			hwUnmapG1Mmio();
+			mmioOn = false;
+			hwTeardownUserSmmu(&preCb0Fsr);
+			userSmmuOn = false;
+			hwTeardownGmuSmmu(&preGfsr, &preCb1Fsr);
+			smmuOn = false;
+			smmuGfsr      |= preGfsr;
+			smmuCbFsr     |= (preCb1Fsr & 0xC00001FEu);
+			smmuUserCbFsr |= (preCb0Fsr & 0xC00001FEu);
+
+			g2Rc = hwPowerOffCxForRecovery();
+			cxOn = false;
+		}
+		if (g2Rc == kIOReturnSuccess) {
+			g2Rc = hwPowerCx(true);
+			if (g2Rc == kIOReturnSuccess) cxOn = true;
+		}
+		if (g2Rc == kIOReturnSuccess) {
+			g2Rc = hwSetupGmuSmmu(&persistVa, &icacheVa, &dcacheVa, &hfiVa, &logVa);
+			if (g2Rc == kIOReturnSuccess) smmuOn = true;
+		}
+		if (g2Rc == kIOReturnSuccess) {
+			g2Rc = hwMapG1Mmio();
+			if (g2Rc == kIOReturnSuccess) mmioOn = true;
+		}
 		if (g2Rc == kIOReturnSuccess) {
 			uint32_t recInit = 0u, recHfi = 0u, recFw = 0u, recGx = 0u, recRpmh = 0u;
 			g2Rc = bootGmuAndPowerGx(gmuFwBuf, gmuFwLen, icacheVa, dcacheVa, hfiVa,
 			    perfCmd, (uint32_t)(sizeof(*perfCmd) >> 2),
 			    bwCmd, (uint32_t)(sizeof(*bwCmd) >> 2),
-			    chipId, &oobHeld, &gmuRunning,
+			    chipId, &oobHeld, &gmuRunning, &gmuHfiReady,
 			    &recInit, &recHfi, &recFw, &recGx, &recRpmh);
 		}
 		if (g2Rc == kIOReturnSuccess) {
+			g2Rc = hwSetupUserSmmu(&sqeVa, &ringVa, &scratchVa, &blitVa);
+			if (g2Rc == kIOReturnSuccess) userSmmuOn = true;
+		}
+		if (g2Rc == kIOReturnSuccess) {
+			memset(sqeVa, 0, kG2UserSizeSqeFw);
+			memcpy(sqeVa, sqeFwBuf + 4u, sqeFwLen - 4u);
+			hwCleanDmaRange(sqeVa, kG2UserSizeSqeFw);
+			memset(scratchVa, 0, kG2UserSizeScratch);
+			hwCleanDmaRange(scratchVa, kG2UserSizeScratch);
+			scratchWords = (volatile uint32_t *)scratchVa;
+
 			initA640CoreRegs();
 			ring.init((uint32_t *)ringVa, kA640CpRbDwords);
 			hwCleanDmaRange(ringVa, kG2UserSizeRing);
@@ -2332,7 +2395,7 @@ cleanup:
 		oobHeld = false;
 	}
 	if (gmuRunning && mmioOn) {
-		if (rc == kIOReturnSuccess && hfiVa) {
+		if (gmuHfiReady && hfiVa) {
 			hwWriteGmu32(kA6xxGmuCxPowerCounterEnable, 0u);
 			IOQcomHfiPrepSlumberCmd sl;
 			sl.hdr  = ioQcomHfiMakeHdr(kH2fMsgPrepSlumber, (uint32_t)sizeof(sl), kHfiMsgTypeCmd, 0u);
@@ -2349,17 +2412,23 @@ cleanup:
 		(void)rsccPowerOffGpu();
 		sleepGx = hwReadGmu32(kA6xxGmuSptpracPwrClkStatus);
 		gmuRunning = false;
+		gmuHfiReady = false;
 	}
 	if (mmioOn) {
 		hwUnmapG1Mmio();
 		mmioOn = false;
 	}
 	if (userSmmuOn) {
-		hwTeardownUserSmmu(&smmuUserCbFsr);
+		uint32_t finalCb0Fsr = 0u;
+		hwTeardownUserSmmu(&finalCb0Fsr);
+		smmuUserCbFsr = (smmuUserCbFsr & 0xC00001FEu) | finalCb0Fsr;
 		userSmmuOn = false;
 	}
 	if (smmuOn) {
-		hwTeardownGmuSmmu(&smmuGfsr, &smmuCbFsr);
+		uint32_t finalGfsr = 0u, finalCb1Fsr = 0u;
+		hwTeardownGmuSmmu(&finalGfsr, &finalCb1Fsr);
+		smmuGfsr  |= finalGfsr;
+		smmuCbFsr  = (smmuCbFsr & 0xC00001FEu) | finalCb1Fsr;
 		smmuOn = false;
 	}
 	if (cxOn) {

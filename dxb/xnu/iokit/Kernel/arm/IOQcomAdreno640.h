@@ -290,6 +290,7 @@ public:
 	virtual void     hwCleanDmaRange(const void *va, size_t len);
 	virtual void     hwInvalidateDmaRange(const void *va, size_t len);
 	virtual IOReturn hwPowerOffGxForRecovery(void);
+	virtual IOReturn hwPowerOffCxForRecovery(void);
 
 	/* Exposed so host tests can execute G0 recon & G1/G2 bring-up synchronously. */
 	void     runG0ReconWork(void);
@@ -302,7 +303,8 @@ protected:
 	static void gpuInterruptAction(OSObject *target, void *refCon, IOService *nub, int source);
 
 	bool     parseAdtProperties(IOService *provider);
-	void     loadRsccAndPdcUcode(void);
+	void     loadRsccUcode(void);
+	void     loadPdcUcode(void);
 	bool     loadGmuFirmwareBlocks(const uint8_t *fwBuf, uint32_t fwLen,
 	    uint8_t *icacheVa, uint8_t *dcacheVa);
 	bool     pollGmuRegMask(uint32_t gmuDwordOff, uint32_t mask, uint32_t expected,
@@ -317,7 +319,7 @@ protected:
 	    void *icacheVa, void *dcacheVa, void *hfiVa,
 	    const void *perfCmd, uint32_t perfDwords,
 	    const void *bwCmd, uint32_t bwDwords,
-	    uint32_t chipId, bool *oobHeldOut, bool *gmuRunningOut,
+	    uint32_t chipId, bool *oobHeldOut, bool *gmuRunningOut, bool *gmuHfiReadyOut,
 	    uint32_t *initResOut, uint32_t *hfiVerOut, uint32_t *gmuFwVerOut,
 	    uint32_t *gxPwrOut, uint32_t *rpmhStOut);
 	void     initA640CoreRegs(void);

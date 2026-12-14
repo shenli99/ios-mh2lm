@@ -128,6 +128,8 @@ public:
 	IOReturn powerOffCx(void);
 	/* G2 hang recovery: collapse gpu_gx_gdsc (0x100c) ONLY while GMU CM3 is held in reset. */
 	IOReturn powerOffGxForRecovery(void);
+	/* G2 hang recovery: disable clocks & bypass qcom,skip-disable to collapse gpu_cx_gdsc (0x106c). */
+	IOReturn powerOffCxForRecovery(void);
 	IOReturn copySnapshot(IOQcomGpuCcSnapshot *out);
 
 	/* Virtual platform hooks for deterministic host ASan/UBSan + mutation tests. */
@@ -144,7 +146,7 @@ protected:
 	IOReturn enableBranchLocked(uint32_t winIdx, uint32_t off, bool haltCheck, uint32_t delayUs = 0u);
 	void     disableBranchLocked(uint32_t winIdx, uint32_t off);
 	IOReturn setGmuRcgLocked(uint32_t cfgVal);
-	void     powerOffCxLocked(void);
+	IOReturn powerOffCxLocked(bool collapseCxGdsc = false);
 	void     releaseResources(void);
 
 	IOLock      *fLock;

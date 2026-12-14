@@ -532,11 +532,12 @@ IOQcomGpuCC::powerOnCx(void)
 	return kIOReturnSuccess;
 }
 
-void
-IOQcomGpuCC::powerOffCxLocked(void)
+IOReturn
+IOQcomGpuCC::powerOffCxLocked(bool collapseCxGdsc)
 {
+	IOReturn collapseRc = kIOReturnSuccess;
 	if (fMapped) {
-		/* Reverse-disable GPUCC CX branches (gpu_cx_gdsc keeps qcom,skip-disable). */
+		/* Reverse-disable GPUCC CX branches (normal path keeps qcom,skip-disable on gpu_cx_gdsc). */
 		disableBranchLocked(kIOQcomGpuCcRegGpucc, kIOQcomGpuCcCxGmuCbcr);
 		disableBranchLocked(kIOQcomGpuCcRegGpucc, kIOQcomGpuCcCxSnocDvmCbcr);
 		disableBranchLocked(kIOQcomGpuCcRegGpucc, kIOQcomGpuCcSleepCbcr);
@@ -553,6 +554,32 @@ IOQcomGpuCC::powerOffCxLocked(void)
 		if (clr != gpll) {
 			hwWrite32(kIOQcomGpuCcRegGccGpll0, kIOQcomGccGpll0VoteOff, clr);
 		}
+
+		/* kgsl_gmu.c:1599-1605 + gdsc-regulator.c:462-475: during GMU hang recovery ONLY,
+		 * bypass qcom,skip-disable (REGULATOR_MODE_IDLE) to collapse gpu_cx_gdsc (0x106c)
+		 * so GMU CM3 / RSCC / GPU-SMMU undergo a clean cold power-reset. */
+		if (collapseCxGdsc) {
+			uint32_t gdscr = hwRead32(kIOQcomGpuCcRegGpucc, kIOQcomGpuCcCxGdscr);
+			hwWrite32(kIOQcomGpuCcRegGpucc, kIOQcomGpuCcCxGdscr, gdscr | kIOQcomGdscSwCollapseBit);
+			(void)hwRead32(kIOQcomGpuCcRegGpucc, kIOQcomGpuCcCxGdscr);
+			hwDelayUs(1u);
+
+			bool pwrOff = false;
+			uint32_t hwCtrl = 0u;
+			for (uint32_t i = 0u; i < 2000u; ++i) {
+				hwCtrl = hwRead32(kIOQcomGpuCcRegGpucc, kIOQcomGpuCcCxHwCtrl);
+				gdscr  = hwRead32(kIOQcomGpuCcRegGpucc, kIOQcomGpuCcCxGdscr);
+				if ((hwCtrl & kIOQcomGdscPwrOnBit) == 0u &&
+				    (gdscr & kIOQcomGdscPwrOnBit) == 0u) {
+					pwrOff = true;
+					break;
+				}
+				hwDelayUs(50u);
+			}
+			fCxHwCtrl     = hwCtrl;
+			fCxGdscrAfter = gdscr;
+			collapseRc    = pwrOff ? kIOReturnSuccess : kIOReturnTimeout;
+		}
 	}
 	fCxPowered = false;
 
@@ -562,6 +589,7 @@ IOQcomGpuCC::powerOffCxLocked(void)
 		(void)hwSetCxFloor(0u);
 		IOLockLock(fLock);
 	}
+	return collapseRc;
 }
 
 IOReturn
@@ -593,12 +621,28 @@ IOQcomGpuCC::powerOffGxForRecovery(void)
 }
 
 IOReturn
+IOQcomGpuCC::powerOffCxForRecovery(void)
+{
+	if (!fLock) return kIOReturnNotReady;
+	IOLockLock(fLock);
+	if (!fReady || fStopping) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotReady;
+	}
+	IOReturn rc = powerOffCxLocked(true);
+	SWEET_LOG_INFO("SWEET GPUCC: planID=G2 phase=cx-collapse result=%d gdsc=0x%x hw=0x%x\n",
+	    rc, fCxGdscrAfter, fCxHwCtrl);
+	IOLockUnlock(fLock);
+	return rc;
+}
+
+IOReturn
 IOQcomGpuCC::powerOffCx(void)
 {
 	if (!fLock) return kIOReturnNotReady;
 	IOLockLock(fLock);
 	bool wasOn = fCxPowered || fCxFloorVoted;
-	powerOffCxLocked();
+	(void)powerOffCxLocked(false);
 	if (wasOn) {
 		SWEET_LOG_INFO("SWEET GPUCC: planID=G1 phase=cx-off result=0 writes=%u\n", fWrites);
 	}

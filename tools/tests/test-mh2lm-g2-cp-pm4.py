@@ -51,6 +51,7 @@ gpucc_h  = (arm_dir / "IOQcomGpuCC.h").read_text()
 # ---- 1. Static invariants ----
 assert "iokit/Kernel/arm/IOQcomAdrenoCp.cpp" in files_arm64
 assert "powerOffGxForRecovery(" in gpucc_h
+assert "powerOffCxForRecovery(" in gpucc_h
 assert "kIOQcomIommuProtRead | kIOQcomIommuProtExec" in gpu_cpp, "SQE CB0 mapping MUST grant ProtExec!"
 for name, src in (("IOQcomAdrenoCp.cpp", cp_cpp), ("IOQcomAdreno640.cpp", gpu_cpp)):
     for forbidden in ("IOSleep(", "IODelay(", "ml_io_map("):
@@ -370,6 +371,8 @@ public:
     uint32_t zapLoadCalls     = 0u;
     uint32_t gmuBootCount     = 0u;
     uint32_t gxRecoveryCalls  = 0u;
+    uint32_t cxCollapseCalls  = 0u;
+    bool     cxNeedsCollapse  = false;
     uint32_t simUserCbFsr     = 0x00000400u; /* Clean QSMMU-500 FORMAT bit */
     bool     failZapAuth      = false;
     bool     corruptBlitPixel = false;
@@ -490,6 +493,18 @@ public:
         gmuRegs[kA6xxGmuSptpracPwrClkStatus] = kGmuSptpracGxGdscOff | kGmuSptpracGxClkOff;
         coreRegs[kA6xxRbbmSecvidTrustCntl]   = 1u; /* Reset puts GPU back in secure mode! */
         cpRptr = 0u;
+        cxNeedsCollapse = true; /* SM8150 silicon: CM3 won't reboot until CX GDSC collapses! */
+        return kIOReturnSuccess;
+    }
+    IOReturn hwPowerOffCxForRecovery(void) override {
+        assert(!userSmmuActive && !gmuSmmuActive);
+        cxCollapseCalls++;
+        cxPowered = false;
+        cxNeedsCollapse = false;
+        /* CX GDSC collapse resets GMU/RSCC domain while AOSS PDC stays enabled! */
+        gmuRegs.clear();
+        gmuRegs[kA6xxGmuSptpracPwrClkStatus] = kGmuSptpracGxGdscOff | kGmuSptpracGxClkOff;
+        teardownOrder.push_back("cx-collapse");
         return kIOReturnSuccess;
     }
 
@@ -651,8 +666,12 @@ public:
         }
         gmuRegs[off] = val;
         if (off == kA6xxGmuCm3Sysreset && val == 0u) {
-            gmuBootCount++;
-            gmuRegs[kA6xxGmuCm3FwInitResult] = kGmuFwInitMagic;
+            /* SM8150 silicon: RSCC MUST be reprogrammed after CX collapse, and CM3 will NOT boot
+             * after hang reset unless gpu_cx_gdsc was collapsed first! */
+            if (!cxNeedsCollapse && gmuRegs[kA6xxRsccSeqMem0Drv0] == 0xA7A506A0u) {
+                gmuBootCount++;
+                gmuRegs[kA6xxGmuCm3FwInitResult] = kGmuFwInitMagic;
+            }
         } else if (off == kA6xxGmuHfiCtrlInit && val == 1u) {
             gmuRegs[kA6xxGmuHfiCtrlStatus] = 1u;
             gmuRegs[kA6xxGmuHfiVersionInfo] = 0x20000001u;
@@ -705,10 +724,10 @@ static void testG2HappyPath() {
     assert(snap.g2BlitPixelsOk == 4096u && snap.g2BlitFirstBad == 0u);
     assert(kG2BlitExpectedPixel == 0x78123456u);
     assert(snap.g2RecoverOk && snap.g2RecoverMagic == kG2MemWriteMagicRecover);
-    assert(drv->gmuBootCount == 2u && drv->gxRecoveryCalls == 1u);
+    assert(drv->gmuBootCount == 2u && drv->gxRecoveryCalls == 1u && drv->cxCollapseCalls == 1u);
     assert(snap.smmuUserCbFsr == 0x00000400u);
     assert(!drv->cxPowered && !drv->gmuSmmuActive && !drv->userSmmuActive);
-    std::vector<std::string> wantOrder = { "cb0-off", "cb1-off", "cx-off" };
+    std::vector<std::string> wantOrder = { "cb0-off", "cb1-off", "cx-collapse", "cb0-off", "cb1-off", "cx-off" };
     assert(drv->teardownOrder == wantOrder);
 
     drv->stop(prov); drv->release(); prov->release();
@@ -893,8 +912,8 @@ with tempfile.TemporaryDirectory(prefix="g2-cp-pm4-") as tmp:
          "bool g2Passed = runG2 && g1Passed && (g2Rc == kIOReturnSuccess) && ((smmuUserCbFsr & 0xC00001FEu) == 0u);",
          "bool g2Passed = runG2 && g1Passed && (g2Rc == kIOReturnSuccess);"),
         ("M11_g2_wrong_teardown_cb1_before_cb0", "IOQcomAdreno640.cpp",
-         "\tif (userSmmuOn) {\n\t\thwTeardownUserSmmu(&smmuUserCbFsr);\n\t\tuserSmmuOn = false;\n\t}\n\tif (smmuOn) {\n\t\thwTeardownGmuSmmu(&smmuGfsr, &smmuCbFsr);\n\t\tsmmuOn = false;\n\t}",
-         "\tif (smmuOn) {\n\t\thwTeardownGmuSmmu(&smmuGfsr, &smmuCbFsr);\n\t\tsmmuOn = false;\n\t}\n\tif (userSmmuOn) {\n\t\thwTeardownUserSmmu(&smmuUserCbFsr);\n\t\tuserSmmuOn = false;\n\t}"),
+         "\tif (userSmmuOn) {\n\t\tuint32_t finalCb0Fsr = 0u;\n\t\thwTeardownUserSmmu(&finalCb0Fsr);\n\t\tsmmuUserCbFsr = (smmuUserCbFsr & 0xC00001FEu) | finalCb0Fsr;\n\t\tuserSmmuOn = false;\n\t}\n\tif (smmuOn) {\n\t\tuint32_t finalGfsr = 0u, finalCb1Fsr = 0u;\n\t\thwTeardownGmuSmmu(&finalGfsr, &finalCb1Fsr);\n\t\tsmmuGfsr  |= finalGfsr;\n\t\tsmmuCbFsr  = (smmuCbFsr & 0xC00001FEu) | finalCb1Fsr;\n\t\tsmmuOn = false;\n\t}",
+         "\tif (smmuOn) {\n\t\tuint32_t finalGfsr = 0u, finalCb1Fsr = 0u;\n\t\thwTeardownGmuSmmu(&finalGfsr, &finalCb1Fsr);\n\t\tsmmuGfsr  |= finalGfsr;\n\t\tsmmuCbFsr  = (smmuCbFsr & 0xC00001FEu) | finalCb1Fsr;\n\t\tsmmuOn = false;\n\t}\n\tif (userSmmuOn) {\n\t\tuint32_t finalCb0Fsr = 0u;\n\t\thwTeardownUserSmmu(&finalCb0Fsr);\n\t\tsmmuUserCbFsr = (smmuUserCbFsr & 0xC00001FEu) | finalCb0Fsr;\n\t\tuserSmmuOn = false;\n\t}"),
         ("M12_g2_skip_hang_recovery", "IOQcomAdreno640.cpp",
          "g2Rc = haltGbifAndResetCore();",
          "g2Rc = kIOReturnSuccess; /* mutated */"),
@@ -904,6 +923,9 @@ with tempfile.TemporaryDirectory(prefix="g2-cp-pm4-") as tmp:
         ("M14_sqe_iova_overlaps_gmem", "IOQcomAdrenoCp.h",
          "kG2UserVaSqeFw                     = 0x10000000u,",
          "kG2UserVaSqeFw                     = 0x00100000u,"),
+        ("M15_g2_skip_cx_collapse", "IOQcomAdreno640.cpp",
+         "g2Rc = hwPowerOffCxForRecovery();",
+         "g2Rc = kIOReturnSuccess; /* mutated: skip CX GDSC collapse */"),
     ]
     for name, fname, old, new in mutations:
         mut = dict(base_files)
