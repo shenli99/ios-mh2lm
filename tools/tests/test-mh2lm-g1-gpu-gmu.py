@@ -913,7 +913,7 @@ def build_and_run(work_dir: Path, files_map: dict, label: str) -> int:
     (work_dir / "bsd/dev/sweet_log_level.h").write_text(SHIM_HEADERS["bsd/dev/sweet_log_level.h"])
     src_arm = work_dir / "iokit/Kernel/arm"
     src_arm.mkdir(parents=True, exist_ok=True)
-    for fn in ("IOQcomServiceReady.h", "IOQcomExt4.h", "IOQcomAdrenoCp.h", "IOQcomAdrenoCp.cpp"):
+    for fn in ("IOQcomServiceReady.h", "IOQcomExt4.h", "IOQcomAdrenoCp.h", "IOQcomAdrenoCp.cpp", "IOQcomAdrenoAbi.h"):
         (src_arm / fn).write_text((arm_dir / fn).read_text())
     for fn, content in files_map.items():
         (src_arm / fn).write_text(content)

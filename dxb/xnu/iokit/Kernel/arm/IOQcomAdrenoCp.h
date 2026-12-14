@@ -244,6 +244,7 @@ static_assert(ioQcomPm4Pkt7(kPm4CpWaitMemWrites, 0u)   == 0x70928000u, "CP_WAIT_
 static_assert(ioQcomPm4Pkt7(kPm4CpWhereAmI, 2u)        == 0x70620002u, "CP_WHERE_AM_I hdr mismatch");
 static_assert(ioQcomPm4Pkt7(kPm4CpSetMarker, 1u)       == 0x70E50001u, "CP_SET_MARKER hdr mismatch");
 static_assert(ioQcomPm4Pkt7(kPm4CpBlit, 1u)            == 0x702C0001u, "CP_BLIT hdr mismatch");
+static_assert(ioQcomPm4Pkt7(kPm4CpIndirectBufferPfe, 3u) == 0x70BF8003u, "CP_INDIRECT_BUFFER_PFE hdr mismatch");
 static_assert(ioQcomPm4Pkt4(kA6xxRbCcuCntl, 1u)        == 0x408E0701u, "PKT4(RB_CCU_CNTL) hdr mismatch");
 
 struct IOQcomPm4Ring {
@@ -262,9 +263,13 @@ struct IOQcomPm4Ring {
 	void emitWaitForIdle(void);
 	void emitEventWriteTs(uint32_t eventId, bool irq, uint64_t tsIova, uint32_t tsVal);
 	void emitWhereAmI(uint64_t rptrIova);
+	void emitIndirectBuffer(uint64_t ibIova, uint32_t dwords);
 	void emitBlit2dSolidFillBgra8(uint64_t dstIova, uint32_t width, uint32_t height,
 	    uint32_t pitchBytes, uint8_t r, uint8_t g, uint8_t b, uint8_t a,
 	    uint64_t ccuTsIova, uint64_t fenceTsIova, uint32_t fenceVal);
+	void emitBlit2dSolidFillBgra8Ib(uint64_t dstIova, uint32_t width, uint32_t height,
+	    uint32_t pitchBytes, uint8_t r, uint8_t g, uint8_t b, uint8_t a,
+	    uint64_t ccuTsIova);
 };
 
 /* Verbatim 32-entry A640 CP_PROTECT table (adreno_a6xx.c:458-492). */

@@ -1209,6 +1209,16 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomAdreno640.cpp 'SWEET GPU: planID=G2 phase=blit-2d'
             require_marker xnu/iokit/Kernel/arm/IOQcomAdreno640.cpp 'SWEET GPU: planID=G2 phase=hang-recover'
             require_marker xnu/iokit/Kernel/arm/IOQcomAdreno640.cpp 'SWEET GPU: planID=G2 phase=g2-ready'
+            # 0309 (G3): IOQcomAdrenoUserClient (msm_drm + 0x7c/0x7d/0x7e) + SweetSurface::drawn + HakiosGPU + IOAcceleratorES.
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomAdrenoUserClient.cpp'
+            require_marker xnu/iokit/Kernel/arm/IOQcomGpuCC.h 'powerOffCxForRecovery('
+            require_marker xnu/iokit/Kernel/arm/IOQcomAdrenoAbi.h 'class IOQcomGpuVaAllocator'
+            require_marker xnu/iokit/Kernel/arm/IOQcomAdrenoUserClient.h 'class HakiosGPU'
+            require_marker xnu/iokit/Kernel/arm/IOQcomAdrenoUserClient.h 'class IOAcceleratorES'
+            require_marker xnu/iokit/Kernel/arm/IOQcomAdrenoUserClient.h 'class IOQcomAdrenoUserClient'
+            require_marker xnu/iokit/Kernel/arm/SweetSurface.h 'sweet_surface_register_gpu_wait('
+            require_marker xnu/iokit/Kernel/arm/SweetFramebuffer.cpp 'waitDrawn('
+            require_marker xnu/iokit/Kernel/arm/IOQcomAdreno640.cpp 'SWEET GPU: planID=G3 phase=g3-ready'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

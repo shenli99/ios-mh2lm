@@ -38,8 +38,10 @@
 #include "IOQcomIommuDomain.h"
 #endif
 
+class IOMemoryDescriptor;
 class IOMemoryMap;
 class IOQcomGpuCC;
+class IOQcomGpuVaAllocator;
 
 enum : uint32_t {
 	kIOQcomGpuAbiVersion           = 1u,
@@ -292,15 +294,42 @@ public:
 	virtual IOReturn hwPowerOffGxForRecovery(void);
 	virtual IOReturn hwPowerOffCxForRecovery(void);
 
-	/* Exposed so host tests can execute G0 recon & G1/G2 bring-up synchronously. */
+	/* G3: Refcounted Runtime, Dynamic CB0 Mapping, Async IB1 Submit & Hang Recovery. */
+	virtual IOReturn acquireRuntime(void);
+	virtual void     releaseRuntime(void);
+	virtual IOReturn mapUserMemory(IOMemoryDescriptor *desc, uint64_t descOffset,
+	    uint64_t logicalSize, uint64_t mapSize, uint32_t iommuFlags, uint64_t *iovaOut);
+	virtual void     unmapUserMemory(uint64_t iova, uint64_t mapSize);
+	virtual IOReturn submitIb1(const uint64_t *ibAddrs, const uint32_t *ibDwords,
+	    uint32_t count, uint32_t *fenceOut);
+	virtual IOReturn waitFence(uint32_t fence, uint32_t timeoutMs);
+	virtual IOReturn waitFenceDeadlineNs(uint32_t fence, uint64_t deadlineContinuousNs);
+	virtual bool     isFenceDone(uint32_t fence);
+	virtual uint32_t completedFence(void);
+	virtual uint32_t lastSubmittedFence(void);
+	virtual uint64_t faultCount(void);
+	virtual IOReturn getParam(uint32_t param, uint64_t *valueOut);
+
+	/* Exposed so host tests can execute G0 recon & G1/G2/G3 bring-up synchronously. */
 	void     runG0ReconWork(void);
 	IOReturn runG1BringupSelfTest(bool runG2 = false);
+	IOReturn runG3SelfTestAndPublish(void);
 	void     handleGpuPrimaryInterrupt(void);
 
 protected:
 	static void ufsReadyTrampoline(void *ctx);
 	static void reconWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 	static void gpuInterruptAction(OSObject *target, void *refCon, IOService *nub, int source);
+	static bool surfaceWaitTrampoline(void *ctx, uint32_t fence, uint32_t timeoutMs);
+
+	IOReturn ensureRuntimeFirmwareLocked(void);
+	IOReturn bringUpRuntimeHardwareLocked(bool isRecovery);
+	void     tearDownRuntimeHardwareLocked(bool preserveUserDomain);
+	IOReturn recoverFromHangLocked(void);
+	IOReturn hwReprogramUserSmmu(void);
+	void     hwUnprogramUserSmmuKeepDomain(uint32_t *userCbFsrOut);
+	void     publishG3Services(void);
+	void     unpublishG3Services(void);
 
 	bool     parseAdtProperties(IOService *provider);
 	void     loadRsccUcode(void);
@@ -314,6 +343,7 @@ protected:
 	IOReturn sendHfiSync(void *hfiVa, uint32_t *cmdWords, uint32_t dwords,
 	    uint32_t ackOut[16], uint32_t *ackDwordsOut = NULL);
 	IOReturn setOobGpu(bool enable, uint32_t hfiVer);
+	IOReturn rsccPowerOnGpu(void);
 	IOReturn rsccPowerOffGpu(void);
 	IOReturn bootGmuAndPowerGx(const uint8_t *gmuFwBuf, uint32_t gmuFwLen,
 	    void *icacheVa, void *dcacheVa, void *hfiVa,
@@ -328,8 +358,11 @@ protected:
 	void     releaseResources(void);
 
 	IOLock       *fLock;
+	IOLock       *fRuntimeLock;
 	IOSimpleLock *fIrqLock;
 	IOService    *fProvider;
+	IOService    *fHakiosGpuSvc;
+	IOService    *fAccelSvc;
 	thread_call_t fReconCall;
 	uint32_t      fFenceWaitChan;
 	bool          fGpuIrqRegistered;
@@ -339,6 +372,44 @@ protected:
 	uint32_t      fLastCpIntStatus;
 	uint32_t      fLastCpHwFault;
 	bool          fZapLoaded;
+
+	/* G3 Refcounted Persistent Runtime State (protected by fRuntimeLock). */
+	uint32_t              fRuntimeUsers;
+	bool                  fRuntimeOnline;
+	bool                  fRtCxOn;
+	bool                  fRtSmmuOn;
+	bool                  fRtUserSmmuOn;
+	bool                  fRtMmioOn;
+	bool                  fRtOobHeld;
+	bool                  fRtGmuRunning;
+	bool                  fRtGmuHfiReady;
+	bool                  fRtGpuIrqOn;
+	uint32_t              fRtHfiVer;
+	uint32_t              fRtNextFence;
+	volatile uint32_t     fRtLastSubmittedFence;
+	volatile uint32_t     fRtCompletedFloor;
+	volatile uint64_t     fRtFaultCount;
+	uint32_t              fRtRingWptr;
+	void                 *fRtHfiVa;
+	void                 *fRtIcacheVa;
+	void                 *fRtDcacheVa;
+	void                 *fRtSqeVa;
+	void                 *fRtRingVa;
+	void                 *fRtScratchVa;
+	uint8_t              *fRtGmuFwBuf;
+	uint32_t              fRtGmuFwLen;
+	uint8_t              *fRtSqeFwBuf;
+	uint32_t              fRtSqeFwLen;
+	uint8_t              *fRtZapMdtBuf;
+	uint32_t              fRtZapMdtLen;
+	uint8_t              *fRtZapB02Buf;
+	uint32_t              fRtZapB02Len;
+	void                 *fRtPerfCmd;
+	void                 *fRtBwCmd;
+	IOQcomGpuVaAllocator *fVaAlloc;
+	bool                  fG3Done;
+	bool                  fG3Ok;
+	bool                  fSurfaceHookRegistered;
 
 	/* G1 mapped MMIO windows (only active while CX is ON). */
 	IOMemoryMap  *fCoreMap;
@@ -351,6 +422,7 @@ protected:
 	vm_offset_t   fPdcSeqVirt;
 	bool          fG1Mapped;
 	bool          fPdcLoaded;
+	bool          fRsccSleepDone;
 	uint32_t      fHfiSeqNum;
 
 #if !defined(SWEET_GPU_HOST_TEST)

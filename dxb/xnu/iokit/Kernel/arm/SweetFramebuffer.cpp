@@ -1131,12 +1131,17 @@ AppleCLCD::present(const uint8_t *rec)
 					    get32(rec, 0x50), singleLayer, singleId, zs->width, zs->height,
 					    zs->pixelFormat, zs->bytesPerRow, sx, sy, sw, sh, dx, dy, dw, dh);
 				}
-				uint64_t cleanStart = fPerf.enabled ? sweet_fb_trace_now() : 0;
-				CleanPoC_DcacheRegion((vm_offset_t)(zva + 48u * 4608u), 2340u * 4608u);
-				if (fPerf.enabled) {
-					uint64_t cleanDur = sweet_fb_trace_now() - cleanStart;
-					fPerf.copy.add(cleanDur, 16666667ULL);
-					fZcCleanNS += cleanDur;
+				bool gpuDrawn = (__atomic_load_n(&zs->drawn, __ATOMIC_ACQUIRE) != 0u);
+				if (gpuDrawn) {
+					(void)zs->waitDrawn(500u);
+				} else {
+					uint64_t cleanStart = fPerf.enabled ? sweet_fb_trace_now() : 0;
+					CleanPoC_DcacheRegion((vm_offset_t)(zva + 48u * 4608u), 2340u * 4608u);
+					if (fPerf.enabled) {
+						uint64_t cleanDur = sweet_fb_trace_now() - cleanStart;
+						fPerf.copy.add(cleanDur, 16666667ULL);
+						fZcCleanNS += cleanDur;
+					}
 				}
 				uint64_t seq = 0;
 				IOReturn rc = fScanoutBackend->submitFlip(zpa, 4608u, 22u, 48u, &seq);
@@ -1196,6 +1201,9 @@ AppleCLCD::present(const uint8_t *rec)
 		if (s == NULL || s == fSurface) {
 			OSSafeReleaseNULL(s);
 			continue;
+		}
+		if (__atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE) != 0u) {
+			(void)s->waitDrawn(500u);
 		}
 		uintptr_t src = s->kernelAddress();
 		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;

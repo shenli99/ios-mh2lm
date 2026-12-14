@@ -254,7 +254,9 @@ class SweetFBContract : public OSObject {
         /* Called by the external caller, after runAction has opened the command gate. */
         if (j->surface) {
             if (fProofEnabled) j->readStart=sweet_fb_trace_now();
-            SweetSurface *s=j->surface;uintptr_t src=s->kernelAddress();
+            SweetSurface *s=j->surface;
+            if (__atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE) != 0u) (void)s->waitDrawn(500u);
+            uintptr_t src=s->kernelAddress();
             if (!sfc_bounds(src,s->memory->getLength(),s->offset,s->width,s->height,s->bytesPerRow)) return kIOReturnBadArgument;
             for (uint32_t y=0;y<j->rect.h;++y)
                 memcpy(fScratch+(uint64_t)(j->rect.dy+y)*fFB->fWidth+j->rect.dx,

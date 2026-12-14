@@ -7,6 +7,7 @@
 
 #include "IOQcomAdrenoGmu.h"
 #include "IOQcomAdrenoCp.h"
+#include "IOQcomAdrenoAbi.h"
 #include "IOQcomServiceReady.h"
 #include "IOQcomExt4.h"
 #include <IOKit/IOLib.h>
@@ -17,14 +18,17 @@
 #include <pexpert/pexpert.h>
 #include <string.h>
 #if !defined(SWEET_GPU_HOST_TEST)
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
+#include "IOQcomAdrenoUserClient.h"
 #include "IOQcomGpuCC.h"
 #include "IOQcomQMP.h"
 #include "IOQcomSCM.h"
 #include "IOQcomUFS.h"
 #include "SweetRPMh.h"
+#include "SweetSurface.h"
 #endif
 #define SWEET_LOG_SINK IOLog
 #include "../../../bsd/dev/sweet_log_level.h"
@@ -248,8 +252,11 @@ IOQcomAdreno640::init(OSDictionary *dictionary)
 {
 	if (!IOService::init(dictionary)) return false;
 	fLock              = NULL;
+	fRuntimeLock       = NULL;
 	fIrqLock           = NULL;
 	fProvider          = NULL;
+	fHakiosGpuSvc      = NULL;
+	fAccelSvc          = NULL;
 	fReconCall         = NULL;
 	fFenceWaitChan     = 0u;
 	fGpuIrqRegistered  = false;
@@ -259,6 +266,42 @@ IOQcomAdreno640::init(OSDictionary *dictionary)
 	fLastCpIntStatus   = 0u;
 	fLastCpHwFault     = 0u;
 	fZapLoaded         = false;
+	fRuntimeUsers      = 0u;
+	fRuntimeOnline     = false;
+	fRtCxOn            = false;
+	fRtSmmuOn          = false;
+	fRtUserSmmuOn      = false;
+	fRtMmioOn          = false;
+	fRtOobHeld         = false;
+	fRtGmuRunning      = false;
+	fRtGmuHfiReady     = false;
+	fRtGpuIrqOn        = false;
+	fRtHfiVer          = 0u;
+	fRtNextFence       = 1u;
+	fRtLastSubmittedFence = 0u;
+	fRtCompletedFloor  = 0u;
+	fRtFaultCount      = 0ULL;
+	fRtRingWptr        = 0u;
+	fRtHfiVa           = NULL;
+	fRtIcacheVa        = NULL;
+	fRtDcacheVa        = NULL;
+	fRtSqeVa           = NULL;
+	fRtRingVa          = NULL;
+	fRtScratchVa       = NULL;
+	fRtGmuFwBuf        = NULL;
+	fRtGmuFwLen        = 0u;
+	fRtSqeFwBuf        = NULL;
+	fRtSqeFwLen        = 0u;
+	fRtZapMdtBuf       = NULL;
+	fRtZapMdtLen       = 0u;
+	fRtZapB02Buf       = NULL;
+	fRtZapB02Len       = 0u;
+	fRtPerfCmd         = NULL;
+	fRtBwCmd           = NULL;
+	fVaAlloc           = NULL;
+	fG3Done            = false;
+	fG3Ok              = false;
+	fSurfaceHookRegistered = false;
 	fCoreMap           = NULL;
 	fGmuMap            = NULL;
 	fPdcCfgMap         = NULL;
@@ -269,6 +312,7 @@ IOQcomAdreno640::init(OSDictionary *dictionary)
 	fPdcSeqVirt        = 0;
 	fG1Mapped          = false;
 	fPdcLoaded         = false;
+	fRsccSleepDone     = false;
 	fHfiSeqNum         = 0u;
 #if !defined(SWEET_GPU_HOST_TEST)
 	fGpuCc             = NULL;
@@ -286,7 +330,7 @@ IOQcomAdreno640::init(OSDictionary *dictionary)
 	fUserSmrToken      = 0ULL;
 	memset(fUserDma, 0, sizeof(fUserDma));
 #endif
-	fMode              = 1u;
+	fMode              = 2u;
 	fReady             = false;
 	fStopping          = false;
 	fSuperStarted      = false;
@@ -1621,11 +1665,16 @@ IOQcomAdreno640::bootGmuAndPowerGx(const uint8_t *gmuFwBuf, uint32_t gmuFwLen,
 	hwWriteGmu32(kA6xxGmuAoHostInterruptMask,~kGmuAoIntMask);
 	hwWriteGmu32(kA6xxGmuGeneral7,           1u);
 
-	loadRsccUcode();
-	if (!fPdcLoaded && hwReadPdcCfg32(kPdcGpuEnablePdc) != kPdcEnableRegValue) {
-		loadPdcUcode();
+	if (fRsccSleepDone) {
+		IOReturn wrc = rsccPowerOnGpu();
+		if (wrc != kIOReturnSuccess) return wrc;
 	} else {
-		fPdcLoaded = true;
+		loadRsccUcode();
+		if (!fPdcLoaded && hwReadPdcCfg32(kPdcGpuEnablePdc) != kPdcEnableRegValue) {
+			loadPdcUcode();
+		} else {
+			fPdcLoaded = true;
+		}
 	}
 	SWEET_LOG_INFO("SWEET GPU: planID=G1 phase=pdc-ucode result=0 pdc-en=0x%08x\n",
 	    hwReadPdcCfg32(kPdcGpuEnablePdc));
@@ -1865,8 +1914,35 @@ IOQcomAdreno640::haltGbifAndResetCore(void)
 }
 
 IOReturn
+IOQcomAdreno640::rsccPowerOnGpu(void)
+{
+	/* Verbatim a6xx_rpmh_power_on_gpu() from adreno_a6xx_gmu.c:408-457. */
+	if (!fRsccSleepDone) return kIOReturnSuccess;
+
+	hwWriteGmu32(kA6xxGmuRsccControlReq, (1u << 1));
+	hwDmaBarrier();
+
+	uint32_t ackSt = 0u, busySt = 0u;
+	if (!pollGmuRegMask(kA6xxGmuRsccControlAck, (1u << 1), (1u << 1), 100000u, &ackSt)) {
+		SWEET_LOG_ERROR("SWEET GPU: planID=G3 phase=rscc-on-ack result=%d st=0x%x\n",
+		    kIOReturnTimeout, ackSt);
+		return kIOReturnTimeout;
+	}
+	if (!pollGmuRegMask(kA6xxRsccSeqBusyDrv0, 0xFFFFFFFFu, 0u, 100000u, &busySt)) {
+		SWEET_LOG_ERROR("SWEET GPU: planID=G3 phase=rscc-on-busy result=%d st=0x%x\n",
+		    kIOReturnTimeout, busySt);
+		return kIOReturnTimeout;
+	}
+	hwWriteGmu32(kA6xxGmuRsccControlReq, 0u);
+	fRsccSleepDone = false;
+	hwWriteGmu32(kA6xxGmuCxPowerCounterEnable, 1u);
+	return kIOReturnSuccess;
+}
+
+IOReturn
 IOQcomAdreno640::rsccPowerOffGpu(void)
 {
+	if (fRsccSleepDone) return kIOReturnSuccess;
 	hwWriteGmu32(kA6xxGmuCm3Sysreset, 1u);
 	hwDmaBarrier();
 	hwWriteGmu32(kA6xxGmuRsccControlReq, 1u);
@@ -1879,6 +1955,7 @@ IOQcomAdreno640::rsccPowerOffGpu(void)
 		    kIOReturnTimeout, rscSt);
 		return kIOReturnTimeout;
 	}
+	fRsccSleepDone = true;
 	return kIOReturnSuccess;
 }
 
@@ -1908,7 +1985,10 @@ IOQcomAdreno640::reconWorkTrampoline(thread_call_param_t p0, thread_call_param_t
 	if (!self) return;
 	self->runG0ReconWork();
 	if (self->fMode >= 1u && self->fReconOk && !self->fStopping) {
-		(void)self->runG1BringupSelfTest(true);
+		IOReturn g2rc = self->runG1BringupSelfTest(true);
+		if (g2rc == kIOReturnSuccess && self->fMode >= 2u && !self->fStopping) {
+			(void)self->runG3SelfTestAndPublish();
+		}
 	}
 	self->release();
 }
@@ -2308,6 +2388,7 @@ IOQcomAdreno640::runG1BringupSelfTest(bool runG2)
 			smmuUserCbFsr |= (preCb0Fsr & 0xC00001FEu);
 
 			g2Rc = hwPowerOffCxForRecovery();
+			fRsccSleepDone = false;
 			cxOn = false;
 		}
 		if (g2Rc == kIOReturnSuccess) {
@@ -2491,16 +2572,914 @@ cleanup:
 	return overall ? kIOReturnSuccess : errRc;
 }
 
+/* ============================================================================
+ * G3: Refcounted Runtime, Scatter-Gather CB0 SMMU Mapping, Async IB1 Submit,
+ *     SPI 300 IRQ Fence Wait, Hang Recovery & HakiosGPU/IOAcceleratorES
+ * ============================================================================ */
+
+bool
+IOQcomAdreno640::surfaceWaitTrampoline(void *ctx, uint32_t fence, uint32_t timeoutMs)
+{
+	IOQcomAdreno640 *self = (IOQcomAdreno640 *)ctx;
+	if (!self || fence == 0u) return true;
+	return self->waitFence(fence, timeoutMs) == kIOReturnSuccess;
+}
+
+void
+IOQcomAdreno640::hwUnprogramUserSmmuKeepDomain(uint32_t *userCbFsrOut)
+{
+	if (userCbFsrOut) *userCbFsrOut = 0u;
+#if !defined(SWEET_GPU_HOST_TEST)
+	if (!fGpuSmmu || !fUserSmmuActive) return;
+	if (userCbFsrOut && fUserCbToken != 0ULL) {
+		IOQcomSmmuCbFaultStatus cf;
+		memset(&cf, 0, sizeof(cf));
+		if (fGpuSmmu->queryContextFault(fUserCb, &cf) == kIOReturnSuccess) {
+			*userCbFsrOut = cf.fsr;
+		}
+	}
+	if (fUserSmrToken != 0ULL) {
+		(void)fGpuSmmu->unprogramSmr(fUserSmr, fUserSmrToken);
+		(void)fGpuSmmu->releaseSmr(fUserSmr, fUserSmrToken);
+		fUserSmrToken = 0ULL;
+	}
+	if (fUserCbToken != 0ULL) {
+		(void)fGpuSmmu->unprogramContextBank(fUserCb, fUserCbToken);
+		(void)fGpuSmmu->releaseContextBank(fUserCb, fUserCbToken);
+		fUserCbToken = 0ULL;
+	}
+	fUserSmmuActive = false;
+#endif
+}
+
+IOReturn
+IOQcomAdreno640::hwReprogramUserSmmu(void)
+{
+#if !defined(SWEET_GPU_HOST_TEST)
+	if (!fGpuSmmu || !fUserDomain.isInitialized()) return kIOReturnNotReady;
+	if (fUserSmmuActive) return kIOReturnSuccess;
+
+	fUserCb = kIOQcomGpuCbGfx3dUser;
+	IOReturn rc = fGpuSmmu->allocateSpecificContextBank(fUserCb, "gfx3d_user", &fUserCbToken);
+	if (rc != kIOReturnSuccess) {
+		rc = fGpuSmmu->allocateContextBank("gfx3d_user", &fUserCb, &fUserCbToken);
+	}
+	if (rc != kIOReturnSuccess) return rc;
+
+	IOQcomIommuContextRegs regs;
+	memset(&regs, 0, sizeof(regs));
+	rc = fUserDomain.buildContextRegs(&regs);
+	if (rc == kIOReturnSuccess) {
+		rc = fGpuSmmu->programContextBank(fUserCb, fUserCbToken, regs);
+	}
+	if (rc == kIOReturnSuccess) {
+		rc = fGpuSmmu->allocateSmr(fSidUser, fMaskUser, fUserCb, fUserCbToken,
+		    "gfx3d_user", &fUserSmr, &fUserSmrToken);
+	}
+	if (rc == kIOReturnSuccess) {
+		rc = fGpuSmmu->programSmr(fUserSmr, fUserSmrToken);
+	}
+	if (rc != kIOReturnSuccess) {
+		fUserSmmuActive = true;
+		hwUnprogramUserSmmuKeepDomain(NULL);
+		return rc;
+	}
+	fUserSmmuActive = true;
+	return kIOReturnSuccess;
+#else
+	return kIOReturnSuccess;
+#endif
+}
+
+IOReturn
+IOQcomAdreno640::ensureRuntimeFirmwareLocked(void)
+{
+	if (fRtGmuFwBuf && fRtSqeFwBuf && fRtPerfCmd && fRtBwCmd) {
+		return kIOReturnSuccess;
+	}
+	if (!fRtGmuFwBuf)  fRtGmuFwBuf  = (uint8_t *)IOMallocData(kIOQcomGpuMaxFwBytes);
+	if (!fRtSqeFwBuf)  fRtSqeFwBuf  = (uint8_t *)IOMallocData(kIOQcomGpuMaxFwBytes);
+	if (!fRtZapMdtBuf) fRtZapMdtBuf = (uint8_t *)IOMallocData(kIOQcomGpuMaxFwBytes / 2u);
+	if (!fRtZapB02Buf) fRtZapB02Buf = (uint8_t *)IOMallocData(kIOQcomGpuMaxFwBytes / 2u);
+	if (!fRtPerfCmd)   fRtPerfCmd   = IOMallocData(sizeof(IOQcomHfiDcvsTableCmd));
+	if (!fRtBwCmd)     fRtBwCmd     = IOMallocData(sizeof(IOQcomHfiBwTableCmd));
+	if (!fRtGmuFwBuf || !fRtSqeFwBuf || !fRtZapMdtBuf || !fRtZapB02Buf || !fRtPerfCmd || !fRtBwCmd) {
+		return kIOReturnNoMemory;
+	}
+
+	IOLockLock(fLock);
+	uint32_t speedBin = fSpeedBin;
+	IOQcomAdrenoArcInfo arcGfx = fArcGfx;
+	IOQcomAdrenoArcInfo arcCx  = fArcCx;
+	IOQcomAdrenoArcInfo arcMx  = fArcMx;
+	IOQcomAdrenoBcmInfo ddrBcms[3]  = { fBcm[0], fBcm[1], fBcm[2] };
+	IOQcomAdrenoBcmInfo cnocBcms[3] = { fCnocBcm[0], fCnocBcm[1], fCnocBcm[2] };
+	IOLockUnlock(fLock);
+
+	IOReturn rc = hwReadVendorFirmware(kFwPathGmu, fRtGmuFwBuf, kIOQcomGpuMaxFwBytes, &fRtGmuFwLen);
+	if (rc == kIOReturnSuccess) {
+		rc = hwReadVendorFirmware(kFwPathSqe, fRtSqeFwBuf, kIOQcomGpuMaxFwBytes, &fRtSqeFwLen);
+		if (rc == kIOReturnSuccess && (fRtSqeFwLen <= 4u || (fRtSqeFwLen - 4u) > kG2UserSizeSqeFw)) {
+			rc = kIOReturnInvalid;
+		}
+	}
+	if (rc == kIOReturnSuccess && !fZapLoaded) {
+		rc = hwReadVendorFirmware(kFwPathZapMdt, fRtZapMdtBuf, kIOQcomGpuMaxFwBytes / 2u, &fRtZapMdtLen);
+		if (rc == kIOReturnSuccess) {
+			rc = hwReadVendorFirmware(kFwPathZapB02, fRtZapB02Buf, kIOQcomGpuMaxFwBytes / 2u, &fRtZapB02Len);
+		}
+	}
+	if (rc == kIOReturnSuccess &&
+	    !ioQcomGmuBuildPerfTable(arcGfx, arcCx, arcMx, speedBin, (IOQcomHfiDcvsTableCmd *)fRtPerfCmd)) {
+		rc = kIOReturnBadArgument;
+	}
+	if (rc == kIOReturnSuccess &&
+	    !ioQcomGmuBuildBwTable(ddrBcms, cnocBcms, (IOQcomHfiBwTableCmd *)fRtBwCmd)) {
+		rc = kIOReturnBadArgument;
+	}
+	return rc;
+}
+
+IOReturn
+IOQcomAdreno640::bringUpRuntimeHardwareLocked(bool isRecovery)
+{
+	IOReturn rc = ensureRuntimeFirmwareLocked();
+	if (rc != kIOReturnSuccess) return rc;
+
+	void *persistVa = NULL, *logVa = NULL, *blitVa = NULL;
+	uint32_t initRes = 0u, gmuFwVer = 0u, gxPwr = 0u, rpmhSt = 0u;
+
+	rc = hwPowerCx(true);
+	if (rc != kIOReturnSuccess) return rc;
+	fRtCxOn = true;
+
+	rc = hwSetupGmuSmmu(&persistVa, &fRtIcacheVa, &fRtDcacheVa, &fRtHfiVa, &logVa);
+	if (rc != kIOReturnSuccess || !fRtIcacheVa || !fRtDcacheVa || !fRtHfiVa) {
+		if (rc == kIOReturnSuccess) rc = kIOReturnNoMemory;
+		tearDownRuntimeHardwareLocked(isRecovery);
+		return rc;
+	}
+	fRtSmmuOn = true;
+
+	rc = hwMapG1Mmio();
+	if (rc != kIOReturnSuccess) {
+		tearDownRuntimeHardwareLocked(isRecovery);
+		return rc;
+	}
+	fRtMmioOn = true;
+
+	rc = bootGmuAndPowerGx(fRtGmuFwBuf, fRtGmuFwLen, fRtIcacheVa, fRtDcacheVa, fRtHfiVa,
+	    fRtPerfCmd, (uint32_t)(sizeof(IOQcomHfiDcvsTableCmd) >> 2),
+	    fRtBwCmd, (uint32_t)(sizeof(IOQcomHfiBwTableCmd) >> 2),
+	    fChipId, &fRtOobHeld, &fRtGmuRunning, &fRtGmuHfiReady,
+	    &initRes, &fRtHfiVer, &gmuFwVer, &gxPwr, &rpmhSt);
+	if (rc != kIOReturnSuccess) {
+		tearDownRuntimeHardwareLocked(isRecovery);
+		return rc;
+	}
+
+	if (isRecovery) {
+		rc = hwReprogramUserSmmu();
+	} else {
+		rc = hwSetupUserSmmu(&fRtSqeVa, &fRtRingVa, &fRtScratchVa, &blitVa);
+	}
+	if (rc != kIOReturnSuccess || !fRtSqeVa || !fRtRingVa || !fRtScratchVa) {
+		if (rc == kIOReturnSuccess) rc = kIOReturnNoMemory;
+		tearDownRuntimeHardwareLocked(isRecovery);
+		return rc;
+	}
+	fRtUserSmmuOn = true;
+
+	if (!isRecovery) {
+		memset(fRtSqeVa, 0, kG2UserSizeSqeFw);
+		memcpy(fRtSqeVa, fRtSqeFwBuf + 4u, fRtSqeFwLen - 4u);
+		hwCleanDmaRange(fRtSqeVa, kG2UserSizeSqeFw);
+		memset(fRtScratchVa, 0, kG2UserSizeScratch);
+		hwCleanDmaRange(fRtScratchVa, kG2UserSizeScratch);
+	}
+
+	if (!fZapLoaded) {
+		uint32_t zapMem = fZap.loadMemsz ? fZap.loadMemsz : fRtZapB02Len;
+		rc = hwLoadZapShader(fRtZapMdtBuf, fRtZapMdtLen, fRtZapB02Buf, fRtZapB02Len, zapMem);
+		if (rc != kIOReturnSuccess) {
+			tearDownRuntimeHardwareLocked(isRecovery);
+			return rc;
+		}
+	}
+
+	if (!fRtGpuIrqOn) {
+		rc = hwRegisterGpuIrq();
+		if (rc != kIOReturnSuccess) {
+			tearDownRuntimeHardwareLocked(isRecovery);
+			return rc;
+		}
+		fRtGpuIrqOn = true;
+	}
+
+	initA640CoreRegs();
+
+	IOQcomPm4Ring ring;
+	ring.init((uint32_t *)fRtRingVa, kA640CpRbDwords);
+	hwCleanDmaRange(fRtRingVa, kG2UserSizeRing);
+
+	const uint64_t rptrIova    = (uint64_t)kG2UserVaScratch + kG2ScratchIdxRptr * 4u;
+	const uint64_t fenceTsIova = (uint64_t)kG2UserVaScratch + kG2ScratchIdxFenceTs * 4u;
+	volatile uint32_t *scr     = (volatile uint32_t *)fRtScratchVa;
+	scr[kG2ScratchIdxRptr]     = 0u;
+	hwCleanDmaRange(fRtScratchVa, kG2UserSizeScratch);
+
+	hwWriteCore32(kA6xxCpRbRptrAddrLo,    (uint32_t)(rptrIova & 0xFFFFFFFFULL));
+	hwWriteCore32(kA6xxCpRbRptrAddrHi,    (uint32_t)(rptrIova >> 32));
+	hwWriteCore32(kA6xxCpRbCntl,          kA640CpRbCntlDefault);
+	hwWriteCore32(kA6xxCpRbBase,          (uint32_t)(kG2UserVaRing & 0xFFFFFFFFULL));
+	hwWriteCore32(kA6xxCpRbBaseHi,        0u);
+	hwWriteCore32(kA6xxCpSqeInstrBaseLo,  (uint32_t)(kG2UserVaSqeFw & 0xFFFFFFFFULL));
+	hwWriteCore32(kA6xxCpSqeInstrBaseHi,  0u);
+	hwDmaBarrier();
+	hwWriteCore32(kA6xxCpSqeCntl,         1u);
+
+	uint32_t initFence = isRecovery
+	    ? __atomic_load_n(&fRtLastSubmittedFence, __ATOMIC_ACQUIRE)
+	    : fRtNextFence++;
+	if (fRtNextFence == 0u) fRtNextFence = 1u;
+	if (initFence == 0u) {
+		initFence = fRtNextFence++;
+		if (fRtNextFence == 0u) fRtNextFence = 1u;
+	}
+
+	ring.emitCpMeInit();
+	ring.emitSetSecureMode(false);
+	ring.emitWaitForIdle();
+	ring.emitEventWriteTs(kPm4EventCacheFlushTs, true, fenceTsIova, initFence);
+	ring.emitWhereAmI(rptrIova);
+
+	fRtRingWptr = ring.wptr;
+	if (!isRecovery) {
+		__atomic_store_n(&fRtLastSubmittedFence, initFence, __ATOMIC_RELEASE);
+	}
+	rc = submitRingWptr(fRtRingWptr, fRtRingVa, kG2UserSizeRing);
+	if (rc == kIOReturnSuccess) {
+		rc = hwWaitFenceIrq(&scr[kG2ScratchIdxFenceTs], initFence, 500u);
+	}
+	if (rc != kIOReturnSuccess || hwReadCore32(kA6xxRbbmSecvidTrustCntl) != 0u) {
+		if (rc == kIOReturnSuccess) rc = kIOReturnIOError;
+		tearDownRuntimeHardwareLocked(isRecovery);
+		return rc;
+	}
+
+	__atomic_store_n(&fRtCompletedFloor, initFence, __ATOMIC_RELEASE);
+	fRuntimeOnline = true;
+	return kIOReturnSuccess;
+}
+
+void
+IOQcomAdreno640::tearDownRuntimeHardwareLocked(bool preserveUserDomain)
+{
+	uint32_t ack[16];
+	fRuntimeOnline = false;
+
+	if (fRtMmioOn) {
+		hwWriteCore32(kA6xxRbbmInt0Mask, 0u);
+		hwWriteCore32(kA6xxRbbmIntClearCmd, 0xFFFFFFFFu);
+	}
+	if (fRtGpuIrqOn && !preserveUserDomain) {
+		hwUnregisterGpuIrq();
+		fRtGpuIrqOn = false;
+	}
+	if (fRtOobHeld) {
+		(void)setOobGpu(false, fRtHfiVer);
+		fRtOobHeld = false;
+	}
+	if (fRtGmuRunning && fRtMmioOn) {
+		if (fRtGmuHfiReady && fRtHfiVa && !preserveUserDomain) {
+			hwWriteGmu32(kA6xxGmuCxPowerCounterEnable, 0u);
+			IOQcomHfiPrepSlumberCmd sl;
+			sl.hdr  = ioQcomHfiMakeHdr(kH2fMsgPrepSlumber, (uint32_t)sizeof(sl), kHfiMsgTypeCmd, 0u);
+			sl.bw   = kGmuDefaultBwIdxBin0;
+			sl.freq = kGmuDefaultFreqIdxBin0;
+			(void)sendHfiSync(fRtHfiVa, (uint32_t *)&sl, (uint32_t)(sizeof(sl) >> 2), ack);
+			hwWriteGmu32(kA6xxGmuAoAhbFenceCtrl, 0u);
+			(void)pollGmuRegMask(kA6xxGmuAoGpuCxBusyStatus, kGmuCxBusyIgnAhb, 0u, 100000u);
+		}
+		hwWriteGmu32(kA6xxGmuGmu2HostIntrMask,    0xFFFFFFFFu);
+		hwWriteGmu32(kA6xxGmuAoHostInterruptMask, 0xFFFFFFFFu);
+		hwWriteGmu32(kA6xxGmuGmu2HostIntrClr,     0xFFFFFFFFu);
+		hwWriteGmu32(kA6xxGmuAoHostInterruptClr,  0xFFFFFFFFu);
+		if (!preserveUserDomain) {
+			(void)rsccPowerOffGpu();
+		}
+		fRtGmuRunning  = false;
+		fRtGmuHfiReady = false;
+	}
+	if (fRtMmioOn) {
+		hwUnmapG1Mmio();
+		fRtMmioOn = false;
+	}
+	if (fRtUserSmmuOn) {
+		if (preserveUserDomain) {
+			hwUnprogramUserSmmuKeepDomain(NULL);
+		} else {
+			hwTeardownUserSmmu(NULL);
+			fRtSqeVa     = NULL;
+			fRtRingVa    = NULL;
+			fRtScratchVa = NULL;
+		}
+		fRtUserSmmuOn = false;
+	}
+	if (fRtSmmuOn) {
+		hwTeardownGmuSmmu(NULL, NULL);
+		fRtHfiVa    = NULL;
+		fRtIcacheVa = NULL;
+		fRtDcacheVa = NULL;
+		fRtSmmuOn   = false;
+	}
+	if (fRtCxOn) {
+		if (preserveUserDomain) {
+			(void)hwPowerOffCxForRecovery();
+			fRsccSleepDone = false;
+		} else {
+			(void)hwPowerCx(false);
+		}
+		fRtCxOn = false;
+	}
+}
+
+IOReturn
+IOQcomAdreno640::recoverFromHangLocked(void)
+{
+	__atomic_fetch_add(&fRtFaultCount, 1ULL, __ATOMIC_RELAXED);
+	uint32_t stuckFence = __atomic_load_n(&fRtLastSubmittedFence, __ATOMIC_ACQUIRE);
+	SWEET_LOG_WARN("SWEET GPU: planID=G3 phase=hang-recover-start faults=%llu fence=%u\n",
+	    (unsigned long long)__atomic_load_n(&fRtFaultCount, __ATOMIC_RELAXED), stuckFence);
+
+	if (fRtMmioOn) {
+		hwWriteCore32(kA6xxRbbmInt0Mask, 0u);
+		hwWriteGmu32(kA6xxGmuGmu2HostIntrMask,    0xFFFFFFFFu);
+		hwWriteGmu32(kA6xxGmuAoHostInterruptMask, 0xFFFFFFFFu);
+	}
+	if (fRtOobHeld) {
+		(void)setOobGpu(false, fRtHfiVer);
+		fRtOobHeld = false;
+	}
+	(void)haltGbifAndResetCore();
+	fRtGmuRunning  = false;
+	fRtGmuHfiReady = false;
+
+	tearDownRuntimeHardwareLocked(true);
+	IOReturn rc = bringUpRuntimeHardwareLocked(true);
+
+	/* Always advance floor & wake waiters so no client blocks forever even if recovery fails. */
+	__atomic_store_n(&fRtCompletedFloor, stuckFence, __ATOMIC_RELEASE);
+#if !defined(SWEET_GPU_HOST_TEST)
+	thread_wakeup((event_t)&fFenceWaitChan);
+#endif
+	SWEET_LOG_INFO("SWEET GPU: planID=G3 phase=hang-recover-done result=%d faults=%llu fence=%u\n",
+	    rc, (unsigned long long)__atomic_load_n(&fRtFaultCount, __ATOMIC_RELAXED), stuckFence);
+	return rc;
+}
+
+IOReturn
+IOQcomAdreno640::acquireRuntime(void)
+{
+	if (!fRuntimeLock) return kIOReturnNotReady;
+	IOLockLock(fRuntimeLock);
+	if (fStopping) {
+		IOLockUnlock(fRuntimeLock);
+		return kIOReturnNotReady;
+	}
+	if (fRuntimeUsers > 0u && fRuntimeOnline) {
+		fRuntimeUsers++;
+		IOLockUnlock(fRuntimeLock);
+		return kIOReturnSuccess;
+	}
+	if (fVaAlloc) {
+		fVaAlloc->reset(kQcomGpuUserVaBase, kQcomGpuUserVaSize);
+	}
+	IOReturn rc = bringUpRuntimeHardwareLocked(false);
+	if (rc == kIOReturnSuccess) {
+		fRuntimeUsers = 1u;
+	}
+	IOLockUnlock(fRuntimeLock);
+	return rc;
+}
+
+void
+IOQcomAdreno640::releaseRuntime(void)
+{
+	if (!fRuntimeLock) return;
+	IOLockLock(fRuntimeLock);
+	if (fRuntimeUsers == 0u) {
+		IOLockUnlock(fRuntimeLock);
+		return;
+	}
+	fRuntimeUsers--;
+	if (fRuntimeUsers > 0u) {
+		IOLockUnlock(fRuntimeLock);
+		return;
+	}
+	uint32_t lastF = __atomic_load_n(&fRtLastSubmittedFence, __ATOMIC_ACQUIRE);
+	IOLockUnlock(fRuntimeLock);
+
+	if (lastF != 0u && !isFenceDone(lastF)) {
+		(void)waitFence(lastF, kQcomGpuHangTimeoutMs);
+	}
+
+	IOLockLock(fRuntimeLock);
+	if (fRuntimeUsers == 0u && fRuntimeOnline) {
+		tearDownRuntimeHardwareLocked(false);
+		if (fVaAlloc) {
+			fVaAlloc->reset(kQcomGpuUserVaBase, kQcomGpuUserVaSize);
+		}
+	}
+	IOLockUnlock(fRuntimeLock);
+}
+
+IOReturn
+IOQcomAdreno640::mapUserMemory(IOMemoryDescriptor *desc, uint64_t descOffset,
+    uint64_t logicalSize, uint64_t mapSize, uint32_t iommuFlags, uint64_t *iovaOut)
+{
+	if (!iovaOut || logicalSize == 0ULL || mapSize < logicalSize ||
+	    (logicalSize & (kQcomGpuVaPageSize - 1ULL)) != 0ULL ||
+	    (mapSize & (kQcomGpuVaPageSize - 1ULL)) != 0ULL) {
+		return kIOReturnBadArgument;
+	}
+	*iovaOut = 0ULL;
+	if (!fRuntimeLock || !fVaAlloc) return kIOReturnNotReady;
+
+	IOLockLock(fRuntimeLock);
+	if (!fRuntimeOnline) {
+		IOLockUnlock(fRuntimeLock);
+		return kIOReturnNotReady;
+	}
+	uint64_t iova = 0ULL;
+	if (!fVaAlloc->alloc(mapSize, &iova)) {
+		IOLockUnlock(fRuntimeLock);
+		return kIOReturnNoSpace;
+	}
+
+#if !defined(SWEET_GPU_HOST_TEST)
+	if (!desc || !fGpuSmmu || !fUserSmmuActive) {
+		(void)fVaAlloc->free(iova, mapSize);
+		IOLockUnlock(fRuntimeLock);
+		return kIOReturnBadArgument;
+	}
+
+	uint64_t mapped = 0ULL;
+	uint64_t lastPagePa = 0ULL;
+	IOReturn rc = kIOReturnSuccess;
+	while (mapped < logicalSize) {
+		IOByteCount segLen = 0;
+		addr64_t pa = desc->getPhysicalSegment((IOByteCount)(descOffset + mapped),
+		    &segLen, kIOMemoryMapperNone);
+		if (pa == 0ULL || segLen < kQcomGpuVaPageSize ||
+		    (pa & (kQcomGpuVaPageSize - 1ULL)) != 0ULL) {
+			rc = kIOReturnVMError;
+			break;
+		}
+		uint64_t runLen = (uint64_t)segLen & ~(kQcomGpuVaPageSize - 1ULL);
+		if (runLen > logicalSize - mapped) {
+			runLen = logicalSize - mapped;
+		}
+		rc = fUserDomain.map(iova + mapped, (uint64_t)pa, runLen, iommuFlags);
+		if (rc != kIOReturnSuccess) break;
+		lastPagePa = (uint64_t)pa + runLen - kQcomGpuVaPageSize;
+		mapped += runLen;
+	}
+	/* Optional tail padding (e.g. 4 rows + 1 page on IOSurfaces) mapped RO to last valid page. */
+	if (rc == kIOReturnSuccess && mapSize > logicalSize) {
+		if (lastPagePa == 0ULL) {
+			rc = kIOReturnVMError;
+		} else {
+			while (mapped < mapSize) {
+				rc = fUserDomain.map(iova + mapped, lastPagePa, kQcomGpuVaPageSize,
+				    kIOQcomIommuProtRead);
+				if (rc != kIOReturnSuccess) break;
+				mapped += kQcomGpuVaPageSize;
+			}
+		}
+	}
+	if (rc != kIOReturnSuccess) {
+		if (mapped > 0ULL) {
+			(void)fUserDomain.unmap(iova, mapped);
+		}
+		(void)fVaAlloc->free(iova, mapSize);
+		IOLockUnlock(fRuntimeLock);
+		return rc;
+	}
+	if (fUserCbToken != 0ULL) {
+		(void)fGpuSmmu->tlbSyncContextBank(fUserCb, fUserCbToken);
+	}
+#else
+	(void)desc; (void)descOffset; (void)iommuFlags;
+#endif
+
+	*iovaOut = iova;
+	IOLockUnlock(fRuntimeLock);
+	return kIOReturnSuccess;
+}
+
+void
+IOQcomAdreno640::unmapUserMemory(uint64_t iova, uint64_t mapSize)
+{
+	if (!fRuntimeLock || !fVaAlloc || iova == 0ULL || mapSize == 0ULL) return;
+	IOLockLock(fRuntimeLock);
+#if !defined(SWEET_GPU_HOST_TEST)
+	if (fUserDomain.isInitialized()) {
+		(void)fUserDomain.unmap(iova, mapSize);
+		if (fGpuSmmu && fUserSmmuActive && fUserCbToken != 0ULL) {
+			(void)fGpuSmmu->tlbSyncContextBank(fUserCb, fUserCbToken);
+		}
+	}
+#endif
+	(void)fVaAlloc->free(iova, mapSize);
+	IOLockUnlock(fRuntimeLock);
+}
+
+IOReturn
+IOQcomAdreno640::submitIb1(const uint64_t *ibAddrs, const uint32_t *ibDwords,
+    uint32_t count, uint32_t *fenceOut)
+{
+	if (!ibAddrs || !ibDwords || !fenceOut || count == 0u || count > kQcomGpuMaxSubmitCmds) {
+		return kIOReturnBadArgument;
+	}
+	*fenceOut = 0u;
+	if (!fRuntimeLock) return kIOReturnNotReady;
+
+	const uint32_t needed = count * 4u + 9u;
+	IOLockLock(fRuntimeLock);
+	for (uint32_t attempt = 0u; attempt < 2u; ++attempt) {
+		if (!fRuntimeOnline || !fRtRingVa || !fRtScratchVa) {
+			IOLockUnlock(fRuntimeLock);
+			return kIOReturnNotReady;
+		}
+		hwInvalidateDmaRange(fRtScratchVa, kG2UserSizeScratch);
+		uint32_t rptr = ((const volatile uint32_t *)fRtScratchVa)[kG2ScratchIdxRptr] & kA640CpRbMask;
+		uint32_t freeDw = (rptr - fRtRingWptr - 1u) & kA640CpRbMask;
+		if (freeDw >= needed) break;
+		if (attempt == 1u) {
+			IOLockUnlock(fRuntimeLock);
+			return kIOReturnTimeout;
+		}
+		uint32_t waitF = __atomic_load_n(&fRtLastSubmittedFence, __ATOMIC_ACQUIRE);
+		IOLockUnlock(fRuntimeLock);
+		(void)waitFence(waitF, 500u);
+		IOLockLock(fRuntimeLock);
+	}
+
+	uint32_t fence = fRtNextFence++;
+	if (fRtNextFence == 0u) fRtNextFence = 1u;
+
+	const uint64_t rptrIova    = (uint64_t)kG2UserVaScratch + kG2ScratchIdxRptr * 4u;
+	const uint64_t fenceTsIova = (uint64_t)kG2UserVaScratch + kG2ScratchIdxFenceTs * 4u;
+
+	IOQcomPm4Ring ring;
+	ring.words          = (uint32_t *)fRtRingVa;
+	ring.capacityDwords = kA640CpRbDwords;
+	ring.wptr           = fRtRingWptr;
+
+	for (uint32_t i = 0u; i < count; ++i) {
+		ring.emitIndirectBuffer(ibAddrs[i], ibDwords[i]);
+	}
+	ring.emitWaitMemWrites();
+	ring.emitEventWriteTs(kPm4EventCacheFlushTs, true, fenceTsIova, fence);
+	ring.emitWhereAmI(rptrIova);
+
+	fRtRingWptr = ring.wptr;
+	__atomic_store_n(&fRtLastSubmittedFence, fence, __ATOMIC_RELEASE);
+	IOReturn rc = submitRingWptr(fRtRingWptr, fRtRingVa, kG2UserSizeRing);
+	IOLockUnlock(fRuntimeLock);
+
+	if (rc != kIOReturnSuccess) return rc;
+	*fenceOut = fence;
+	return kIOReturnSuccess;
+}
+
+uint32_t
+IOQcomAdreno640::completedFence(void)
+{
+	uint32_t floorF = __atomic_load_n(&fRtCompletedFloor, __ATOMIC_ACQUIRE);
+	void *scrVa = fRtScratchVa;
+	if (!scrVa || !fRuntimeOnline) return floorF;
+	hwInvalidateDmaRange(scrVa, kG2UserSizeScratch);
+	uint32_t hwF = ((const volatile uint32_t *)scrVa)[kG2ScratchIdxFenceTs];
+	return ioQcomGpuFenceReached(hwF, floorF) ? hwF : floorF;
+}
+
+uint32_t
+IOQcomAdreno640::lastSubmittedFence(void)
+{
+	return __atomic_load_n(&fRtLastSubmittedFence, __ATOMIC_ACQUIRE);
+}
+
+uint64_t
+IOQcomAdreno640::faultCount(void)
+{
+	return __atomic_load_n(&fRtFaultCount, __ATOMIC_RELAXED);
+}
+
+bool
+IOQcomAdreno640::isFenceDone(uint32_t fence)
+{
+	if (fence == 0u) return true;
+	return ioQcomGpuFenceReached(completedFence(), fence);
+}
+
+IOReturn
+IOQcomAdreno640::waitFence(uint32_t fence, uint32_t timeoutMs)
+{
+	if (fence == 0u) return kIOReturnSuccess;
+	uint32_t last = __atomic_load_n(&fRtLastSubmittedFence, __ATOMIC_ACQUIRE);
+	if (last == 0u || (int32_t)(fence - last) > 0) {
+		return kIOReturnBadArgument;
+	}
+	if (isFenceDone(fence)) return kIOReturnSuccess;
+
+	if (timeoutMs > kQcomGpuMaxWaitMs) timeoutMs = kQcomGpuMaxWaitMs;
+#if !defined(SWEET_GPU_HOST_TEST)
+	uint64_t timeoutAbs = 0ULL, stepAbs = 0ULL;
+	clock_interval_to_absolutetime_interval(timeoutMs, kMillisecondScale, &timeoutAbs);
+	clock_interval_to_absolutetime_interval(20u, kMillisecondScale, &stepAbs);
+	uint64_t deadline = mach_absolute_time() + timeoutAbs;
+
+	for (;;) {
+		if (isFenceDone(fence)) return kIOReturnSuccess;
+		uint64_t now = mach_absolute_time();
+		if (now >= deadline) break;
+		uint64_t nextDl = now + stepAbs;
+		if (nextDl > deadline) nextDl = deadline;
+		assert_wait_deadline((event_t)&fFenceWaitChan, THREAD_UNINT, nextDl);
+		if (isFenceDone(fence)) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+			return kIOReturnSuccess;
+		}
+		(void)thread_block(THREAD_CONTINUE_NULL);
+	}
+#endif
+	if (isFenceDone(fence)) return kIOReturnSuccess;
+	if (timeoutMs >= kQcomGpuHangTimeoutMs && fRuntimeLock) {
+		IOLockLock(fRuntimeLock);
+		if (fRuntimeOnline && !isFenceDone(fence)) {
+			(void)recoverFromHangLocked();
+		}
+		IOLockUnlock(fRuntimeLock);
+	}
+	return isFenceDone(fence) ? kIOReturnSuccess : kIOReturnTimeout;
+}
+
+IOReturn
+IOQcomAdreno640::waitFenceDeadlineNs(uint32_t fence, uint64_t deadlineContinuousNs)
+{
+	if (fence == 0u) return kIOReturnSuccess;
+	uint32_t last = __atomic_load_n(&fRtLastSubmittedFence, __ATOMIC_ACQUIRE);
+	if (last == 0u || (int32_t)(fence - last) > 0) {
+		return kIOReturnBadArgument;
+	}
+	if (isFenceDone(fence)) return kIOReturnSuccess;
+
+	uint64_t nowNs = 0ULL;
+#if !defined(SWEET_GPU_HOST_TEST)
+	absolutetime_to_nanoseconds(mach_continuous_time(), &nowNs);
+#endif
+	if (deadlineContinuousNs <= nowNs) {
+		return kIOReturnTimeout;
+	}
+	uint64_t deltaMs = (deadlineContinuousNs - nowNs + 999999ULL) / 1000000ULL;
+	if (deltaMs > kQcomGpuMaxWaitMs) deltaMs = kQcomGpuMaxWaitMs;
+	return waitFence(fence, (uint32_t)deltaMs);
+}
+
+IOReturn
+IOQcomAdreno640::getParam(uint32_t param, uint64_t *valueOut)
+{
+	if (!valueOut) return kIOReturnBadArgument;
+	*valueOut = 0ULL;
+	switch (param) {
+	case kMsmParamGpuId:
+		*valueOut = 0ULL;
+		return kIOReturnSuccess;
+	case kMsmParamGmemSize:
+		*valueOut = fGmemSize ? (uint64_t)fGmemSize : (uint64_t)kIOQcomGpuGmemSize;
+		return kIOReturnSuccess;
+	case kMsmParamChipId:
+		*valueOut = (uint64_t)(fChipId ? fChipId : kIOQcomGpuChipIdA640V2) |
+		            ((uint64_t)fSpeedBin << 32);
+		return kIOReturnSuccess;
+	case kMsmParamMaxFreq:
+		*valueOut = (uint64_t)(fMaxFreqMhz ? fMaxFreqMhz : 585u) * 1000000ULL;
+		return kIOReturnSuccess;
+	case kMsmParamTimestamp:
+#if !defined(SWEET_GPU_HOST_TEST)
+		*valueOut = mach_absolute_time();
+#else
+		*valueOut = 1000ULL;
+#endif
+		return kIOReturnSuccess;
+	case kMsmParamGmemBase:
+		*valueOut = 0ULL;
+		return kIOReturnSuccess;
+	case kMsmParamPriorities:
+		*valueOut = 1ULL;
+		return kIOReturnSuccess;
+	case kMsmParamPpPgtable:
+		*valueOut = 0ULL;
+		return kIOReturnSuccess;
+	case kMsmParamFaults:
+		*valueOut = faultCount();
+		return kIOReturnSuccess;
+	case kMsmParamSuspends:
+		*valueOut = 0ULL;
+		return kIOReturnSuccess;
+	case kMsmParamHighestBankBit:
+		*valueOut = 15ULL; /* SM8150 highest-bank-bit = 15 */
+		return kIOReturnSuccess;
+	case kMsmParamRaytracing:
+		*valueOut = 0ULL;
+		return kIOReturnSuccess;
+	case kMsmParamUbwcSwizzle:
+		*valueOut = 6ULL; /* UBWC 3.0 levels 2 & 3 */
+		return kIOReturnSuccess;
+	case kMsmParamMacrotileMode:
+		*valueOut = 1ULL; /* 8-channel macrotile */
+		return kIOReturnSuccess;
+	case kMsmParamVaStart:
+	case kMsmParamVaSize:
+	default:
+		return kIOReturnBadArgument;
+	}
+}
+
+void
+IOQcomAdreno640::publishG3Services(void)
+{
+#if !defined(SWEET_GPU_HOST_TEST)
+	if (!fSurfaceHookRegistered) {
+		sweet_surface_register_gpu_wait(&IOQcomAdreno640::surfaceWaitTrampoline, this);
+		fSurfaceHookRegistered = true;
+	}
+	if (!fHakiosGpuSvc) {
+		HakiosGPU *svc = OSTypeAlloc(HakiosGPU);
+		if (svc && svc->initWithGpu(this) && svc->attach(this)) {
+			svc->registerService();
+			fHakiosGpuSvc = svc;
+		} else if (svc) {
+			svc->release();
+		}
+	}
+	if (!fAccelSvc) {
+		IOAcceleratorES *acc = OSTypeAlloc(IOAcceleratorES);
+		if (acc && acc->initForAdreno(fMode >= 3u) && acc->attach(this)) {
+			acc->registerService();
+			fAccelSvc = acc;
+		} else if (acc) {
+			acc->release();
+		}
+	}
+#endif
+}
+
+void
+IOQcomAdreno640::unpublishG3Services(void)
+{
+#if !defined(SWEET_GPU_HOST_TEST)
+	if (fHakiosGpuSvc) {
+		fHakiosGpuSvc->terminate();
+		fHakiosGpuSvc->release();
+		fHakiosGpuSvc = NULL;
+	}
+	if (fAccelSvc) {
+		fAccelSvc->terminate();
+		fAccelSvc->release();
+		fAccelSvc = NULL;
+	}
+#endif
+}
+
+IOReturn
+IOQcomAdreno640::runG3SelfTestAndPublish(void)
+{
+	/* Verify G3 refcounted runtime, dynamic CB0 scatter-gather mapping, IB1 2D CP_BLIT,
+	 * SweetSurface::waitDrawn() zero-copy sync, dynamic unmap + TLBI, and service publication,
+	 * then drop self-test runtime ref so idle GPU enters clean slumber (PSCI-2b zero regression). */
+	IOReturn rc = acquireRuntime();
+	if (rc != kIOReturnSuccess) {
+		SWEET_LOG_ERROR("SWEET GPU: planID=G3 phase=rt-acquire result=%d\n", rc);
+		return rc;
+	}
+
+	uint32_t okPx = 0u, drawnAfter = 1u;
+	uint64_t vaUsedAfter = 1ULL;
+	bool ib1Ok = false;
+
+#if !defined(SWEET_GPU_HOST_TEST)
+	if (!fSurfaceHookRegistered) {
+		sweet_surface_register_gpu_wait(&IOQcomAdreno640::surfaceWaitTrampoline, this);
+		fSurfaceHookRegistered = true;
+	}
+
+	const uint32_t kG3BlitMagic = 0x78563412u; /* BGRA: R=0x56, G=0x34, B=0x12, A=0x78 */
+	const uint64_t ibSize   = kQcomGpuVaPageSize;
+	const uint64_t dstSize  = kG2UserSizeBlitDst;
+	const uint64_t dstMapSz = dstSize + kQcomGpuVaPageSize; /* Exercise tail-padding path */
+
+	IOBufferMemoryDescriptor *ibDesc = IOBufferMemoryDescriptor::inTaskWithOptions(
+	    kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared | kIOMapWriteCombineCache,
+	    (vm_size_t)ibSize, (vm_size_t)kQcomGpuVaPageSize);
+	IOBufferMemoryDescriptor *dstDesc = IOBufferMemoryDescriptor::inTaskWithOptions(
+	    kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared | kIOMapWriteCombineCache,
+	    (vm_size_t)dstSize, (vm_size_t)kQcomGpuVaPageSize);
+	uint64_t ibIova = 0ULL, dstIova = 0ULL;
+
+	if (!ibDesc || !dstDesc) {
+		rc = kIOReturnNoMemory;
+	}
+	if (rc == kIOReturnSuccess) {
+		memset(ibDesc->getBytesNoCopy(), 0, (size_t)ibSize);
+		memset(dstDesc->getBytesNoCopy(), 0, (size_t)dstSize);
+		hwCleanDmaRange(dstDesc->getBytesNoCopy(), (size_t)dstSize);
+		uint32_t prot = kIOQcomIommuProtRead | kIOQcomIommuProtWrite | kIOQcomIommuProtExec;
+		rc = mapUserMemory(ibDesc, 0ULL, ibSize, ibSize, prot, &ibIova);
+		if (rc == kIOReturnSuccess) {
+			rc = mapUserMemory(dstDesc, 0ULL, dstSize, dstMapSz, prot, &dstIova);
+		}
+	}
+	if (rc == kIOReturnSuccess) {
+		IOQcomPm4Ring ib;
+		ib.init((uint32_t *)ibDesc->getBytesNoCopy(), (uint32_t)(ibSize >> 2));
+		const uint64_t ccuTsIova = (uint64_t)kG2UserVaScratch + kG2ScratchIdxCcuTs * 4u;
+		ib.emitBlit2dSolidFillBgra8Ib(dstIova,
+		    kG2BlitWidth, kG2BlitHeight, kG2BlitPitchBytes,
+		    0x56u, 0x34u, 0x12u, 0x78u, ccuTsIova);
+		uint32_t ibDwords = ib.wptr;
+		hwCleanDmaRange(ibDesc->getBytesNoCopy(), (size_t)ibSize);
+
+		uint32_t fence = 0u;
+		rc = submitIb1(&ibIova, &ibDwords, 1u, &fence);
+		if (rc == kIOReturnSuccess && fence != 0u) {
+			/* Exercise SweetSurface::waitDrawn() zero-copy sync contract end-to-end! */
+			SweetSurface *testSurf = OSTypeAlloc(SweetSurface);
+			if (testSurf && testSurf->init()) {
+				testSurf->scanoutPoolSlot = -1;
+				__atomic_store_n(&testSurf->drawn, fence, __ATOMIC_RELEASE);
+				bool waited = testSurf->waitDrawn(500u);
+				drawnAfter = __atomic_load_n(&testSurf->drawn, __ATOMIC_ACQUIRE);
+				testSurf->release();
+				if (!waited || drawnAfter != 0u) rc = kIOReturnTimeout;
+			} else {
+				if (testSurf) testSurf->release();
+				rc = waitFence(fence, 500u);
+				drawnAfter = 0u;
+			}
+		}
+		if (rc == kIOReturnSuccess) {
+			hwInvalidateDmaRange(dstDesc->getBytesNoCopy(), (size_t)dstSize);
+			const uint32_t *px = (const uint32_t *)dstDesc->getBytesNoCopy();
+			const uint32_t totalPx = kG2BlitWidth * kG2BlitHeight;
+			for (uint32_t p = 0u; p < totalPx; ++p) {
+				if (px[p] == kG3BlitMagic) okPx++;
+			}
+			ib1Ok = (okPx == totalPx);
+			if (!ib1Ok) rc = kIOReturnIOError;
+		}
+	}
+
+	if (dstIova != 0ULL) unmapUserMemory(dstIova, dstMapSz);
+	if (ibIova  != 0ULL) unmapUserMemory(ibIova,  ibSize);
+	if (dstDesc) dstDesc->release();
+	if (ibDesc)  ibDesc->release();
+	vaUsedAfter = fVaAlloc ? fVaAlloc->usedBytes() : 0ULL;
+#else
+	ib1Ok = true;
+	okPx  = kG2BlitWidth * kG2BlitHeight;
+	drawnAfter = 0u;
+	vaUsedAfter = 0ULL;
+#endif
+
+	releaseRuntime();
+
+	bool passed = (rc == kIOReturnSuccess) && ib1Ok && (drawnAfter == 0u) && (vaUsedAfter == 0ULL);
+	if (passed) {
+		publishG3Services();
+	}
+
+	fG3Done = true;
+	fG3Ok   = passed;
+	SWEET_LOG_INFO("SWEET GPU: planID=G3 phase=g3-ready result=%d ib1=%u px=%u/4096 drawn=%u va=%llu svc=%u/%u metal=%u\n",
+	    passed ? 0 : (int)(rc != kIOReturnSuccess ? rc : kIOReturnIOError),
+	    ib1Ok ? 1u : 0u, okPx, drawnAfter, (unsigned long long)vaUsedAfter,
+	    fHakiosGpuSvc ? 1u : 0u, fAccelSvc ? 1u : 0u, (fMode >= 3u) ? 1u : 0u);
+	return passed ? kIOReturnSuccess : (rc != kIOReturnSuccess ? rc : kIOReturnIOError);
+}
+
 bool
 IOQcomAdreno640::start(IOService *provider)
 {
-	uint32_t mode = 1u; /* Default: G0 recon + G1 self-test & clean teardown */
+	uint32_t mode = 2u; /* Default (G3): G0/G1/G2/G3 self-test + HakiosGPU & IOAcceleratorES */
 	(void)PE_parse_boot_argn("sweetgpu", &mode, sizeof(mode));
 	if (mode == 0u) {
 		SWEET_LOG_INFO("SWEET GPU: planID=G0 phase=disabled sweetgpu=0 writes=0\n");
 		return false;
 	}
-	if (mode > 3u) mode = 1u;
+	if (mode > 3u) mode = 2u;
 
 	if (!IOService::start(provider)) return false;
 	fSuperStarted = true;
@@ -2515,15 +3494,18 @@ IOQcomAdreno640::start(IOService *provider)
 		return false;
 	}
 
-	fLock = IOLockAlloc();
-	fIrqLock = IOSimpleLockAlloc();
-	if (!fLock || !fIrqLock) {
+	fLock        = IOLockAlloc();
+	fRuntimeLock = IOLockAlloc();
+	fIrqLock     = IOSimpleLockAlloc();
+	fVaAlloc     = (IOQcomGpuVaAllocator *)IOMallocData(sizeof(IOQcomGpuVaAllocator));
+	if (!fLock || !fRuntimeLock || !fIrqLock || !fVaAlloc) {
 		releaseResources();
 		IOService::stop(provider);
 		fSuperStarted = false;
 		fProvider     = NULL;
 		return false;
 	}
+	fVaAlloc->reset(kQcomGpuUserVaBase, kQcomGpuUserVaSize);
 
 	fReconCall = thread_call_allocate(&IOQcomAdreno640::reconWorkTrampoline, this);
 	if (!fReconCall) {
@@ -2679,12 +3661,25 @@ IOQcomAdreno640::stop(IOService *provider)
 void
 IOQcomAdreno640::releaseResources(void)
 {
+	unpublishG3Services();
 #if !defined(SWEET_GPU_HOST_TEST)
+	if (fSurfaceHookRegistered) {
+		sweet_surface_register_gpu_wait(NULL, NULL);
+		fSurfaceHookRegistered = false;
+	}
 	if (fUfsCbRegistered) {
 		sweet_ufs_ctrl_unregister_ready_callback(&IOQcomAdreno640::ufsReadyTrampoline, this);
 		fUfsCbRegistered = false;
 	}
 #endif
+	if (fRuntimeLock) {
+		IOLockLock(fRuntimeLock);
+		if (fRuntimeOnline) {
+			tearDownRuntimeHardwareLocked(false);
+		}
+		fRuntimeUsers = 0u;
+		IOLockUnlock(fRuntimeLock);
+	}
 	hwUnregisterGpuIrq();
 	hwUnmapG1Mmio();
 #if !defined(SWEET_GPU_HOST_TEST)
@@ -2699,6 +3694,13 @@ IOQcomAdreno640::releaseResources(void)
 		fGpuSmmu = NULL;
 	}
 #endif
+	if (fRtGmuFwBuf)  { IOFreeData(fRtGmuFwBuf,  kIOQcomGpuMaxFwBytes); fRtGmuFwBuf = NULL; }
+	if (fRtSqeFwBuf)  { IOFreeData(fRtSqeFwBuf,  kIOQcomGpuMaxFwBytes); fRtSqeFwBuf = NULL; }
+	if (fRtZapMdtBuf) { IOFreeData(fRtZapMdtBuf, kIOQcomGpuMaxFwBytes / 2u); fRtZapMdtBuf = NULL; }
+	if (fRtZapB02Buf) { IOFreeData(fRtZapB02Buf, kIOQcomGpuMaxFwBytes / 2u); fRtZapB02Buf = NULL; }
+	if (fRtPerfCmd)   { IOFreeData(fRtPerfCmd,   sizeof(IOQcomHfiDcvsTableCmd)); fRtPerfCmd = NULL; }
+	if (fRtBwCmd)     { IOFreeData(fRtBwCmd,     sizeof(IOQcomHfiBwTableCmd)); fRtBwCmd = NULL; }
+	if (fVaAlloc)     { IOFreeData(fVaAlloc,     sizeof(IOQcomGpuVaAllocator)); fVaAlloc = NULL; }
 	if (fReconCall) {
 		thread_call_free(fReconCall);
 		fReconCall = NULL;
@@ -2706,6 +3708,10 @@ IOQcomAdreno640::releaseResources(void)
 	if (fIrqLock) {
 		IOSimpleLockFree(fIrqLock);
 		fIrqLock = NULL;
+	}
+	if (fRuntimeLock) {
+		IOLockFree(fRuntimeLock);
+		fRuntimeLock = NULL;
 	}
 	if (fLock) {
 		IOLockFree(fLock);

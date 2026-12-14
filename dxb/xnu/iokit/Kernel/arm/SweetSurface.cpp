@@ -76,6 +76,9 @@ enum {
 static IOLock       *sweet_surface_lock;
 static SweetSurface *sweet_surface_table[SWEET_SURFACE_MAX_ID];
 static uint32_t      sweet_surface_users[SWEET_SURFACE_MAX_ID];
+static SweetSurfaceGpuWaitFn sweet_surface_gpu_wait_fn = NULL;
+static void                 *sweet_surface_gpu_wait_ctx = NULL;
+static void sweet_surface_init_lock(void);
 static uint32_t      sweet_surface_next_id = 1;
 static uint32_t      sweet_surface_creates_logged;
 static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
@@ -225,6 +228,7 @@ sweet_surface_alloc_zc(SweetSurface *s)
 	s->scanoutPhysAddr = pa;
 	s->scanoutPrepared = true;
 	s->scanoutPoolSlot = -1;
+	s->drawn = 0u;
 	return mem;
 }
 
@@ -276,6 +280,50 @@ static uint32_t *
 sweet_surface_seed(SweetSurface *s)
 {
 	return (uint32_t *)((uint8_t *)s->state->getBytesNoCopy() + SWEET_SURFACE_STATE_SEED);
+}
+
+uint32_t
+SweetSurface::seedValue() const
+{
+	if (state == NULL || state->getBytesNoCopy() == NULL) {
+		return 0u;
+	}
+	return *(const volatile uint32_t *)((const uint8_t *)state->getBytesNoCopy() + SWEET_SURFACE_STATE_SEED);
+}
+
+void
+sweet_surface_register_gpu_wait(SweetSurfaceGpuWaitFn fn, void *ctx)
+{
+	sweet_surface_init_lock();
+	IOLockLock(sweet_surface_lock);
+	sweet_surface_gpu_wait_ctx = ctx;
+	__atomic_store_n(&sweet_surface_gpu_wait_fn, fn, __ATOMIC_RELEASE);
+	IOLockUnlock(sweet_surface_lock);
+}
+
+bool
+SweetSurface::waitDrawn(uint32_t timeoutMs)
+{
+	uint32_t fence = __atomic_load_n(&drawn, __ATOMIC_ACQUIRE);
+	if (fence == 0u) {
+		return true;
+	}
+	SweetSurfaceGpuWaitFn fn = __atomic_load_n(&sweet_surface_gpu_wait_fn, __ATOMIC_ACQUIRE);
+	if (fn == NULL) {
+		return true;
+	}
+	bool ok = fn(sweet_surface_gpu_wait_ctx, fence, timeoutMs);
+	if (ok) {
+		(void)__atomic_compare_exchange_n(&drawn, &fence, 0u, false,
+		    __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+	}
+	return ok;
+}
+
+bool
+sweet_surface_wait_drawn(SweetSurface *surface, uint32_t timeoutMs)
+{
+	return surface ? surface->waitDrawn(timeoutMs) : true;
 }
 
 /*
@@ -373,6 +421,7 @@ sweet_surface_alloc(void)
 		return NULL;
 	}
 	s->scanoutPoolSlot = -1;
+	s->drawn = 0u;
 	s->state = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
 	    kIODirectionInOut | kIOMemoryKernelUserShared, page_size, page_size);
 	if (s->state == NULL) {

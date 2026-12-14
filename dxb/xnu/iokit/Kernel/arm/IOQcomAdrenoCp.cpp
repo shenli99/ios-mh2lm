@@ -2,6 +2,7 @@
  * Qualcomm SM8150 V2 Adreno 640 (0x06040001) CP/SQE, PM4 Ringbuffer & 2D Blit Codec (G2).
  */
 #include "IOQcomAdrenoCp.h"
+#include "IOQcomAdrenoAbi.h"
 
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 
@@ -170,21 +171,29 @@ IOQcomPm4Ring::emitWhereAmI(uint64_t rptrIova)
 }
 
 void
-IOQcomPm4Ring::emitBlit2dSolidFillBgra8(uint64_t dstIova, uint32_t width, uint32_t height,
+IOQcomPm4Ring::emitIndirectBuffer(uint64_t ibIova, uint32_t dwords)
+{
+	emitPkt7(kPm4CpIndirectBufferPfe, 3u);
+	emit((uint32_t)(ibIova & 0xFFFFFFFFULL));
+	emit((uint32_t)(ibIova >> 32));
+	emit(dwords);
+}
+
+void
+IOQcomPm4Ring::emitBlit2dSolidFillBgra8Ib(uint64_t dstIova, uint32_t width, uint32_t height,
     uint32_t pitchBytes, uint8_t r, uint8_t g, uint8_t b, uint8_t a,
-    uint64_t ccuTsIova, uint64_t fenceTsIova, uint32_t fenceVal)
+    uint64_t ccuTsIova)
 {
 	if (width == 0u || height == 0u || (pitchBytes & 63u) != 0u) return;
 
-	/* Verbatim minimal A6xx 2D Solid Fill (hakios.adreno.c:2868-2928, a6xx.hpp:4337-4427). */
 	emitPkt7(kPm4CpSetMarker, 1u);
 	emit(kPm4MarkerBlit2d);
 
 	emitPkt4(kA6xxRbCcuCntl, 1u);
-	emit(0x10000004u); /* sysmem CCU, concurrent resolve */
+	emit(0x10000004u);
 
 	emitPkt4(kA6xxGras2dDstTl, 2u);
-	emit(0u); /* TL = (0, 0) */
+	emit(0u);
 	emit(((width - 1u) & 0x3FFFu) | (((height - 1u) & 0x3FFFu) << 16));
 
 	emitPkt4(kA6xxRb2dSrcSolidC0, 4u);
@@ -193,20 +202,19 @@ IOQcomPm4Ring::emitBlit2dSolidFillBgra8(uint64_t dstIova, uint32_t width, uint32
 	emit((uint32_t)b);
 	emit((uint32_t)a);
 
-	/* SOLID_COLOR(1<<7) | FMT6_8_8_8_8_UNORM(0x30<<8) | MASK(0xF<<20) | R2D_UNORM8(0x10<<24) */
 	const uint32_t blitCntl = 0x10F03080u;
 	emitPkt4(kA6xxRb2dBlitCntl, 2u);
 	emit(blitCntl);
-	emit(0x00000000u); /* RB_2D_PIXEL_CNTL */
+	emit(0x00000000u);
 
 	emitPkt4(kA6xxGras2dBlitCntl, 1u);
 	emit(blitCntl);
 
 	emitPkt4(kA6xxSp2dDstFormat, 1u);
-	emit(0x0000F181u); /* NORM(1) | FMT(0x30<<3) | MASK(0xF<<12) */
+	emit(0x0000F181u);
 
 	emitPkt4(kA6xxRb2dDstInfo, 4u);
-	emit(0x00000430u); /* FMT(0x30) | TILE6_LINEAR(0) | SWAP_WXYZ(1<<10 = BGRA8888) */
+	emit(0x00000430u);
 	emit((uint32_t)(dstIova & 0xFFFFFFFFULL));
 	emit((uint32_t)(dstIova >> 32));
 	emit(pitchBytes >> 6);
@@ -221,11 +229,121 @@ IOQcomPm4Ring::emitBlit2dSolidFillBgra8(uint64_t dstIova, uint32_t width, uint32
 	emitPkt7(kPm4CpBlit, 1u);
 	emit(kPm4BlitOpScale);
 
-	/* Flush Color CCU + UCHE to RAM, then fire CACHE_FLUSH_TS IRQ. */
 	emitEventWriteTs(kPm4EventPcCcuFlushColorTs, false, ccuTsIova, 0x0C0C0C0Cu);
 	emitWaitMemWrites();
+	emitWaitForIdle();
+}
+
+void
+IOQcomPm4Ring::emitBlit2dSolidFillBgra8(uint64_t dstIova, uint32_t width, uint32_t height,
+    uint32_t pitchBytes, uint8_t r, uint8_t g, uint8_t b, uint8_t a,
+    uint64_t ccuTsIova, uint64_t fenceTsIova, uint32_t fenceVal)
+{
+	if (width == 0u || height == 0u || (pitchBytes & 63u) != 0u) return;
+
+	emitBlit2dSolidFillBgra8Ib(dstIova, width, height, pitchBytes, r, g, b, a, ccuTsIova);
 	emitEventWriteTs(kPm4EventCacheFlushTs, true, fenceTsIova, fenceVal);
 	emitWaitForIdle();
+}
+
+/* ---- Pure Coalescing GPU IOVA Free-List Allocator (G3) ---- */
+
+IOQcomGpuVaAllocator::IOQcomGpuVaAllocator()
+{
+	reset(kQcomGpuUserVaBase, kQcomGpuUserVaSize);
+}
+
+void
+IOQcomGpuVaAllocator::reset(uint64_t arenaBase, uint64_t arenaSize)
+{
+	fArenaBase = arenaBase;
+	fArenaSize = arenaSize;
+	fUsedBytes = 0ULL;
+	fCount = 0u;
+	memset(fFree, 0, sizeof(fFree));
+	if (arenaSize > 0ULL && (arenaBase & (kQcomGpuVaPageSize - 1ULL)) == 0ULL &&
+	    (arenaSize & (kQcomGpuVaPageSize - 1ULL)) == 0ULL) {
+		fFree[0].base = arenaBase;
+		fFree[0].size = arenaSize;
+		fCount = 1u;
+	}
+}
+
+bool
+IOQcomGpuVaAllocator::alloc(uint64_t sizeBytes, uint64_t *iovaOut)
+{
+	if (!iovaOut || sizeBytes == 0ULL) return false;
+	*iovaOut = 0ULL;
+	if ((sizeBytes & (kQcomGpuVaPageSize - 1ULL)) != 0ULL) return false;
+	if (sizeBytes > fArenaSize) return false;
+
+	for (uint32_t i = 0u; i < fCount; ++i) {
+		if (fFree[i].size < sizeBytes) continue;
+		uint64_t addr = fFree[i].base;
+		if (fFree[i].size == sizeBytes) {
+			for (uint32_t j = i; j + 1u < fCount; ++j) {
+				fFree[j] = fFree[j + 1u];
+			}
+			fCount--;
+		} else {
+			fFree[i].base += sizeBytes;
+			fFree[i].size -= sizeBytes;
+		}
+		fUsedBytes += sizeBytes;
+		*iovaOut = addr;
+		return true;
+	}
+	return false;
+}
+
+bool
+IOQcomGpuVaAllocator::free(uint64_t iova, uint64_t sizeBytes)
+{
+	if (sizeBytes == 0ULL) return false;
+	if ((iova & (kQcomGpuVaPageSize - 1ULL)) != 0ULL ||
+	    (sizeBytes & (kQcomGpuVaPageSize - 1ULL)) != 0ULL) {
+		return false;
+	}
+	if (iova < fArenaBase || sizeBytes > fArenaSize ||
+	    iova - fArenaBase > fArenaSize - sizeBytes) {
+		return false;
+	}
+	if (sizeBytes > fUsedBytes) return false;
+
+	uint64_t end = iova + sizeBytes;
+	uint32_t pos = 0u;
+	while (pos < fCount && fFree[pos].base < iova) {
+		pos++;
+	}
+	/* Reject double-free / overlap with neighboring free ranges. */
+	if (pos > 0u && fFree[pos - 1u].base + fFree[pos - 1u].size > iova) return false;
+	if (pos < fCount && end > fFree[pos].base) return false;
+
+	bool mergePrev = (pos > 0u && fFree[pos - 1u].base + fFree[pos - 1u].size == iova);
+	bool mergeNext = (pos < fCount && end == fFree[pos].base);
+
+	if (mergePrev && mergeNext) {
+		fFree[pos - 1u].size += sizeBytes + fFree[pos].size;
+		for (uint32_t j = pos; j + 1u < fCount; ++j) {
+			fFree[j] = fFree[j + 1u];
+		}
+		fCount--;
+	} else if (mergePrev) {
+		fFree[pos - 1u].size += sizeBytes;
+	} else if (mergeNext) {
+		fFree[pos].base = iova;
+		fFree[pos].size += sizeBytes;
+	} else {
+		if (fCount >= kMaxRanges) return false;
+		for (uint32_t j = fCount; j > pos; --j) {
+			fFree[j] = fFree[j - 1u];
+		}
+		fFree[pos].base = iova;
+		fFree[pos].size = sizeBytes;
+		fCount++;
+	}
+	fUsedBytes -= sizeBytes;
+	return true;
 }
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */
