@@ -467,16 +467,21 @@ IOQcomGpuCC::powerOnCx(void)
 		return kIOReturnTimeout;
 	}
 
-	/* 4. Now that gpu_cx_gdsc is ON, enable GCC GPU MEMNOC & SNOC_DVM branches. */
+	/* 4. Now that gpu_cx_gdsc is ON, enable GCC GPU MEMNOC, SNOC_DVM & DDRSS_GPU_AXI branches
+	 *    (sm8150-gpu.dtsi:376-377 & msm-arm-smmu-sm8150-v2.dtsi:30-31). */
 	rc = enableBranchLocked(kIOQcomGpuCcRegGccGpu, kIOQcomGccGpuMemnocOff, true);
 	if (rc == kIOReturnSuccess) {
 		rc = enableBranchLocked(kIOQcomGpuCcRegGccGpu, kIOQcomGccGpuSnocDvmOff, true);
 	}
+	if (rc == kIOReturnSuccess) {
+		rc = enableBranchLocked(kIOQcomGpuCcRegGccGpu, kIOQcomGccDdrssGpuAxiOff, true);
+	}
 	if (rc != kIOReturnSuccess) {
 		uint32_t curMem  = hwRead32(kIOQcomGpuCcRegGccGpu, kIOQcomGccGpuMemnocOff);
 		uint32_t curSnoc = hwRead32(kIOQcomGpuCcRegGccGpu, kIOQcomGccGpuSnocDvmOff);
-		SWEET_LOG_ERROR("SWEET GPUCC: planID=G1 phase=gcc-clks result=%d mem=0x%x snoc=0x%x gdsc=0x%x hw=0x%x\n",
-		    rc, curMem, curSnoc, fCxGdscrAfter, fCxHwCtrl);
+		uint32_t curDdr  = hwRead32(kIOQcomGpuCcRegGccGpu, kIOQcomGccDdrssGpuAxiOff);
+		SWEET_LOG_ERROR("SWEET GPUCC: planID=G1 phase=gcc-clks result=%d mem=0x%x snoc=0x%x ddr=0x%x hw=0x%x\n",
+		    rc, curMem, curSnoc, curDdr, fCxHwCtrl);
 		powerOffCxLocked();
 		IOLockUnlock(fLock);
 		return rc;
@@ -518,10 +523,11 @@ IOQcomGpuCC::powerOnCx(void)
 	fGmuCbcr     = hwRead32(kIOQcomGpuCcRegGpucc, kIOQcomGpuCcCxGmuCbcr);
 	fMemnocCbcr  = hwRead32(kIOQcomGpuCcRegGccGpu, kIOQcomGccGpuMemnocOff);
 	fSnocDvmCbcr = hwRead32(kIOQcomGpuCcRegGccGpu, kIOQcomGccGpuSnocDvmOff);
+	uint32_t curDdr = hwRead32(kIOQcomGpuCcRegGccGpu, kIOQcomGccDdrssGpuAxiOff);
 	fCxPowered   = true;
 
-	SWEET_LOG_INFO("SWEET GPUCC: planID=G1 phase=cx-on result=0 qmp-wa=%u gdsc=0x%x->0x%x gmu=0x%x memnoc=0x%x\n",
-	    fQmpWaSent ? 1u : 0u, fCxGdscrBefore, fCxGdscrAfter, fGmuCbcr, fMemnocCbcr);
+	SWEET_LOG_INFO("SWEET GPUCC: planID=G1 phase=cx-on result=0 qmp-wa=%u gdsc=0x%x->0x%x gmu=0x%x mem=0x%x ddr=0x%x\n",
+	    fQmpWaSent ? 1u : 0u, fCxGdscrBefore, fCxGdscrAfter, fGmuCbcr, fMemnocCbcr, curDdr);
 	IOLockUnlock(fLock);
 	return kIOReturnSuccess;
 }
@@ -538,7 +544,8 @@ IOQcomGpuCC::powerOffCxLocked(void)
 		disableBranchLocked(kIOQcomGpuCcRegGpucc, kIOQcomGpuCcCxoAonCbcr);
 		(void)setGmuRcgLocked(kIOQcomGpuCcGmuCfgXo);
 
-		/* Disable GCC GPU branches we enabled (never touch CFG_AHB / DDRSS_GPU_AXI). */
+		/* Disable GCC GPU branches we enabled (never touch CFG_AHB). */
+		disableBranchLocked(kIOQcomGpuCcRegGccGpu, kIOQcomGccDdrssGpuAxiOff);
 		disableBranchLocked(kIOQcomGpuCcRegGccGpu, kIOQcomGccGpuSnocDvmOff);
 		disableBranchLocked(kIOQcomGpuCcRegGccGpu, kIOQcomGccGpuMemnocOff);
 		uint32_t gpll = hwRead32(kIOQcomGpuCcRegGccGpll0, kIOQcomGccGpll0VoteOff);

@@ -390,6 +390,7 @@ public:
         regs[key(kIOQcomGpuCcRegGccGpu,   kIOQcomGccGpuMiscOff)]    = 0x0u;
         regs[key(kIOQcomGpuCcRegGccGpu,   kIOQcomGccGpuMemnocOff)]  = 0x80000221u;
         regs[key(kIOQcomGpuCcRegGccGpu,   kIOQcomGccGpuSnocDvmOff)] = 0x80000001u;
+        regs[key(kIOQcomGpuCcRegGccGpu,   kIOQcomGccDdrssGpuAxiOff)]= 0x80000000u;
         regs[key(kIOQcomGpuCcRegGccGpll0, kIOQcomGccGpll0VoteOff)]  = 0x00000001u;
         regs[key(kIOQcomGpuCcRegGccIref,  kIOQcomGccGpuIrefOff)]    = 0x80000000u;
         regs[key(kIOQcomGpuCcRegGpucc,    kIOQcomGpuCcCxGdscr)]     = kIOQcomGdscSwCollapseBit;
@@ -483,9 +484,11 @@ static void testGpuCC() {
     assert(snap.gmuCfgRcgr == 0x00000602u);
     assert((snap.cxHwCtrl & kIOQcomGdscPwrOnBit) != 0u);
     assert((snap.gmuCbcr & kIOQcomClkEnableBit) != 0u && (snap.gmuCbcr & kIOQcomClkOffBit) == 0u);
+    assert((cc->regs[FakeGpuCC::key(kIOQcomGpuCcRegGccGpu, kIOQcomGccDdrssGpuAxiOff)] & kIOQcomClkEnableBit) != 0u);
 
     /* Power OFF CX -> respects qcom,skip-disable (never sets SW_COLLAPSE=1), withdraws CX floor */
     assert(cc->powerOffCx() == kIOReturnSuccess);
+    assert((cc->regs[FakeGpuCC::key(kIOQcomGpuCcRegGccGpu, kIOQcomGccDdrssGpuAxiOff)] & kIOQcomClkEnableBit) == 0u);
     assert(!cc->swCollapseWriteObserved);
     assert(cc->cxFloorHistory.size() == 2 && cc->cxFloorHistory[1] == 0u);
     assert(cc->regs[FakeGpuCC::key(kIOQcomGpuCcRegGpucc, kIOQcomGpuCcGmuCfgRcgr)] == kIOQcomGpuCcGmuCfgXo);

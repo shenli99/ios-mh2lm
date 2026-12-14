@@ -594,6 +594,8 @@ IOQcomSMMU::activateDeferredHardware(void)
 		return kIOReturnUnsupported;
 	}
 	if (!probeGpuClocksOn(&fGpuGccCfgAhb, &fGpuGccMemnoc, &fGpuGccSnoc, &fGpuGccDdrss)) {
+		SWEET_LOG_ERROR("SWEET SMMU: planID=G1 phase=gpu-smmu-clk-gate result=%d ahb=0x%x mem=0x%x snoc=0x%x ddr=0x%x\n",
+		    kIOReturnNotReady, fGpuGccCfgAhb, fGpuGccMemnoc, fGpuGccSnoc, fGpuGccDdrss);
 		IOLockUnlock(fLock);
 		return kIOReturnNotReady;
 	}

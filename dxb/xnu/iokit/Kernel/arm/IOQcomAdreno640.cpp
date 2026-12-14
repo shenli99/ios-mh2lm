@@ -603,10 +603,16 @@ IOQcomAdreno640::hwSetupGmuSmmu(void **persistVa, void **icacheVa,
 #if !defined(SWEET_GPU_HOST_TEST)
 	if (!fGpuSmmu) {
 		fGpuSmmu = IOQcomSMMU::waitForGpuController(10000000000ULL);
-		if (!fGpuSmmu) return kIOReturnNotReady;
+		if (!fGpuSmmu) {
+			SWEET_LOG_ERROR("SWEET GPU: planID=G1 phase=smmu-step step=wait result=%d\n", kIOReturnNotReady);
+			return kIOReturnNotReady;
+		}
 	}
 	IOReturn rc = fGpuSmmu->activateDeferredHardware();
-	if (rc != kIOReturnSuccess) return rc;
+	if (rc != kIOReturnSuccess) {
+		SWEET_LOG_ERROR("SWEET GPU: planID=G1 phase=smmu-step step=activate result=%d\n", rc);
+		return rc;
+	}
 
 	fGmuCb = kIOQcomGpuCbGmuKernel;
 	rc = fGpuSmmu->allocateSpecificContextBank(fGmuCb, "gmu_kernel", &fGmuCbToken);
@@ -615,6 +621,7 @@ IOQcomAdreno640::hwSetupGmuSmmu(void **persistVa, void **icacheVa,
 		rc = fGpuSmmu->allocateContextBank("gmu_kernel", &fGmuCb, &fGmuCbToken);
 	}
 	if (rc != kIOReturnSuccess) {
+		SWEET_LOG_ERROR("SWEET GPU: planID=G1 phase=smmu-step step=alloc-cb result=%d\n", rc);
 		(void)fGpuSmmu->deactivateDeferredHardware();
 		return rc;
 	}
@@ -622,6 +629,7 @@ IOQcomAdreno640::hwSetupGmuSmmu(void **persistVa, void **icacheVa,
 	rc = fGmuDomain.init(kIOQcomIommuDomainStage1, (uint16_t)(fGmuCb + 1u),
 	    IOQcomSMMU::kernelPageOps());
 	if (rc != kIOReturnSuccess) {
+		SWEET_LOG_ERROR("SWEET GPU: planID=G1 phase=smmu-step step=dom-init result=%d\n", rc);
 		(void)fGpuSmmu->releaseContextBank(fGmuCb, fGmuCbToken);
 		fGmuCbToken = 0ULL;
 		(void)fGpuSmmu->deactivateDeferredHardware();
