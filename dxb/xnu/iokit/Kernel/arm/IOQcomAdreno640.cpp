@@ -272,6 +272,7 @@ IOQcomAdreno640::init(OSDictionary *dictionary)
 	fReady             = false;
 	fStopping          = false;
 	fSuperStarted      = false;
+	fUfsCbRegistered   = false;
 	fReconScheduled    = false;
 	fReconDone         = false;
 	fReconOk           = false;
@@ -1136,6 +1137,22 @@ IOQcomAdreno640::rsccPowerOffGpu(void)
 /* ---- G0 Recon & G1 Bring-Up Self-Test ---- */
 
 void
+IOQcomAdreno640::ufsReadyTrampoline(void *ctx)
+{
+	IOQcomAdreno640 *self = (IOQcomAdreno640 *)ctx;
+	if (!self || !self->fLock || !self->fReconCall) return;
+	IOLockLock(self->fLock);
+	if (!self->fStopping && !self->fReconScheduled && !self->fReconDone) {
+		self->fReconScheduled = true;
+		self->retain();
+		if (thread_call_enter(self->fReconCall)) {
+			self->release(); /* Already pending */
+		}
+	}
+	IOLockUnlock(self->fLock);
+}
+
+void
 IOQcomAdreno640::reconWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1)
 {
 	(void)p1;
@@ -1610,15 +1627,13 @@ IOQcomAdreno640::start(IOService *provider)
 	registerService();
 
 #if !defined(SWEET_GPU_HOST_TEST)
-	IOLockLock(fLock);
-	if (!fStopping && !fReconScheduled) {
-		fReconScheduled = true;
-		retain();
-		if (thread_call_enter(fReconCall)) {
-			release(); /* Already pending */
-		}
+	/* Event-driven: wait until IOQcomUFS finishes GPT scan across LUN 0 (vendor_a).
+	 * Fires immediately if UFS GPT is already scanned; zero sleep/polling. */
+	if (sweet_ufs_ctrl_register_ready_callback(&IOQcomAdreno640::ufsReadyTrampoline, this) == 0) {
+		fUfsCbRegistered = true;
+	} else {
+		ufsReadyTrampoline(this);
 	}
-	IOLockUnlock(fLock);
 #endif
 	return true;
 }
@@ -1704,6 +1719,12 @@ IOQcomAdreno640::stop(IOService *provider)
 		IOLockUnlock(fLock);
 	}
 	gAdrenoSlot.unpublish(this);
+#if !defined(SWEET_GPU_HOST_TEST)
+	if (fUfsCbRegistered) {
+		sweet_ufs_ctrl_unregister_ready_callback(&IOQcomAdreno640::ufsReadyTrampoline, this);
+		fUfsCbRegistered = false;
+	}
+#endif
 	if (fReconCall) {
 		if (thread_call_cancel(fReconCall)) {
 			release();
@@ -1720,6 +1741,12 @@ IOQcomAdreno640::stop(IOService *provider)
 void
 IOQcomAdreno640::releaseResources(void)
 {
+#if !defined(SWEET_GPU_HOST_TEST)
+	if (fUfsCbRegistered) {
+		sweet_ufs_ctrl_unregister_ready_callback(&IOQcomAdreno640::ufsReadyTrampoline, this);
+		fUfsCbRegistered = false;
+	}
+#endif
 	hwUnmapG1Mmio();
 #if !defined(SWEET_GPU_HOST_TEST)
 	hwTeardownGmuSmmu(NULL, NULL);

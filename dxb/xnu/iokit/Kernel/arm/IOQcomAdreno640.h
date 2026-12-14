@@ -266,6 +266,7 @@ public:
 	IOReturn runG1BringupSelfTest(void);
 
 protected:
+	static void ufsReadyTrampoline(void *ctx);
 	static void reconWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 
 	bool     parseAdtProperties(IOService *provider);
@@ -313,6 +314,7 @@ protected:
 	bool     fReady;
 	bool     fStopping;
 	bool     fSuperStarted;
+	bool     fUfsCbRegistered;
 	bool     fReconScheduled;
 	bool     fReconDone;
 	bool     fReconOk;
