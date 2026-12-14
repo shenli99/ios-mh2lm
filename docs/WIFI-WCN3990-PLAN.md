@@ -1,6 +1,6 @@
 # MH2LM 原生 Wi-Fi（WCN3990 SNOC / ICNSS / QMI WLFW / `ath10k` / iOS 16 `en0` + `wifid`）总计划
 
-> **状态**：✅ **全部里程碑实机闭环（`W0`–`W6` + `SweetKeyStore` 跨重启持久化 + `W5.5` 架构重构全部 0 真错通过实机验收！）**
+> **状态**：✅ **主线里程碑实机闭环（`W0`–`W7b` + `SweetKeyStore` 跨重启持久化 + `W5.5` 架构重构全部 0 真错通过实机验收；`W7c` 宿主机全杀待 WPA3 路由补测，`W8` 待吞吐压测）**
 > **制定日期**：2026-12-13
 > **前置基线**：`0263`（`ceab571`，[sweetlog-0263-0.bin](../../logs/sweetlog-0263-0.bin)）已 100% 实机 0 真错闭环 Track U（`U0–U4`）、Track H（`H0–H5` + 统一 `IOQcomServiceReady.h` + SCM 不中止 `QCOM_SCM_INTERRUPTED` 会话）、Track P（`P0/P1/P3/P4`）、**`W0` / `W1` / `W2`**（纯只读 ext4 读取 LUN 0 `vendor_a:/etc/wifi/GLOBAL/bdwlan.bin` 26,328 B → `HOST_CAP 0x34` / `DYN_FEAT 0x3b` / 5 段分块 `BDF_DOWNLOAD 0x25` / `CAL_REPORT 0x26` → 实机收到 **`WLFW_PIN_CONNECT_RESULT_IND 0x2c`** 与 **`WLFW_FW_READY_IND 0x21`** → `MAC_ADDR 0x33` `98:b8:ba:13:5d:44` → `w2-ready`）。
 > **硬件与软件参考**：LG G8X 原厂 `sm8150.dtsi` + 本机 `lgg8x_backup/{vendor_a,modem_a,ftm}.bin` 真值、Linux 7.0 `ath10k` (SNOC)、`ref/hackios-raphael`（SM8150 + iOS 16.5 `IO80211`/`wifid`/`configd` 实证路线）。
