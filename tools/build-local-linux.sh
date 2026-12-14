@@ -208,8 +208,10 @@ if ! grep -Fq '#define NO_KEXTD 1' "$NO_KEXTD_H"; then
 	exit 1
 fi
 
-# Audit __TEXT_EXEC for non-HINT ARMv8.3+ PAUTH instructions (0xdac1xxxx, e.g. xpaci)
-# that trap with ESR=0x02000000 on ARMv8.2-A SM8150 when Clang defaults to apple-m1.
+# Audit __TEXT_EXEC for ARMv8.3+/8.4+ instructions unsupported on ARMv8.2-A SM8150:
+# - non-HINT PAUTH (0xdac1xxxx, e.g. xpaci)
+# - ARMv8.3 RCPC (ldapr/ldaprb/ldaprh: (w & 0x3ffffc00) == 0x38bfc000)
+# - ARMv8.4 RCPC2 (stlur/ldapur: (w & 0x3fe00c00) in (0x19000000, 0x19400000))
 python3 - "$KERNEL_OUT" <<'PY'
 import pathlib, struct, sys
 d = pathlib.Path(sys.argv[1]).read_bytes()
@@ -226,8 +228,10 @@ assert te is not None, "__TEXT_EXEC segment missing"
 vm, vs, fo, fs = te
 words = struct.unpack(f"<{fs // 4}I", d[fo:fo+fs])
 pauth = [vm + i * 4 for i, w in enumerate(words) if (w & 0xffff0000) == 0xdac10000]
-if pauth:
-    print(f"ERROR: found {len(pauth)} illegal ARMv8.3+ PAUTH insns in __TEXT_EXEC (first: {pauth[0]:#x})", file=sys.stderr)
+rcpc  = [vm + i * 4 for i, w in enumerate(words) if (w & 0x3ffffc00) == 0x38bfc000]
+rcpc2 = [vm + i * 4 for i, w in enumerate(words) if (w & 0x3fe00c00) in (0x19000000, 0x19400000)]
+if pauth or rcpc or rcpc2:
+    print(f"ERROR: illegal ARMv8.3+/8.4+ insns in __TEXT_EXEC: pauth={len(pauth)} rcpc={len(rcpc)} rcpc2={len(rcpc2)}", file=sys.stderr)
     sys.exit(1)
 PY
 
