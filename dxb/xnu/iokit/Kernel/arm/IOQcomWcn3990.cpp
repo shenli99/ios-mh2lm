@@ -1712,6 +1712,14 @@ IOQcomWcn3990::IOQcomWcn3990(void)
       fJoinM4Sent(false),
       fJoinM4MsduId(0xffffu),
       fJoinM4TxDone(false),
+      fJoinVdevUp(false),
+      fPendingM1Len(0u),
+      fJoinM1Rx(0u),
+      fJoinM1Deferred(0u),
+      fJoinM2Tx(0u),
+      fJoinM3Rx(0u),
+      fJoinM3MicFail(0u),
+      fJoinM1KeyVer(0u),
       fJoinKeyDescVer(kWpaKeyInfoVerHmacSha1),
       fKeysInstalled(false),
       fDataTxSubmitted(0u),
@@ -2278,10 +2286,12 @@ IOQcomWcn3990::replenishHttRxSlot(uint64_t paddr, uint8_t *slotVa)
 }
 
 void
-IOQcomWcn3990::handleEapolRx(const uint8_t *ethFrame, uint32_t ethLen)
+IOQcomWcn3990::handleEapolRx(const uint8_t *ethFrame, uint32_t ethLen, bool isReplay)
 {
 	if (!ethFrame || ethLen < 14u + kWpaEapolKeyFixedLen) return;
-	__atomic_fetch_add(&fEapolRxCount, 1u, __ATOMIC_RELAXED);
+	if (!isReplay) {
+		__atomic_fetch_add(&fEapolRxCount, 1u, __ATOMIC_RELAXED);
+	}
 
 	const uint8_t *eapol = ethFrame + 14u;
 	uint32_t eapolLen = ethLen - 14u;
@@ -2297,24 +2307,40 @@ IOQcomWcn3990::handleEapolRx(const uint8_t *ethFrame, uint32_t ethLen)
 	uint16_t kVer   = (uint16_t)(msg.keyInfo & kWpaKeyInfoVerMask);
 
 	if (isPairwise && isAck && !isMic) {
-		/* EAPOL-Key M1: derive PTK and transmit signed M2 (unencrypted). */
+		/* EAPOL-Key M1: derive PTK and transmit signed M2 (unencrypted).
+		 * If M1 arrives before WMI_PEER_ASSOC + WMI_VDEV_UP finish, defer it cleanly
+		 * so M2 is never sent into a non-UP VDEV and silently dropped by firmware! */
 		uint8_t ptk[48], bssid[6], mac[6], rsnIe[32], snonce[32];
 		uint32_t rsnLen = 0u;
 		bool useSha256 = false;
+		bool deferred = false;
 		uint8_t pmk[32];
 		IOLockLock(fLock);
+		if (!isReplay) {
+			fJoinM1Rx++;
+		}
+		fJoinM1KeyVer = kVer;
 		bool validState = fJoinSecured &&
 		    (fStaState == kWcnStaAssoc || fStaState == kWcnStaHandshake || fStaState == kWcnStaRun);
-		memcpy(pmk, fJoinPmk, 32u);
-		memcpy(bssid, fJoinBssid, 6u);
-		memcpy(mac, fWlanMac, 6u);
-		memcpy(snonce, fJoinSnonce, 32u);
-		rsnLen = fJoinRsnIeLen;
-		if (rsnLen > sizeof(rsnIe)) rsnLen = (uint32_t)sizeof(rsnIe);
-		if (rsnLen > 0u) memcpy(rsnIe, fJoinRsnIe, rsnLen);
-		useSha256 = fJoinUseSha256 || (kVer == kWpaKeyInfoVerAesCmac);
+		if (validState && !fJoinVdevUp) {
+			if (ethLen <= sizeof(fPendingM1Buf)) {
+				memcpy(fPendingM1Buf, ethFrame, ethLen);
+				fPendingM1Len = ethLen;
+				fJoinM1Deferred++;
+			}
+			deferred = true;
+		} else {
+			memcpy(pmk, fJoinPmk, 32u);
+			memcpy(bssid, fJoinBssid, 6u);
+			memcpy(mac, fWlanMac, 6u);
+			memcpy(snonce, fJoinSnonce, 32u);
+			rsnLen = fJoinRsnIeLen;
+			if (rsnLen > sizeof(rsnIe)) rsnLen = (uint32_t)sizeof(rsnIe);
+			if (rsnLen > 0u) memcpy(rsnIe, fJoinRsnIe, rsnLen);
+			useSha256 = fJoinUseSha256 || (kVer == kWpaKeyInfoVerAesCmac);
+		}
 		IOLockUnlock(fLock);
-		if (!validState || rsnLen == 0u) return;
+		if (deferred || !validState || rsnLen == 0u) return;
 
 		if (!ioQcomWpaDerivePtk(pmk, bssid, mac, msg.nonce, snonce, useSha256, ptk)) return;
 
@@ -2335,19 +2361,28 @@ IOQcomWcn3990::handleEapolRx(const uint8_t *ethFrame, uint32_t ethLen)
 
 		if (sendEthernetFrame(m2Frame, 14u + m2PayLen, true) == kIOReturnSuccess) {
 			__atomic_fetch_add(&fEapolTxCount, 1u, __ATOMIC_RELAXED);
+			IOLockLock(fLock);
+			fJoinM2Tx++;
+			IOLockUnlock(fLock);
 		}
 	} else if (isPairwise && isAck && isMic && isInstall) {
 		/* EAPOL-Key M3: verify MIC, unwrap GTK KDE if encrypted, transmit signed M4. */
 		uint8_t ptk[48], bssid[6], mac[6];
 		bool ptkReady = false;
 		IOLockLock(fLock);
+		fJoinM3Rx++;
 		ptkReady = fJoinPtkReady;
 		memcpy(ptk, fJoinPtk, 48u);
 		memcpy(bssid, fJoinBssid, 6u);
 		memcpy(mac, fWlanMac, 6u);
 		IOLockUnlock(fLock);
 		if (!ptkReady) return;
-		if (!ioQcomWpaVerifyEapolMic(eapol, eapolLen, ptk, kVer)) return;
+		if (!ioQcomWpaVerifyEapolMic(eapol, eapolLen, ptk, kVer)) {
+			IOLockLock(fLock);
+			fJoinM3MicFail++;
+			IOLockUnlock(fLock);
+			return;
+		}
 
 		uint8_t gtk[32];
 		uint32_t gtkLen = 0u;
@@ -3690,6 +3725,8 @@ IOQcomWcn3990::leaveNetwork(void)
 	fJoinPtkReady  = false;
 	fJoinGtkReady  = false;
 	fJoinM4Sent    = false;
+	fJoinVdevUp    = false;
+	fPendingM1Len  = 0u;
 	fKeysInstalled = false;
 	memset(&fJoinedBss, 0, sizeof(fJoinedBss));
 	memset(fJoinBssid, 0, sizeof(fJoinBssid));
@@ -3857,9 +3894,18 @@ IOQcomWcn3990::joinNetwork(const WcnJoinConfig &cfg)
 	fJoinPtkReady      = false;
 	fJoinGtkReady      = false;
 	fJoinM4Sent        = false;
+	fJoinVdevUp        = false;
+	fPendingM1Len      = 0u;
+	fJoinM1Rx          = 0u;
+	fJoinM1Deferred    = 0u;
+	fJoinM2Tx          = 0u;
+	fJoinM3Rx          = 0u;
+	fJoinM3MicFail     = 0u;
+	fJoinM1KeyVer      = 0u;
 	fKeysInstalled     = false;
 	fSecIndSeen        = false;
 	IOLockUnlock(fLock);
+	uint32_t rxDropBefore = __atomic_load_n(&fDataRxDropped, __ATOMIC_RELAXED);
 
 	uint8_t tlv[256];
 	uint32_t tlen = 0u;
@@ -3967,6 +4013,20 @@ IOQcomWcn3990::joinNetwork(const WcnJoinConfig &cfg)
 		    tlv, (uint32_t)sizeof(tlv), &tlen)) {
 			(void)wmiSendCmd(kWcnWmiCmdPeerSetParam, tlv, tlen);
 		}
+		/* VDEV is now UP and peer is associated: replay any EAPOL M1 captured early. */
+		uint8_t pendM1[256];
+		uint32_t pendM1Len = 0u;
+		IOLockLock(fLock);
+		fJoinVdevUp = true;
+		if (fPendingM1Len > 0u && fPendingM1Len <= sizeof(pendM1)) {
+			pendM1Len = fPendingM1Len;
+			memcpy(pendM1, fPendingM1Buf, pendM1Len);
+			fPendingM1Len = 0u;
+		}
+		IOLockUnlock(fLock);
+		if (pendM1Len > 0u) {
+			handleEapolRx(pendM1, pendM1Len, true);
+		}
 	}
 
 	/* 6. If WPA2-PSK: wait for EAPOL 4-way handshake (M1->M2->M3->M4) and event-driven
@@ -4023,10 +4083,11 @@ IOQcomWcn3990::joinNetwork(const WcnJoinConfig &cfg)
 	IOLockUnlock(fLock);
 
 	SWEET_LOG_INFO(
-	    "SWEET WIFI: planID=W4a phase=sta-join result=0 ch=%u(%uMHz) aid=%u peer=%u sec=%s keys=%u bssid=%02x:%02x:%02x:%02x:%02x:%02x\n",
+	    "SWEET WIFI: planID=W4a phase=sta-join result=0 ch=%u(%uMHz) aid=%u peer=%u sec=%s keys=%u m1=%u(%u) m2=%u m3=%u bssid=%02x:%02x:%02x:%02x:%02x:%02x\n",
 	    (unsigned)target.channel, (unsigned)target.freqMhz, (unsigned)fAssocAid,
 	    (unsigned)fApPeerId, ioQcomWcnSecurityName(target.security),
 	    fKeysInstalled ? 1u : 0u,
+	    (unsigned)fJoinM1Rx, (unsigned)fJoinM1Deferred, (unsigned)fJoinM2Tx, (unsigned)fJoinM3Rx,
 	    target.bssid[0], target.bssid[1], target.bssid[2],
 	    target.bssid[3], target.bssid[4], target.bssid[5]);
 	emitLinkEvent(kWcnLinkEvAssocDone, 0);
@@ -4034,9 +4095,13 @@ IOQcomWcn3990::joinNetwork(const WcnJoinConfig &cfg)
 	return kIOReturnSuccess;
 
 fail:
-	SWEET_LOG_INFO("SWEET WIFI: planID=W4a phase=sta-join result=%d state=%u auth=%u assoc=%u m4=%u\n",
+	SWEET_LOG_INFO(
+	    "SWEET WIFI: planID=W4a phase=sta-join result=%d state=%u auth=%u assoc=%u m1=%u(%u) m2=%u m3=%u micf=%u kv=%u m4=%u rxdrop=%u\n",
 	    rc, (unsigned)fStaState, (unsigned)fAuthRespStatus,
-	    (unsigned)fAssocRespStatus, fJoinM4Sent ? 1u : 0u);
+	    (unsigned)fAssocRespStatus, (unsigned)fJoinM1Rx, (unsigned)fJoinM1Deferred,
+	    (unsigned)fJoinM2Tx, (unsigned)fJoinM3Rx, (unsigned)fJoinM3MicFail,
+	    (unsigned)fJoinM1KeyVer, fJoinM4Sent ? 1u : 0u,
+	    (unsigned)(__atomic_load_n(&fDataRxDropped, __ATOMIC_RELAXED) - rxDropBefore));
 	(void)leaveNetwork();
 	emitLinkEvent(kWcnLinkEvAssocDone, rc);
 	return rc;

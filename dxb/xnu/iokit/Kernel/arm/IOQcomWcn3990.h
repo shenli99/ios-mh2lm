@@ -680,7 +680,7 @@ private:
 	void     handleHttRxInOrdPaddr(const uint8_t *payload, uint32_t len);
 	void     replenishHttRxSlot(uint64_t paddr, uint8_t *slotVa);
 	bool     lookupHttRxBuf(uint64_t paddr, uint8_t **vaOut);
-	void     handleEapolRx(const uint8_t *ethFrame, uint32_t ethLen);
+	void     handleEapolRx(const uint8_t *ethFrame, uint32_t ethLen, bool isReplay = false);
 	void     emitLinkEvent(WcnLinkEventType ev, int32_t statusOrReason);
 	IOReturn allocHostMemChunks(const WcnWmiSvcReadyInfo &svc);
 	void     freeHostMemChunks(void);
@@ -839,6 +839,15 @@ private:
 	bool           fJoinM4Sent;
 	uint16_t       fJoinM4MsduId;
 	bool           fJoinM4TxDone;
+	bool           fJoinVdevUp;
+	uint8_t        fPendingM1Buf[256];
+	uint32_t       fPendingM1Len;
+	uint32_t       fJoinM1Rx;
+	uint32_t       fJoinM1Deferred;
+	uint32_t       fJoinM2Tx;
+	uint32_t       fJoinM3Rx;
+	uint32_t       fJoinM3MicFail;
+	uint16_t       fJoinM1KeyVer;
 	uint16_t       fJoinKeyDescVer;
 	bool           fKeysInstalled;
 	uint32_t       fDataTxSubmitted;

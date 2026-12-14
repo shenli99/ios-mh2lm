@@ -1227,10 +1227,21 @@ a80211_handle_set(const struct sweet_a80211_req *req)
 		}
 		a80211_zero_mem((volatile uint8_t *)asked, sizeof(*asked));
 		kfree_data(asked, sizeof(*asked));
+		uint32_t kfp = 2166136261u;
+		if (err == 0) {
+			const uint8_t *kp = jreq.hasPmk ? jreq.pmk : jreq.passphrase;
+			uint32_t kl = jreq.hasPmk ? 32u : (uint32_t)jreq.passphraseLen;
+			for (uint32_t i = 0u; i < kl; ++i) {
+				kfp = (kfp ^ (uint32_t)kp[i]) * 16777619u;
+			}
+			kfp = (kfp ^ (kfp >> 16)) & 0xffffu;
+		} else {
+			kfp = 0u;
+		}
 		SWEET_LOG_INFO(
-		    "SWEET WIFI: planID=W5 phase=a80211-assoc slen=%u bssid=%u auth=%#x/%#x cipher=%u klen=%u err=%d\n",
+		    "SWEET WIFI: planID=W5 phase=a80211-assoc slen=%u bssid=%u auth=%#x/%#x cipher=%u klen=%u kfp=%#x err=%d\n",
 		    (unsigned)sLen, (err == 0 && jreq.hasBssid) ? 1u : 0u,
-		    (unsigned)aLo, (unsigned)aHi, (unsigned)kCipher, (unsigned)kLen, err);
+		    (unsigned)aLo, (unsigned)aHi, (unsigned)kCipher, (unsigned)kLen, (unsigned)kfp, err);
 		if (err != 0) {
 			a80211_zero_mem((volatile uint8_t *)&jreq, sizeof(jreq));
 			return err;
