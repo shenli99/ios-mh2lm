@@ -302,6 +302,7 @@ sweet_a80211_fill_scan_result(const SweetWifiBss *bss, uint16_t callerRoom,
 	out->ssid_length = slen;
 	if (slen > 0u) memcpy(out->ssid, bss->ssidRaw, slen);
 	out->age_ms = bss->ageMs;
+	out->flags  = ((bss->flags & kSweetWifiBssFlagProbeResp) != 0u) ? 0x01u : 0x00u;
 	uint16_t ielen = (bss->ieLen <= (uint16_t)sizeof(bss->ies) && bss->ieLen <= room) ? bss->ieLen : 0u;
 	out->elements_length = ielen;
 	if (ielen > 0u) memcpy(out->elements, bss->ies, ielen);
@@ -382,30 +383,97 @@ sweet_a80211_parse_scan_req(const struct sweet_a80211_scan_request *asked,
 	return 0;
 }
 
+#define SWEET_A80211_MAX_FILTER_SSIDS 10u
+
+struct sweet_a80211_scan_filter {
+	uint32_t ssidCount;
+	uint8_t  ssidLens[SWEET_A80211_MAX_FILTER_SSIDS];
+	uint8_t  ssids[SWEET_A80211_MAX_FILTER_SSIDS][32];
+	bool     hasBssid;
+	uint8_t  bssid[6];
+};
+
+A80211_TESTABLE void
+sweet_a80211_filter_add_ssid(struct sweet_a80211_scan_filter *out, const uint8_t *ssid, uint32_t len)
+{
+	if (!out || !ssid || len == 0u || len > 32u) return;
+	for (uint32_t i = 0u; i < out->ssidCount; ++i) {
+		if (out->ssidLens[i] == (uint8_t)len && memcmp(out->ssids[i], ssid, len) == 0) {
+			return;
+		}
+	}
+	if (out->ssidCount < SWEET_A80211_MAX_FILTER_SSIDS) {
+		uint32_t slot = out->ssidCount++;
+		out->ssidLens[slot] = (uint8_t)len;
+		memcpy(out->ssids[slot], ssid, len);
+	}
+}
+
+A80211_TESTABLE void
+sweet_a80211_extract_scan_filter(const struct sweet_a80211_scan_request *asked,
+    struct sweet_a80211_scan_filter *out)
+{
+	if (!out) return;
+	memset(out, 0, sizeof(*out));
+	if (!asked) return;
+	uint8_t bOr = 0u, bAnd = 0xffu;
+	for (uint32_t i = 0u; i < 6u; ++i) {
+		bOr  |= asked->bssid[i];
+		bAnd &= asked->bssid[i];
+	}
+	/* Ignore both all-zero and broadcast ff:ff:ff:ff:ff:ff wildcard BSSIDs. */
+	if (bOr != 0u && bAnd != 0xffu) {
+		out->hasBssid = true;
+		memcpy(out->bssid, asked->bssid, 6u);
+	}
+	if (asked->ssid_length > 0u && asked->ssid_length <= 32u) {
+		sweet_a80211_filter_add_ssid(out, asked->ssid, asked->ssid_length);
+	}
+	/* Also extract iOS multi-SSID scan list names[i][56] ({len, ssid[32]} or {ver=1, len, ssid[32]}). */
+	uint32_t ncnt = (asked->name_count <= SWEET_A80211_MAX_FILTER_SSIDS)
+	    ? asked->name_count : SWEET_A80211_MAX_FILTER_SSIDS;
+	for (uint32_t i = 0u; i < ncnt; ++i) {
+		const uint8_t *e = asked->names[i];
+		uint32_t w0 = (uint32_t)e[0] | ((uint32_t)e[1] << 8) | ((uint32_t)e[2] << 16) | ((uint32_t)e[3] << 24);
+		uint32_t w1 = (uint32_t)e[4] | ((uint32_t)e[5] << 8) | ((uint32_t)e[6] << 16) | ((uint32_t)e[7] << 24);
+		if (w0 == 1u && w1 > 0u && w1 <= 32u && e[8] != 0u) {
+			sweet_a80211_filter_add_ssid(out, e + 8u, w1);
+		} else if (w0 > 0u && w0 <= 32u && e[4] != 0u) {
+			sweet_a80211_filter_add_ssid(out, e + 4u, w0);
+		}
+	}
+}
+
+A80211_TESTABLE bool
+sweet_a80211_bss_matches_filter(const SweetWifiBss *bss, const struct sweet_a80211_scan_filter *filter)
+{
+	if (!bss) return false;
+	if (!filter) return true;
+	if (filter->hasBssid && memcmp(bss->bssid, filter->bssid, 6u) != 0) {
+		return false;
+	}
+	if (filter->ssidCount == 0u) {
+		return true;
+	}
+	for (uint32_t i = 0u; i < filter->ssidCount; ++i) {
+		if (bss->ssidLen == filter->ssidLens[i] &&
+		    memcmp(bss->ssidRaw, filter->ssids[i], bss->ssidLen) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
 A80211_TESTABLE uint32_t
 sweet_a80211_extract_scan_ssid(const struct sweet_a80211_scan_request *asked, uint8_t ssidOut[32])
 {
 	if (!asked || !ssidOut) return 0u;
 	memset(ssidOut, 0, 32u);
-	if (asked->ssid_length > 0u && asked->ssid_length <= 32u) {
-		memcpy(ssidOut, asked->ssid, asked->ssid_length);
-		return asked->ssid_length;
-	}
-	/* Fallback: iOS multi-SSID scan list names[0][56] (either {len, ssid[32]} or {ver=1, len, ssid[32]}). */
-	if (asked->name_count > 0u) {
-		const uint8_t *e = asked->names[0];
-		uint32_t w0 = (uint32_t)e[0] | ((uint32_t)e[1] << 8) | ((uint32_t)e[2] << 16) | ((uint32_t)e[3] << 24);
-		uint32_t w1 = (uint32_t)e[4] | ((uint32_t)e[5] << 8) | ((uint32_t)e[6] << 16) | ((uint32_t)e[7] << 24);
-		if (w0 == 1u && w1 > 0u && w1 <= 32u && e[8] != 0u) {
-			memcpy(ssidOut, e + 8u, w1);
-			return w1;
-		}
-		if (w0 > 0u && w0 <= 32u && e[4] != 0u) {
-			memcpy(ssidOut, e + 4u, w0);
-			return w0;
-		}
-	}
-	return 0u;
+	struct sweet_a80211_scan_filter f;
+	sweet_a80211_extract_scan_filter(asked, &f);
+	if (f.ssidCount == 0u) return 0u;
+	memcpy(ssidOut, f.ssids[0], f.ssidLens[0]);
+	return (uint32_t)f.ssidLens[0];
 }
 
 A80211_TESTABLE uint32_t
@@ -471,6 +539,9 @@ static bool     g_sta_scan_passive   = false;
 static bool     g_sta_scan_in_flight = false;
 static uint8_t  g_sta_scan_ssid[32];
 static uint32_t g_sta_scan_ssid_len  = 0u;
+static struct sweet_a80211_scan_filter g_sta_scan_filter;
+static struct sweet_a80211_scan_filter g_sta_active_scan_filter;
+static struct sweet_a80211_scan_filter g_a80211_read_filter;
 static uint8_t  g_last_dir_ssid[32];
 static uint32_t g_last_dir_ssid_len  = 0u;
 static uint32_t g_last_dir_hit_logs  = 0u;
@@ -537,6 +608,10 @@ sweet_apple80211_on_driver_event(uint8_t evType, int32_t statusOrReason)
 		 * (e.g. hidden-SSID directed scan preempting a background scan) or radio is powered off. */
 		bool superseded = ((g_sta_work_mask & kStaWorkScan) != 0u) || !g_sta_powered;
 		if (!superseded) {
+			/* Commit the completed scan's directed SSID/BSSID filter so GET 11 (SCAN_RESULT)
+			 * returns ONLY matching BSSes on directed scans (iOS WiFiKit "Other Network" requires
+			 * [scanResults count] == 1; returning unrelated APs triggers "Network Not Found"). */
+			g_a80211_read_filter = g_sta_active_scan_filter;
 			a80211_reset_all_cursors_locked();
 		}
 		lck_mtx_unlock(&g_a80211_lock);
@@ -617,6 +692,7 @@ sweet_wifi_sta_worker(void *arg, __unused wait_result_t wr)
 			g_sta_work_mask &= ~kStaWorkPower;
 			if (!want) {
 				g_sta_work_mask &= ~(kStaWorkJoin | kStaWorkScan | kStaWorkScanCached);
+				memset(&g_a80211_read_filter, 0, sizeof(g_a80211_read_filter));
 			}
 			g_sta_powered = want;
 			lck_mtx_unlock(&g_a80211_lock);
@@ -676,6 +752,7 @@ sweet_wifi_sta_worker(void *arg, __unused wait_result_t wr)
 			if (cnt > 0u) memcpy(freqs, g_sta_scan_freqs, cnt * sizeof(uint16_t));
 			if (ssidLen > 32u) ssidLen = 32u;
 			if (ssidLen > 0u) memcpy(scanSsid, g_sta_scan_ssid, ssidLen);
+			g_sta_active_scan_filter = g_sta_scan_filter;
 			g_sta_work_mask &= ~kStaWorkScan;
 			bool powered = g_sta_powered;
 			if (powered) g_sta_scan_in_flight = true;
@@ -775,10 +852,10 @@ a80211_give_bss(const struct sweet_a80211_req *req, const SweetWifiBss *bss, uin
 	lck_mtx_unlock(&g_a80211_lock);
 	if (logHit) {
 		SWEET_LOG_INFO(
-		    "SWEET WIFI: planID=W5 phase=a80211-scan-hit idx=%u reqlen=%u in_ie=%u out_ie=%u cap=%#x ch=%u rssi=%d sec=%u\n",
+		    "SWEET WIFI: planID=W5 phase=a80211-scan-hit idx=%u reqlen=%u in_ie=%u out_ie=%u cap=%#x ch=%u rssi=%d flags=%#x\n",
 		    idx, (unsigned)req->req_len, (unsigned)inIeLen, (unsigned)res->elements_length,
 		    (unsigned)res->capability, (unsigned)res->channel.channel, (int)res->rssi,
-		    (unsigned)bss->security);
+		    (unsigned)res->flags);
 	}
 	int err = a80211_give(req, res, sizeof(*res));
 	kfree_data(res, sizeof(*res));
@@ -874,11 +951,25 @@ a80211_handle_get(struct sweet_a80211_req *req)
 		SweetWifiBss *bss = (SweetWifiBss *)kalloc_data(sizeof(*bss), Z_WAITOK | Z_ZERO);
 		if (!bss) return ENOMEM;
 		int pid = proc_selfpid();
+		struct sweet_a80211_scan_filter filter;
 		lck_mtx_lock(&g_a80211_lock);
-		uint32_t *cur = a80211_cursor_locked(pid);
-		uint32_t idx = (*cur)++;
+		filter = g_a80211_read_filter;
 		lck_mtx_unlock(&g_a80211_lock);
-		int err = sweet_wcn3990_copy_bss(idx, bss) ? a80211_give_bss(req, bss, idx) : EIO;
+		int err = EIO;
+		for (;;) {
+			lck_mtx_lock(&g_a80211_lock);
+			uint32_t *cur = a80211_cursor_locked(pid);
+			uint32_t idx = (*cur)++;
+			lck_mtx_unlock(&g_a80211_lock);
+			if (!sweet_wcn3990_copy_bss(idx, bss)) {
+				err = EIO;
+				break;
+			}
+			if (sweet_a80211_bss_matches_filter(bss, &filter)) {
+				err = a80211_give_bss(req, bss, idx);
+				break;
+			}
+		}
 		kfree_data(bss, sizeof(*bss));
 		return err;
 	}
@@ -977,9 +1068,10 @@ a80211_handle_set(const struct sweet_a80211_req *req)
 		bool isCached = false;
 		uint8_t scanSsid[32];
 		uint32_t scanSsidLen = 0u;
+		struct sweet_a80211_scan_filter scanFilter;
+		memset(&scanFilter, 0, sizeof(scanFilter));
 		uint32_t rawScanType = 1u;
 		uint64_t rawScanFlags = 0ULL;
-		bool rawHasBssid = false;
 		int err = 0;
 
 		if (req->req_type == 10) {
@@ -991,14 +1083,15 @@ a80211_handle_set(const struct sweet_a80211_req *req)
 			if (err == 0) {
 				rawScanType  = asked->scan_type;
 				rawScanFlags = asked->flags;
-				uint8_t bOr = 0u;
-				for (uint32_t i = 0u; i < 6u; ++i) bOr |= asked->bssid[i];
-				rawHasBssid  = (bOr != 0u);
 				isCached = (asked->scan_type == 3u);
 				err = sweet_a80211_parse_scan_req(asked, freqs, &fcnt, &passive);
 				if (err == 0) {
-					scanSsidLen = sweet_a80211_extract_scan_ssid(asked, scanSsid);
-					if (scanSsidLen > 0u) passive = false;
+					sweet_a80211_extract_scan_filter(asked, &scanFilter);
+					if (scanFilter.ssidCount > 0u) {
+						scanSsidLen = scanFilter.ssidLens[0];
+						memcpy(scanSsid, scanFilter.ssids[0], scanSsidLen);
+						passive = false;
+					}
 				}
 			}
 			kfree_data(asked, sizeof(*asked));
@@ -1020,15 +1113,18 @@ a80211_handle_set(const struct sweet_a80211_req *req)
 				rawScanType = stype;
 				isCached = (stype == 3u);
 				passive  = (stype == 2u);
-				for (uint32_t i = 0u; i < scnt && i < 10u; ++i) {
+				for (uint32_t i = 0u; i < scnt && i < SWEET_A80211_MAX_FILTER_SSIDS; ++i) {
 					const uint8_t *e = raw + 0x00cu + i * 40u;
 					uint32_t sl = 0u;
 					memcpy(&sl, e + 4u, 4u);
-					if (sl > 0u && sl <= 32u && scanSsidLen == 0u) {
-						memcpy(scanSsid, e + 8u, sl);
-						scanSsidLen = sl;
-						passive = false;
+					if (sl > 0u && sl <= 32u) {
+						sweet_a80211_filter_add_ssid(&scanFilter, e + 8u, sl);
 					}
+				}
+				if (scanFilter.ssidCount > 0u) {
+					scanSsidLen = scanFilter.ssidLens[0];
+					memcpy(scanSsid, scanFilter.ssids[0], scanSsidLen);
+					passive = false;
 				}
 				if (ccnt > 0u && ccnt <= 64u) {
 					for (uint32_t i = 0u; i < ccnt &&
@@ -1053,6 +1149,7 @@ a80211_handle_set(const struct sweet_a80211_req *req)
 				lck_mtx_unlock(&g_a80211_lock);
 				return ENETDOWN;
 			}
+			g_a80211_read_filter = scanFilter;
 			*a80211_cursor_locked(pid) = 0u;
 			g_sta_work_mask |= kStaWorkScanCached;
 			thread_wakeup(&g_sta_work_chan);
@@ -1069,6 +1166,7 @@ a80211_handle_set(const struct sweet_a80211_req *req)
 		g_sta_scan_count     = fcnt;
 		g_sta_scan_passive   = passive;
 		g_sta_scan_ssid_len  = scanSsidLen;
+		g_sta_scan_filter    = scanFilter;
 		if (scanSsidLen > 0u) {
 			memcpy(g_sta_scan_ssid, scanSsid, scanSsidLen);
 			memcpy(g_last_dir_ssid, scanSsid, scanSsidLen);
@@ -1083,9 +1181,10 @@ a80211_handle_set(const struct sweet_a80211_req *req)
 		lck_mtx_unlock(&g_a80211_lock);
 		if (scanSsidLen > 0u) {
 			SWEET_LOG_INFO(
-			    "SWEET WIFI: planID=W5 phase=a80211-scan-dir req=%d type=%u chans=%u slen=%u bssid=%u flags=%#llx\n",
+			    "SWEET WIFI: planID=W5 phase=a80211-scan-dir req=%d type=%u chans=%u slen=%u scnt=%u bssid=%u flags=%#llx\n",
 			    (int)req->req_type, (unsigned)rawScanType, (unsigned)fcnt,
-			    (unsigned)scanSsidLen, rawHasBssid ? 1u : 0u, (unsigned long long)rawScanFlags);
+			    (unsigned)scanSsidLen, (unsigned)scanFilter.ssidCount,
+			    scanFilter.hasBssid ? 1u : 0u, (unsigned long long)rawScanFlags);
 		}
 		if (needCancel) {
 			sweet_wcn3990_cancel_scan();
@@ -1157,8 +1256,9 @@ a80211_handle_set(const struct sweet_a80211_req *req)
 		lck_mtx_unlock(&g_a80211_lock);
 		sweet_wcn3990_cancel_scan();
 		return 0;
-	case 90: /* SCANCACHE_CLEAR: reset per-PID scan cursors without wiping live AP table */
+	case 90: /* SCANCACHE_CLEAR: reset per-PID scan cursors & read filter without wiping live AP table */
 		lck_mtx_lock(&g_a80211_lock);
+		memset(&g_a80211_read_filter, 0, sizeof(g_a80211_read_filter));
 		a80211_reset_all_cursors_locked();
 		lck_mtx_unlock(&g_a80211_lock);
 		return 0;

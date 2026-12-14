@@ -46,6 +46,10 @@ typedef struct {
 	uint16_t flags;
 } SweetWifiChan;
 
+enum {
+	kSweetWifiBssFlagProbeResp = (1u << 0),
+};
+
 typedef struct {
 	uint8_t  bssid[6];
 	uint16_t freqMhz;
@@ -53,6 +57,7 @@ typedef struct {
 	uint8_t  channel;
 	uint8_t  security;
 	uint8_t  ssidLen;
+	uint8_t  flags;
 	uint8_t  ssidRaw[32];
 	uint16_t beaconInterval;
 	uint16_t capInfo;

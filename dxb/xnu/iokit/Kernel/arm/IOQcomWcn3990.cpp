@@ -240,6 +240,7 @@ ioQcomWcnParseBeaconOrProbe(const uint8_t *frame, uint32_t frameLen,
 	out->beaconInterval = wcnLe16(frame + 32u);
 	uint16_t capab      = wcnLe16(frame + 34u);
 	out->capInfo        = capab;
+	out->fromProbeResp  = (fsub == 5u);
 	uint32_t rawIeLen   = frameLen - 36u;
 	if (rawIeLen > sizeof(out->ies)) rawIeLen = (uint32_t)sizeof(out->ies);
 	if (rawIeLen > 0u) {
@@ -2631,6 +2632,7 @@ IOQcomWcn3990::recordScanBss(const WcnScanBss &bss)
 			fBssList[i].seenCount++;
 			fBssList[i].lastSeenMs = nowMs;
 			if (bss.rssiDbm > fBssList[i].rssiDbm) fBssList[i].rssiDbm = bss.rssiDbm;
+			if (bss.fromProbeResp) fBssList[i].fromProbeResp = true;
 			bool revealed = false;
 			if (fBssList[i].ssidLen == 0u && bss.ssidLen > 0u) {
 				fBssList[i].ssidLen = bss.ssidLen;
@@ -4531,6 +4533,7 @@ wcnFillBridgeBss(const WcnScanBss &src, uint32_t ageMs, SweetWifiBss *dst)
 	dst->channel        = src.channel;
 	dst->security       = src.security;
 	dst->ssidLen        = src.ssidLen;
+	dst->flags          = src.fromProbeResp ? (uint8_t)kSweetWifiBssFlagProbeResp : 0u;
 	if (src.ssidLen > 0u) memcpy(dst->ssidRaw, src.ssidRaw, src.ssidLen);
 	dst->beaconInterval = src.beaconInterval ? src.beaconInterval : 100u;
 	dst->capInfo        = src.capInfo;

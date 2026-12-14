@@ -51,6 +51,8 @@ assert 'phase=a80211-assoc' in a80211_c and 'case 106:' in a80211_c and 'case 86
 assert 'kStaWorkScanCached' in a80211_c
 assert 'inIeLen > 0u && inIeLen < callerRoom' in a80211_c
 assert 'phase=a80211-scan-dir' in a80211_c and 'phase=a80211-scan-hit' in a80211_c
+assert 'sweet_a80211_bss_matches_filter(' in a80211_c and 'g_a80211_read_filter' in a80211_c
+assert 'kSweetWifiBssFlagProbeResp' in a80211_c and 'fromProbeResp' in wcn_cpp
 assert 'phase=sta-leave' in wcn_cpp and 'kWcnWmiCmdPeerFlushTids' in wcn_cpp
 assert 'phase=scan-prune' in wcn_cpp and 'phase=sta-join-early' in wcn_cpp
 assert 'fJoinM4TxDone' in wcn_cpp, "M4 completion must be event-driven via HTT_T2H_TX_COMPL_IND!"
@@ -102,6 +104,7 @@ int main(void) {
     bss.freqMhz = 2437; bss.rssiDbm = -58; bss.channel = 6; bss.security = kSweetWifiSecWpa2;
     bss.ssidLen = 7; memcpy(bss.ssidRaw, "HomeNet", 7);
     bss.beaconInterval = 100; bss.capInfo = 0x0411; bss.ageMs = 250;
+    bss.flags = kSweetWifiBssFlagProbeResp;
     /* IE 1 (Supported Rates: 1, 2, 5.5, 11, 24, 54 Mbps) + IE 48 (RSN stub) */
     uint8_t ies[] = { 1, 6, 0x82, 0x84, 0x8b, 0x96, 0x30, 0x6c, 48, 4, 1, 0, 0, 0 };
     bss.ieLen = (uint16_t)sizeof(ies);
@@ -110,6 +113,7 @@ int main(void) {
     struct sweet_a80211_scan_result sr;
     sweet_a80211_fill_scan_result(&bss, 1024, &sr);
     assert(sr.version == 1 && sr.channel.channel == 6 && sr.rssi == -58 && sr.snr == 37);
+    assert(sr.flags == 0x01u); /* SCAN_RESULT_FROM_PROBE_RSP */
     assert(sr.ssid_length == 7 && memcmp(sr.ssid, "HomeNet", 7) == 0 && sr.age_ms == 250);
     assert(sr.elements_length == sizeof(ies) && memcmp(sr.elements, ies, sizeof(ies)) == 0);
     assert(sr.rate_count == 6 && sr.rates[0] == 1 && sr.rates[4] == 24 && sr.rates[5] == 54);
@@ -156,12 +160,36 @@ int main(void) {
     sreq.channel_count = 80;
     assert(sweet_a80211_parse_scan_req(&sreq, freqs, &fcnt, &passive) == 0 && fcnt == 0);
 
-    /* 5b. Hidden SSID extraction (primary ssid + names[0] fallback) */
+    /* 5b. Hidden SSID extraction & directed scan result filtering */
     uint8_t extracted[32];
+    struct sweet_a80211_scan_filter filt;
     memset(&sreq, 0, sizeof(sreq));
     sreq.ssid_length = 7;
     memcpy(sreq.ssid, "_123asd", 7);
+    memset(sreq.bssid, 0xff, 6); /* broadcast BSSID must be treated as wildcard */
     assert(sweet_a80211_extract_scan_ssid(&sreq, extracted) == 7u && memcmp(extracted, "_123asd", 7) == 0);
+    sweet_a80211_extract_scan_filter(&sreq, &filt);
+    assert(filt.ssidCount == 1u && !filt.hasBssid);
+    /* Directed scan filter must accept matching SSID and reject unrelated neighbor APs! */
+    SweetWifiBss hiddenBss, otherBss;
+    memset(&hiddenBss, 0, sizeof(hiddenBss));
+    memset(&otherBss, 0, sizeof(otherBss));
+    hiddenBss.ssidLen = 7; memcpy(hiddenBss.ssidRaw, "_123asd", 7); memcpy(hiddenBss.bssid, bmac, 6);
+    otherBss.ssidLen  = 7; memcpy(otherBss.ssidRaw, "HomeNet", 7);
+    assert(sweet_a80211_bss_matches_filter(&hiddenBss, &filt));
+    assert(!sweet_a80211_bss_matches_filter(&otherBss, &filt));
+    /* Empty broadcast filter matches all BSSes */
+    struct sweet_a80211_scan_filter emptyFilt;
+    memset(&emptyFilt, 0, sizeof(emptyFilt));
+    assert(sweet_a80211_bss_matches_filter(&hiddenBss, &emptyFilt));
+    assert(sweet_a80211_bss_matches_filter(&otherBss, &emptyFilt));
+    /* Specific BSSID filter */
+    memcpy(sreq.bssid, bmac, 6);
+    sweet_a80211_extract_scan_filter(&sreq, &filt);
+    assert(filt.hasBssid && sweet_a80211_bss_matches_filter(&hiddenBss, &filt));
+    hiddenBss.bssid[5] ^= 1u;
+    assert(!sweet_a80211_bss_matches_filter(&hiddenBss, &filt));
+    /* Multi-SSID names[] extraction */
     memset(&sreq, 0, sizeof(sreq));
     sreq.name_count = 1;
     sreq.names[0][0] = 1; /* version=1 */
@@ -195,6 +223,8 @@ MUTATIONS = [
     ("M8_wrong_eauth_code", "if (err == 80 /* EAUTH */) return 21u;", "if (err == 80 /* EAUTH */) return 2u;"),
     ("M9_wrong_run_state", "case 5u: return 4u; /* RUN */", "case 5u: return 5u; /* RUN */"),
     ("M10_allow_empty_6g_scan", "if (n == 0u) return EINVAL;", "if (n == 99u) return EINVAL;"),
+    ("M11_skip_directed_filter", "if (filter->ssidCount == 0u) {\n\t\treturn true;\n\t}", "if (filter->ssidCount >= 0u) { return true; }"),
+    ("M12_skip_probe_flag", "((bss->flags & kSweetWifiBssFlagProbeResp) != 0u) ? 0x01u : 0x00u", "0x00u"),
 ]
 
 def run_test(c_src_text, td, sanitize=True):
