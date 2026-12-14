@@ -159,7 +159,7 @@ export UNIXNU_SDK_BUILD="22G74"
 export UNIXNU_PLATFORM_PATH="$FAKEROOT/Platform"
 export CROSS_CLANG="$TOOLCHAIN/llvm/bin/clang"
 export DARWIN_TRIPLE="arm64-apple-macos13.5"
-export CROSS_EXTRA_FLAGS="-mllvm -disable-atexit-based-global-dtor-lowering"
+export CROSS_EXTRA_FLAGS="-mcpu=generic -mllvm -disable-atexit-based-global-dtor-lowering -D__ARM_ARCH_8_2__=1"
 export CCC_OVERRIDE_OPTIONS="# +-w"
 export PLATFORM="MacOSX"
 export HOST_CC="$CLT_PREFIX/bin/xnu-host-cc"
@@ -207,6 +207,29 @@ if ! grep -Fq '#define NO_KEXTD 1' "$NO_KEXTD_H"; then
 	echo "ERROR: NO_KEXTD=1 missing in $NO_KEXTD_H" >&2
 	exit 1
 fi
+
+# Audit __TEXT_EXEC for non-HINT ARMv8.3+ PAUTH instructions (0xdac1xxxx, e.g. xpaci)
+# that trap with ESR=0x02000000 on ARMv8.2-A SM8150 when Clang defaults to apple-m1.
+python3 - "$KERNEL_OUT" <<'PY'
+import pathlib, struct, sys
+d = pathlib.Path(sys.argv[1]).read_bytes()
+off = 32
+ncmds = struct.unpack_from("<I", d, 16)[0]
+te = None
+for _ in range(ncmds):
+    cmd, cs = struct.unpack_from("<II", d, off)
+    if cmd == 0x19 and d[off+8:off+24].startswith(b"__TEXT_EXEC\x00"):
+        te = struct.unpack_from("<4Q", d, off+24)
+        break
+    off += cs
+assert te is not None, "__TEXT_EXEC segment missing"
+vm, vs, fo, fs = te
+words = struct.unpack(f"<{fs // 4}I", d[fo:fo+fs])
+pauth = [vm + i * 4 for i, w in enumerate(words) if (w & 0xffff0000) == 0xdac10000]
+if pauth:
+    print(f"ERROR: found {len(pauth)} illegal ARMv8.3+ PAUTH insns in __TEXT_EXEC (first: {pauth[0]:#x})", file=sys.stderr)
+    sys.exit(1)
+PY
 
 T1="$(date +%s)"
 SHA="$(sha256sum "$KERNEL_OUT" | awk '{print $1}')"
