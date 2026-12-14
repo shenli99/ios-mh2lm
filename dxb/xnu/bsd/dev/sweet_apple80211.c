@@ -453,6 +453,9 @@ sweet_a80211_bss_matches_filter(const SweetWifiBss *bss, const struct sweet_a802
 		return false;
 	}
 	if (filter->ssidCount == 0u) {
+		if (!filter->hasBssid && (bss->flags & kSweetWifiBssFlagHiddenBeacon) != 0u) {
+			return false;
+		}
 		return true;
 	}
 	for (uint32_t i = 0u; i < filter->ssidCount; ++i) {

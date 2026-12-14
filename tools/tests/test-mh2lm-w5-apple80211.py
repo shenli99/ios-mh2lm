@@ -180,11 +180,14 @@ int main(void) {
     otherBss.ssidLen  = 7; memcpy(otherBss.ssidRaw, "HomeNet", 7);
     assert(sweet_a80211_bss_matches_filter(&hiddenBss, &filt));
     assert(!sweet_a80211_bss_matches_filter(&otherBss, &filt));
-    /* Empty broadcast filter matches all BSSes */
+    /* Empty broadcast filter matches normal BSSes, but must NOT leak hidden-beacon APs! */
     struct sweet_a80211_scan_filter emptyFilt;
     memset(&emptyFilt, 0, sizeof(emptyFilt));
     assert(sweet_a80211_bss_matches_filter(&hiddenBss, &emptyFilt));
     assert(sweet_a80211_bss_matches_filter(&otherBss, &emptyFilt));
+    hiddenBss.flags = kSweetWifiBssFlagProbeResp | kSweetWifiBssFlagHiddenBeacon;
+    assert(!sweet_a80211_bss_matches_filter(&hiddenBss, &emptyFilt));
+    assert(sweet_a80211_bss_matches_filter(&hiddenBss, &filt));
     /* Specific BSSID filter */
     memcpy(sreq.bssid, bmac, 6);
     sweet_a80211_extract_scan_filter(&sreq, &filt);
@@ -225,8 +228,9 @@ MUTATIONS = [
     ("M8_wrong_eauth_code", "if (err == 80 /* EAUTH */) return 21u;", "if (err == 80 /* EAUTH */) return 2u;"),
     ("M9_wrong_run_state", "case 5u: return 4u; /* RUN */", "case 5u: return 5u; /* RUN */"),
     ("M10_allow_empty_6g_scan", "if (n == 0u) return EINVAL;", "if (n == 99u) return EINVAL;"),
-    ("M11_skip_directed_filter", "if (filter->ssidCount == 0u) {\n\t\treturn true;\n\t}", "if (filter->ssidCount >= 0u) { return true; }"),
+    ("M11_skip_directed_filter", "if (filter->ssidCount == 0u) {", "if (filter->ssidCount >= 0u) { return true; } if (0) {"),
     ("M12_skip_probe_flag", "((bss->flags & kSweetWifiBssFlagProbeResp) != 0u) ? 0x01u : 0x00u", "0x00u"),
+    ("M13_leak_hidden_on_bcast", "if (!filter->hasBssid && (bss->flags & kSweetWifiBssFlagHiddenBeacon) != 0u) {", "if (false) {"),
 ]
 
 def run_test(c_src_text, td, sanitize=True):

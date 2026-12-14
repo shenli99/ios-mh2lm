@@ -1110,6 +1110,7 @@ jobs:
             require_marker xnu/bsd/dev/sweet_apple80211.c 'phase=a80211-scan-dir'
             require_marker xnu/bsd/dev/sweet_apple80211.c 'sweet_a80211_bss_matches_filter('
             require_marker xnu/bsd/dev/sweet_apple80211.c 'kSweetWifiBssFlagProbeResp'
+            require_marker xnu/bsd/dev/sweet_apple80211.c 'kSweetWifiBssFlagHiddenBeacon'
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'phase=sta-leave'
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'phase=scan-prune'
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'phase=sta-join-early'

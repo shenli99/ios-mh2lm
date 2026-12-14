@@ -326,6 +326,7 @@ struct WcnScanBss {
 	bool     hasPmfRequired;
 	bool     hasSha256Akm;
 	bool     fromProbeResp;
+	bool     hiddenBeacon;
 	uint64_t lastSeenMs;
 	uint32_t seenCount;
 };

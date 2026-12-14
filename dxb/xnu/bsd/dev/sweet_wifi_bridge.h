@@ -47,7 +47,8 @@ typedef struct {
 } SweetWifiChan;
 
 enum {
-	kSweetWifiBssFlagProbeResp = (1u << 0),
+	kSweetWifiBssFlagProbeResp    = (1u << 0),
+	kSweetWifiBssFlagHiddenBeacon = (1u << 1),
 };
 
 typedef struct {
