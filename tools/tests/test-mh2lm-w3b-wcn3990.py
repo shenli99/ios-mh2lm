@@ -1093,6 +1093,7 @@ public:
 	bool sawStartScan = false;
 	bool sawReqStats = false;
 	bool sawVdevDelete = false;
+	bool sawPdevSuspend = false;
 	uint32_t initChunkCount = 0;
 
 	/* W4a simulated AP / HTT64 state */
@@ -1646,6 +1647,14 @@ public:
 			} else if (cmdId == kWcnWmiCmdVdevDelete) {
 				sawVdevDelete = true;
 				if (wantCreditUpdate) injectCreditOnly(1u, 1u);
+			} else if (cmdId == kWcnWmiCmdPdevSuspend) {
+				assert(tlvLen == 8u && rdLe16(tlv + 0) == 4u && rdLe16(tlv + 2) == kWcnWmiTagPdevSuspendCmd);
+				assert(rdLe32(tlv + 4) == kWcnWmiPdevSuspendDisableIntr);
+				sawPdevSuspend = true;
+				uint8_t sc[4] = {};
+				wrLe16(sc + 0, kWcnHtcMsgSendSuspendComplete);
+				injectCe2Rx(0u, sc, sizeof(sc));
+				if (wantCreditUpdate) injectCreditOnly(1u, 1u);
 			}
 		} else if (ceIdx == 4u && eid == 2u && payLen >= 4u) {
 			uint8_t msgType = pay[0];
@@ -1937,7 +1946,7 @@ static void runT4W4aStaJoinAndDataPlane(void)
 	assert(drv.getStaState() == kWcnStaInit && linkDowns == 1u);
 
 	drv.stop(false, true);
-	assert(drv.sawVdevDelete);
+	assert(drv.sawVdevDelete && drv.sawPdevSuspend);
 	IOQcomIcnssSnapshot isnap;
 	assert(icnss->copySnapshot(&isnap) == kIOReturnSuccess);
 	assert(isnap.dmaLiveCount == 0u && isnap.dmaLiveBytes == 0u);
@@ -1951,7 +1960,7 @@ static void runT4W4aStaJoinAndDataPlane(void)
 		drv2.copySnapshot(&snap2);
 		assert(snap2.runtimeActive && !drv2.sawStartScan);
 		drv2.stop(false, true);
-		assert(drv2.sawVdevDelete);
+		assert(drv2.sawVdevDelete && drv2.sawPdevSuspend);
 		assert(icnss->copySnapshot(&isnap) == kIOReturnSuccess);
 		assert(isnap.dmaLiveCount == 0u && isnap.dmaLiveBytes == 0u);
 	}
@@ -2274,6 +2283,9 @@ MUTATIONS = [
     ("M40_skip_bip_bcast_check",
      "if (bcastDa && fJoinPmfActive && fJoinIgtkReady) {",
      "if (false && bcastDa && fJoinPmfActive && fJoinIgtkReady) {"),
+    ("M41_skip_pdev_suspend",
+     "wmiSendCmd(kWcnWmiCmdPdevSuspend, suspTlv, suspLen) == kIOReturnSuccess",
+     "false"),
 ]
 
 killed = 0

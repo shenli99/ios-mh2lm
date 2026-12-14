@@ -688,6 +688,11 @@ IOQcomWcn3990::handleHtcControlRx(const uint8_t *payload, uint32_t len)
 		fConnRespValid  = true;
 		IOLockUnlock(fStateLock);
 		wakeWaiters(kWcnWaitCtrl);
+	} else if (msgId == kWcnHtcMsgSendSuspendComplete) {
+		IOLockLock(fStateLock);
+		fHtcSuspendComplete = true;
+		IOLockUnlock(fStateLock);
+		wakeWaiters(kWcnWaitCtrl);
 	}
 }
 

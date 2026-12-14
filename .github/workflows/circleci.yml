@@ -1155,7 +1155,10 @@ jobs:
             # W7b: True Wi-Fi OFF (WLAN_MODE=OFF + 0 DMA) & seamless resume (WLAN_CFG -> WLAN_MODE=MISSION).
             require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'IOQcomICNSS::enableWlanForResume('
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990Bridge.cpp 'sweet_wcn3990_set_radio_power('
-            require_marker xnu/bsd/dev/sweet_apple80211.c 'sweet_wcn3990_set_radio_power(false)'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990Codec.cpp 'ioQcomWcnEncodeWmiPdevSuspend('
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990Transport.cpp 'kWcnHtcMsgSendSuspendComplete'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'phase=pdev-suspend'
+            require_marker xnu/bsd/dev/sweet_apple80211.c 'sweet_wcn3990_set_radio_power(want)'
             # W7c: WPA3-SAE (Dragonfly NIST P-256 / Group 19) + 802.11w PMF (IGTK KDE + BIP-CMAC-128 MMIE).
             require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomSaeCrypto.cpp'
             require_marker xnu/iokit/Kernel/arm/IOQcomSaeCrypto.h 'ioQcomSaeDerivePweP256('

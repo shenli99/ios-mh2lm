@@ -534,6 +534,7 @@ static uint32_t g_a80211_cursor_rr   = 0u;
 static uint32_t g_a80211_join_result = 0u;
 static bool     g_sta_powered        = true;
 static bool     g_sta_want_power     = true;
+static bool     g_sta_power_changing = false;
 static bool     g_sta_started        = false;
 static uint32_t g_sta_work_mask      = 0u;
 static uint32_t g_sta_work_chan      = 0u;
@@ -698,17 +699,22 @@ sweet_wifi_sta_worker(void *arg, __unused wait_result_t wr)
 		if ((work & kStaWorkPower) != 0u) {
 			bool want = g_sta_want_power;
 			g_sta_work_mask &= ~kStaWorkPower;
+			g_sta_power_changing = true;
 			if (!want) {
 				g_sta_work_mask &= ~(kStaWorkJoin | kStaWorkScan | kStaWorkScanCached);
 				memset(&g_a80211_read_filter, 0, sizeof(g_a80211_read_filter));
 			}
 			g_sta_powered = want;
 			lck_mtx_unlock(&g_a80211_lock);
-			if (!want) {
-				(void)sweet_wcn3990_set_radio_power(false);
-			} else {
-				(void)sweet_wcn3990_set_radio_power(true);
+			int prc = sweet_wcn3990_set_radio_power(want);
+			lck_mtx_lock(&g_a80211_lock);
+			g_sta_power_changing = false;
+			if (want && prc != 0) {
+				g_sta_powered    = false;
+				g_sta_want_power = false;
+				want             = false;
 			}
+			lck_mtx_unlock(&g_a80211_lock);
 			struct sweet_a80211_power_changed pc = { 1u, want ? 1u : 0u };
 			a80211_post_event(kSweetA80211EvPowerChanged, &pc, (uint32_t)sizeof(pc));
 			continue;
@@ -1083,7 +1089,10 @@ a80211_handle_set(const struct sweet_a80211_req *req)
 	switch (req->req_type) {
 	case 10:   /* SCAN_REQ */
 	case 86: { /* SCAN_REQ_MULTIPLE */
-		if (!sweet_wcn3990_is_ready()) return EBUSY;
+		lck_mtx_lock(&g_a80211_lock);
+		bool resuming = g_sta_want_power && (g_sta_power_changing || (g_sta_work_mask & kStaWorkPower) != 0u);
+		lck_mtx_unlock(&g_a80211_lock);
+		if (!sweet_wcn3990_is_ready() && !resuming) return EBUSY;
 		uint16_t freqs[64];
 		uint32_t fcnt = 0u;
 		bool passive = false;
@@ -1221,8 +1230,9 @@ a80211_handle_set(const struct sweet_a80211_req *req)
 		bool want = (asked.state[0] != 0u);
 		lck_mtx_lock(&g_a80211_lock);
 		/* Update g_sta_powered immediately so GET POWER never bounces during async worker latency! */
-		g_sta_want_power = want;
-		g_sta_powered    = want;
+		g_sta_want_power     = want;
+		g_sta_powered        = want;
+		g_sta_power_changing = true;
 		if (!want) {
 			g_sta_work_mask &= ~(kStaWorkJoin | kStaWorkScan | kStaWorkScanCached);
 		}
@@ -1236,7 +1246,10 @@ a80211_handle_set(const struct sweet_a80211_req *req)
 	}
 	case 20: { /* ASSOCIATE */
 		if (req->req_len < offsetof(struct sweet_a80211_assoc, rest)) return EINVAL;
-		if (!sweet_wcn3990_is_ready()) return EBUSY;
+		lck_mtx_lock(&g_a80211_lock);
+		bool resuming = g_sta_want_power && (g_sta_power_changing || (g_sta_work_mask & kStaWorkPower) != 0u);
+		lck_mtx_unlock(&g_a80211_lock);
+		if (!sweet_wcn3990_is_ready() && !resuming) return EBUSY;
 		struct sweet_a80211_assoc *asked =
 		    (struct sweet_a80211_assoc *)kalloc_data(sizeof(*asked), Z_WAITOK | Z_ZERO);
 		if (!asked) return ENOMEM;

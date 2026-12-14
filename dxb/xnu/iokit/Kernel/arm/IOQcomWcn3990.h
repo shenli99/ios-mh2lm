@@ -128,6 +128,7 @@ enum : uint32_t {
 	kWcnHtcMsgConnectSvc        = 2u,
 	kWcnHtcMsgConnectSvcResp    = 3u,
 	kWcnHtcMsgSetupCompleteEx   = 5u,
+	kWcnHtcMsgSendSuspendComplete = 6u,
 	kWcnHtcSvcRsvdCtrl          = 0x0001u,
 	kWcnHtcSvcWmiControl        = 0x0100u,
 	kWcnHtcSvcHttData           = 0x0300u,
@@ -159,6 +160,7 @@ enum : uint32_t {
 	kWcnWmiCmdMgmtTxSend        = 0x7008u,
 	kWcnWmiCmdStaPsMode         = 0x9001u,
 	kWcnWmiCmdStaPsParam        = 0x9002u,
+	kWcnWmiCmdPdevSuspend       = 0x11001u,
 	kWcnWmiCmdRequestStats      = 0x16001u,
 
 	kWcnWmiEvServiceReady       = 0x0001u,
@@ -218,7 +220,9 @@ enum : uint32_t {
 	kWcnWmiTagVhtRateSet        = 102u,
 	kWcnWmiTagStaPsModeCmd      = 108u,
 	kWcnWmiTagStaPsParamCmd     = 109u,
+	kWcnWmiTagPdevSuspendCmd    = 115u,
 	kWcnWmiTagRequestStatsCmd   = 143u,
+	kWcnWmiPdevSuspendDisableIntr = 1u,
 	kWcnWmiTagMgmtTxCmd         = 422u,
 	kWcnWmiTagMgmtTxComplEv     = 423u,
 	kWcnWmiStatPdev             = (1u << 2),
@@ -578,6 +582,8 @@ bool ioQcomWcnEncodeWmiStaPsMode(uint32_t vdevId, bool enable,
     uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 bool ioQcomWcnEncodeWmiStaPsParam(uint32_t vdevId, uint32_t paramId, uint32_t paramValue,
     uint8_t *buf, uint32_t cap, uint32_t *lenOut);
+bool ioQcomWcnEncodeWmiPdevSuspend(uint32_t opt,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 bool ioQcomWcnEncodeWmiScanChanList(const uint16_t *freqsMhz, uint32_t count,
     uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 bool ioQcomWcnEncodeWmiStartScan(uint32_t vdevId, uint32_t scanId,
@@ -816,6 +822,7 @@ private:
 
 	bool           fCeReady;
 	bool           fHtcReady;
+	bool           fHtcSuspendComplete;
 	uint16_t       fHtcCredits;
 	uint16_t       fHtcCreditSize;
 	uint8_t        fHtcSeq[8];

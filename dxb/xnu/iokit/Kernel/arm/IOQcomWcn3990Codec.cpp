@@ -594,6 +594,16 @@ ioQcomWcnEncodeWmiStaPsParam(uint32_t vdevId, uint32_t paramId, uint32_t paramVa
 }
 
 bool
+ioQcomWcnEncodeWmiPdevSuspend(uint32_t opt, uint8_t *buf, uint32_t cap, uint32_t *lenOut)
+{
+	if (!buf || !lenOut || cap < 8u) return false;
+	wcnPutTlvHdr(buf, kWcnWmiTagPdevSuspendCmd, 4u);
+	wcnPutLe32(buf + 4u, opt);
+	*lenOut = 8u;
+	return true;
+}
+
+bool
 ioQcomWcnEncodeWmiScanChanList(const uint16_t *freqsMhz, uint32_t count,
     uint8_t *buf, uint32_t cap, uint32_t *lenOut)
 {

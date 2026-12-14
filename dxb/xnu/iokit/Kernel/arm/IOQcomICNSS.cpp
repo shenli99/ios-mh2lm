@@ -1518,7 +1518,8 @@ IOQcomICNSS::sendWlfwSync(uint32_t node, uint32_t port, uint16_t msgId,
 	if (orc != kIOReturnSuccess && orc != kIOReturnBusy) {
 		return orc;
 	}
-	uint32_t timeoutMs = (msgId == kIOQcomWlfwMsgBdfDownload || msgId == kIOQcomWlfwMsgCalReport)
+	uint32_t timeoutMs = (msgId == kIOQcomWlfwMsgBdfDownload || msgId == kIOQcomWlfwMsgCalReport ||
+	    msgId == kIOQcomWlfwMsgWlanMode || msgId == kIOQcomWlfwMsgWlanCfg)
 	    ? kIOQcomWlfwBdfTimeoutMs : kIOQcomWlfwProbeTimeoutMs;
 	return fWlfwClient.sendRequestSync(node, port, msgId, reqTlv, reqLen,
 	    respTlv, respCap, respLenOut, timeoutMs);
@@ -2161,13 +2162,15 @@ IOQcomICNSS::enableWlanForResume(uint16_t *qmiErrOut)
 
 	/* Exact ath10k_qmi_wlan_enable() sequence: WLAN_CFG_REQ (0x23) -> WLAN_MODE_REQ (MISSION=0). */
 	uint16_t qerr = 0u;
+	const char *step = "cfg";
 	IOReturn rc = sendWlanConfigDefault(&qerr);
 	if (rc == kIOReturnSuccess) {
+		step = "mode";
 		rc = setWlanMode(kIOQcomWlfwModeMission, &qerr);
 	}
 	if (qmiErrOut) *qmiErrOut = qerr;
-	SWEET_LOG_INFO("SWEET ICNSS: planID=W7b phase=wlan-resume result=%d qmi-err=%u\n",
-	    rc, (unsigned)qerr);
+	SWEET_LOG_INFO("SWEET ICNSS: planID=W7b phase=wlan-resume step=%s result=%d qmi-err=%u\n",
+	    step, rc, (unsigned)qerr);
 	return rc;
 }
 

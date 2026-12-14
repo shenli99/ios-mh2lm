@@ -339,12 +339,13 @@ extern "C" int
 sweet_wcn3990_set_radio_power(bool enable)
 {
 	if (!enable) {
+		/* Cancel any in-flight scan first, then detach WITHOUT abortForRecovery() so
+		 * drv->stop(false, true) keeps fStopping==false and runs the full ath10k_core_stop
+		 * graceful WMI teardown (leaveNetwork -> VDEV_DELETE -> PDEV_SUSPEND -> WLAN_MODE=OFF)! */
+		sweet_wcn3990_cancel_scan();
 		bool owned = false;
-		IOQcomWcn3990 *drv = gWcnRegistry.detachAndDrain(NULL, false, true, &owned);
+		IOQcomWcn3990 *drv = gWcnRegistry.detachAndDrain(NULL, false, false, &owned);
 		if (drv) {
-			/* W7b: True power-down: leave STA, delete VDEV, mask/detach CE IRQs,
-			 * send QMI WLFW_WLAN_MODE=OFF (gates SNOC clocks), free all Stage-1 DMA,
-			 * while keeping en0 & Apple80211 station worker alive! */
 			drv->stop(false, true);
 			if (owned) delete drv;
 		}
@@ -439,8 +440,12 @@ sweet_wcn3990_stop_for_recovery(void)
 void
 sweet_wcn3990_stop(void)
 {
+	{
+		WcnActiveRef active;
+		if (active) active->cancelScan();
+	}
 	bool owned = false;
-	IOQcomWcn3990 *drv = gWcnRegistry.detachAndDrain(NULL, false, true, &owned);
+	IOQcomWcn3990 *drv = gWcnRegistry.detachAndDrain(NULL, false, false, &owned);
 	if (!drv) return;
 	drv->stop(false);
 	if (owned) delete drv;

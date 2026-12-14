@@ -30,6 +30,7 @@ IOQcomWcn3990::IOQcomWcn3990(void)
       fRuntimeActive(false),
       fCeReady(false),
       fHtcReady(false),
+      fHtcSuspendComplete(false),
       fHtcCredits(0u),
       fHtcCreditSize(0u),
       fConnRespValid(false),
@@ -2100,17 +2101,43 @@ IOQcomWcn3990::stop(bool forRecovery, bool keepNetAlive)
 #else
 		(void)keepNetAlive;
 #endif
-		/* Best-effort STA leave & VDEV delete while CE/WMI are still alive. */
-		if (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) && fIcnss && fVdevCreated) {
-			if (fPeerCreated || fVdevStarted) {
-				(void)leaveNetwork();
+		/* Best-effort graceful ath10k_core_stop teardown while CE/WMI are still alive:
+		 * STOP_SCAN -> leaveNetwork() -> VDEV_DELETE -> WMI_PDEV_SUSPEND_AND_DISABLE_INTR! */
+		if (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) && fIcnss) {
+			if (fScanInProgress) {
+				uint8_t stopTlv[24];
+				uint32_t stopLen = 0u;
+				uint32_t sid = fActiveScanId;
+				if (ioQcomWcnEncodeWmiStopScan(0u, sid, stopTlv, (uint32_t)sizeof(stopTlv), &stopLen) &&
+				    wmiSendCmd(kWcnWmiCmdStopScan, stopTlv, stopLen) == kIOReturnSuccess) {
+					(void)waitFlag(&fScanHwDone, 500u);
+				}
 			}
-			uint8_t delTlv[16];
-			uint32_t delLen = 0u;
-			if (ioQcomWcnEncodeWmiVdevDelete(0u, delTlv, (uint32_t)sizeof(delTlv), &delLen)) {
-				(void)wmiSendCmd(kWcnWmiCmdVdevDelete, delTlv, delLen);
+			if (fVdevCreated) {
+				if (fPeerCreated || fVdevStarted) {
+					(void)leaveNetwork();
+				}
+				uint8_t delTlv[16];
+				uint32_t delLen = 0u;
+				if (ioQcomWcnEncodeWmiVdevDelete(0u, delTlv, (uint32_t)sizeof(delTlv), &delLen)) {
+					(void)wmiSendCmd(kWcnWmiCmdVdevDelete, delTlv, delLen);
+				}
+				fVdevCreated = false;
 			}
-			fVdevCreated = false;
+			if (fWmiReady) {
+				IOLockLock(fStateLock);
+				fHtcSuspendComplete = false;
+				IOLockUnlock(fStateLock);
+				uint8_t suspTlv[12];
+				uint32_t suspLen = 0u;
+				bool suspOk = false;
+				if (ioQcomWcnEncodeWmiPdevSuspend(kWcnWmiPdevSuspendDisableIntr,
+				    suspTlv, (uint32_t)sizeof(suspTlv), &suspLen) &&
+				    wmiSendCmd(kWcnWmiCmdPdevSuspend, suspTlv, suspLen) == kIOReturnSuccess) {
+					suspOk = waitFlag(&fHtcSuspendComplete, 1000u);
+				}
+				SWEET_LOG_INFO("SWEET WIFI: planID=W7b phase=pdev-suspend ok=%u\n", suspOk ? 1u : 0u);
+			}
 		}
 		__atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
 		fRuntimeActive = false;
