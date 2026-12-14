@@ -256,6 +256,8 @@ IOQcomAdreno640::init(OSDictionary *dictionary)
 	fGpuIrqActive      = false;
 	fIrqCount          = 0u;
 	fLastIrqStatus     = 0u;
+	fLastCpIntStatus   = 0u;
+	fLastCpHwFault     = 0u;
 	fZapLoaded         = false;
 	fCoreMap           = NULL;
 	fGmuMap            = NULL;
@@ -1004,7 +1006,7 @@ IOQcomAdreno640::hwSetupUserSmmu(void **sqeVa, void **ringVa,
 		kG2UserSizeBlitDst,
 	};
 	static const uint32_t kFlags[kIOQcomUserDmaBufCount] = {
-		kIOQcomIommuProtRead,
+		kIOQcomIommuProtRead | kIOQcomIommuProtExec, /* SQE instruction fetch (FSYNR0.IND=1)! */
 		kIOQcomIommuProtRead | kIOQcomIommuProtWrite,
 		kIOQcomIommuProtRead | kIOQcomIommuProtWrite,
 		kIOQcomIommuProtRead | kIOQcomIommuProtWrite,
@@ -1192,6 +1194,18 @@ IOQcomAdreno640::handleGpuPrimaryInterrupt(void)
 	uint32_t st = hwReadCore32(kA6xxRbbmInt0Status);
 	if (st == 0u) return;
 
+	uint32_t cpIntSt = 0u, cpHwFault = 0u;
+	uint32_t fatal = st & kA6xxIntFatalStickyMask;
+	if (fatal != 0u) {
+		/* Mask sticky level-triggered HW error sources so a fault cannot IRQ-storm. */
+		uint32_t mask = hwReadCore32(kA6xxRbbmInt0Mask);
+		hwWriteCore32(kA6xxRbbmInt0Mask, mask & ~fatal);
+		if ((fatal & kA6xxIntCpHwError) != 0u) {
+			cpIntSt   = hwReadCore32(kA6xxCpInterruptStatus);
+			cpHwFault = hwReadCore32(kA6xxCpHwFault);
+		}
+	}
+
 	/* adreno.c:640-715: clear non-AHB_ERROR bits first, then AHB_ERROR if set. */
 	uint32_t nonAhb = st & ~kA6xxIntCpAhbError;
 	if (nonAhb != 0u) {
@@ -1205,6 +1219,8 @@ IOQcomAdreno640::handleGpuPrimaryInterrupt(void)
 		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fIrqLock);
 		fIrqCount++;
 		fLastIrqStatus |= st;
+		if (cpIntSt != 0u)   fLastCpIntStatus |= cpIntSt;
+		if (cpHwFault != 0u) fLastCpHwFault    = cpHwFault;
 #if !defined(SWEET_GPU_HOST_TEST)
 		thread_wakeup((event_t)&fFenceWaitChan);
 #endif
@@ -2152,6 +2168,8 @@ IOQcomAdreno640::runG1BringupSelfTest(bool runG2)
 			IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fIrqLock);
 			fIrqCount = 0u;
 			fLastIrqStatus = 0u;
+			fLastCpIntStatus = 0u;
+			fLastCpHwFault = 0u;
 			IOSimpleLockUnlockEnableInterrupt(fIrqLock, saved);
 		}
 		g2Rc = hwRegisterGpuIrq();
@@ -2203,8 +2221,8 @@ IOQcomAdreno640::runG1BringupSelfTest(bool runG2)
 		if (g2Rc != kIOReturnSuccess || secvidAfter != 0u ||
 		    memWrVal != kG2MemWriteMagic1 || fenceVal != 1u || fIrqCount == 0u) {
 			if (g2Rc == kIOReturnSuccess) g2Rc = kIOReturnIOError;
-			SWEET_LOG_ERROR("SWEET GPU: planID=G2 phase=cp-fence1 result=%d trust=%u mw=0x%08x f=%u irq=%u st=0x%x rptr=%u\n",
-			    g2Rc, secvidAfter, memWrVal, fenceVal, fIrqCount, fLastIrqStatus, hwReadCore32(kA6xxCpRbRptr));
+			SWEET_LOG_ERROR("SWEET GPU: planID=G2 phase=cp-fence1 result=%d trust=%u mw=0x%08x f=%u irq=%u st=0x%x cpi=0x%x\n",
+			    g2Rc, secvidAfter, memWrVal, fenceVal, fIrqCount, fLastIrqStatus, fLastCpIntStatus);
 			goto g2_done;
 		}
 		SWEET_LOG_INFO("SWEET GPU: planID=G2 phase=cp-fence1 result=0 trust=%u mw=0x%08x f=%u irq=%u st=0x%x\n",

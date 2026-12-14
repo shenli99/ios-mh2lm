@@ -131,6 +131,8 @@ enum : uint32_t {
 	kA6xxIntUcheTrapIntr               = (1u << 25),
 	kA6xxIntTsbWriteError              = (1u << 28),
 	kA6xxIntMaskDefault                = 0x13D0E3C2u,
+	kA6xxIntFatalStickyMask            = (kA6xxIntCpAhbError | kA6xxIntRbbmGpcError |
+	                                      kA6xxIntCpHwError  | kA6xxIntRbbmHangDetect),
 
 	/* ---- A640 V2 Core Init Constants ---- */
 	kA640CpRbSizeBytes                 = 32768u, /* 32 KiB */
@@ -174,15 +176,15 @@ enum : uint32_t {
 	kPm4MarkerBlit2d                   = 0x0Cu,
 	kPm4BlitOpScale                    = 0x03u,
 
-	/* ---- G2 gfx3d_user CB0 GPU IOVA layout (4K/64B aligned, 39-bit Stage-1) ---- */
-	kG2UserVaSqeFw                     = 0x000100000u, /*  64 KiB R   (a630_sqe.fw sans 4B hdr) */
-	kG2UserSizeSqeFw                   = 0x000010000u,
-	kG2UserVaRing                      = 0x000200000u, /*  32 KiB R|W (8192 dwords) */
-	kG2UserSizeRing                    = 0x000008000u,
-	kG2UserVaScratch                   = 0x000300000u, /*   4 KiB R|W (rptr/memwr/ccu/fence) */
-	kG2UserSizeScratch                 = 0x000001000u,
-	kG2UserVaBlitDst                   = 0x000400000u, /*  16 KiB R|W (64x64 BGRA8888 linear) */
-	kG2UserSizeBlitDst                 = 0x000004000u,
+	/* ---- G2 gfx3d_user CB0 GPU IOVA layout (above GMEM 0x00100000..0x001FFFFF!) ---- */
+	kG2UserVaSqeFw                     = 0x10000000u, /*  64 KiB R|X (a630_sqe.fw sans 4B hdr) */
+	kG2UserSizeSqeFw                   = 0x00010000u,
+	kG2UserVaRing                      = 0x10100000u, /*  32 KiB R|W (8192 dwords) */
+	kG2UserSizeRing                    = 0x00008000u,
+	kG2UserVaScratch                   = 0x10200000u, /*   4 KiB R|W (rptr/memwr/ccu/fence) */
+	kG2UserSizeScratch                 = 0x00001000u,
+	kG2UserVaBlitDst                   = 0x10300000u, /*  16 KiB R|W (64x64 BGRA8888 linear) */
+	kG2UserSizeBlitDst                 = 0x00004000u,
 	kG2UserDmaBufCount                 = 4u,
 
 	/* Scratch dword indices (byte offset = idx * 4) */

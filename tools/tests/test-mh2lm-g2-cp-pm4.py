@@ -51,6 +51,7 @@ gpucc_h  = (arm_dir / "IOQcomGpuCC.h").read_text()
 # ---- 1. Static invariants ----
 assert "iokit/Kernel/arm/IOQcomAdrenoCp.cpp" in files_arm64
 assert "powerOffGxForRecovery(" in gpucc_h
+assert "kIOQcomIommuProtRead | kIOQcomIommuProtExec" in gpu_cpp, "SQE CB0 mapping MUST grant ProtExec!"
 for name, src in (("IOQcomAdrenoCp.cpp", cp_cpp), ("IOQcomAdreno640.cpp", gpu_cpp)):
     for forbidden in ("IOSleep(", "IODelay(", "ml_io_map("):
         assert forbidden not in src, f"Forbidden construct {forbidden!r} in {name}"
@@ -762,6 +763,31 @@ static void testG2FailurePaths() {
         assert(!drv->cxPowered && !drv->gmuSmmuActive && !drv->userSmmuActive);
         drv->stop(prov); drv->release(); prov->release();
     }
+    /* F5: Sticky CP_HW_ERROR ISR auto-masks fatal bit (prevents IRQ storm) + non-GMEM IOVA check */
+    {
+        auto disjointGmem = [](uint64_t va, uint64_t sz) -> bool {
+            uint64_t end = va + sz - 1ULL;
+            return end < kA640UcheGmemBase || va > kA640UcheGmemMax;
+        };
+        assert(disjointGmem(kG2UserVaSqeFw,   kG2UserSizeSqeFw));
+        assert(disjointGmem(kG2UserVaRing,    kG2UserSizeRing));
+        assert(disjointGmem(kG2UserVaScratch, kG2UserSizeScratch));
+        assert(disjointGmem(kG2UserVaBlitDst, kG2UserSizeBlitDst));
+
+        auto *prov = makeGpuProvider();
+        auto *drv = new SimAdrenoG2();
+        assert(drv->init() && drv->start(prov));
+        assert(drv->hwRegisterGpuIrq() == kIOReturnSuccess);
+        drv->coreRegs[kA6xxRbbmInt0Mask]      = kA6xxIntMaskDefault;
+        drv->coreRegs[kA6xxRbbmInt0Status]    = kA6xxIntCpHwError;
+        drv->coreRegs[kA6xxCpInterruptStatus] = 0x00000004u;
+        drv->coreRegs[kA6xxCpHwFault]         = 0x000000A5u;
+        drv->handleGpuPrimaryInterrupt();
+        assert((drv->coreRegs[kA6xxRbbmInt0Mask] & kA6xxIntCpHwError) == 0u);
+        assert((drv->coreRegs[kA6xxRbbmInt0Mask] & kA6xxIntCpCacheFlushTs) != 0u);
+        drv->hwUnregisterGpuIrq();
+        drv->stop(prov); drv->release(); prov->release();
+    }
 }
 
 int main() {
@@ -872,6 +898,12 @@ with tempfile.TemporaryDirectory(prefix="g2-cp-pm4-") as tmp:
         ("M12_g2_skip_hang_recovery", "IOQcomAdreno640.cpp",
          "g2Rc = haltGbifAndResetCore();",
          "g2Rc = kIOReturnSuccess; /* mutated */"),
+        ("M13_isr_no_sticky_mask", "IOQcomAdreno640.cpp",
+         "hwWriteCore32(kA6xxRbbmInt0Mask, mask & ~fatal);",
+         "/* mutated: leave sticky error unmasked */"),
+        ("M14_sqe_iova_overlaps_gmem", "IOQcomAdrenoCp.h",
+         "kG2UserVaSqeFw                     = 0x10000000u,",
+         "kG2UserVaSqeFw                     = 0x00100000u,"),
     ]
     for name, fname, old, new in mutations:
         mut = dict(base_files)

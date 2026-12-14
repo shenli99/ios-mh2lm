@@ -334,6 +334,8 @@ protected:
 	volatile bool fGpuIrqActive;
 	uint32_t      fIrqCount;
 	uint32_t      fLastIrqStatus;
+	uint32_t      fLastCpIntStatus;
+	uint32_t      fLastCpHwFault;
 	bool          fZapLoaded;
 
 	/* G1 mapped MMIO windows (only active while CX is ON). */
