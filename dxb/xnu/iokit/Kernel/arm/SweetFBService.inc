@@ -4,6 +4,7 @@
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 extern "C" int sweet_rsc_enter_display_sleep(void);
 extern "C" int sweet_rsc_exit_display_sleep(void);
+extern "C" void sweet_icnss_on_display_sleep(bool sleeping);
 #endif
 
 bool
@@ -316,6 +317,7 @@ IOReturn AppleCLCD::requestCoordinatedPower(bool off)
  }
  if (!off) {
   (void)sweet_rsc_exit_display_sleep();
+  sweet_icnss_on_display_sleep(false);
  }
  SweetDisplayBackend *b=fDisplayClient->copyBackend();
  IOReturn rc=kIOReturnNotReady;uint64_t token=0;
@@ -409,8 +411,10 @@ void AppleCLCD::servicePanelLifecycle(void)
  setProperty("SweetPanelPowerLastResult",(unsigned long long)(uint32_t)kIOReturnSuccess,32);
  if (fPanelLifecycleDisplayOff) {
   (void)sweet_rsc_enter_display_sleep();
+  sweet_icnss_on_display_sleep(true);
  } else {
   (void)sweet_rsc_exit_display_sleep();
+  sweet_icnss_on_display_sleep(false);
  }
  if (fPanelLifecycleDesiredOff!=fPanelLifecycleDisplayOff) {
   (void)requestCoordinatedPower(fPanelLifecycleDesiredOff);return;

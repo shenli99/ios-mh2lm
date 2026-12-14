@@ -1576,14 +1576,16 @@ int main(void) {
         assert(icnss->copySnapshot(&snap) == kIOReturnSuccess && snap.w3aReady);
         assert(icnss->setWlanMode(kIOQcomWlfwModeMission) == kIOReturnSuccess);
 
-        /* 1. Sleep/Wake async power-save transitions */
-        icnss->handleSleepWakeEvent(IOQcomICNSS::kIOQcomIcnssPmEvSleep);
+        /* 1. Sleep/Wake async power-save transitions (including display-sleep bridge & dedup!) */
+        sweet_icnss_on_display_sleep(true);
+        sweet_icnss_on_display_sleep(true); /* Duplicate sleep must be deduplicated! */
         drainThreadCalls();
         assert(icnss->psEvents.size() == 1u && icnss->psEvents[0] == true);
         assert(icnss->copySnapshot(&snap) == kIOReturnSuccess);
         assert(snap.systemSleeping && snap.sleepCount == 1u && snap.wakeCount == 0u);
 
-        icnss->handleSleepWakeEvent(IOQcomICNSS::kIOQcomIcnssPmEvWake);
+        sweet_icnss_on_display_sleep(false);
+        sweet_icnss_on_display_sleep(false); /* Duplicate wake must be deduplicated! */
         drainThreadCalls();
         assert(icnss->psEvents.size() == 2u && icnss->psEvents[1] == false);
         assert(icnss->copySnapshot(&snap) == kIOReturnSuccess);

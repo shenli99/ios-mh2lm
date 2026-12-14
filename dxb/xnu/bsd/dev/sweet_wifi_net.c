@@ -415,6 +415,30 @@ sweet_wifi_net_attach(const uint8_t mac[6])
 }
 
 void
+sweet_wifi_log_net_stats(const char *reason, bool rearmWakeTrace)
+{
+	if (!__atomic_load_n(&g_wifi_net.attached, __ATOMIC_ACQUIRE)) return;
+	uint64_t txOk   = __atomic_load_n(&g_wifi_net.tx_ok,   __ATOMIC_RELAXED);
+	uint64_t txDrop = __atomic_load_n(&g_wifi_net.tx_drop, __ATOMIC_RELAXED);
+	uint64_t rxOk   = __atomic_load_n(&g_wifi_net.rx_ok,   __ATOMIC_RELAXED);
+	uint64_t rxDrop = __atomic_load_n(&g_wifi_net.rx_drop, __ATOMIC_RELAXED);
+	bool linkUp     = __atomic_load_n(&g_wifi_net.link_up, __ATOMIC_ACQUIRE);
+	if (rearmWakeTrace) {
+		if (__atomic_load_n(&g_wifi_net.tx_trace_cnt, __ATOMIC_RELAXED) >= 24u) {
+			__atomic_store_n(&g_wifi_net.tx_trace_cnt, 18u, __ATOMIC_RELAXED);
+		}
+		if (__atomic_load_n(&g_wifi_net.rx_trace_cnt, __ATOMIC_RELAXED) >= 24u) {
+			__atomic_store_n(&g_wifi_net.rx_trace_cnt, 18u, __ATOMIC_RELAXED);
+		}
+	}
+	SWEET_LOG_INFO(
+	    "SWEET WIFI: planID=W6 phase=en0-stats reason=%s link=%u tx=%llu tx_drop=%llu rx=%llu rx_drop=%llu\n",
+	    reason ? reason : "unknown", linkUp ? 1u : 0u,
+	    (unsigned long long)txOk, (unsigned long long)txDrop,
+	    (unsigned long long)rxOk, (unsigned long long)rxDrop);
+}
+
+void
 sweet_wifi_net_detach(void)
 {
 	sweet_wifi_net_set_link(false);

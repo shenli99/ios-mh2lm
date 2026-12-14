@@ -30,6 +30,7 @@
 #include "IOQcomSMP2P.h"
 #include "IOQcomWcn3990.h"
 #include "SweetRPMh.h"
+#include "../../../bsd/dev/sweet_wifi_bridge.h"
 #endif
 #define SWEET_LOG_SINK IOLog
 #include "../../../bsd/dev/sweet_log_level.h"
@@ -2295,6 +2296,7 @@ IOQcomICNSS::onSleepPowerSave(bool enable)
 {
 #if !defined(SWEET_ICNSS_HOST_TEST)
 	sweet_wcn3990_set_power_save(enable);
+	sweet_wifi_log_net_stats(enable ? "display-sleep" : "display-wake", !enable);
 #else
 	(void)enable;
 #endif
@@ -2379,9 +2381,11 @@ IOQcomICNSS::handleSleepWakeEvent(uint32_t pmEvent)
 	}
 	bool wantSleep = (pmEvent == kIOQcomIcnssPmEvSleep);
 	bool schedule = false;
+	bool changed = false;
 	uint32_t sCnt = 0u, wCnt = 0u;
 	IOLockLock(fPmLock);
-	if (!fPmStopping) {
+	if (!fPmStopping && fSystemSleeping != wantSleep) {
+		changed = true;
 		fSystemSleeping = wantSleep;
 		fPmWantSleep    = wantSleep;
 		if (wantSleep) fSleepCount++; else fWakeCount++;
@@ -2393,6 +2397,7 @@ IOQcomICNSS::handleSleepWakeEvent(uint32_t pmEvent)
 		}
 	}
 	IOLockUnlock(fPmLock);
+	if (!changed) return;
 	SWEET_LOG_INFO("SWEET ICNSS: planID=W6 phase=pm-%s sleep=%u wake=%u\n",
 	    wantSleep ? "sleep" : "wake", sCnt, wCnt);
 	if (schedule) {
@@ -3941,6 +3946,17 @@ sweet_icnss_read_factory_mac(uint8_t macOut[6])
 	}
 #endif
 	return false;
+}
+
+extern "C" void
+sweet_icnss_on_display_sleep(bool sleeping)
+{
+	IOQcomICNSS *ctrl = IOQcomICNSS::copyController();
+	if (!ctrl) return;
+	ctrl->handleSleepWakeEvent(sleeping
+	    ? IOQcomICNSS::kIOQcomIcnssPmEvSleep
+	    : IOQcomICNSS::kIOQcomIcnssPmEvWake);
+	ctrl->release();
 }
 
 extern "C" void
