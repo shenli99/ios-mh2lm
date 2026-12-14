@@ -995,6 +995,7 @@ public:
 	bool sawPeerAuthorize = false;
 	bool sawDeauthTx = false;
 	bool sawVdevDown = false;
+	bool sawPeerFlush = false;
 	bool sawVdevStop = false;
 	bool sawPeerDelete = false;
 	uint32_t httDataTxCount = 0u;
@@ -1382,6 +1383,11 @@ public:
 					sendMgmtEv(resp, sizeof(resp));
 				} else if (sub == 12u) {
 					sawDeauthTx = true;
+					std::vector<uint8_t> mc;
+					uint8_t mb[12] = {};
+					wrLe32(mb + 0, rdLe32(tlv + 8)); /* desc_id */
+					putTlv(mc, kWcnWmiTagMgmtTxComplEv, mb, sizeof(mb));
+					injectWmiEvent(kWcnWmiEvMgmtTxCompl, mc, false);
 				}
 				if (wantCreditUpdate) injectCreditOnly(1u, 1u);
 			} else if (cmdId == kWcnWmiCmdPeerAssoc) {
@@ -1431,17 +1437,25 @@ public:
 			} else if (cmdId == kWcnWmiCmdVdevDown) {
 				sawVdevDown = true;
 				if (wantCreditUpdate) injectCreditOnly(1u, 1u);
+			} else if (cmdId == kWcnWmiCmdPeerFlushTids) {
+				assert(sawVdevDown && !sawPeerDelete && !sawVdevStop);
+				assert(tlvLen == 20u && rdLe16(tlv + 0) == 16u && rdLe16(tlv + 2) == kWcnWmiTagPeerFlushTidsCmd);
+				assert(rdLe32(tlv + 4) == 0u && memcmp(tlv + 8, apBssid, 6) == 0 && rdLe32(tlv + 16) == 0x1ffffu);
+				sawPeerFlush = true;
+				if (wantCreditUpdate) injectCreditOnly(1u, 1u);
+			} else if (cmdId == kWcnWmiCmdPeerDelete) {
+				assert(sawVdevDown && sawPeerFlush && !sawVdevStop);
+				sawPeerDelete = true;
+				uint8_t pu[4] = { (uint8_t)kWcnHttT2hPeerUnmap, 0u, 7u, 0u };
+				injectCe1Rx(2u, pu, sizeof(pu));
+				if (wantCreditUpdate) injectCreditOnly(1u, 1u);
 			} else if (cmdId == kWcnWmiCmdVdevStop) {
+				assert(sawVdevDown && sawPeerDelete);
 				sawVdevStop = true;
 				std::vector<uint8_t> st;
 				uint8_t sb[4] = {};
 				putTlv(st, kWcnWmiTagVdevStoppedEv, sb, sizeof(sb));
 				injectWmiEvent(kWcnWmiEvVdevStopped, st, wantCreditUpdate);
-			} else if (cmdId == kWcnWmiCmdPeerDelete) {
-				sawPeerDelete = true;
-				uint8_t pu[4] = { (uint8_t)kWcnHttT2hPeerUnmap, 0u, 7u, 0u };
-				injectCe1Rx(2u, pu, sizeof(pu));
-				if (wantCreditUpdate) injectCreditOnly(1u, 1u);
 			} else if (cmdId == kWcnWmiCmdVdevDelete) {
 				sawVdevDelete = true;
 				if (wantCreditUpdate) injectCreditOnly(1u, 1u);
@@ -1698,7 +1712,7 @@ static void runT4W4aStaJoinAndDataPlane(void)
 
 	/* 5. Clean leaveNetwork() + stop() -> 0 DMA leaks! */
 	assert(drv.leaveNetwork() == kIOReturnSuccess);
-	assert(drv.sawDeauthTx && drv.sawVdevDown && drv.sawVdevStop && drv.sawPeerDelete);
+	assert(drv.sawDeauthTx && drv.sawVdevDown && drv.sawPeerFlush && drv.sawPeerDelete && drv.sawVdevStop);
 	assert(drv.getStaState() == kWcnStaInit && linkDowns == 1u);
 
 	drv.stop();

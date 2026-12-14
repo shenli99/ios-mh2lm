@@ -152,6 +152,7 @@ enum : uint32_t {
 	kWcnWmiCmdVdevInstallKey    = 0x5009u,
 	kWcnWmiCmdPeerCreate        = 0x6001u,
 	kWcnWmiCmdPeerDelete        = 0x6002u,
+	kWcnWmiCmdPeerFlushTids     = 0x6003u,
 	kWcnWmiCmdPeerSetParam      = 0x6004u,
 	kWcnWmiCmdPeerAssoc         = 0x6005u,
 	kWcnWmiCmdMgmtTx            = 0x7006u,
@@ -210,6 +211,7 @@ enum : uint32_t {
 	kWcnWmiTagVdevInstallKeyCmd = 96u,
 	kWcnWmiTagPeerCreateCmd     = 97u,
 	kWcnWmiTagPeerDeleteCmd     = 98u,
+	kWcnWmiTagPeerFlushTidsCmd  = 99u,
 	kWcnWmiTagPeerSetParamCmd   = 100u,
 	kWcnWmiTagPeerAssocCmd      = 101u,
 	kWcnWmiTagVhtRateSet        = 102u,
@@ -550,6 +552,8 @@ bool ioQcomWcnEncodeWmiPeerCreate(uint32_t vdevId, const uint8_t peerMac[6], uin
     uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 bool ioQcomWcnEncodeWmiPeerDelete(uint32_t vdevId, const uint8_t peerMac[6],
     uint8_t *buf, uint32_t cap, uint32_t *lenOut);
+bool ioQcomWcnEncodeWmiPeerFlushTids(uint32_t vdevId, const uint8_t peerMac[6], uint32_t tidBitmap,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 bool ioQcomWcnEncodeWmiPeerSetParam(uint32_t vdevId, const uint8_t peerMac[6],
     uint32_t paramId, uint32_t paramValue, uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 bool ioQcomWcnEncodeWmiPeerAssoc(const WcnWmiPeerAssocParams &p,
@@ -703,6 +707,7 @@ private:
 	uint32_t          fHostChunkCount;
 	uint32_t          fHttRxWriteIdx;
 	uint64_t          fHttTxInFlightMask;
+	bool              fHttTxIdle;
 	uint32_t          fMgmtTxNextSlot;
 	uint16_t          fMgmtSeqNum;
 	uint32_t          fScanNextId;
@@ -806,6 +811,7 @@ private:
 	bool           fPeerCreated;
 	bool           fPeerMapSeen;
 	bool           fPeerUnmapSeen;
+	bool           fMgmtTxComplSeen;
 	uint16_t       fApPeerId;
 	bool           fAuthRespSeen;
 	uint16_t       fAuthRespStatus;

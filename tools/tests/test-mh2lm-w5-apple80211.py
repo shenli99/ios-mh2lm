@@ -46,6 +46,8 @@ assert 'ConfigureNewInterfaces' in net_c and 'sweet_wifi_ensure_ifnamer_control'
 assert 'sweet_wifi_early_attach' in net_c and 'sweet_wifi_early_attach()' in (XNU / "bsd/kern/bsd_init.c").read_text()
 assert 'lck_mtx_sleep(&g_a80211_lock' in a80211_c and 'KEV_IEEE80211_CLASS' in a80211_c
 assert 'sweet_wcn3990_cancel_scan()' in a80211_c
+assert 'g_sta_scan_in_flight' in a80211_c and 'phase=a80211-scan-suppressed' in a80211_c
+assert 'phase=sta-leave' in wcn_cpp and 'kWcnWmiCmdPeerFlushTids' in wcn_cpp
 assert 'fJoinM4TxDone' in wcn_cpp, "M4 completion must be event-driven via HTT_T2H_TX_COMPL_IND!"
 print("PASS: W4b+W5 static invariants (files registered, zero sleep/polling, IO80211/en0/KEV wiring)")
 

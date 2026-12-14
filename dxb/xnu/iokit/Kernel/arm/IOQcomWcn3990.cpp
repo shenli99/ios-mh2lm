@@ -1083,6 +1083,21 @@ ioQcomWcnEncodeWmiPeerDelete(uint32_t vdevId, const uint8_t peerMac[6],
 }
 
 bool
+ioQcomWcnEncodeWmiPeerFlushTids(uint32_t vdevId, const uint8_t peerMac[6], uint32_t tidBitmap,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut)
+{
+	if (!peerMac || !buf || !lenOut || cap < 20u) return false;
+	memset(buf, 0, 20u);
+	/* Matches struct wmi_peer_flush_tids_cmd: vdev_id(u32), peer_macaddr(8B), peer_tid_bitmap(u32). */
+	wcnPutTlvHdr(buf, kWcnWmiTagPeerFlushTidsCmd, 16u);
+	wcnPutLe32(buf + 4u, vdevId);
+	memcpy(buf + 8u, peerMac, 6u);
+	wcnPutLe32(buf + 16u, tidBitmap);
+	*lenOut = 20u;
+	return true;
+}
+
+bool
 ioQcomWcnEncodeWmiPeerSetParam(uint32_t vdevId, const uint8_t peerMac[6],
     uint32_t paramId, uint32_t paramValue, uint8_t *buf, uint32_t cap, uint32_t *lenOut)
 {
@@ -1587,6 +1602,7 @@ IOQcomWcn3990::IOQcomWcn3990(void)
       fHostChunkCount(0u),
       fHttRxWriteIdx(0u),
       fHttTxInFlightMask(0ULL),
+      fHttTxIdle(true),
       fMgmtTxNextSlot(0u),
       fMgmtSeqNum(1u),
       fScanNextId(1u),
@@ -1675,6 +1691,7 @@ IOQcomWcn3990::IOQcomWcn3990(void)
       fPeerCreated(false),
       fPeerMapSeen(false),
       fPeerUnmapSeen(false),
+      fMgmtTxComplSeen(false),
       fApPeerId(0xffffu),
       fAuthRespSeen(false),
       fAuthRespStatus(0xffffu),
@@ -2540,7 +2557,7 @@ IOQcomWcn3990::handleHttRx(const uint8_t *payload, uint32_t len)
 		uint16_t ids[64];
 		uint32_t cnt = 0u;
 		if (ioQcomWcnDecodeHttTxCompl(payload, len, &status, ids, 64u, &cnt)) {
-			bool wakeM4 = false;
+			bool wake = false;
 			IOLockLock(fLock);
 			for (uint32_t i = 0u; i < cnt; ++i) {
 				if (ids[i] < kWcnHttTxSlots) {
@@ -2548,13 +2565,17 @@ IOQcomWcn3990::handleHttRx(const uint8_t *payload, uint32_t len)
 				}
 				if (fJoinM4MsduId != 0xffffu && ids[i] == fJoinM4MsduId) {
 					fJoinM4TxDone = true;
-					wakeM4 = true;
+					wake = true;
 				}
 				fDataTxCompleted++;
 				if (status != 0u) fDataTxErrors++;
 			}
+			if (fHttTxInFlightMask == 0ULL && !fHttTxIdle) {
+				fHttTxIdle = true;
+				wake = true;
+			}
 			IOLockUnlock(fLock);
-			if (wakeM4) wakeWaiters();
+			if (wake) wakeWaiters();
 		}
 	} else if (msgType == kWcnHttT2hSecInd) {
 		uint8_t secType = 0u;
@@ -2783,6 +2804,10 @@ IOQcomWcn3990::handleWmiEventRx(const uint8_t *payload, uint32_t len)
 	} else if (evId == kWcnWmiEvMgmtTxCompl) {
 		uint32_t descId = 0u, st = 0u;
 		(void)ioQcomWcnDecodeWmiMgmtTxCompl(tlv, tlvLen, &descId, &st);
+		IOLockLock(fLock);
+		fMgmtTxComplSeen = true;
+		IOLockUnlock(fLock);
+		wakeWaiters();
 	} else if (evId == kWcnWmiEvScan) {
 		__atomic_fetch_add(&fWmiEvScanCnt, 1u, __ATOMIC_RELAXED);
 		uint32_t evType = 0u, reason = 0u, freq = 0u;
@@ -2964,6 +2989,7 @@ IOQcomWcn3990::freeHttResources(void)
 	if (fHttRxIdxDma.size    != 0u) fIcnss->freeDma(&fHttRxIdxDma);
 	if (fHttRxRingDma.size   != 0u) fIcnss->freeDma(&fHttRxRingDma);
 	fHttTxInFlightMask = 0ULL;
+	fHttTxIdle = true;
 	fHttRxWriteIdx = 0u;
 }
 
@@ -3138,6 +3164,7 @@ IOQcomWcn3990::sendHttTxFrame(const uint8_t *frame, uint32_t len, uint8_t pktTyp
 	for (uint32_t i = 0u; i < kWcnHttTxSlots; ++i) {
 		if ((fHttTxInFlightMask & (1ULL << i)) == 0ULL) {
 			fHttTxInFlightMask |= (1ULL << i);
+			fHttTxIdle = false;
 			slot = i;
 			break;
 		}
@@ -3169,6 +3196,7 @@ IOQcomWcn3990::sendHttTxFrame(const uint8_t *frame, uint32_t len, uint8_t pktTyp
 	    httPayload, (uint32_t)sizeof(httPayload), &httLen)) {
 		IOLockLock(fLock);
 		fHttTxInFlightMask &= ~(1ULL << slot);
+		if (fHttTxInFlightMask == 0ULL) fHttTxIdle = true;
 		IOLockUnlock(fLock);
 		return kIOReturnBadArgument;
 	}
@@ -3176,6 +3204,7 @@ IOQcomWcn3990::sendHttTxFrame(const uint8_t *frame, uint32_t len, uint8_t pktTyp
 	if (rc != kIOReturnSuccess) {
 		IOLockLock(fLock);
 		fHttTxInFlightMask &= ~(1ULL << slot);
+		if (fHttTxInFlightMask == 0ULL) fHttTxIdle = true;
 		IOLockUnlock(fLock);
 		return rc;
 	}
@@ -3187,6 +3216,12 @@ IOReturn
 IOQcomWcn3990::sendEthernetFrame(const uint8_t *ethFrame, uint32_t len, bool noEncrypt, uint16_t *msduIdOut)
 {
 	if (!ethFrame || len < 14u || len > 1522u) return kIOReturnBadArgument;
+	if (!noEncrypt) {
+		IOLockLock(fLock);
+		bool canTx = (fStaState == kWcnStaRun);
+		IOLockUnlock(fLock);
+		if (!canTx) return kIOReturnNotReady;
+	}
 	/* Match ath10k_htt_tx_get_tid: QoS Best-Effort TID 0 for normal data on QoS peer,
 	 * NON_QOS for unencrypted EAPOL handshake frames. */
 	uint8_t tid = noEncrypt ? kWcnHttTxExtTidNonQos : 0u;
@@ -3535,39 +3570,67 @@ IOQcomWcn3990::leaveNetwork(void)
 	bool hadPeer = false, hadVdevStart = false;
 	uint16_t freq = 0u;
 	IOLockLock(fLock);
-	hadPeer      = fPeerCreated;
-	hadVdevStart = fVdevStarted;
+	hadPeer          = fPeerCreated;
+	hadVdevStart     = fVdevStarted;
 	memcpy(bssid, fJoinBssid, 6u);
-	freq = fJoinFreqMhz;
+	freq             = fJoinFreqMhz;
+	/* Immediately gate off BSD data TX before tearing down VDEV/peer! */
+	fStaState        = kWcnStaInit;
+	fMgmtTxComplSeen = false;
 	fVdevStoppedSeen = false;
 	fPeerUnmapSeen   = false;
 	IOLockUnlock(fLock);
 
+	bool deauthDone = false, flushed = false, unmapped = false, vstopped = false;
+	uint64_t txRem = 0ULL;
+	if (hadPeer || hadVdevStart) {
+		/* 1. Drain any in-flight HTT data TX slots event-driven before VDEV/peer teardown. */
+		(void)waitFlag(&fHttTxIdle, 300u);
+		IOLockLock(fLock);
+		txRem = fHttTxInFlightMask;
+		IOLockUnlock(fLock);
+	}
 	if (hadPeer && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		/* 2. Transmit Deauth and wait event-driven for WMI_MGMT_TX_COMPLETION_EVENT. */
 		uint8_t deauth[32];
 		uint32_t dlen = 0u;
 		if (ioQcomWcnBuildDeauthFrame(bssid, fWlanMac, fMgmtSeqNum++, 3u /* DEAUTH_LEAVING */,
-		    deauth, (uint32_t)sizeof(deauth), &dlen)) {
-			(void)sendMgmtFrame(deauth, dlen, freq);
+		    deauth, (uint32_t)sizeof(deauth), &dlen) &&
+		    sendMgmtFrame(deauth, dlen, freq) == kIOReturnSuccess) {
+			deauthDone = waitFlag(&fMgmtTxComplSeen, 300u);
 		}
 	}
 	if (hadVdevStart) {
+		/* 3. ath10k_bss_disassoc: bring VDEV down BEFORE peer delete & VDEV stop. */
 		uint8_t tlv[16];
 		uint32_t tlen = 0u;
 		if (ioQcomWcnEncodeWmiVdevDown(0u, tlv, (uint32_t)sizeof(tlv), &tlen)) {
 			(void)wmiSendCmd(kWcnWmiCmdVdevDown, tlv, tlen);
 		}
-		if (ioQcomWcnEncodeWmiVdevStop(0u, tlv, (uint32_t)sizeof(tlv), &tlen) &&
-		    wmiSendCmd(kWcnWmiCmdVdevStop, tlv, tlen) == kIOReturnSuccess) {
-			(void)waitFlag(&fVdevStoppedSeen, 1500u);
-		}
 	}
 	if (hadPeer) {
+		/* 4. Flush all 17 TIDs then delete AP peer BEFORE WMI_VDEV_STOP (exact ath10k order!). */
+		uint8_t ftlv[24];
+		uint32_t ftlen = 0u;
+		if (ioQcomWcnEncodeWmiPeerFlushTids(0u, bssid, 0x1ffffu,
+		    ftlv, (uint32_t)sizeof(ftlv), &ftlen) &&
+		    wmiSendCmd(kWcnWmiCmdPeerFlushTids, ftlv, ftlen) == kIOReturnSuccess) {
+			flushed = true;
+		}
 		uint8_t tlv[24];
 		uint32_t tlen = 0u;
 		if (ioQcomWcnEncodeWmiPeerDelete(0u, bssid, tlv, (uint32_t)sizeof(tlv), &tlen) &&
 		    wmiSendCmd(kWcnWmiCmdPeerDelete, tlv, tlen) == kIOReturnSuccess) {
-			(void)waitFlag(&fPeerUnmapSeen, 1500u);
+			unmapped = waitFlag(&fPeerUnmapSeen, 1500u);
+		}
+	}
+	if (hadVdevStart) {
+		/* 5. ath10k_mac_op_unassign_vif_chanctx: stop VDEV AFTER peer is unmapped! */
+		uint8_t tlv[16];
+		uint32_t tlen = 0u;
+		if (ioQcomWcnEncodeWmiVdevStop(0u, tlv, (uint32_t)sizeof(tlv), &tlen) &&
+		    wmiSendCmd(kWcnWmiCmdVdevStop, tlv, tlen) == kIOReturnSuccess) {
+			vstopped = waitFlag(&fVdevStoppedSeen, 1500u);
 		}
 	}
 
@@ -3590,6 +3653,10 @@ IOQcomWcn3990::leaveNetwork(void)
 	IOLockUnlock(fLock);
 
 	if (hadPeer || hadVdevStart) {
+		SWEET_LOG_INFO(
+		    "SWEET WIFI: planID=W4a phase=sta-leave deauth=%u flush=%u unmap=%u vstop=%u txq=0x%llx\n",
+		    deauthDone ? 1u : 0u, flushed ? 1u : 0u, unmapped ? 1u : 0u,
+		    vstopped ? 1u : 0u, (unsigned long long)txRem);
 		emitLinkEvent(kWcnLinkEvLinkDown, 0);
 	}
 	return kIOReturnSuccess;
