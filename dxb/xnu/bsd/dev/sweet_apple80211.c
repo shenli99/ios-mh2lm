@@ -449,8 +449,9 @@ static LCK_MTX_DECLARE(g_a80211_lock, &g_a80211_lck_grp);
 #define kStaWorkPower (1u << 0)
 #define kStaWorkLeave (1u << 1)
 #define kStaWorkJoin  (1u << 2)
-#define kStaWorkScan  (1u << 3)
-#define kStaWorkStop  (1u << 4)
+#define kStaWorkScan       (1u << 3)
+#define kStaWorkStop       (1u << 4)
+#define kStaWorkScanCached (1u << 5)
 
 #define kA80211CursorSlots 8u
 static struct {
@@ -612,7 +613,7 @@ sweet_wifi_sta_worker(void *arg, __unused wait_result_t wr)
 			bool want = g_sta_want_power;
 			g_sta_work_mask &= ~kStaWorkPower;
 			if (!want) {
-				g_sta_work_mask &= ~(kStaWorkJoin | kStaWorkScan);
+				g_sta_work_mask &= ~(kStaWorkJoin | kStaWorkScan | kStaWorkScanCached);
 			}
 			g_sta_powered = want;
 			lck_mtx_unlock(&g_a80211_lock);
@@ -649,6 +650,17 @@ sweet_wifi_sta_worker(void *arg, __unused wait_result_t wr)
 				a80211_post_event(kSweetA80211EvAssocDone, NULL, 0u);
 			}
 			a80211_zero_mem((volatile uint8_t *)&req, sizeof(req));
+			continue;
+		}
+		if ((work & kStaWorkScanCached) != 0u) {
+			g_sta_work_mask &= ~kStaWorkScanCached;
+			a80211_reset_all_cursors_locked();
+			bool powered = g_sta_powered;
+			lck_mtx_unlock(&g_a80211_lock);
+			if (powered) {
+				/* iOS 16.7.16 wifid still awaits KEV_IEEE80211_SCAN_COMPLETE even on scan_type==3! */
+				a80211_post_event(kSweetA80211EvScanDone, NULL, 0u);
+			}
 			continue;
 		}
 		if ((work & kStaWorkScan) != 0u) {
@@ -997,9 +1009,16 @@ a80211_handle_set(const struct sweet_a80211_req *req)
 
 		int pid = proc_selfpid();
 		if (isCached) {
-			/* scan_type == 3 (CACHED): caller reads held scan cache immediately with no air scan! */
+			/* scan_type == 3 (CACHED): complete asynchronously on worker with no air scan,
+			 * posting SCAN_DONE right after ioctl returns so iOS 16.7.16 wifid never stalls 30s! */
 			lck_mtx_lock(&g_a80211_lock);
+			if (!g_sta_powered) {
+				lck_mtx_unlock(&g_a80211_lock);
+				return ENETDOWN;
+			}
 			*a80211_cursor_locked(pid) = 0u;
+			g_sta_work_mask |= kStaWorkScanCached;
+			thread_wakeup(&g_sta_work_chan);
 			lck_mtx_unlock(&g_a80211_lock);
 			return 0;
 		}
@@ -1036,7 +1055,7 @@ a80211_handle_set(const struct sweet_a80211_req *req)
 		g_sta_want_power = want;
 		g_sta_powered    = want;
 		if (!want) {
-			g_sta_work_mask &= ~(kStaWorkJoin | kStaWorkScan);
+			g_sta_work_mask &= ~(kStaWorkJoin | kStaWorkScan | kStaWorkScanCached);
 		}
 		g_sta_work_mask |= kStaWorkPower;
 		thread_wakeup(&g_sta_work_chan);
@@ -1119,6 +1138,9 @@ sweet_apple80211_ioctl(unsigned long command, void *data)
 	bool alwaysLog = isSet && (req->req_type == 19 || req->req_type == 20 || req->req_type == 22 ||
 	    req->req_type == 29 || req->req_type == 86 || req->req_type == 90 || req->req_type == 382 ||
 	    (err != 0 && err != EOPNOTSUPP));
+	if (isSet && req->req_type == 383 && err == EOPNOTSUPP) {
+		return err;
+	}
 	uint32_t cnt = isSet
 	    ? __atomic_fetch_add(&g_a80211_set_log_cnt, 1u, __ATOMIC_RELAXED)
 	    : __atomic_fetch_add(&g_a80211_get_log_cnt, 1u, __ATOMIC_RELAXED);

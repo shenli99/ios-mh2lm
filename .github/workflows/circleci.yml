@@ -1101,6 +1101,7 @@ jobs:
             require_marker xnu/bsd/dev/sweet_apple80211.c 'sweet_wcn3990_cancel_scan()'
             require_marker xnu/bsd/dev/sweet_apple80211.c 'phase=a80211-scan-suppressed'
             require_marker xnu/bsd/dev/sweet_apple80211.c 'phase=a80211-assoc'
+            require_marker xnu/bsd/dev/sweet_apple80211.c 'kStaWorkScanCached'
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'phase=sta-leave'
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'phase=scan-prune'
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'phase=sta-join-early'

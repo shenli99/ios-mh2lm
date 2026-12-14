@@ -2699,7 +2699,7 @@ IOQcomWcn3990::pruneStaleScanBss(const uint16_t *scannedFreqs, uint32_t scannedC
 				}
 			}
 		}
-		bool stale = !isJoined && ((onScannedChan && ageMs > 12000ULL) || ageMs > 25000ULL);
+		bool stale = !isJoined && ((onScannedChan && ageMs > 15000ULL) || ageMs > 45000ULL);
 		if (stale) {
 			evicted++;
 		} else {
