@@ -95,4 +95,6 @@ iokit/Kernel/arm/IOQcomWcn3990Bridge.cpp                          optional iokit
 iokit/Kernel/arm/IOQcomWpaCrypto.cpp                              optional iokitcpp
 iokit/Kernel/arm/IOQcomSaeCrypto.cpp                              optional iokitcpp
 iokit/Kernel/arm/IOQcomWlanInterface.cpp                          optional iokitcpp
+iokit/Kernel/arm/IOQcomGpuCC.cpp                                  optional iokitcpp
+iokit/Kernel/arm/IOQcomAdrenoGmu.cpp                              optional iokitcpp
 iokit/Kernel/arm/IOQcomAdreno640.cpp                              optional iokitcpp

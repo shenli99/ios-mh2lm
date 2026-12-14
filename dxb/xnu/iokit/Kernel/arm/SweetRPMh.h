@@ -627,6 +627,7 @@ public:
  /* Read-only cmd-db metadata queries (0 hardware writes) for GMU HFI tables. */
  IOReturn copyArcLevelTable(const char *name,SweetArcSupply *out);
  IOReturn copyBcmMetadata(SweetDisplayBCM bcm,SweetBcmMetadata *out);
+ IOReturn copyBcmMetadataByName(const char *name,SweetBcmMetadata *out);
  /* C4-01: the command DB's answer for one clock resource, by the name the
   * vendor table knows it under. Gate-serialized like every other metadata call
   * and read-only: no mapping, token or store is involved, and an absent or

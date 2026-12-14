@@ -1186,6 +1186,19 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/SweetRPMh.h 'copyBcmMetadata('
             require_marker xnu/iokit/Kernel/arm/IOQcomAdreno640.h 'class IOQcomAdreno640 : public IOService'
             require_marker xnu/iokit/Kernel/arm/IOQcomAdreno640.cpp 'SWEET GPU: planID=G0 phase=g0-ready'
+            # 0301 (G1): IOQcomGpuCC + gpu-smmu PRIV/CB1 activation + SM8150 V2 RSCC/PDC + GMU 0xBABEFACE + HFI v2.
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomGpuCC.cpp'
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomAdrenoGmu.cpp'
+            require_marker xnu/iokit/KernelConfigTables.cpp "'IOClass'         = IOQcomGpuCC;"
+            require_marker xnu/iokit/Kernel/arm/IOQcomIommuDomain.h 'kIOQcomIommuProtPriv'
+            require_marker xnu/iokit/Kernel/arm/IOQcomSMMU.h 'deactivateDeferredHardware('
+            require_marker xnu/iokit/Kernel/arm/IOQcomSMMU.h 'allocateSpecificContextBank('
+            require_marker xnu/iokit/Kernel/arm/SweetRPMh.h 'copyBcmMetadataByName('
+            require_marker xnu/iokit/Kernel/arm/IOQcomGpuCC.h 'class IOQcomGpuCC : public IOService'
+            require_marker xnu/iokit/Kernel/arm/IOQcomGpuCC.cpp 'SWEET GPUCC: planID=G1 phase=cx-on'
+            require_marker xnu/iokit/Kernel/arm/IOQcomAdrenoGmu.h 'ioQcomGmuBuildPerfTable('
+            require_marker xnu/iokit/Kernel/arm/IOQcomAdrenoGmu.h 'ioQcomGmuBuildBwTable('
+            require_marker xnu/iokit/Kernel/arm/IOQcomAdreno640.cpp 'SWEET GPU: planID=G1 phase=g1-ready'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

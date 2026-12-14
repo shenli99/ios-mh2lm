@@ -159,6 +159,7 @@ SHIM_HEADERS = {
     "IOKit/IOReturn.h": """
 #pragma once
 #include <stdint.h>
+typedef uintptr_t vm_offset_t;
 typedef int32_t IOReturn;
 enum {
     kIOReturnSuccess      = 0,
@@ -169,6 +170,8 @@ enum {
     kIOReturnUnsupported  = -536870201,
     kIOReturnNotReady     = -536870184,
     kIOReturnNotFound     = -536870160,
+    kIOReturnTimeout      = -536870186,
+    kIOReturnBusy         = -536870199,
     kIOReturnIOError      = -536870187,
     kIOReturnNoSpace      = -536870181,
     kIOReturnInvalid      = -536870211 + 2,
@@ -698,7 +701,7 @@ def build_and_run(work_dir: Path, h_src: str, cpp_src: str, ext4_src: str, label
     (work_dir / "bsd/dev/sweet_log_level.h").write_text(SHIM_HEADERS["bsd/dev/sweet_log_level.h"])
     src_arm = work_dir / "iokit/Kernel/arm"
     src_arm.mkdir(parents=True, exist_ok=True)
-    for fn in ("IOQcomServiceReady.h", "IOQcomExt4.h"):
+    for fn in ("IOQcomServiceReady.h", "IOQcomExt4.h", "IOQcomAdrenoGmu.h", "IOQcomAdrenoGmu.cpp"):
         (src_arm / fn).write_text((arm_dir / fn).read_text())
     (src_arm / "IOQcomExt4.cpp").write_text(ext4_src)
     (src_arm / "IOQcomAdreno640.h").write_text(h_src)
@@ -716,6 +719,7 @@ def build_and_run(work_dir: Path, h_src: str, cpp_src: str, ext4_src: str, label
         "-I", str(src_arm),
         "-I", str(inc),
         str(src_arm / "IOQcomExt4.cpp"),
+        str(src_arm / "IOQcomAdrenoGmu.cpp"),
         str(src_arm / "IOQcomAdreno640.cpp"),
         str(work_dir / "harness.cpp"),
         "-o", str(bin_path),

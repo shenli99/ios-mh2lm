@@ -606,9 +606,76 @@ IOQcomSMMU::activateDeferredHardware(void)
 	if (rc != kIOReturnSuccess) {
 		smmuUnmapMMIO(fBase, kIOQcomSmmuGrSize);
 		fBase = 0;
+		IOLockUnlock(fLock);
+		return rc;
 	}
+	/* Cold-reset gpu-smmu arrives with SCR0.CLIENTPD=1 (bypass all). Clear CLIENTPD
+	 * and enable fault reporting (USFCFG|SMCFCFG|GFRE|GCFGFRE) so GMU/GPU streams
+	 * translate cleanly through programmed Stage-1 context banks. */
+	if ((fArrivalScr0 & kIOQcomSmmuScr0ClientPd) != 0u) {
+		if (fArrivalGfsr != 0u) {
+			smmuWrite32(fBase, kIOQcomSmmuGr0Gfsr, fArrivalGfsr);
+			fWriteCount++;
+		}
+		uint32_t wantScr0 = (fArrivalScr0 & ~kIOQcomSmmuScr0ClientPd) |
+		    kIOQcomSmmuScr0Gfre | kIOQcomSmmuScr0Gcfgfre |
+		    kIOQcomSmmuScr0Usfcfg | kIOQcomSmmuScr0Smcfcfg;
+		smmuWrite32(fBase, kIOQcomSmmuGr0Scr0, wantScr0);
+		fWriteCount++;
+		uint32_t rbScr0 = readRegister(kIOQcomSmmuGr0Scr0);
+		fArrivalScr0 = rbScr0;
+		if ((rbScr0 & kIOQcomSmmuScr0ClientPd) != 0u) {
+			SWEET_LOG_ERROR("SWEET SMMU: planID=G1 phase=gpu-smmu-enable result=%d scr0=0x%x\n",
+			    kIOReturnIOError, rbScr0);
+			smmuUnmapMMIO(fBase, kIOQcomSmmuGrSize);
+			fBase = 0;
+			fReady = false;
+			fDeferredClockGate = true;
+			IOLockUnlock(fLock);
+			return kIOReturnIOError;
+		}
+	}
+	SWEET_LOG_INFO("SWEET SMMU: planID=G1 phase=gpu-smmu-active result=0 smrs=%u cbs=%u gr-half=0x%x scr0=0x%x\n",
+	    fNumSmr, fNumCb, fGrHalfSize, fArrivalScr0);
 	IOLockUnlock(fLock);
-	return rc;
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IOQcomSMMU::deactivateDeferredHardware(void)
+{
+	if (!fLock) return kIOReturnNotReady;
+	IOLockLock(fLock);
+	if (fPhysBase != (vm_offset_t)kIOQcomGpuSmmuPa) {
+		IOLockUnlock(fLock);
+		return kIOReturnUnsupported;
+	}
+	if (!fReady && fDeferredClockGate && !fBase) {
+		IOLockUnlock(fLock);
+		return kIOReturnSuccess;
+	}
+	for (uint32_t i = 0; i < fNumSmr; ++i) {
+		if (fSmrSlots[i].state == kIOQcomSmmuSlotAllocated || fSmrSlots[i].hwProgrammed) {
+			IOLockUnlock(fLock);
+			return kIOReturnBusy;
+		}
+	}
+	for (uint32_t i = 0; i < fNumCb; ++i) {
+		if (fCbSlots[i].state == kIOQcomSmmuSlotAllocated || fCbSlots[i].hwProgrammed) {
+			IOLockUnlock(fLock);
+			return kIOReturnBusy;
+		}
+	}
+	if (fBase) {
+		smmuUnmapMMIO(fBase, kIOQcomSmmuGrSize);
+		fBase = 0;
+	}
+	memset(fSmrSlots, 0, sizeof(fSmrSlots));
+	memset(fCbSlots, 0, sizeof(fCbSlots));
+	fReady = false;
+	fDeferredClockGate = true;
+	IOLockUnlock(fLock);
+	return kIOReturnSuccess;
 }
 
 bool
@@ -796,6 +863,42 @@ IOQcomSMMU::allocateContextBank(const char *owner, uint32_t *cbOut, uint64_t *to
 	fCbSlots[chosen].firmwareOwned = false;
 	fCbSlots[chosen].hwProgrammed = false;
 	*cbOut = chosen;
+	*tokenOut = token;
+	IOLockUnlock(fLock);
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IOQcomSMMU::allocateSpecificContextBank(uint32_t cb, const char *owner, uint64_t *tokenOut)
+{
+	if (!owner || !owner[0] || !tokenOut) return kIOReturnBadArgument;
+	*tokenOut = 0;
+	if (!fLock) return kIOReturnNotReady;
+
+	IOLockLock(fLock);
+	if (!fReady || fStopping || !fBase) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotReady;
+	}
+	if (cb >= fNumCb) {
+		IOLockUnlock(fLock);
+		return kIOReturnBadArgument;
+	}
+	if (fCbSlots[cb].state != kIOQcomSmmuSlotFree || fCbSlots[cb].firmwareOwned) {
+		IOLockUnlock(fLock);
+		return kIOReturnBusy;
+	}
+	uint64_t token = ++fNextToken;
+	if (!token) token = ++fNextToken;
+	fCbSlots[cb].state = kIOQcomSmmuSlotAllocated;
+	fCbSlots[cb].smrRefCount = 0;
+	fCbSlots[cb].hwSmrRefCount = 0;
+	fCbSlots[cb].asid = (uint16_t)(cb + 1u);
+	fCbSlots[cb].token = token;
+	fCbSlots[cb].cbBase = 0;
+	fCbSlots[cb].owner = owner;
+	fCbSlots[cb].firmwareOwned = false;
+	fCbSlots[cb].hwProgrammed = false;
 	*tokenOut = token;
 	IOLockUnlock(fLock);
 	return kIOReturnSuccess;

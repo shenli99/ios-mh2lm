@@ -44,8 +44,11 @@ IOQcomIommuDomain::encodeLeafPte(uint64_t phys, uint32_t flags)
 	uint64_t pte = (phys & kIOQcomPteAddrMask) |
 	    kIOQcomPteValid | kIOQcomPteTableOrPage |
 	    ((uint64_t)attrIdx << kIOQcomPteAttrShift) |
-	    kIOQcomPteApUnpriv | sh | kIOQcomPteAf | kIOQcomPteNg |
+	    sh | kIOQcomPteAf | kIOQcomPteNg |
 	    kIOQcomPtePxn | kIOQcomPteUxn;
+	if ((flags & kIOQcomIommuProtPriv) == 0u) {
+		pte |= kIOQcomPteApUnpriv;
+	}
 	if ((flags & kIOQcomIommuProtWrite) == 0u) {
 		pte |= kIOQcomPteApRdOnly;
 	}

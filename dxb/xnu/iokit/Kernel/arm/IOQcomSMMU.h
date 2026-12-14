@@ -110,7 +110,10 @@ enum : uint32_t {
 
 	/* sCR0 fields */
 	kIOQcomSmmuScr0ClientPd = 0x00000001u,
+	kIOQcomSmmuScr0Gfre     = 0x00000002u,
+	kIOQcomSmmuScr0Gcfgfre  = 0x00000020u,
 	kIOQcomSmmuScr0Usfcfg   = 0x00000400u,
+	kIOQcomSmmuScr0Smcfcfg  = 0x00200000u,
 
 	/* S2CR TYPE [17:16] */
 	kIOQcomSmmuS2crTrans   = 0u,
@@ -314,8 +317,9 @@ public:
 	static IOQcomSMMU *waitForGpuController(uint64_t timeoutNs = 5000000000ULL);
 	static uint32_t    instanceCount(void);
 
-	/* S5: deferred clock-gated SMMU activation (e.g. gpu_smmu once GPU CX+AHB on). */
+	/* S5/G1: deferred clock-gated SMMU activation & clean CX-collapse deactivation. */
 	IOReturn activateDeferredHardware(void);
+	IOReturn deactivateDeferredHardware(void);
 	bool     isDeferredClockGate(void) const { return fDeferredClockGate; }
 	vm_offset_t getPhysBase(void) const { return fPhysBase; }
 	const char *getInstanceName(void) const { return fInstanceName; }
@@ -330,6 +334,7 @@ public:
 
 	/* Free CB / SMR reservation-aware allocators (0 MMIO writes). */
 	IOReturn allocateContextBank(const char *owner, uint32_t *cbOut, uint64_t *tokenOut);
+	IOReturn allocateSpecificContextBank(uint32_t cb, const char *owner, uint64_t *tokenOut);
 	IOReturn releaseContextBank(uint32_t cb, uint64_t token);
 	IOReturn allocateSmr(uint32_t sid, uint32_t mask, uint32_t cb, uint64_t cbToken,
 	    const char *owner, uint32_t *smrOut, uint64_t *smrTokenOut);

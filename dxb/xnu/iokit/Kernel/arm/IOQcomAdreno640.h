@@ -1,5 +1,5 @@
 /*
- * Qualcomm SM8150 V2 Adreno 640 Native GPU Driver (IOQcomAdreno640) — G0 Zero-Write Recon.
+ * Qualcomm SM8150 V2 Adreno 640 Native GPU Driver (IOQcomAdreno640) — G0 Recon + G1 GMU/GX Bring-Up.
  *
  * ADT-matched singleton (/arm-io/adreno-gpu, "qcom,adreno-640"):
  *   - LG G8X (mh2lm / SM8150 V2) hardware truth:
@@ -14,11 +14,11 @@
  *       * GPU SMMU:     /arm-io/gpu-smmu (0x02ca0000); gfx3d_user=0x0/0x401, gmu_kernel=0x5/0x400
  *   - Boot-arg `sweetgpu`:
  *       * 0: disabled cleanly (0 writes, start() returns false)
- *       * 1: G0 zero-write recon (default): QFPROM speed-bin, RPMh ARC/BCM cmd-db readback,
- *            platform service readiness (gpu-smmu/QMP/SCM/UFS), and read-only vendor_a:/firmware/
- *            validation of a630_sqe.fw, a640_gmu.bin (all 7 TCM/ICACHE/DCACHE blocks),
- *            a640_zap.mdt + a640_zap.b02 (ELF bounds vs 0x99915000/0x2000).
- *       * 2/3: reserved for G1-G5 runtime bring-up & Metal plugin publication.
+ *       * 1: G0 recon + G1 GMU cold-boot self-test (default): powers CX via IOQcomGpuCC,
+ *            activates gpu-smmu + gmu_kernel CB1, loads RSCC + V2 PDC ucode + a640_gmu.bin,
+ *            boots CM3 (0xBABEFACE), runs HFI v2 handshake, powers GX on, verifies RBBM_STATUS
+ *            with 0 SMMU faults, and cleanly tears down via HFI_PREPARE_SLUMBER + RSCC sleep.
+ *       * 2/3: reserved for G2-G5 stay-resident runtime & Metal plugin publication.
  */
 #ifndef IOQCOM_ADRENO640_H
 #define IOQCOM_ADRENO640_H
@@ -33,6 +33,13 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOLocks.h>
 #include <kern/thread_call.h>
+#if !defined(SWEET_GPU_HOST_TEST)
+#include "IOQcomSMMU.h"
+#include "IOQcomIommuDomain.h"
+#endif
+
+class IOMemoryMap;
+class IOQcomGpuCC;
 
 enum : uint32_t {
 	kIOQcomGpuAbiVersion           = 1u,
@@ -74,11 +81,12 @@ enum : uint32_t {
 	kIOQcomGpuZapSize              = 0x00002000u, /* 8 KiB */
 	kIOQcomGpuZapPasId             = 13u,
 
-	/* SM8150 GPU SMMU Stream IDs. */
+	/* SM8150 GPU SMMU Stream IDs & Context Bank reservation. */
 	kIOQcomGpuSidUser              = 0x0000u,
 	kIOQcomGpuMaskUser             = 0x0401u,
 	kIOQcomGpuSidGmuKernel         = 0x0005u,
 	kIOQcomGpuMaskGmuKernel        = 0x0400u,
+	kIOQcomGpuCbGmuKernel          = 1u, /* Reserve CB0 for gfx3d_user in G2 */
 
 	/* SM8150 A640 GMU VMA layout (kgsl_gmu.c). */
 	kIOQcomGmuItcmStart            = 0x00000u,
@@ -94,6 +102,8 @@ enum : uint32_t {
 	kIOQcomGpuMaxFwBytes           = 65536u,
 	kIOQcomGpuArcMaxLevels         = 16u,
 	kIOQcomGpuBcmCount             = 4u, /* SH0, MC0, ACV, CN0 */
+	kIOQcomGpuCnocBcmCount         = 3u, /* SH2, SN15, SN3 */
+	kIOQcomGmuDmaBufCount          = 5u, /* persist, dcache, icache, hfi, log */
 };
 
 struct IOQcomAdrenoSqeInfo {
@@ -152,6 +162,8 @@ struct IOQcomAdrenoSnapshot {
 	bool     ready;
 	bool     reconDone;
 	bool     reconOk;
+	bool     g1Done;
+	bool     g1Ok;
 	uint32_t mode;
 	uint32_t chipId;
 	uint32_t gmemSize;
@@ -175,14 +187,27 @@ struct IOQcomAdrenoSnapshot {
 	IOQcomAdrenoArcInfo arcGfx;
 	IOQcomAdrenoArcInfo arcCx;
 	IOQcomAdrenoArcInfo arcMx;
-	IOQcomAdrenoBcmInfo bcm[kIOQcomGpuBcmCount]; /* 0:SH0, 1:MC0, 2:ACV, 3:CN0 */
+	IOQcomAdrenoBcmInfo bcm[kIOQcomGpuBcmCount];          /* 0:SH0, 1:MC0, 2:ACV, 3:CN0 */
+	IOQcomAdrenoBcmInfo cnocBcm[kIOQcomGpuCnocBcmCount]; /* 0:SH2, 1:SN15, 2:SN3 */
 	bool     sqeOk;
 	IOQcomAdrenoSqeInfo sqe;
 	bool     gmuFwOk;
 	IOQcomAdrenoGmuFwInfo gmuFw;
 	bool     zapOk;
 	IOQcomAdrenoZapInfo zap;
-	uint32_t writes; /* Must remain 0 in G0 */
+	/* G1 GMU + GX bring-up observations */
+	uint32_t gmuInitResult;
+	uint32_t hfiVersion;
+	uint32_t gmuFwVersion;
+	uint32_t gxPwrClkStatus;
+	uint32_t rpmhPowerState;
+	uint32_t rbbmStatus;
+	uint32_t rbbmStatus3;
+	uint32_t rbbmInt0;
+	uint32_t sleepGxPwrClk;
+	uint32_t smmuGfsr;
+	uint32_t smmuCbFsr;
+	uint32_t writes; /* 0 in G0; >0 after G1 */
 };
 
 /* Pure, host-testable parsers & validators (zero hardware access). */
@@ -215,21 +240,74 @@ public:
 	virtual bool     hwQueryRpmhTables(IOQcomAdrenoArcInfo *gfxOut,
 	    IOQcomAdrenoArcInfo *cxOut, IOQcomAdrenoArcInfo *mxOut,
 	    IOQcomAdrenoBcmInfo bcmOut[kIOQcomGpuBcmCount]);
+	virtual bool     hwQueryCnocBcms(IOQcomAdrenoBcmInfo cnocOut[kIOQcomGpuCnocBcmCount]);
 	virtual IOReturn hwReadVendorFirmware(const char *absPath,
 	    uint8_t *dst, uint32_t dstCap, uint32_t *sizeOut);
 
-	/* Exposed so host tests can execute G0 recon synchronously without thread_call. */
-	void runG0ReconWork(void);
+	/* G1 GMU/GX virtual hardware hooks (host-testable). */
+	virtual IOReturn hwPowerCx(bool enable);
+	virtual IOReturn hwSetupGmuSmmu(void **persistVa, void **icacheVa,
+	    void **dcacheVa, void **hfiVa, void **logVa);
+	virtual void     hwTeardownGmuSmmu(uint32_t *gfsrOut, uint32_t *cbFsrOut);
+	virtual IOReturn hwMapG1Mmio(void);
+	virtual void     hwUnmapG1Mmio(void);
+	virtual uint32_t hwReadCore32(uint32_t dwordOff) const;
+	virtual void     hwWriteCore32(uint32_t dwordOff, uint32_t val);
+	virtual uint32_t hwReadGmu32(uint32_t gmuDwordOff) const;
+	virtual void     hwWriteGmu32(uint32_t gmuDwordOff, uint32_t val);
+	virtual uint32_t hwReadPdcCfg32(uint32_t dwordOff) const;
+	virtual void     hwWritePdcCfg32(uint32_t dwordOff, uint32_t val);
+	virtual void     hwWritePdcSeq32(uint32_t dwordOff, uint32_t val);
+	virtual void     hwDelayUs(uint32_t us);
+	virtual void     hwDmaBarrier(void);
+
+	/* Exposed so host tests can execute G0 recon & G1 bring-up synchronously. */
+	void     runG0ReconWork(void);
+	IOReturn runG1BringupSelfTest(void);
 
 protected:
 	static void reconWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 
-	bool parseAdtProperties(IOService *provider);
-	void releaseResources(void);
+	bool     parseAdtProperties(IOService *provider);
+	void     loadRsccAndPdcUcode(void);
+	bool     loadGmuFirmwareBlocks(const uint8_t *fwBuf, uint32_t fwLen,
+	    uint8_t *icacheVa, uint8_t *dcacheVa);
+	bool     pollGmuRegMask(uint32_t gmuDwordOff, uint32_t mask, uint32_t expected,
+	    uint32_t timeoutUs, uint32_t *lastValOut = NULL);
+	IOReturn sendHfiSync(void *hfiVa, uint32_t *cmdWords, uint32_t dwords,
+	    uint32_t ackOut[16], uint32_t *ackDwordsOut = NULL);
+	IOReturn setOobGpu(bool enable, uint32_t hfiVer);
+	IOReturn rsccPowerOffGpu(void);
+	void     releaseResources(void);
 
 	IOLock       *fLock;
 	IOService    *fProvider;
 	thread_call_t fReconCall;
+
+	/* G1 mapped MMIO windows (only active while CX is ON). */
+	IOMemoryMap  *fCoreMap;
+	IOMemoryMap  *fGmuMap;
+	IOMemoryMap  *fPdcCfgMap;
+	IOMemoryMap  *fPdcSeqMap;
+	vm_offset_t   fCoreVirt;
+	vm_offset_t   fGmuVirt;
+	vm_offset_t   fPdcCfgVirt;
+	vm_offset_t   fPdcSeqVirt;
+	bool          fG1Mapped;
+	bool          fPdcLoaded;
+	uint32_t      fHfiSeqNum;
+
+#if !defined(SWEET_GPU_HOST_TEST)
+	IOQcomGpuCC       *fGpuCc;
+	IOQcomSMMU        *fGpuSmmu;
+	IOQcomIommuDomain  fGmuDomain;
+	bool               fGmuSmmuActive;
+	uint32_t           fGmuCb;
+	uint64_t           fGmuCbToken;
+	uint32_t           fGmuSmr;
+	uint64_t           fGmuSmrToken;
+	IOQcomSmmuDmaBuffer fGmuDma[kIOQcomGmuDmaBufCount];
+#endif
 
 	uint32_t fMode;
 	bool     fReady;
@@ -238,6 +316,8 @@ protected:
 	bool     fReconScheduled;
 	bool     fReconDone;
 	bool     fReconOk;
+	bool     fG1Done;
+	bool     fG1Ok;
 
 	/* Validated ADT hardware description. */
 	uint32_t fChipId;
@@ -268,12 +348,26 @@ protected:
 	IOQcomAdrenoArcInfo fArcCx;
 	IOQcomAdrenoArcInfo fArcMx;
 	IOQcomAdrenoBcmInfo fBcm[kIOQcomGpuBcmCount];
+	IOQcomAdrenoBcmInfo fCnocBcm[kIOQcomGpuCnocBcmCount];
 	bool     fSqeOk;
 	IOQcomAdrenoSqeInfo fSqe;
 	bool     fGmuFwOk;
 	IOQcomAdrenoGmuFwInfo fGmuFw;
 	bool     fZapOk;
 	IOQcomAdrenoZapInfo fZap;
+
+	/* G1 GMU + GX bring-up observations. */
+	uint32_t fGmuInitResult;
+	uint32_t fHfiVersion;
+	uint32_t fGmuFwVersion;
+	uint32_t fGxPwrClkStatus;
+	uint32_t fRpmhPowerState;
+	uint32_t fRbbmStatus;
+	uint32_t fRbbmStatus3;
+	uint32_t fRbbmInt0;
+	uint32_t fSleepGxPwrClk;
+	uint32_t fSmmuGfsr;
+	uint32_t fSmmuCbFsr;
 	uint32_t fWrites;
 };
 
