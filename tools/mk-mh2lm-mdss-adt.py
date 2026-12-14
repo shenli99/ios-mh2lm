@@ -637,6 +637,55 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
                     ('interrupts', 0, struct.pack('<36I', *ce_irqs)),
                 ])
             arm.children.append(icnss_node)
+        if not any(n.name == 'gpucc' for n in arm.children):
+            # G0/G1 (0300): Qualcomm SM8150 GPUCC (0x02c90000/0x9000) + GCC GPU clock/GPLL0/IREF pages.
+            # Opt-in under --qupv3-2 so ADT_DISPCC stays bit-exact.
+            gpucc_node = adt.Node()
+            gpucc_node.props = [('name', 0, b'gpucc\0'),
+                                ('compatible', 0, b'qcom,sm8150-gpucc\0'),
+                                ('reg', 0, encode(((0x02c90000, 0x9000),
+                                                   (0x00171000, 0x1000),
+                                                   (0x00152000, 0x1000),
+                                                   (0x0018c000, 0x1000)))),
+                                ('sweet,gpucc-abi', 0, struct.pack('<I', 1))]
+            arm.children.append(gpucc_node)
+        if not any(n.name == 'adreno-gpu' for n in arm.children):
+            # G0 (0300): LG G8X (mh2lm / SM8150 V2) Adreno 640 (0x06040001, 1 MiB GMEM):
+            #   - Core 0x02c00000/0x40000, CX DBGC 0x02c61000/0x800, GMU 0x02c6a000/0x30000
+            #   - SM8150 V2 PDC CFG 0x0b290000/0x10000, PDC SEQ 0x0b490000/0x10000
+            #   - QFPROM speed-bin fuse page 0x00784000/0x1000 (reg at +0x130 -> 0x00784130)
+            #   - LG G8X dtbo_a pil_gpu_mem ZAP carve-out: 0x99915000 / 0x2000, PAS ID 13
+            #   - GIC SPIs: GPU core SPI 300 (332), GMU HFI SPI 304 (336), GMU AO SPI 305 (337)
+            gpu_node = adt.Node()
+            gpu_node.props = [('name', 0, b'adreno-gpu\0'),
+                              ('compatible', 0, b'qcom,adreno-640\0'),
+                              ('reg', 0, encode(((0x02c00000, 0x40000),
+                                                 (0x02c61000, 0x800),
+                                                 (0x02c6a000, 0x30000),
+                                                 (0x0b290000, 0x10000),
+                                                 (0x0b490000, 0x10000),
+                                                 (0x00784000, 0x1000)))),
+                              ('sweet,gpu-abi', 0, struct.pack('<I', 1)),
+                              ('sweet,gpu-chip-id', 0, struct.pack('<I', 0x06040001)),
+                              ('sweet,gpu-gmem-size', 0, struct.pack('<I', 0x00100000)),
+                              ('sweet,gpu-zap-base', 0, struct.pack('<Q', 0x99915000)),
+                              ('sweet,gpu-zap-size', 0, struct.pack('<Q', 0x00002000)),
+                              ('sweet,gpu-zap-pas-id', 0, struct.pack('<I', 13)),
+                              ('sweet,gpu-qfprom-speedbin-off', 0, struct.pack('<I', 0x130)),
+                              ('sweet,gpu-smmu-sid-user', 0, struct.pack('<I', 0x0000)),
+                              ('sweet,gpu-smmu-mask-user', 0, struct.pack('<I', 0x0401)),
+                              ('sweet,gpu-smmu-sid-gmu', 0, struct.pack('<I', 0x0005)),
+                              ('sweet,gpu-smmu-mask-gmu', 0, struct.pack('<I', 0x0400))]
+            ph = gic_phandle()
+            if ph:
+                gpu_node.props.extend([
+                    ('interrupt-parent', 0, struct.pack('<I', ph)),
+                    ('interrupts', 0, struct.pack('<9I',
+                                                  332, 0, 4,
+                                                  336, 0, 4,
+                                                  337, 0, 4)),
+                ])
+            arm.children.append(gpu_node)
     if qupv3_2 and not any(n.name == 'qupv3-2' for n in arm.children):
         # Q2/Q3/G3: ADT-driven QUPv3_2 wrapper (0x00cc0000) with child generic
         # GENI SE17 I2C controller (0x00c80000, 400 kHz, gpio55/56 func=1,

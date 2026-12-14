@@ -61,6 +61,10 @@ struct SweetArcSupply {
 
 enum SweetDisplayBCM : unsigned { SweetBCMCN0, SweetBCMMM1, SweetBCMMM0,
  SweetBCMSH0, SweetBCMMC0, SweetBCMACV, SweetDisplayBCMCount };
+struct SweetBcmMetadata {
+ uint32_t address, unit;
+ unsigned width, vcd, enableMask;
+};
 /* Hardware metadata is exchanged only between the actual MMIO owners.
  * General consumers cannot construct commands or obtain a raw-address API. */
 class SweetBCMInfo {
@@ -620,6 +624,9 @@ public:
  IOReturn requestCxFloor(uint64_t,unsigned,uint64_t *);
  IOReturn copyDisplayPowerStatus(uint64_t,uint64_t,SweetDisplayPowerStatus *);
  IOReturn copyBCMInfo(SweetDisplayBCM,SweetBCMInfo *);
+ /* Read-only cmd-db metadata queries (0 hardware writes) for GMU HFI tables. */
+ IOReturn copyArcLevelTable(const char *name,SweetArcSupply *out);
+ IOReturn copyBcmMetadata(SweetDisplayBCM bcm,SweetBcmMetadata *out);
  /* C4-01: the command DB's answer for one clock resource, by the name the
   * vendor table knows it under. Gate-serialized like every other metadata call
   * and read-only: no mapping, token or store is involved, and an absent or

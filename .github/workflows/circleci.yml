@@ -1177,6 +1177,15 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/SweetKeyStore.cpp 'case kAKSGetConfiguration:'
             require_marker xnu/iokit/Kernel/arm/SweetKeyStore.cpp 'VNODE_LOOKUP_NOFOLLOW'
             require_marker xnu/iokit/Kernel/arm/SweetKeyStore.cpp 'F_FULLFSYNC'
+            # 0300 (G0): Shared read-only IOQcomExt4 + SweetRPMh ARC/BCM cmd-db queries + zero-write IOQcomAdreno640 recon.
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomExt4.cpp'
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomAdreno640.cpp'
+            require_marker xnu/iokit/KernelConfigTables.cpp "'IOClass'         = IOQcomAdreno640;"
+            require_marker xnu/iokit/Kernel/arm/IOQcomExt4.h 'ioQcomExt4ReadPartitionFile('
+            require_marker xnu/iokit/Kernel/arm/SweetRPMh.h 'copyArcLevelTable('
+            require_marker xnu/iokit/Kernel/arm/SweetRPMh.h 'copyBcmMetadata('
+            require_marker xnu/iokit/Kernel/arm/IOQcomAdreno640.h 'class IOQcomAdreno640 : public IOService'
+            require_marker xnu/iokit/Kernel/arm/IOQcomAdreno640.cpp 'SWEET GPU: planID=G0 phase=g0-ready'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

@@ -35,6 +35,7 @@
 #include <kern/thread_call.h>
 #include "IOQcomQRTR.h"
 #include "IOQcomQMI.h"
+#include "IOQcomExt4.h"
 #if !defined(SWEET_ICNSS_HOST_TEST)
 #include "IOQcomIommuDomain.h"
 #endif
@@ -282,8 +283,7 @@ struct IOQcomIcnssSnapshot {
 	uint32_t writes;
 };
 
-/* Read-only ext4 single-file reader callback & entrypoint (0 writes, host-testable). */
-typedef bool (*IOQcomExt4ReadAtFn)(void *ctx, uint64_t byteOffset, void *dst, uint32_t len);
+/* Re-exported from IOQcomExt4.h for backward compatibility (0 writes, host-testable). */
 IOReturn ioQcomExt4ReadFile(IOQcomExt4ReadAtFn readAt, void *ctx,
     const char *absPath, uint8_t *dst, uint32_t dstCap, uint32_t *sizeOut);
 

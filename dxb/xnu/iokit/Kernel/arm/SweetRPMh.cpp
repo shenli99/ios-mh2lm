@@ -49,6 +49,7 @@ struct RPMhRequest {
  uint64_t *previous, *aggregate;
  SweetDisplayPowerInfo *displayInfo; SweetDisplayPowerStatus *displayStatus;
  SweetBCMInfo *bcmInfo; uint64_t bandwidth; SweetRegisterBandwidthStatus *registerStatus;
+ SweetArcSupply *arcSupply; SweetBcmMetadata *bcmMeta;
  const char *clockName; unsigned clockClass; SweetRPMhClockDesc *clockDesc;
  unsigned clockValue; SweetClockVoteStatus *clockVoteStatus;
  /* C4-05: where a clock request reports that the confirmed record answered it
@@ -65,7 +66,7 @@ struct RPMhRequest {
 };
 enum { Attach, Detach, Info, Vote, Query, Shutdown, DisplayInfo, DisplayVote, DisplayQuery,
  BCMInfo, RegisterVote, RegisterQuery, PanelVote, PanelCancel, Cancel, Withdraw,
- ClockResource, ClockVote, ClockQuery, ClockWithdraw, ClockInvalidate, CxFloorVote, ArcNamedFloor, VrmNamedRail };
+ ClockResource, ClockVote, ClockQuery, ClockWithdraw, ClockInvalidate, CxFloorVote, ArcNamedFloor, VrmNamedRail, ArcTable, BcmMeta };
 
 /* C3-06: the request names where a withdrawal reports what it did. */
 
@@ -3502,6 +3503,23 @@ IOReturn SweetRPMh::action(OSObject *owner,void *arg,void *,void *,void *)
   if (!self->lookupBCM(r.rail)) return kIOReturnNotFound;
   *r.bcmInfo=self->fBCM[r.rail]; return kIOReturnSuccess;
  }
+ if (r.op==BcmMeta) {
+  if (!self->lookupBCM(r.rail)) return kIOReturnNotFound;
+  const SweetBCMInfo &b=self->fBCM[r.rail];
+  r.bcmMeta->address=b.address; r.bcmMeta->unit=b.unit;
+  r.bcmMeta->width=b.width; r.bcmMeta->vcd=b.vcd; r.bcmMeta->enableMask=b.enableMask;
+  return kIOReturnSuccess;
+ }
+ if (r.op==ArcTable) {
+  SweetRPMhClockDesc desc;
+  IOReturn rc=self->clockResource(r.clockName,3,&desc);
+  if (rc!=kIOReturnSuccess) return rc;
+  *r.arcSupply={};
+  r.arcSupply->address=desc.address;
+  r.arcSupply->count=desc.count;
+  for (unsigned k=0;k<desc.count && k<16;++k) r.arcSupply->levels[k]=desc.levels[k];
+  return kIOReturnSuccess;
+ }
  if (r.op==ClockResource)
   return self->clockResource(r.clockName,r.clockClass,r.clockDesc);
  if (r.op==ClockInvalidate) {
@@ -3685,6 +3703,10 @@ IOReturn SweetRPMh::copyDisplayPowerStatus(uint64_t id,uint64_t token,SweetDispl
 { if (!status) return kIOReturnBadArgument; RPMhRequest r={}; r.op=DisplayQuery; r.client=id; r.token=token; r.displayStatus=status; return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
 IOReturn SweetRPMh::copyBCMInfo(SweetDisplayBCM bcm,SweetBCMInfo *info)
 { if (!info || (unsigned)bcm>=SweetDisplayBCMCount) return kIOReturnBadArgument; *info=SweetBCMInfo(); RPMhRequest r={}; r.op=BCMInfo; r.rail=(unsigned)bcm; r.bcmInfo=info; return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
+IOReturn SweetRPMh::copyArcLevelTable(const char *name,SweetArcSupply *out)
+{ if (!name || !*name || !out) return kIOReturnBadArgument; *out={}; RPMhRequest r={}; r.op=ArcTable; r.clockName=name; r.arcSupply=out; return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
+IOReturn SweetRPMh::copyBcmMetadata(SweetDisplayBCM bcm,SweetBcmMetadata *out)
+{ if (!out || (unsigned)bcm>=SweetDisplayBCMCount) return kIOReturnBadArgument; *out={}; RPMhRequest r={}; r.op=BcmMeta; r.rail=(unsigned)bcm; r.bcmMeta=out; return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
 IOReturn SweetRPMh::copyClockResource(const char *name,unsigned slaveClass,
  SweetRPMhClockDesc *desc)
 { if (!name || !desc) return kIOReturnBadArgument; *desc=SweetRPMhClockDesc(); RPMhRequest r={}; r.op=ClockResource; r.clockName=name; r.clockClass=slaveClass; r.clockDesc=desc; return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }

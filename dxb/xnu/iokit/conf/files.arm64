@@ -85,6 +85,7 @@ iokit/Kernel/arm/IOQcomQRTR.cpp                                   optional iokit
 iokit/Kernel/arm/IOQcomQMI.cpp                                    optional iokitcpp
 iokit/Kernel/arm/IOQcomPIL.cpp                                    optional iokitcpp
 iokit/Kernel/arm/IOQcomModemServices.cpp                          optional iokitcpp
+iokit/Kernel/arm/IOQcomExt4.cpp                                   optional iokitcpp
 iokit/Kernel/arm/IOQcomICNSS.cpp                                  optional iokitcpp
 iokit/Kernel/arm/IOQcomWcn3990.cpp                                optional iokitcpp
 iokit/Kernel/arm/IOQcomWcn3990Codec.cpp                           optional iokitcpp
@@ -94,3 +95,4 @@ iokit/Kernel/arm/IOQcomWcn3990Bridge.cpp                          optional iokit
 iokit/Kernel/arm/IOQcomWpaCrypto.cpp                              optional iokitcpp
 iokit/Kernel/arm/IOQcomSaeCrypto.cpp                              optional iokitcpp
 iokit/Kernel/arm/IOQcomWlanInterface.cpp                          optional iokitcpp
+iokit/Kernel/arm/IOQcomAdreno640.cpp                              optional iokitcpp

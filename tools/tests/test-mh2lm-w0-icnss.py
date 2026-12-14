@@ -55,6 +55,7 @@ files_arm64 = (xnu_root / "iokit/conf/files.arm64").read_text()
 kct_cpp = (xnu_root / "iokit/KernelConfigTables.cpp").read_text()
 icnss_h = (arm_dir / "IOQcomICNSS.h").read_text()
 icnss_cpp = (arm_dir / "IOQcomICNSS.cpp").read_text()
+ext4_cpp = (arm_dir / "IOQcomExt4.cpp").read_text()
 pil_cpp = (arm_dir / "IOQcomPIL.cpp").read_text()
 ms_cpp = (arm_dir / "IOQcomModemServices.cpp").read_text()
 rpmh_cpp = (arm_dir / "SweetRPMh.cpp").read_text()
@@ -1670,7 +1671,7 @@ int main(void) {
 """
 
 
-def build_and_run(work_dir: Path, h_src: str, cpp_src: str, label: str) -> int:
+def build_and_run(work_dir: Path, h_src: str, cpp_src: str, label: str, ext4_src: str = ext4_cpp) -> int:
     inc = work_dir / "inc"
     for rel, content in SHIM_HEADERS.items():
         p = inc / rel
@@ -1680,8 +1681,9 @@ def build_and_run(work_dir: Path, h_src: str, cpp_src: str, label: str) -> int:
     (work_dir / "bsd/dev/sweet_log_level.h").write_text(SHIM_HEADERS["bsd/dev/sweet_log_level.h"])
     src_arm = work_dir / "iokit/Kernel/arm"
     src_arm.mkdir(parents=True, exist_ok=True)
-    for fn in ("IOQcomServiceReady.h", "IOQcomQRTR.h", "IOQcomQRTR.cpp", "IOQcomQMI.h", "IOQcomQMI.cpp"):
+    for fn in ("IOQcomServiceReady.h", "IOQcomQRTR.h", "IOQcomQRTR.cpp", "IOQcomQMI.h", "IOQcomQMI.cpp", "IOQcomExt4.h"):
         (src_arm / fn).write_text((arm_dir / fn).read_text())
+    (src_arm / "IOQcomExt4.cpp").write_text(ext4_src)
     (src_arm / "IOQcomICNSS.h").write_text(h_src)
     (src_arm / "IOQcomICNSS.cpp").write_text(cpp_src)
     (work_dir / "harness.cpp").write_text(HARNESS)
@@ -1699,6 +1701,7 @@ def build_and_run(work_dir: Path, h_src: str, cpp_src: str, label: str) -> int:
         "-I", str(inc),
         str(src_arm / "IOQcomQRTR.cpp"),
         str(src_arm / "IOQcomQMI.cpp"),
+        str(src_arm / "IOQcomExt4.cpp"),
         str(src_arm / "IOQcomICNSS.cpp"),
         str(work_dir / "harness.cpp"),
         "-o", str(bin_path),
@@ -1771,8 +1774,9 @@ with tempfile.TemporaryDirectory(prefix="w1-icnss-") as tmp:
                            "bool fwReady = true;")),
         ("M13_ext4_skip_magic_check",
          icnss_h,
-         icnss_cpp.replace("if (icnssLe16(sb + 0x38u) != 0xef53u) return false;",
-                           "if (false && icnssLe16(sb + 0x38u) != 0xef53u) return false;")),
+         icnss_cpp,
+         ext4_cpp.replace("ext4Le16(sb + 0x38u) == 0xef53u",
+                          "(true || ext4Le16(sb + 0x38u) == 0xef53u)")),
         ("M14_wrong_wlan_cfg_msg_id",
          icnss_h.replace("kIOQcomWlfwMsgWlanCfg          = 0x0023u,",
                          "kIOQcomWlfwMsgWlanCfg          = 0x0032u,"),
@@ -1814,9 +1818,12 @@ with tempfile.TemporaryDirectory(prefix="w1-icnss-") as tmp:
          icnss_cpp.replace("IOReturn rc = sendWlanConfigDefault(&qerr);",
                            "IOReturn rc = kIOReturnSuccess;")),
     ]
-    for name, mh, mc in mutations:
-        assert mh != icnss_h or mc != icnss_cpp, f"Mutation {name} did not apply!"
-        mrc = build_and_run(td / name, mh, mc, name)
+    for entry in mutations:
+        name = entry[0]
+        mh, mc = entry[1], entry[2]
+        me = entry[3] if len(entry) > 3 else ext4_cpp
+        assert mh != icnss_h or mc != icnss_cpp or me != ext4_cpp, f"Mutation {name} did not apply!"
+        mrc = build_and_run(td / name, mh, mc, name, me)
         assert mrc != 0, f"SURVIVED mutation: {name}"
         print(f"KILLED mutation: {name} (rc={mrc})")
 
