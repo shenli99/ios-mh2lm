@@ -471,6 +471,9 @@ static bool     g_sta_scan_passive   = false;
 static bool     g_sta_scan_in_flight = false;
 static uint8_t  g_sta_scan_ssid[32];
 static uint32_t g_sta_scan_ssid_len  = 0u;
+static uint8_t  g_last_dir_ssid[32];
+static uint32_t g_last_dir_ssid_len  = 0u;
+static uint32_t g_last_dir_hit_logs  = 0u;
 static SweetWifiJoinReq g_sta_join_req;
 static uint32_t g_a80211_get_log_cnt = 0u;
 static uint32_t g_a80211_set_log_cnt = 0u;
@@ -739,19 +742,44 @@ a80211_give(const struct sweet_a80211_req *req, const void *data, size_t len)
 }
 
 static int
-a80211_give_bss(const struct sweet_a80211_req *req, const SweetWifiBss *bss)
+a80211_give_bss(const struct sweet_a80211_req *req, const SweetWifiBss *bss, uint32_t idx)
 {
 	struct sweet_a80211_scan_result *res =
 	    (struct sweet_a80211_scan_result *)kalloc_data(sizeof(*res), Z_WAITOK | Z_ZERO);
 	if (!res) return ENOMEM;
 
+	const uint32_t ieHdrOff = (uint32_t)offsetof(struct sweet_a80211_scan_result, elements);
 	uint16_t callerRoom = (uint16_t)sizeof(res->elements);
-	if (req->req_len >= sizeof(*res) && req->req_data != USER_ADDR_NULL &&
-	    copyin(req->req_data, res, offsetof(struct sweet_a80211_scan_result, elements)) == 0 &&
-	    res->elements_length < callerRoom) {
-		callerRoom = res->elements_length;
+	uint16_t inIeLen = 0u;
+	if (req->req_len < sizeof(*res)) {
+		callerRoom = (req->req_len > ieHdrOff) ? (uint16_t)(req->req_len - ieHdrOff) : 0u;
+	}
+	if (req->req_len >= ieHdrOff && req->req_data != USER_ADDR_NULL &&
+	    copyin(req->req_data, res, ieHdrOff) == 0) {
+		inIeLen = res->elements_length;
+		/* Only clamp when caller explicitly provided a non-zero smaller IE buffer size!
+		 * A zero-initialized scan_result struct has elements_length==0 and expects full IEs. */
+		if (inIeLen > 0u && inIeLen < callerRoom) {
+			callerRoom = inIeLen;
+		}
 	}
 	sweet_a80211_fill_scan_result(bss, callerRoom, res);
+	bool logHit = false;
+	lck_mtx_lock(&g_a80211_lock);
+	if (g_last_dir_ssid_len > 0u && bss->ssidLen == g_last_dir_ssid_len &&
+	    memcmp(bss->ssidRaw, g_last_dir_ssid, g_last_dir_ssid_len) == 0 &&
+	    g_last_dir_hit_logs < 6u) {
+		g_last_dir_hit_logs++;
+		logHit = true;
+	}
+	lck_mtx_unlock(&g_a80211_lock);
+	if (logHit) {
+		SWEET_LOG_INFO(
+		    "SWEET WIFI: planID=W5 phase=a80211-scan-hit idx=%u reqlen=%u in_ie=%u out_ie=%u cap=%#x ch=%u rssi=%d sec=%u\n",
+		    idx, (unsigned)req->req_len, (unsigned)inIeLen, (unsigned)res->elements_length,
+		    (unsigned)res->capability, (unsigned)res->channel.channel, (int)res->rssi,
+		    (unsigned)bss->security);
+	}
 	int err = a80211_give(req, res, sizeof(*res));
 	kfree_data(res, sizeof(*res));
 	return err;
@@ -850,7 +878,7 @@ a80211_handle_get(struct sweet_a80211_req *req)
 		uint32_t *cur = a80211_cursor_locked(pid);
 		uint32_t idx = (*cur)++;
 		lck_mtx_unlock(&g_a80211_lock);
-		int err = sweet_wcn3990_copy_bss(idx, bss) ? a80211_give_bss(req, bss) : EIO;
+		int err = sweet_wcn3990_copy_bss(idx, bss) ? a80211_give_bss(req, bss, idx) : EIO;
 		kfree_data(bss, sizeof(*bss));
 		return err;
 	}
@@ -926,7 +954,7 @@ a80211_handle_get(struct sweet_a80211_req *req)
 		break;
 	}
 	case 103: /* CURRENT_NETWORK */
-		err = a80211_give_bss(req, joined);
+		err = a80211_give_bss(req, joined, 0u);
 		break;
 	default:
 		err = EOPNOTSUPP;
@@ -949,6 +977,9 @@ a80211_handle_set(const struct sweet_a80211_req *req)
 		bool isCached = false;
 		uint8_t scanSsid[32];
 		uint32_t scanSsidLen = 0u;
+		uint32_t rawScanType = 1u;
+		uint64_t rawScanFlags = 0ULL;
+		bool rawHasBssid = false;
 		int err = 0;
 
 		if (req->req_type == 10) {
@@ -958,6 +989,11 @@ a80211_handle_set(const struct sweet_a80211_req *req)
 			if (!asked) return ENOMEM;
 			err = copyin(req->req_data, asked, sizeof(*asked));
 			if (err == 0) {
+				rawScanType  = asked->scan_type;
+				rawScanFlags = asked->flags;
+				uint8_t bOr = 0u;
+				for (uint32_t i = 0u; i < 6u; ++i) bOr |= asked->bssid[i];
+				rawHasBssid  = (bOr != 0u);
 				isCached = (asked->scan_type == 3u);
 				err = sweet_a80211_parse_scan_req(asked, freqs, &fcnt, &passive);
 				if (err == 0) {
@@ -981,6 +1017,7 @@ a80211_handle_set(const struct sweet_a80211_req *req)
 				memcpy(&scnt, raw + 0x008u, 4u);
 				memcpy(&stype, raw + 0x200u, 4u);
 				memcpy(&ccnt, raw + 0x210u, 4u);
+				rawScanType = stype;
 				isCached = (stype == 3u);
 				passive  = (stype == 2u);
 				for (uint32_t i = 0u; i < scnt && i < 10u; ++i) {
@@ -1032,13 +1069,24 @@ a80211_handle_set(const struct sweet_a80211_req *req)
 		g_sta_scan_count     = fcnt;
 		g_sta_scan_passive   = passive;
 		g_sta_scan_ssid_len  = scanSsidLen;
-		if (scanSsidLen > 0u) memcpy(g_sta_scan_ssid, scanSsid, scanSsidLen);
+		if (scanSsidLen > 0u) {
+			memcpy(g_sta_scan_ssid, scanSsid, scanSsidLen);
+			memcpy(g_last_dir_ssid, scanSsid, scanSsidLen);
+			g_last_dir_ssid_len = scanSsidLen;
+			g_last_dir_hit_logs = 0u;
+		}
 		if (fcnt > 0u) memcpy(g_sta_scan_freqs, freqs, fcnt * sizeof(uint16_t));
 		g_sta_work_mask |= kStaWorkScan;
 		/* Only preempt an in-flight background scan when a directed hidden-SSID scan arrives! */
 		bool needCancel = (scanSsidLen > 0u && g_sta_scan_in_flight);
 		thread_wakeup(&g_sta_work_chan);
 		lck_mtx_unlock(&g_a80211_lock);
+		if (scanSsidLen > 0u) {
+			SWEET_LOG_INFO(
+			    "SWEET WIFI: planID=W5 phase=a80211-scan-dir req=%d type=%u chans=%u slen=%u bssid=%u flags=%#llx\n",
+			    (int)req->req_type, (unsigned)rawScanType, (unsigned)fcnt,
+			    (unsigned)scanSsidLen, rawHasBssid ? 1u : 0u, (unsigned long long)rawScanFlags);
+		}
 		if (needCancel) {
 			sweet_wcn3990_cancel_scan();
 		}

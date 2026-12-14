@@ -49,6 +49,8 @@ assert 'sweet_wcn3990_cancel_scan()' in a80211_c
 assert 'g_sta_scan_in_flight' in a80211_c and 'phase=a80211-scan-suppressed' in a80211_c
 assert 'phase=a80211-assoc' in a80211_c and 'case 106:' in a80211_c and 'case 86:' in a80211_c
 assert 'kStaWorkScanCached' in a80211_c
+assert 'inIeLen > 0u && inIeLen < callerRoom' in a80211_c
+assert 'phase=a80211-scan-dir' in a80211_c and 'phase=a80211-scan-hit' in a80211_c
 assert 'phase=sta-leave' in wcn_cpp and 'kWcnWmiCmdPeerFlushTids' in wcn_cpp
 assert 'phase=scan-prune' in wcn_cpp and 'phase=sta-join-early' in wcn_cpp
 assert 'fJoinM4TxDone' in wcn_cpp, "M4 completion must be event-driven via HTT_T2H_TX_COMPL_IND!"
