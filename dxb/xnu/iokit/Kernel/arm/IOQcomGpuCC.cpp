@@ -565,6 +565,34 @@ IOQcomGpuCC::powerOffCxLocked(void)
 }
 
 IOReturn
+IOQcomGpuCC::powerOffGxForRecovery(void)
+{
+	if (!fLock) return kIOReturnNotReady;
+	IOLockLock(fLock);
+	if (!fReady || fStopping || !fMapped || !fCxPowered) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotReady;
+	}
+	/* adreno_a6xx_gmu.c:1289-1310: assert SW_COLLAPSE on gpu_gx_gdsc (0x100c)
+	 * while GMU CM3 is held in reset and poll PWR_ON (BIT 31) == 0. */
+	uint32_t v = hwRead32(kIOQcomGpuCcRegGpucc, kIOQcomGpuCcGxGdscr);
+	if ((v & kIOQcomGdscSwCollapseBit) == 0u) {
+		hwWrite32(kIOQcomGpuCcRegGpucc, kIOQcomGpuCcGxGdscr, v | kIOQcomGdscSwCollapseBit);
+	}
+	bool off = false;
+	for (uint32_t i = 0u; i < 1000u; ++i) {
+		uint32_t cur = hwRead32(kIOQcomGpuCcRegGpucc, kIOQcomGpuCcGxGdscr);
+		if ((cur & kIOQcomGdscPwrOnBit) == 0u) {
+			off = true;
+			break;
+		}
+		hwDelayUs(10u);
+	}
+	IOLockUnlock(fLock);
+	return off ? kIOReturnSuccess : kIOReturnTimeout;
+}
+
+IOReturn
 IOQcomGpuCC::powerOffCx(void)
 {
 	if (!fLock) return kIOReturnNotReady;

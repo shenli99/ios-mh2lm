@@ -913,7 +913,7 @@ def build_and_run(work_dir: Path, files_map: dict, label: str) -> int:
     (work_dir / "bsd/dev/sweet_log_level.h").write_text(SHIM_HEADERS["bsd/dev/sweet_log_level.h"])
     src_arm = work_dir / "iokit/Kernel/arm"
     src_arm.mkdir(parents=True, exist_ok=True)
-    for fn in ("IOQcomServiceReady.h", "IOQcomExt4.h"):
+    for fn in ("IOQcomServiceReady.h", "IOQcomExt4.h", "IOQcomAdrenoCp.h", "IOQcomAdrenoCp.cpp"):
         (src_arm / fn).write_text((arm_dir / fn).read_text())
     for fn, content in files_map.items():
         (src_arm / fn).write_text(content)
@@ -932,6 +932,7 @@ def build_and_run(work_dir: Path, files_map: dict, label: str) -> int:
         str(src_arm / "IOQcomIommuDomain.cpp"),
         str(src_arm / "IOQcomGpuCC.cpp"),
         str(src_arm / "IOQcomAdrenoGmu.cpp"),
+        str(src_arm / "IOQcomAdrenoCp.cpp"),
         str(src_arm / "IOQcomExt4.cpp"),
         str(src_arm / "IOQcomAdreno640.cpp"),
         str(work_dir / "harness.cpp"),
@@ -1001,8 +1002,8 @@ with tempfile.TemporaryDirectory(prefix="g1-gpu-gmu-") as tmp:
          "const bool legacyOob = ((hfiVer & 0x1Fu) == 0u);",
          "const bool legacyOob = false;"),
         ("M12_g1_ignore_smmu_fault", "IOQcomAdreno640.cpp",
-         "bool passed = (rc == kIOReturnSuccess) && (smmuGfsr == 0u) && ((smmuCbFsr & 0xC00001FEu) == 0u);",
-         "bool passed = (rc == kIOReturnSuccess);"),
+         "bool g1Passed = (rc == kIOReturnSuccess) && (smmuGfsr == 0u) && ((smmuCbFsr & 0xC00001FEu) == 0u);",
+         "bool g1Passed = (rc == kIOReturnSuccess);"),
         ("M13_iommu_drop_exec_check", "IOQcomIommuDomain.cpp",
          "if ((flags & kIOQcomIommuProtExec) == 0u) {",
          "if (true || (flags & kIOQcomIommuProtExec) == 0u) {"),

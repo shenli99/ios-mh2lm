@@ -97,4 +97,5 @@ iokit/Kernel/arm/IOQcomSaeCrypto.cpp                              optional iokit
 iokit/Kernel/arm/IOQcomWlanInterface.cpp                          optional iokitcpp
 iokit/Kernel/arm/IOQcomGpuCC.cpp                                  optional iokitcpp
 iokit/Kernel/arm/IOQcomAdrenoGmu.cpp                              optional iokitcpp
+iokit/Kernel/arm/IOQcomAdrenoCp.cpp                               optional iokitcpp
 iokit/Kernel/arm/IOQcomAdreno640.cpp                              optional iokitcpp

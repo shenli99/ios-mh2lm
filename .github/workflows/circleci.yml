@@ -1199,6 +1199,16 @@ jobs:
             require_marker xnu/iokit/Kernel/arm/IOQcomAdrenoGmu.h 'ioQcomGmuBuildPerfTable('
             require_marker xnu/iokit/Kernel/arm/IOQcomAdrenoGmu.h 'ioQcomGmuBuildBwTable('
             require_marker xnu/iokit/Kernel/arm/IOQcomAdreno640.cpp 'SWEET GPU: planID=G1 phase=g1-ready'
+            # 0306 (G2): ZAP PAS 13 + gfx3d_user CB0 + a630_sqe.fw + PM4 Ring + SPI 300 Fence + 2D Blit + Hang Recovery.
+            require_marker xnu/iokit/conf/files.arm64 'iokit/Kernel/arm/IOQcomAdrenoCp.cpp'
+            require_marker xnu/iokit/Kernel/arm/IOQcomIommuDomain.h 'kIOQcomIommuProtExec'
+            require_marker xnu/iokit/Kernel/arm/IOQcomGpuCC.h 'powerOffGxForRecovery('
+            require_marker xnu/iokit/Kernel/arm/IOQcomAdrenoCp.h 'struct IOQcomPm4Ring'
+            require_marker xnu/iokit/Kernel/arm/IOQcomAdrenoCp.cpp 'emitBlit2dSolidFillBgra8('
+            require_marker xnu/iokit/Kernel/arm/IOQcomAdreno640.cpp 'SWEET GPU: planID=G2 phase=cp-fence1'
+            require_marker xnu/iokit/Kernel/arm/IOQcomAdreno640.cpp 'SWEET GPU: planID=G2 phase=blit-2d'
+            require_marker xnu/iokit/Kernel/arm/IOQcomAdreno640.cpp 'SWEET GPU: planID=G2 phase=hang-recover'
+            require_marker xnu/iokit/Kernel/arm/IOQcomAdreno640.cpp 'SWEET GPU: planID=G2 phase=g2-ready'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then
               echo 'ERROR: register-address control survived semantic charger interface' >&2
               exit 1

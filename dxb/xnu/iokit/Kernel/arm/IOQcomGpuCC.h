@@ -126,6 +126,8 @@ public:
 	/* Single-writer CX power domain + GCC/GPUCC GMU 200 MHz clock bring-up & teardown. */
 	IOReturn powerOnCx(void);
 	IOReturn powerOffCx(void);
+	/* G2 hang recovery: collapse gpu_gx_gdsc (0x100c) ONLY while GMU CM3 is held in reset. */
+	IOReturn powerOffGxForRecovery(void);
 	IOReturn copySnapshot(IOQcomGpuCcSnapshot *out);
 
 	/* Virtual platform hooks for deterministic host ASan/UBSan + mutation tests. */

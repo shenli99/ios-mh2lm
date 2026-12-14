@@ -86,7 +86,8 @@ enum : uint32_t {
 	kIOQcomGpuMaskUser             = 0x0401u,
 	kIOQcomGpuSidGmuKernel         = 0x0005u,
 	kIOQcomGpuMaskGmuKernel        = 0x0400u,
-	kIOQcomGpuCbGmuKernel          = 1u, /* Reserve CB0 for gfx3d_user in G2 */
+	kIOQcomGpuCbGfx3dUser          = 0u, /* CB0 for gfx3d_user (SID 0x0/0x401) */
+	kIOQcomGpuCbGmuKernel          = 1u, /* CB1 for gmu_kernel (SID 0x5/0x400) */
 
 	/* SM8150 A640 GMU VMA layout (kgsl_gmu.c). */
 	kIOQcomGmuItcmStart            = 0x00000u,
@@ -104,6 +105,7 @@ enum : uint32_t {
 	kIOQcomGpuBcmCount             = 4u, /* SH0, MC0, ACV, CN0 */
 	kIOQcomGpuCnocBcmCount         = 3u, /* SH2, SN15, SN3 */
 	kIOQcomGmuDmaBufCount          = 5u, /* persist, dcache, icache, hfi, log */
+	kIOQcomUserDmaBufCount         = 4u, /* sqe_fw, ring, scratch, blit_dst */
 };
 
 struct IOQcomAdrenoSqeInfo {
@@ -207,7 +209,21 @@ struct IOQcomAdrenoSnapshot {
 	uint32_t sleepGxPwrClk;
 	uint32_t smmuGfsr;
 	uint32_t smmuCbFsr;
-	uint32_t writes; /* 0 in G0; >0 after G1 */
+	/* G2 ZAP + SQE + PM4 Ring + SPI 300 Fence + 2D Blit + Hang Recovery */
+	bool     g2Done;
+	bool     g2Ok;
+	bool     zapLoaded;
+	uint32_t secvidTrustAfter;
+	uint32_t g2IrqCount;
+	uint32_t g2LastIrqStatus;
+	uint32_t g2MemWriteReadback;
+	uint32_t g2FenceReadback;
+	uint32_t g2BlitPixelsOk;
+	uint32_t g2BlitFirstBad;
+	bool     g2RecoverOk;
+	uint32_t g2RecoverMagic;
+	uint32_t smmuUserCbFsr;
+	uint32_t writes; /* 0 in G0; >0 after G1/G2 */
 };
 
 /* Pure, host-testable parsers & validators (zero hardware access). */
@@ -261,13 +277,29 @@ public:
 	virtual void     hwDelayUs(uint32_t us);
 	virtual void     hwDmaBarrier(void);
 
-	/* Exposed so host tests can execute G0 recon & G1 bring-up synchronously. */
+	/* G2 ZAP + CB0 + GIC SPI 300 + Hang Recovery virtual hooks (host-testable). */
+	virtual IOReturn hwSetupUserSmmu(void **sqeVa, void **ringVa,
+	    void **scratchVa, void **blitVa);
+	virtual void     hwTeardownUserSmmu(uint32_t *userCbFsrOut);
+	virtual IOReturn hwLoadZapShader(const uint8_t *mdtBuf, uint32_t mdtLen,
+	    const uint8_t *b02Buf, uint32_t b02Len, uint32_t loadMemsz);
+	virtual IOReturn hwRegisterGpuIrq(void);
+	virtual void     hwUnregisterGpuIrq(void);
+	virtual IOReturn hwWaitFenceIrq(const volatile uint32_t *fenceWord,
+	    uint32_t targetFence, uint32_t timeoutMs);
+	virtual void     hwCleanDmaRange(const void *va, size_t len);
+	virtual void     hwInvalidateDmaRange(const void *va, size_t len);
+	virtual IOReturn hwPowerOffGxForRecovery(void);
+
+	/* Exposed so host tests can execute G0 recon & G1/G2 bring-up synchronously. */
 	void     runG0ReconWork(void);
-	IOReturn runG1BringupSelfTest(void);
+	IOReturn runG1BringupSelfTest(bool runG2 = false);
+	void     handleGpuPrimaryInterrupt(void);
 
 protected:
 	static void ufsReadyTrampoline(void *ctx);
 	static void reconWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
+	static void gpuInterruptAction(OSObject *target, void *refCon, IOService *nub, int source);
 
 	bool     parseAdtProperties(IOService *provider);
 	void     loadRsccAndPdcUcode(void);
@@ -275,15 +307,34 @@ protected:
 	    uint8_t *icacheVa, uint8_t *dcacheVa);
 	bool     pollGmuRegMask(uint32_t gmuDwordOff, uint32_t mask, uint32_t expected,
 	    uint32_t timeoutUs, uint32_t *lastValOut = NULL);
+	bool     pollCoreRegMask(uint32_t coreDwordOff, uint32_t mask, uint32_t expected,
+	    uint32_t timeoutUs, uint32_t *lastValOut = NULL);
 	IOReturn sendHfiSync(void *hfiVa, uint32_t *cmdWords, uint32_t dwords,
 	    uint32_t ackOut[16], uint32_t *ackDwordsOut = NULL);
 	IOReturn setOobGpu(bool enable, uint32_t hfiVer);
 	IOReturn rsccPowerOffGpu(void);
+	IOReturn bootGmuAndPowerGx(const uint8_t *gmuFwBuf, uint32_t gmuFwLen,
+	    void *icacheVa, void *dcacheVa, void *hfiVa,
+	    const void *perfCmd, uint32_t perfDwords,
+	    const void *bwCmd, uint32_t bwDwords,
+	    uint32_t chipId, bool *oobHeldOut, bool *gmuRunningOut,
+	    uint32_t *initResOut, uint32_t *hfiVerOut, uint32_t *gmuFwVerOut,
+	    uint32_t *gxPwrOut, uint32_t *rpmhStOut);
+	void     initA640CoreRegs(void);
+	IOReturn submitRingWptr(uint32_t wptr, void *ringVa, uint32_t ringBytes);
+	IOReturn haltGbifAndResetCore(void);
 	void     releaseResources(void);
 
 	IOLock       *fLock;
+	IOSimpleLock *fIrqLock;
 	IOService    *fProvider;
 	thread_call_t fReconCall;
+	uint32_t      fFenceWaitChan;
+	bool          fGpuIrqRegistered;
+	volatile bool fGpuIrqActive;
+	uint32_t      fIrqCount;
+	uint32_t      fLastIrqStatus;
+	bool          fZapLoaded;
 
 	/* G1 mapped MMIO windows (only active while CX is ON). */
 	IOMemoryMap  *fCoreMap;
@@ -308,6 +359,13 @@ protected:
 	uint32_t           fGmuSmr;
 	uint64_t           fGmuSmrToken;
 	IOQcomSmmuDmaBuffer fGmuDma[kIOQcomGmuDmaBufCount];
+	IOQcomIommuDomain  fUserDomain;
+	bool               fUserSmmuActive;
+	uint32_t           fUserCb;
+	uint64_t           fUserCbToken;
+	uint32_t           fUserSmr;
+	uint64_t           fUserSmrToken;
+	IOQcomSmmuDmaBuffer fUserDma[kIOQcomUserDmaBufCount];
 #endif
 
 	uint32_t fMode;
@@ -370,6 +428,18 @@ protected:
 	uint32_t fSleepGxPwrClk;
 	uint32_t fSmmuGfsr;
 	uint32_t fSmmuCbFsr;
+	bool     fG2Done;
+	bool     fG2Ok;
+	uint32_t fSecvidTrustAfter;
+	uint32_t fG2IrqCount;
+	uint32_t fG2LastIrqStatus;
+	uint32_t fG2MemWriteReadback;
+	uint32_t fG2FenceReadback;
+	uint32_t fG2BlitPixelsOk;
+	uint32_t fG2BlitFirstBad;
+	bool     fG2RecoverOk;
+	uint32_t fG2RecoverMagic;
+	uint32_t fSmmuUserCbFsr;
 	uint32_t fWrites;
 };
 
