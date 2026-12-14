@@ -385,10 +385,11 @@ public:
     bool swCollapseWriteObserved = false;
 
     FakeGpuCC() {
-        /* Initial silicon state from 0300: memnoc/snoc off, gpu_cx_gdsc collapsed. */
+        /* Initial silicon state from 0300: memnoc/snoc have CLK_ENABLE=1 yet CLK_OFF=1
+         * until gpu_cx_gdsc + AOP gpu_noc_wa unclamp them! */
         regs[key(kIOQcomGpuCcRegGccGpu,   kIOQcomGccGpuMiscOff)]    = 0x0u;
-        regs[key(kIOQcomGpuCcRegGccGpu,   kIOQcomGccGpuMemnocOff)]  = 0x80000220u;
-        regs[key(kIOQcomGpuCcRegGccGpu,   kIOQcomGccGpuSnocDvmOff)] = 0x80000000u;
+        regs[key(kIOQcomGpuCcRegGccGpu,   kIOQcomGccGpuMemnocOff)]  = 0x80000221u;
+        regs[key(kIOQcomGpuCcRegGccGpu,   kIOQcomGccGpuSnocDvmOff)] = 0x80000001u;
         regs[key(kIOQcomGpuCcRegGccGpll0, kIOQcomGccGpll0VoteOff)]  = 0x00000001u;
         regs[key(kIOQcomGpuCcRegGccIref,  kIOQcomGccGpuIrefOff)]    = 0x80000000u;
         regs[key(kIOQcomGpuCcRegGpucc,    kIOQcomGpuCcCxGdscr)]     = kIOQcomGdscSwCollapseBit;
@@ -426,11 +427,15 @@ public:
             regs[key(w, o)] = v;
             return;
         }
-        /* Simulate CBCR CLK_OFF clearing when CLK_ENABLE is written. */
+        /* Simulate CBCR CLK_OFF clearing when CLK_ENABLE is written —
+         * ONLY if gpu_cx_gdsc is already ON (matching real SM8150 silicon)! */
         if ((v & kIOQcomClkEnableBit) != 0u) {
-            if (w == kIOQcomGpuCcRegGccGpu && o == kIOQcomGccGpuMemnocOff && failMemnocHalt) {
-                regs[key(w, o)] = v | kIOQcomClkOffBit;
-                return;
+            bool gdscOn = (regs[key(kIOQcomGpuCcRegGpucc, kIOQcomGpuCcCxHwCtrl)] & kIOQcomGdscPwrOnBit) != 0u;
+            if (w == kIOQcomGpuCcRegGccGpu && (o == kIOQcomGccGpuMemnocOff || o == kIOQcomGccGpuSnocDvmOff)) {
+                if (!gdscOn || (o == kIOQcomGccGpuMemnocOff && failMemnocHalt)) {
+                    regs[key(w, o)] = v | kIOQcomClkOffBit;
+                    return;
+                }
             }
             regs[key(w, o)] = v & ~kIOQcomClkOffBit;
         } else {
@@ -444,9 +449,16 @@ public:
     IOReturn hwSendQmpGpuNocWa(void) override {
         qmpCalls++;
         if (failQmp) return kIOReturnIOError;
-        /* AOP QMP clears SW_COLLAPSE and asserts PWR_ON on gpu_cx_hw_ctrl (0x1540), NOT gdscr! */
+        /* AOP QMP clears SW_COLLAPSE, asserts PWR_ON on gpu_cx_hw_ctrl (0x1540),
+         * and unclamps pre-enabled GCC MEMNOC/SNOC branches (0x80000221 -> 0x00000221)! */
         regs[key(kIOQcomGpuCcRegGpucc, kIOQcomGpuCcCxGdscr)] &= ~kIOQcomGdscSwCollapseBit;
         regs[key(kIOQcomGpuCcRegGpucc, kIOQcomGpuCcCxHwCtrl)] = kIOQcomGdscPwrOnBit;
+        if ((regs[key(kIOQcomGpuCcRegGccGpu, kIOQcomGccGpuMemnocOff)] & kIOQcomClkEnableBit) != 0u && !failMemnocHalt) {
+            regs[key(kIOQcomGpuCcRegGccGpu, kIOQcomGccGpuMemnocOff)] &= ~kIOQcomClkOffBit;
+        }
+        if ((regs[key(kIOQcomGpuCcRegGccGpu, kIOQcomGccGpuSnocDvmOff)] & kIOQcomClkEnableBit) != 0u) {
+            regs[key(kIOQcomGpuCcRegGccGpu, kIOQcomGccGpuSnocDvmOff)] &= ~kIOQcomClkOffBit;
+        }
         return kIOReturnSuccess;
     }
 };

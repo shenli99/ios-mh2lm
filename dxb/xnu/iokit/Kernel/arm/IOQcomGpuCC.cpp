@@ -396,7 +396,7 @@ IOQcomGpuCC::powerOnCx(void)
 	fCxFloorVoted = true;
 
 	/* 2. Ensure GCC_GPU_MISC (0x71028) |= 0x3 (gcc-sm8150.c:4293) + enable GPLL0/GPLL0_DIV
-	 *    votes (+500 us settle) + GCC GPU MEMNOC/SNOC_DVM/IREF branches. */
+	 *    votes (+500 us settle) BEFORE enabling gpu_cx_gdsc & 200 MHz GMU RCG. */
 	uint32_t misc = hwRead32(kIOQcomGpuCcRegGccGpu, kIOQcomGccGpuMiscOff);
 	if ((misc & 0x3u) != 0x3u) {
 		hwWrite32(kIOQcomGpuCcRegGccGpu, kIOQcomGccGpuMiscOff, misc | 0x3u);
@@ -408,23 +408,11 @@ IOQcomGpuCC::powerOnCx(void)
 		hwDelayUs(500u);
 	}
 
-	rc = enableBranchLocked(kIOQcomGpuCcRegGccGpu, kIOQcomGccGpuMemnocOff, true);
-	if (rc == kIOReturnSuccess) {
-		rc = enableBranchLocked(kIOQcomGpuCcRegGccGpu, kIOQcomGccGpuSnocDvmOff, true);
-	}
-	if (rc == kIOReturnSuccess) {
-		rc = enableBranchLocked(kIOQcomGpuCcRegGccIref, kIOQcomGccGpuIrefOff, true);
-	}
-	if (rc != kIOReturnSuccess) {
-		SWEET_LOG_ERROR("SWEET GPUCC: planID=G1 phase=gcc-clks result=%d\n", rc);
-		powerOffCxLocked();
-		IOLockUnlock(fLock);
-		return rc;
-	}
-
-	/* 3. Enable gpu_cx_gdsc (0x02c9106c) via SM8150 AOP QMP gpu_noc_wa when SW_COLLAPSE=1.
-	 *    Per gdsc-regulator.c:886-898, ensure CLK_DIS_WAIT=8 and HW_CONTROL|SW_OVERRIDE clear;
-	 *    per gdsc-regulator.c:121-128, PWR_ON (BIT 31) is polled on gpu_cx_hw_ctrl (0x02c91540)! */
+	/* 3. Power ON gpu_cx_gdsc (0x02c9106c) FIRST (matching kgsl_gmu.c:1647 & smmu DT vdd-supply)
+	 *    via SM8150 AOP QMP gpu_noc_wa when SW_COLLAPSE=1.
+	 *    GCC_GPU_MEMNOC_GFX_CLK / GCC_GPU_SNOC_DVM_GFX_CLK stay gated (CLK_OFF=1) until
+	 *    gpu_cx_gdsc + AOP gpu_noc_wa release the GPU NOC clamp!
+	 *    Per gdsc-regulator.c:121-128, PWR_ON (BIT 31) is polled on gpu_cx_hw_ctrl (0x02c91540). */
 	uint32_t gdscr = hwRead32(kIOQcomGpuCcRegGpucc, kIOQcomGpuCcCxGdscr);
 	fCxGdscrBefore = gdscr;
 	fCxHwCtrl      = hwRead32(kIOQcomGpuCcRegGpucc, kIOQcomGpuCcCxHwCtrl);
@@ -479,7 +467,22 @@ IOQcomGpuCC::powerOnCx(void)
 		return kIOReturnTimeout;
 	}
 
-	/* 4. Configure gpu_cc_gmu_clk_src to 200 MHz (GPLL0_OUT_MAIN_DIV / 1.5). */
+	/* 4. Now that gpu_cx_gdsc is ON, enable GCC GPU MEMNOC & SNOC_DVM branches. */
+	rc = enableBranchLocked(kIOQcomGpuCcRegGccGpu, kIOQcomGccGpuMemnocOff, true);
+	if (rc == kIOReturnSuccess) {
+		rc = enableBranchLocked(kIOQcomGpuCcRegGccGpu, kIOQcomGccGpuSnocDvmOff, true);
+	}
+	if (rc != kIOReturnSuccess) {
+		uint32_t curMem  = hwRead32(kIOQcomGpuCcRegGccGpu, kIOQcomGccGpuMemnocOff);
+		uint32_t curSnoc = hwRead32(kIOQcomGpuCcRegGccGpu, kIOQcomGccGpuSnocDvmOff);
+		SWEET_LOG_ERROR("SWEET GPUCC: planID=G1 phase=gcc-clks result=%d mem=0x%x snoc=0x%x gdsc=0x%x hw=0x%x\n",
+		    rc, curMem, curSnoc, fCxGdscrAfter, fCxHwCtrl);
+		powerOffCxLocked();
+		IOLockUnlock(fLock);
+		return rc;
+	}
+
+	/* 5. Configure gpu_cc_gmu_clk_src to 200 MHz (GPLL0_OUT_MAIN_DIV / 1.5). */
 	rc = setGmuRcgLocked(kIOQcomGpuCcGmuCfg200Mhz);
 	if (rc != kIOReturnSuccess) {
 		SWEET_LOG_ERROR("SWEET GPUCC: planID=G1 phase=gmu-rcg result=%d\n", rc);
@@ -536,7 +539,6 @@ IOQcomGpuCC::powerOffCxLocked(void)
 		(void)setGmuRcgLocked(kIOQcomGpuCcGmuCfgXo);
 
 		/* Disable GCC GPU branches we enabled (never touch CFG_AHB / DDRSS_GPU_AXI). */
-		disableBranchLocked(kIOQcomGpuCcRegGccIref, kIOQcomGccGpuIrefOff);
 		disableBranchLocked(kIOQcomGpuCcRegGccGpu, kIOQcomGccGpuSnocDvmOff);
 		disableBranchLocked(kIOQcomGpuCcRegGccGpu, kIOQcomGccGpuMemnocOff);
 		uint32_t gpll = hwRead32(kIOQcomGpuCcRegGccGpll0, kIOQcomGccGpll0VoteOff);
