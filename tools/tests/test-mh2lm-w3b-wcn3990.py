@@ -37,45 +37,57 @@ arm_dir = xnu_root / "iokit/Kernel/arm"
 files_arm64 = (xnu_root / "iokit/conf/files.arm64").read_text()
 icnss_cpp = (arm_dir / "IOQcomICNSS.cpp").read_text()
 wcn_h = (arm_dir / "IOQcomWcn3990.h").read_text()
-wcn_cpp = (arm_dir / "IOQcomWcn3990.cpp").read_text()
+WCN_UNIT_NAMES = (
+    "IOQcomWcn3990.cpp",
+    "IOQcomWcn3990Codec.cpp",
+    "IOQcomWcn3990Transport.cpp",
+    "IOQcomWcn3990Eapol.cpp",
+    "IOQcomWcn3990Bridge.cpp",
+)
+wcn_units = {name: (arm_dir / name).read_text() for name in WCN_UNIT_NAMES}
+wcn_internal_h = (arm_dir / "IOQcomWcn3990Internal.h").read_text()
+wcn_all_src = wcn_internal_h + "\n" + "\n".join(wcn_units.values())
 
 # ---- 1. Static architectural invariants ----
-assert "iokit/Kernel/arm/IOQcomWcn3990.cpp" in files_arm64
+for _uname in WCN_UNIT_NAMES:
+    assert f"iokit/Kernel/arm/{_uname}" in files_arm64, f"Missing {_uname} in files.arm64"
 assert "iokit/Kernel/arm/IOQcomWpaCrypto.cpp" in files_arm64
 assert "sweet_wcn3990_start_runtime(this, isRecovery)" in icnss_cpp
 assert "sweet_wcn3990_stop_for_recovery();" in icnss_cpp
 assert "sweet_wcn3990_on_pdr_down();" in icnss_cpp
 assert "sweet_wcn3990_run_scan(this)" in icnss_cpp
 assert "sweet_wcn3990_stop();" in icnss_cpp
-assert "IOSleep(" not in wcn_cpp, "IOQcomWcn3990.cpp must not poll with IOSleep()"
-assert "ldoc10" not in wcn_cpp and "ldoc10" not in wcn_h
+assert "IOSleep(" not in wcn_all_src, "IOQcomWcn3990 units must not poll with IOSleep()"
+assert "ldoc10" not in wcn_all_src and "ldoc10" not in wcn_h
 # W5.5a: Split control/data CE thread_calls, scatter TX, zero-copy Eth2 RX, zero >=256B stack arrays.
-assert "fCeCtrlWorkCall" in wcn_cpp and "fCeDataWorkCall" in wcn_cpp
-assert "ceSendScatter(" in wcn_cpp and "htcSend2(" in wcn_cpp
-assert "fDataRxZeroCopy" in wcn_cpp and "WcnHeapBuf" in wcn_cpp
-# W5.5b: Fine-grained 3-lock hierarchy, 4 independent wait domains, unified WcnActiveRegistry.
-assert "fStateLock" in wcn_cpp and "fBssLock" in wcn_cpp and "fTxLock" in wcn_cpp
-assert not re.search(r"\bfLock\b", wcn_cpp) and not re.search(r"\bfLock\b", wcn_h)
-assert "kWcnWaitCtrl" in wcn_cpp and "kWcnWaitScan" in wcn_cpp and "kWcnWaitJoin" in wcn_cpp and "kWcnWaitTx" in wcn_cpp
-assert "class WcnActiveRegistry" in wcn_cpp and "struct WcnActiveRef" in wcn_cpp and "gActiveWcn3990" not in wcn_cpp
-wcn_lines = wcn_cpp.splitlines()
-for idx_l, ln in enumerate(wcn_lines, 1):
-    st = ln.strip()
-    if st.startswith(("static ", "const ", "//", "*")):
-        continue
-    ctx_window = "\n".join(wcn_lines[max(0, idx_l - 6):idx_l])
-    if "WcnJoinScratch" in ctx_window:
-        continue
-    m_arr = re.search(r"\b(?:uint8_t|char)\s+(\w+)\s*\[\s*([0-9A-Za-z_\-\s]+)\s*\]", st)
-    if m_arr:
-        sz_tok = m_arr.group(2).strip()
-        assert not ((sz_tok.isdigit() and int(sz_tok) >= 256) or "kWcnCeBufSize" in sz_tok), (
-            f"W5.5a stack violation at IOQcomWcn3990.cpp:{idx_l}: {st}"
+assert "fCeCtrlWorkCall" in wcn_all_src and "fCeDataWorkCall" in wcn_all_src
+assert "ceSendScatter(" in wcn_all_src and "htcSend2(" in wcn_all_src
+assert "fDataRxZeroCopy" in wcn_all_src and "WcnHeapBuf" in wcn_all_src
+# W5.5b+W5.5c: Fine-grained 3-lock hierarchy, 4 independent wait domains, unified WcnActiveRegistry, 5-unit split.
+assert "fStateLock" in wcn_all_src and "fBssLock" in wcn_all_src and "fTxLock" in wcn_all_src
+assert not re.search(r"\bfLock\b", wcn_all_src) and not re.search(r"\bfLock\b", wcn_h)
+assert "kWcnWaitCtrl" in wcn_all_src and "kWcnWaitScan" in wcn_all_src and "kWcnWaitJoin" in wcn_all_src and "kWcnWaitTx" in wcn_all_src
+assert "class WcnActiveRegistry" in wcn_units["IOQcomWcn3990Bridge.cpp"] and "struct WcnActiveRef" in wcn_units["IOQcomWcn3990Bridge.cpp"]
+assert "gActiveWcn3990" not in wcn_all_src
+for _uname, _utxt in wcn_units.items():
+    _ulines = _utxt.splitlines()
+    for idx_l, ln in enumerate(_ulines, 1):
+        st = ln.strip()
+        if st.startswith(("static ", "const ", "//", "*")):
+            continue
+        ctx_window = "\n".join(_ulines[max(0, idx_l - 6):idx_l])
+        if "WcnJoinScratch" in ctx_window:
+            continue
+        m_arr = re.search(r"\b(?:uint8_t|char)\s+(\w+)\s*\[\s*([0-9A-Za-z_\-\s]+)\s*\]", st)
+        if m_arr:
+            sz_tok = m_arr.group(2).strip()
+            assert not ((sz_tok.isdigit() and int(sz_tok) >= 256) or "kWcnCeBufSize" in sz_tok), (
+                f"W5.5a stack violation at {_uname}:{idx_l}: {st}"
+            )
+        assert not re.match(r"^WcnScanBss\s+[A-Za-z_]\w*\s*;", st), (
+            f"W5.5a stack WcnScanBss violation at {_uname}:{idx_l}: {st}"
         )
-    assert not re.match(r"^WcnScanBss\s+[A-Za-z_]\w*\s*;", st), (
-        f"W5.5a stack WcnScanBss violation at IOQcomWcn3990.cpp:{idx_l}: {st}"
-    )
-print("PASS: W3b static invariants (files.arm64, ICNSS wiring, zero IOSleep, zero ldoc10, W5.5a zero >=256B stack)")
+print("PASS: W3b static invariants (5 W5.5c units in files.arm64, ICNSS wiring, zero IOSleep, zero ldoc10, W5.5a zero >=256B stack)")
 
 # ---- 2. Minimal XNU mock headers for ASan/UBSan compilation ----
 MOCK_HEADERS = {
@@ -1782,7 +1794,7 @@ _DEEP_BSD.mkdir(parents=True, exist_ok=True)
 for _name in ("IOQcomQRTR.h", "IOQcomQRTR.cpp", "IOQcomQMI.h", "IOQcomQMI.cpp",
               "IOQcomICNSS.h", "IOQcomICNSS.cpp", "IOQcomServiceReady.h",
               "IOQcomWpaCrypto.h", "IOQcomWpaCrypto.cpp",
-              "IOQcomWcn3990.h", "IOQcomWcn3990.cpp"):
+              "IOQcomWcn3990.h", "IOQcomWcn3990Internal.h", *WCN_UNIT_NAMES):
     (_DEEP_ARM / _name).write_text((arm_dir / _name).read_text())
 
 _HARNESS_PATH = _TD_PATH / "harness.cpp"
@@ -1834,16 +1846,45 @@ for _src in (_DEEP_ARM / "IOQcomQRTR.cpp", _DEEP_ARM / "IOQcomQMI.cpp",
         sys.exit(1)
     _STATIC_OBJS.append(str(_oo))
 
-def build_and_run(wcn_cpp_override=None):
-    wcn_path = _DEEP_ARM / "IOQcomWcn3990.cpp"
-    wcn_path.write_text(wcn_cpp_override if wcn_cpp_override is not None else wcn_cpp)
-    wcn_obj = _TD_PATH / "IOQcomWcn3990.o"
+_WCN_BASE_OBJS = {}
+for _uname in WCN_UNIT_NAMES:
+    _src = _DEEP_ARM / _uname
+    _oo = _TD_PATH / (_src.stem + ".base.o")
+    _cp = subprocess.run(["clang++", *_BASE_FLAGS, "-c", str(_src), "-o", str(_oo)],
+                         capture_output=True, text=True)
+    if _cp.returncode != 0:
+        print(f"WCN_COMPILE_FAIL ({_uname}):\n{_cp.stdout}\n{_cp.stderr}")
+        sys.exit(1)
+    _WCN_BASE_OBJS[_uname] = str(_oo)
+
+def build_and_run(override_file=None, override_src=None):
     exe = _TD_PATH / "test_w3b"
-    cp = subprocess.run(["clang++", *_BASE_FLAGS, "-c", str(wcn_path), "-o", str(wcn_obj)],
-                        capture_output=True, text=True)
-    if cp.returncode != 0:
-        return False, f"COMPILE_FAIL:\n{cp.stdout}\n{cp.stderr}"
-    lp = subprocess.run(["clang++", "-fsanitize=address,undefined", str(wcn_obj), *_STATIC_OBJS, "-o", str(exe)],
+    objs = list(_STATIC_OBJS)
+    if override_file is None:
+        objs.extend(_WCN_BASE_OBJS[u] for u in WCN_UNIT_NAMES)
+    elif override_file == "IOQcomWcn3990Internal.h":
+        (_DEEP_ARM / "IOQcomWcn3990Internal.h").write_text(override_src)
+        for _u in WCN_UNIT_NAMES:
+            _mo = _TD_PATH / (Path(_u).stem + ".mut.o")
+            cp = subprocess.run(["clang++", *_BASE_FLAGS, "-c", str(_DEEP_ARM / _u), "-o", str(_mo)],
+                                capture_output=True, text=True)
+            if cp.returncode != 0:
+                (_DEEP_ARM / "IOQcomWcn3990Internal.h").write_text(wcn_internal_h)
+                return False, f"COMPILE_FAIL ({_u}):\n{cp.stdout}\n{cp.stderr}"
+            objs.append(str(_mo))
+        (_DEEP_ARM / "IOQcomWcn3990Internal.h").write_text(wcn_internal_h)
+    else:
+        _mp = _DEEP_ARM / override_file
+        _mp.write_text(override_src)
+        _mo = _TD_PATH / (Path(override_file).stem + ".mut.o")
+        cp = subprocess.run(["clang++", *_BASE_FLAGS, "-c", str(_mp), "-o", str(_mo)],
+                            capture_output=True, text=True)
+        _mp.write_text(wcn_units[override_file])
+        if cp.returncode != 0:
+            return False, f"COMPILE_FAIL ({override_file}):\n{cp.stdout}\n{cp.stderr}"
+        for _u in WCN_UNIT_NAMES:
+            objs.append(str(_mo) if _u == override_file else _WCN_BASE_OBJS[_u])
+    lp = subprocess.run(["clang++", "-fsanitize=address,undefined", *objs, "-o", str(exe)],
                         capture_output=True, text=True)
     if lp.returncode != 0:
         return False, f"LINK_FAIL:\n{lp.stdout}\n{lp.stderr}"
@@ -1951,13 +1992,16 @@ MUTATIONS = [
 ]
 
 killed = 0
+_MUT_FILES = {"IOQcomWcn3990Internal.h": wcn_internal_h, **wcn_units}
 for name, old, new in MUTATIONS:
-    assert old in wcn_cpp, f"Mutation target not found for {name}"
-    mutated = wcn_cpp.replace(old, new, 1)
-    assert mutated != wcn_cpp
-    mok, mout = build_and_run(mutated)
+    matches = [fn for fn, txt in _MUT_FILES.items() if old in txt]
+    assert len(matches) == 1, f"Mutation target for {name} matched {matches}"
+    fn = matches[0]
+    mutated = _MUT_FILES[fn].replace(old, new, 1)
+    assert mutated != _MUT_FILES[fn]
+    mok, mout = build_and_run(fn, mutated)
     if mok:
-        print(f"FAIL: Mutation {name} SURVIVED!\n{mout}")
+        print(f"FAIL: Mutation {name} ({fn}) SURVIVED!\n{mout}")
         sys.exit(1)
     killed += 1
 

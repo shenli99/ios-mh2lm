@@ -549,8 +549,9 @@ static uint8_t  g_last_dir_ssid[32];
 static uint32_t g_last_dir_ssid_len  = 0u;
 static uint32_t g_last_dir_hit_logs  = 0u;
 static SweetWifiJoinReq g_sta_join_req;
-static uint32_t g_a80211_get_log_cnt = 0u;
-static uint32_t g_a80211_set_log_cnt = 0u;
+static uint32_t g_a80211_get_log_cnt   = 0u;
+static uint32_t g_a80211_set_log_cnt   = 0u;
+static uint32_t g_a80211_rssi_log_left = 0u;
 
 static uint32_t *
 a80211_cursor_locked(int pid)
@@ -656,6 +657,9 @@ sweet_apple80211_on_driver_event(uint8_t evType, int32_t statusOrReason)
 				}
 				kfree_data(bss, sizeof(*bss));
 			}
+			__atomic_store_n(&g_a80211_rssi_log_left, 8u, __ATOMIC_RELAXED);
+			SWEET_LOG_INFO("SWEET WIFI: planID=W5 phase=a80211-link-up rssi=%d snr=%u slen=%u\n",
+			    (int)lc.rssi, (unsigned)lc.snr, (unsigned)sc.ssid_length);
 		}
 		a80211_post_event(kSweetA80211EvSsidChanged, &sc, (uint32_t)sizeof(sc));
 		a80211_post_event(kSweetA80211EvBssidChanged, &bc, (uint32_t)sizeof(bc));
@@ -983,7 +987,7 @@ a80211_handle_get(struct sweet_a80211_req *req)
 	/* Remaining GET queries require an active association (RUN state). */
 	if (sweet_wcn3990_get_state() != 5u /* kWcnStaRun */) {
 		switch (req->req_type) {
-		case 1: case 2: case 4: case 9: case 16: case 17: case 103:
+		case 1: case 2: case 4: case 8: case 9: case 16: case 17: case 103:
 			return ENXIO;
 		default:
 			return EOPNOTSUPP;
@@ -1014,6 +1018,10 @@ a80211_handle_get(struct sweet_a80211_req *req)
 		err = a80211_give(req, &ans, sizeof(ans));
 		break;
 	}
+	case 8: /* RATE (Mbps) */
+		req->req_val = 72;
+		err = 0;
+		break;
 	case 16: { /* RSSI */
 		struct { uint32_t version, radios, unit; int32_t each[4], all, each_ext[4], all_ext; } ans;
 		memset(&ans, 0, sizeof(ans));
@@ -1024,6 +1032,15 @@ a80211_handle_get(struct sweet_a80211_req *req)
 		ans.each_ext[0] = joined->rssiDbm;
 		ans.all_ext     = joined->rssiDbm;
 		err = a80211_give(req, &ans, sizeof(ans));
+		uint32_t rem = __atomic_load_n(&g_a80211_rssi_log_left, __ATOMIC_RELAXED);
+		if (rem > 0u && __atomic_compare_exchange_n(&g_a80211_rssi_log_left, &rem, rem - 1u,
+		    false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+			char who[24];
+			memset(who, 0, sizeof(who));
+			proc_selfname(who, sizeof(who));
+			SWEET_LOG_INFO("SWEET WIFI: planID=W5 phase=a80211-rssi rssi=%d len=%u err=%d proc=%s\n",
+			    (int)joined->rssiDbm, (unsigned)req->req_len, err, who);
+		}
 		break;
 	}
 	case 17: { /* NOISE */
