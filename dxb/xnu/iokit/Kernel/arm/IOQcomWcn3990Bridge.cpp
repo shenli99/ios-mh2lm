@@ -380,6 +380,13 @@ sweet_wcn3990_on_pdr_down(void)
 }
 
 void
+sweet_wcn3990_set_power_save(bool enable)
+{
+	WcnActiveRef drv;
+	if (drv) (void)drv->setPowerSave(enable);
+}
+
+void
 sweet_wcn3990_stop_for_recovery(void)
 {
 	bool owned = false;

@@ -925,6 +925,15 @@ public:
         if (fsrOut) *fsrOut = mockCbFsr;
         return true;
     }
+    std::vector<std::string> crashReasons;
+    std::vector<bool> psEvents;
+    void onFirmwareCrashDetected(const char *reason, uint32_t detail) override {
+        (void)detail;
+        crashReasons.push_back(reason ? reason : "unknown");
+    }
+    void onSleepPowerSave(bool enable) override {
+        psEvents.push_back(enable);
+    }
 };
 
 struct MemDisk {
@@ -1547,8 +1556,104 @@ int main(void) {
         qrtr->stop(qprov); qrtr->release(); qprov->release();
     }
 
+    /* T12: W6 Sleep/Wake STA Power-Save & Unified Crash Detection/Recovery (SMP2P + WLFW_FATAL + vanish + PDR) */
+    {
+        gBootArgs.clear();
+        auto *qprov = makeQrtrProvider();
+        auto *qrtr = new MockQrtr();
+        assert(qrtr->init() && qrtr->start(qprov));
+        qrtr->handleEdgeState(0u, true);
+        qrtr->injectNewServer(66u, 46081u, 0u, 2u);
+        qrtr->injectNewServer(69u, 0u, 0u, 42u);
+
+        auto *prov = makeValidProvider();
+        auto *icnss = new TestIcnss();
+        icnss->mockBdf.assign(26328u, 0x42u);
+        assert(icnss->init() && icnss->start(prov));
+        drainThreadCalls();
+
+        IOQcomIcnssSnapshot snap;
+        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess && snap.w3aReady);
+        assert(icnss->setWlanMode(kIOQcomWlfwModeMission) == kIOReturnSuccess);
+
+        /* 1. Sleep/Wake async power-save transitions */
+        icnss->handleSleepWakeEvent(IOQcomICNSS::kIOQcomIcnssPmEvSleep);
+        drainThreadCalls();
+        assert(icnss->psEvents.size() == 1u && icnss->psEvents[0] == true);
+        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess);
+        assert(snap.systemSleeping && snap.sleepCount == 1u && snap.wakeCount == 0u);
+
+        icnss->handleSleepWakeEvent(IOQcomICNSS::kIOQcomIcnssPmEvWake);
+        drainThreadCalls();
+        assert(icnss->psEvents.size() == 2u && icnss->psEvents[1] == false);
+        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess);
+        assert(!snap.systemSleeping && snap.sleepCount == 1u && snap.wakeCount == 1u);
+
+        /* 2. SMP2P negative checks (wrong edge / unknown entry / non-fatal bit / already-set bit) */
+        icnss->handleSmp2pInbound(1u, "slave-kernel", 0u, 1u);
+        icnss->handleSmp2pInbound(0u, "other-entry", 0u, 1u);
+        icnss->handleSmp2pInbound(0u, "slave-kernel", 0u, 2u);
+        icnss->handleSmp2pInbound(0u, "slave-kernel", 1u, 3u);
+        assert(icnss->crashReasons.empty());
+
+        auto resetMockBdf = [&]() {
+            qrtr->bdfSegCount = 0u;
+            qrtr->bdfSawEnd = false;
+            qrtr->rxBdf.clear();
+        };
+
+        /* 3. Trigger 1: SMP2P MPSS fatal rising edge + duplicate WLFW_FATAL_IND dedup + wlfw-svc recovery */
+        icnss->handleSmp2pInbound(0u, "slave-kernel", 2u, 3u);
+        assert(icnss->crashReasons.size() == 1u && icnss->crashReasons[0] == "smp2p-fatal");
+        qrtr->injectIndication(42u, qrtr->lastWlfwClientPort, kIOQcomWlfwIndFatal, nullptr, 0u);
+        assert(icnss->crashReasons.size() == 1u); /* Deduplicated while recovery pending! */
+        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess && snap.crashDetectCount == 1u);
+
+        resetMockBdf();
+        qrtr->injectNewServer(69u, 1u, 0u, 42u);
+        drainThreadCalls();
+        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess);
+        assert(snap.pdrRecoveryCount == 1u && snap.w3aReady);
+
+        /* 4. Trigger 2: QMI WLFW_FATAL_IND (0x0039) + recovery */
+        qrtr->injectIndication(42u, qrtr->lastWlfwClientPort, kIOQcomWlfwIndFatal, nullptr, 0u);
+        assert(icnss->crashReasons.size() == 2u && icnss->crashReasons[1] == "wlfw-fatal");
+        resetMockBdf();
+        qrtr->injectNewServer(69u, 2u, 0u, 42u);
+        drainThreadCalls();
+        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess);
+        assert(snap.crashDetectCount == 2u && snap.pdrRecoveryCount == 2u && snap.w3aReady);
+
+        /* 5. Trigger 3: Unexpected wlfw-svc departure ("wlfw-vanish") + recovery */
+        icnss->handleWlfwServiceEvent(false, 69u, 2u, 0u, 42u);
+        assert(icnss->crashReasons.size() == 3u && icnss->crashReasons[2] == "wlfw-vanish");
+        resetMockBdf();
+        qrtr->injectNewServer(69u, 3u, 0u, 42u);
+        drainThreadCalls();
+        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess);
+        assert(snap.crashDetectCount == 3u && snap.pdrRecoveryCount == 3u && snap.w3aReady);
+
+        /* 6. Trigger 4: QMI SERVREG_NOTIF PDR_DOWN (0x0fffffffu) */
+        uint8_t pdrDown[48];
+        IOQcomQmiTlvWriter pdw(pdrDown, sizeof(pdrDown));
+        pdw.putU32(0x01u, 0x0fffffffu);
+        pdw.putString(0x02u, "msm/modem/wlan_pd");
+        pdw.putU16(0x03u, 0x0007u);
+        qrtr->injectIndication(2u, qrtr->lastPdrClientPort, 0x0022u, pdw.data(), pdw.length());
+        drainThreadCalls();
+        assert(icnss->crashReasons.size() == 4u && icnss->crashReasons[3] == "pdr-down");
+        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess && snap.crashDetectCount == 4u);
+
+        /* 7. PM shutdown event triggers clean shutdown() */
+        icnss->handleSleepWakeEvent(IOQcomICNSS::kIOQcomIcnssPmEvShutdown);
+        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess && !snap.w3aReady && !snap.mmioMapped);
+
+        icnss->stop(prov); icnss->release(); prov->release();
+        qrtr->stop(qprov); qrtr->release(); qprov->release();
+    }
+
     assert(gLongestSweetLog <= 254u);
-    printf("PASS: W0+W1+W2+W3a IOQcomICNSS (W0 RO + W1 + W2 ext4/BDF/FW_READY + W3a MMIO/12-CE-IRQ/IOVA-DMA/WLAN_CFG/MODE/rollback, longest_log=%u/254)\n",
+    printf("PASS: W0+W1+W2+W3a+W6 IOQcomICNSS (W0 RO + W1 + W2 + W3a + W6 PM sleep/wake & 4x crash recovery, longest_log=%u/254)\n",
            gLongestSweetLog);
     return 0;
 }
@@ -1678,6 +1783,22 @@ with tempfile.TemporaryDirectory(prefix="w1-icnss-") as tmp:
          icnss_h,
          icnss_cpp.replace("\tif (fWlanModeMission) {\n\t\tuint16_t offErr = 0u;\n\t\t(void)setWlanMode(kIOQcomWlfwModeOff, &offErr);\n\t}",
                            "\tif (false && fWlanModeMission) {}")),
+        ("M19_skip_smp2p_rising_edge",
+         icnss_h,
+         icnss_cpp.replace("if ((newVal & 0x1u) != 0u && (oldVal & 0x1u) == 0u) {",
+                           "if ((newVal & 0x1u) != 0u) {")),
+        ("M20_skip_wlfw_fatal_ind",
+         icnss_h,
+         icnss_cpp.replace("if (msgId == kIOQcomWlfwIndFatal) {",
+                           "if (false && msgId == kIOQcomWlfwIndFatal) {")),
+        ("M21_skip_crash_dedup",
+         icnss_h,
+         icnss_cpp.replace("if (!fStopping && !fPdrRecoveryNeeded) {",
+                           "if (!fStopping) {")),
+        ("M22_invert_pm_sleep_ps",
+         icnss_h,
+         icnss_cpp.replace("onSleepPowerSave(wantSleep);",
+                           "onSleepPowerSave(!wantSleep);")),
     ]
     for name, mh, mc in mutations:
         assert mh != icnss_h or mc != icnss_cpp, f"Mutation {name} did not apply!"
@@ -1685,4 +1806,4 @@ with tempfile.TemporaryDirectory(prefix="w1-icnss-") as tmp:
         assert mrc != 0, f"SURVIVED mutation: {name}"
         print(f"KILLED mutation: {name} (rc={mrc})")
 
-print("ALL W0+W1+W2+W3a IOQcomICNSS tests + 18/18 mutations PASSED!")
+print(f"ALL W0+W1+W2+W3a+W6 IOQcomICNSS tests + {len(mutations)}/{len(mutations)} mutations PASSED!")

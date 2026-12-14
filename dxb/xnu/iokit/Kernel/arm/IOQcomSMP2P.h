@@ -172,8 +172,10 @@ public:
 	/* Clear dirty/stopped latch after a full cold power-cycle or explicit override. */
 	void resetFenceState(uint32_t edgeIdx);
 
-	/* Register a callback fired in thread context when a named inbound entry changes. */
+	/* Register/unregister a callback fired in thread context when a named inbound entry changes. */
 	IOReturn registerInboundCallback(uint32_t edgeIdx, const char *entryName,
+	    IOQcomSmp2pCallback cb, void *ctx);
+	IOReturn unregisterInboundCallback(uint32_t edgeIdx,
 	    IOQcomSmp2pCallback cb, void *ctx);
 
 	/* Process incoming SMEM state, version negotiation, SSR_ACK, and callbacks. */

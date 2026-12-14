@@ -1035,6 +1035,30 @@ IOQcomSMP2P::registerInboundCallback(uint32_t edgeIdx, const char *entryName,
 }
 
 IOReturn
+IOQcomSMP2P::unregisterInboundCallback(uint32_t edgeIdx,
+    IOQcomSmp2pCallback cb, void *ctx)
+{
+	if (edgeIdx >= kIOQcomSmp2pEdgeCount || !cb) return kIOReturnBadArgument;
+	EdgeState &e = fEdges[edgeIdx];
+	if (!e.lock) return kIOReturnNotReady;
+
+	uint32_t removed = 0u;
+	IOLockLock(e.lock);
+	for (uint32_t i = 0u; i < kIOQcomSmp2pMaxCallbacks; ++i) {
+		if (e.callbacks[i].active && e.callbacks[i].cb == cb && e.callbacks[i].ctx == ctx) {
+			e.callbacks[i].active = false;
+			e.callbacks[i].cb = NULL;
+			e.callbacks[i].ctx = NULL;
+			e.callbacks[i].lastVal = 0u;
+			e.callbacks[i].entryName[0] = '\0';
+			removed++;
+		}
+	}
+	IOLockUnlock(e.lock);
+	return (removed > 0u) ? kIOReturnSuccess : kIOReturnNotFound;
+}
+
+IOReturn
 IOQcomSMP2P::copyEdgeSnapshot(uint32_t edgeIdx, IOQcomSmp2pEdgeSnapshot *out)
 {
 	if (edgeIdx >= kIOQcomSmp2pEdgeCount || !out) return kIOReturnBadArgument;

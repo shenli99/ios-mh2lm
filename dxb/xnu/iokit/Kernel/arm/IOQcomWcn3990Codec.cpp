@@ -551,6 +551,18 @@ ioQcomWcnEncodeWmiVdevSetParam(uint32_t vdevId, uint32_t paramId, uint32_t param
 }
 
 bool
+ioQcomWcnEncodeWmiStaPsMode(uint32_t vdevId, bool enable,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut)
+{
+	if (!buf || !lenOut || cap < 12u) return false;
+	wcnPutTlvHdr(buf, kWcnWmiTagStaPsModeCmd, 8u);
+	wcnPutLe32(buf + 4u, vdevId);
+	wcnPutLe32(buf + 8u, enable ? 1u : 0u);
+	*lenOut = 12u;
+	return true;
+}
+
+bool
 ioQcomWcnEncodeWmiStaPsParam(uint32_t vdevId, uint32_t paramId, uint32_t paramValue,
     uint8_t *buf, uint32_t cap, uint32_t *lenOut)
 {

@@ -157,6 +157,7 @@ enum : uint32_t {
 	kWcnWmiCmdPeerAssoc         = 0x6005u,
 	kWcnWmiCmdMgmtTx            = 0x7006u,
 	kWcnWmiCmdMgmtTxSend        = 0x7008u,
+	kWcnWmiCmdStaPsMode         = 0x9001u,
 	kWcnWmiCmdStaPsParam        = 0x9002u,
 	kWcnWmiCmdRequestStats      = 0x16001u,
 
@@ -215,6 +216,7 @@ enum : uint32_t {
 	kWcnWmiTagPeerSetParamCmd   = 100u,
 	kWcnWmiTagPeerAssocCmd      = 101u,
 	kWcnWmiTagVhtRateSet        = 102u,
+	kWcnWmiTagStaPsModeCmd      = 108u,
 	kWcnWmiTagStaPsParamCmd     = 109u,
 	kWcnWmiTagRequestStatsCmd   = 143u,
 	kWcnWmiTagMgmtTxCmd         = 422u,
@@ -521,6 +523,8 @@ bool ioQcomWcnEncodeWmiVdevCreate(uint32_t vdevId, const uint8_t mac[6],
 bool ioQcomWcnEncodeWmiVdevDelete(uint32_t vdevId, uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 bool ioQcomWcnEncodeWmiVdevSetParam(uint32_t vdevId, uint32_t paramId, uint32_t paramValue,
     uint8_t *buf, uint32_t cap, uint32_t *lenOut);
+bool ioQcomWcnEncodeWmiStaPsMode(uint32_t vdevId, bool enable,
+    uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 bool ioQcomWcnEncodeWmiStaPsParam(uint32_t vdevId, uint32_t paramId, uint32_t paramValue,
     uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 bool ioQcomWcnEncodeWmiScanChanList(const uint16_t *freqsMhz, uint32_t count,
@@ -620,6 +624,7 @@ public:
 	bool     copyScanBssAt(uint32_t index, WcnScanBss *out, uint32_t *ageMsOut = NULL);
 	IOReturn joinNetwork(const WcnJoinConfig &cfg);
 	IOReturn leaveNetwork(void);
+	IOReturn setPowerSave(bool enable);
 	IOReturn sendEthernetFrame(const uint8_t *ethFrame, uint32_t len, bool noEncrypt = false,
 	    uint16_t *msduIdOut = NULL);
 	void     setRxDataCallback(WcnRxDataFn fn, void *ctx);
@@ -888,6 +893,8 @@ private:
 	uint16_t       fJoinM1KeyVer;
 	uint16_t       fJoinKeyDescVer;
 	bool           fKeysInstalled;
+	bool           fPowerSaveActive;
+	uint32_t       fPsTransitions;
 	uint32_t       fDataTxSubmitted;
 	uint32_t       fDataTxCompleted;
 	uint32_t       fDataTxErrors;
@@ -907,6 +914,7 @@ IOQcomWcn3990 *sweet_wcn3990_get_active(void);
 void          sweet_wcn3990_stop(void);
 void          sweet_wcn3990_on_pdr_down(void);
 void          sweet_wcn3990_stop_for_recovery(void);
+void          sweet_wcn3990_set_power_save(bool enable);
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */
 #endif /* __cplusplus */

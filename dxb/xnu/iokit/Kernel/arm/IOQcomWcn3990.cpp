@@ -142,6 +142,8 @@ IOQcomWcn3990::IOQcomWcn3990(void)
       fJoinM1KeyVer(0u),
       fJoinKeyDescVer(kWpaKeyInfoVerHmacSha1),
       fKeysInstalled(false),
+      fPowerSaveActive(false),
+      fPsTransitions(0u),
       fDataTxSubmitted(0u),
       fDataTxCompleted(0u),
       fDataTxErrors(0u),
@@ -1145,6 +1147,7 @@ IOQcomWcn3990::leaveNetwork(void)
 	fJoinVdevUp    = false;
 	fPendingM1Len  = 0u;
 	fKeysInstalled = false;
+	fPowerSaveActive = false;
 	memset(&fJoinedBss, 0, sizeof(fJoinedBss));
 	memset(fJoinBssid, 0, sizeof(fJoinBssid));
 	memset(fJoinPmk, 0, sizeof(fJoinPmk));
@@ -1321,6 +1324,7 @@ IOQcomWcn3990::joinNetwork(const WcnJoinConfig &cfg)
 	fAssocRespStatus   = 0xffffu;
 	fAssocAid          = 0u;
 	fJoinPtkReady      = false;
+	fPowerSaveActive   = false;
 	fJoinGtkReady      = false;
 	fJoinM4Sent        = false;
 	__atomic_store_n(&fJoinM4MsduId, (uint16_t)0xffffu, __ATOMIC_RELEASE);
@@ -1997,6 +2001,46 @@ IOQcomWcn3990::copyScanBssAt(uint32_t index, WcnScanBss *out, uint32_t *ageMsOut
 	}
 	IOLockUnlock(fBssLock);
 	return true;
+}
+
+IOReturn
+IOQcomWcn3990::setPowerSave(bool enable)
+{
+	if (!fStateLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		return kIOReturnNotReady;
+	}
+	if (enable) {
+		cancelScan();
+	}
+	IOLockLock(fStateLock);
+	bool live = fRuntimeActive && (fStaState == kWcnStaRun);
+	bool already = (fPowerSaveActive == enable);
+	IOLockUnlock(fStateLock);
+	if (!live) {
+		IOLockLock(fStateLock);
+		fPowerSaveActive = false;
+		IOLockUnlock(fStateLock);
+		return kIOReturnSuccess;
+	}
+	if (already) {
+		return kIOReturnSuccess;
+	}
+	uint8_t tlv[16];
+	uint32_t tlen = 0u;
+	if (!ioQcomWcnEncodeWmiStaPsMode(0u, enable, tlv, (uint32_t)sizeof(tlv), &tlen)) {
+		return kIOReturnBadArgument;
+	}
+	IOReturn rc = wmiSendCmd(kWcnWmiCmdStaPsMode, tlv, tlen);
+	uint32_t cnt = 0u;
+	if (rc == kIOReturnSuccess) {
+		IOLockLock(fStateLock);
+		fPowerSaveActive = enable;
+		cnt = ++fPsTransitions;
+		IOLockUnlock(fStateLock);
+	}
+	SWEET_LOG_INFO("SWEET WIFI: planID=W6 phase=sta-ps enable=%u result=%d count=%u\n",
+	    enable ? 1u : 0u, rc, cnt);
+	return rc;
 }
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

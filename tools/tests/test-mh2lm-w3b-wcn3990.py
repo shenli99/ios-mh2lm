@@ -1012,6 +1012,8 @@ public:
 	bool sawVdevCreate = false;
 	uint32_t vdevParamCount = 0;
 	uint32_t staPsCount = 0;
+	uint32_t staPsModeCount = 0;
+	uint32_t lastStaPsMode = 0xffffffffu;
 	bool sawScanChanList = false;
 	bool sawStartScan = false;
 	bool sawReqStats = false;
@@ -1293,6 +1295,13 @@ public:
 			} else if (cmdId == kWcnWmiCmdVdevSetParam) {
 				assert(tlvLen == 16u && rdLe16(tlv + 0) == 12u && rdLe16(tlv + 2) == kWcnWmiTagVdevSetParamCmd);
 				vdevParamCount++;
+				if (wantCreditUpdate) injectCreditOnly(1u, 1u);
+			} else if (cmdId == kWcnWmiCmdStaPsMode) {
+				assert(tlvLen == 12u && rdLe16(tlv + 0) == 8u && rdLe16(tlv + 2) == kWcnWmiTagStaPsModeCmd);
+				assert(rdLe32(tlv + 4) == 0u);
+				lastStaPsMode = rdLe32(tlv + 8);
+				assert(lastStaPsMode <= 1u);
+				staPsModeCount++;
 				if (wantCreditUpdate) injectCreditOnly(1u, 1u);
 			} else if (cmdId == kWcnWmiCmdStaPsParam) {
 				assert(tlvLen == 16u && rdLe16(tlv + 0) == 12u && rdLe16(tlv + 2) == kWcnWmiTagStaPsParamCmd);
@@ -1749,6 +1758,25 @@ static void runT4W4aStaJoinAndDataPlane(void)
 	drv.injectHttRxEthernet(arpRep, sizeof(arpRep), false);
 	assert(rxDelivered == 1u);
 
+	/* 4b. W6 STA Power-Save codec + runtime setPowerSave(true/false) + deduplication */
+	{
+		uint8_t psBuf[16] = {};
+		uint32_t psLen = 0u;
+		assert(!ioQcomWcnEncodeWmiStaPsMode(0u, true, psBuf, 11u, &psLen));
+		assert(ioQcomWcnEncodeWmiStaPsMode(0u, true, psBuf, sizeof(psBuf), &psLen) && psLen == 12u);
+		assert(rdLe16(psBuf + 0) == 8u && rdLe16(psBuf + 2) == kWcnWmiTagStaPsModeCmd);
+		assert(rdLe32(psBuf + 4) == 0u && rdLe32(psBuf + 8) == 1u);
+		assert(ioQcomWcnEncodeWmiStaPsMode(0u, false, psBuf, sizeof(psBuf), &psLen) && psLen == 12u);
+		assert(rdLe32(psBuf + 8) == 0u);
+
+		assert(drv.setPowerSave(true) == kIOReturnSuccess);
+		assert(drv.staPsModeCount == 1u && drv.lastStaPsMode == 1u);
+		assert(drv.setPowerSave(true) == kIOReturnSuccess);
+		assert(drv.staPsModeCount == 1u); /* Deduplicated! */
+		assert(drv.setPowerSave(false) == kIOReturnSuccess);
+		assert(drv.staPsModeCount == 2u && drv.lastStaPsMode == 0u);
+	}
+
 	/* 5. Clean leaveNetwork() + stop() -> 0 DMA leaks! */
 	assert(drv.leaveNetwork() == kIOReturnSuccess);
 	assert(drv.sawDeauthTx && drv.sawVdevDown && drv.sawPeerFlush && drv.sawPeerDelete && drv.sawVdevStop);
@@ -1989,6 +2017,15 @@ MUTATIONS = [
     ("M30_skip_data_ce_dispatch",
      "__atomic_fetch_or(&fCeDataPendingMask, bit, __ATOMIC_ACQ_REL);",
      "/* MUTATED: drop data CE pending bit */"),
+    ("M31_wrong_sta_ps_mode_tag",
+     "wcnPutTlvHdr(buf, kWcnWmiTagStaPsModeCmd, 8u);",
+     "wcnPutTlvHdr(buf, kWcnWmiTagStaPsParamCmd, 8u);"),
+    ("M32_invert_sta_ps_mode_val",
+     "wcnPutLe32(buf + 8u, enable ? 1u : 0u);",
+     "wcnPutLe32(buf + 8u, enable ? 0u : 1u);"),
+    ("M33_skip_sta_ps_dedup",
+     "bool already = (fPowerSaveActive == enable);",
+     "bool already = false;"),
 ]
 
 killed = 0

@@ -41,6 +41,7 @@
 
 class IOMemoryMap;
 class SweetRPMh;
+class IOQcomSMP2P;
 
 enum : uint32_t {
 	kIOQcomIcnssAbiVersion         = 1u,
@@ -270,6 +271,13 @@ struct IOQcomIcnssSnapshot {
 	uint32_t ce1Ctrl1;
 	uint32_t smmuCbFsr;
 	bool     w3aReady;
+	bool     pmAttached;
+	bool     systemSleeping;
+	bool     smp2pBound;
+	uint32_t sleepCount;
+	uint32_t wakeCount;
+	uint32_t crashDetectCount;
+	uint32_t pdrRecoveryCount;
 	uint32_t indCount;
 	uint32_t writes;
 };
@@ -329,6 +337,13 @@ public:
 	bool willTerminate(IOService *provider, IOOptionBits options) override;
 	void stop(IOService *provider) override;
 	void free(void) override;
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override;
+	IOReturn powerStateWillChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber,
+	    IOService *whatDevice) override;
+	IOReturn powerStateDidChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber,
+	    IOService *whatDevice) override;
+#endif
 
 	IOReturn copySnapshot(IOQcomIcnssSnapshot *out);
 	bool     copyWlanMac(uint8_t out[6]);
@@ -376,6 +391,19 @@ public:
 	virtual IOReturn hwAllocMapDma(uint64_t iova, size_t size, IOQcomIcnssDmaBuf *out);
 	virtual void     hwUnmapFreeDma(IOQcomIcnssDmaBuf *buf);
 	virtual bool     hwQuerySmmuCbFsr(uint32_t *fsrOut);
+	virtual void     onFirmwareCrashDetected(const char *reason, uint32_t detail);
+	virtual void     onSleepPowerSave(bool enable);
+
+	/* W6 sleep/wake & unified crash-recovery hooks (host-testable). */
+	enum : uint32_t {
+		kIOQcomIcnssPmEvSleep    = 1u,
+		kIOQcomIcnssPmEvWake     = 2u,
+		kIOQcomIcnssPmEvShutdown = 3u,
+	};
+	void triggerFirmwareCrashRecovery(const char *reason, uint32_t detail);
+	void handleSmp2pInbound(uint32_t edgeIdx, const char *entryName,
+	    uint32_t oldVal, uint32_t newVal);
+	void handleSleepWakeEvent(uint32_t pmEvent);
 
 	/* Exposed for host tests to drive async callbacks deterministically. */
 	void handleWlfwServiceEvent(bool arrived, uint32_t service, uint32_t instance,
@@ -390,10 +418,18 @@ public:
 
 protected:
 	static bool qrtrMatchedHandler(void *ctx, IOQcomQRTR *qrtr);
+	static bool smp2pMatchedHandler(void *ctx, IOQcomSMP2P *smp2p);
+	static void smp2pInboundTrampoline(void *ctx, uint32_t edgeIdx,
+	    const char *entryName, uint32_t oldVal, uint32_t newVal);
 	static void bindWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 	static void probeWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 	static void pdrWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 	static void recoverWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
+	static void pmWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	static IOReturn sleepWakeNotice(void *target, void *refCon, UInt32 messageType,
+	    IOService *provider, void *messageArgument, vm_size_t argSize);
+#endif
 	static void wlfwWatcherTrampoline(void *ctx, bool arrived, uint32_t service,
 	    uint32_t instance, uint32_t node, uint32_t port);
 	static void pdrWatcherTrampoline(void *ctx, bool arrived, uint32_t service,
@@ -411,6 +447,12 @@ protected:
 	void     runPdrWork(void);
 	void     runWlfwProbeWork(bool isRecovery = false);
 	void     runPdrRecoverWork(void);
+	void     runPmWork(void);
+	void     bindSmp2pController(IOQcomSMP2P *smp2p);
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	bool     attachPowerPlane(IOService *provider);
+	void     detachPowerPlane(void);
+#endif
 	void     wakeIndicationWaiters(void);
 	IOReturn setupCeInterrupts(void);
 	void     teardownCeInterrupts(void);
@@ -420,18 +462,23 @@ protected:
 	void     releaseResources(void);
 
 	IOLock         *fLock;
+	IOLock         *fPmLock;
 	IOSimpleLock   *fIndWaitLock;
 	uint32_t        fIndWaitEpoch;
 	uint32_t        fIndWaitChan;
 	IOService      *fProvider;
 	IOQcomQRTR     *fQrtr;
 	IONotifier     *fQrtrNotifier;
+	IOQcomSMP2P    *fSmp2p;
+	IONotifier     *fSmp2pNotifier;
+	IONotifier     *fPowerNotice;
 	SweetRPMh      *fRpmh;
 	uint64_t        fRpmhClient;
 	thread_call_t   fBindCall;
 	thread_call_t   fProbeCall;
 	thread_call_t   fPdrCall;
 	thread_call_t   fRecoverCall;
+	thread_call_t   fPmWorkCall;
 	IOQcomQmiClient fWlfwClient;
 	IOQcomQmiClient fPdrClient;
 
@@ -445,6 +492,18 @@ protected:
 	bool            fPdrRecoveryNeeded;
 	bool            fPdrRecoverScheduled;
 	uint32_t        fPdrRecoveryCount;
+	uint32_t        fCrashDetectCount;
+	bool            fSmp2pBound;
+	bool            fPmInitialized;
+	bool            fPmJoined;
+	bool            fPmRegistered;
+	bool            fPmStopping;
+	bool            fSystemSleeping;
+	bool            fPmWorkPending;
+	bool            fPmWantSleep;
+	uint32_t        fPmCurrentState;
+	uint32_t        fSleepCount;
+	uint32_t        fWakeCount;
 
 	/* Validated ADT hardware description. */
 	uint64_t        fMmioBase;

@@ -10,6 +10,8 @@
 #include <IOKit/IODeviceMemory.h>
 #if !defined(SWEET_ICNSS_HOST_TEST)
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #endif
 #include <IOKit/IOPlatformExpert.h>
 #include <kern/clock.h>
@@ -25,6 +27,7 @@
 #include "IOQcomQMP.h"
 #include "IOQcomUFS.h"
 #include "IOQcomPIL.h"
+#include "IOQcomSMP2P.h"
 #include "IOQcomWcn3990.h"
 #include "SweetRPMh.h"
 #endif
@@ -309,6 +312,20 @@ icnssReadU64Prop(IOService *provider, const char *key, uint64_t *out)
 }
 
 static IOQcomSingletonSlot<IOQcomICNSS> gIcnssSlot = { NULL, NULL };
+
+#if !defined(SWEET_ICNSS_HOST_TEST)
+enum : unsigned long {
+	kIOQcomIcnssPowerStateOff   = 0ul,
+	kIOQcomIcnssPowerStateOn    = 1ul,
+	kIOQcomIcnssPowerStateCount = 2ul,
+};
+
+static IOPMPowerState kIOQcomIcnssPowerStates[kIOQcomIcnssPowerStateCount] = {
+	{ kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+	{ kIOPMPowerStateVersion1, kIOPMDeviceUsable | kIOPMPowerOn, kIOPMPowerOn,
+	  kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+};
+#endif
 
 } /* namespace */
 
@@ -948,17 +965,23 @@ IOQcomICNSS::init(OSDictionary *dictionary)
 {
 	if (!IOService::init(dictionary)) return false;
 	fLock            = NULL;
+	fPmLock          = NULL;
 	fIndWaitLock     = NULL;
 	fIndWaitEpoch    = 0u;
 	fIndWaitChan     = 0u;
 	fProvider        = NULL;
 	fQrtr            = NULL;
 	fQrtrNotifier    = NULL;
+	fSmp2p           = NULL;
+	fSmp2pNotifier   = NULL;
+	fPowerNotice     = NULL;
 	fRpmh            = NULL;
 	fRpmhClient      = 0ULL;
 	fBindCall        = NULL;
 	fProbeCall       = NULL;
 	fPdrCall         = NULL;
+	fRecoverCall     = NULL;
+	fPmWorkCall      = NULL;
 	fMode            = 4u; /* Default: W3a SNOC platform bridge (0=off, 1=W0, 2=W1, 3=W2, 4=W3a) */
 	fReady           = false;
 	fStopping        = false;
@@ -966,6 +989,21 @@ IOQcomICNSS::init(OSDictionary *dictionary)
 	fBindScheduled   = false;
 	fProbeScheduled  = false;
 	fPdrScheduled    = false;
+	fPdrRecoveryNeeded   = false;
+	fPdrRecoverScheduled = false;
+	fPdrRecoveryCount    = 0u;
+	fCrashDetectCount    = 0u;
+	fSmp2pBound          = false;
+	fPmInitialized       = false;
+	fPmJoined            = false;
+	fPmRegistered        = false;
+	fPmStopping          = false;
+	fSystemSleeping      = false;
+	fPmWorkPending       = false;
+	fPmWantSleep         = false;
+	fPmCurrentState      = 1u;
+	fSleepCount          = 0u;
+	fWakeCount           = 0u;
 	fMmioBase        = 0ULL;
 	fMmioSize        = 0ULL;
 	fCeIrqCount      = 0u;
@@ -2218,6 +2256,309 @@ IOQcomICNSS::recoverWorkTrampoline(thread_call_param_t p0, thread_call_param_t p
 }
 
 void
+IOQcomICNSS::pmWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1)
+{
+	(void)p1;
+	IOQcomICNSS *self = (IOQcomICNSS *)p0;
+	if (self) self->runPmWork();
+}
+
+bool
+IOQcomICNSS::smp2pMatchedHandler(void *ctx, IOQcomSMP2P *smp2p)
+{
+	IOQcomICNSS *self = (IOQcomICNSS *)ctx;
+	if (!self || !smp2p) return true;
+	self->bindSmp2pController(smp2p);
+	return false; /* one-shot match */
+}
+
+void
+IOQcomICNSS::smp2pInboundTrampoline(void *ctx, uint32_t edgeIdx,
+    const char *entryName, uint32_t oldVal, uint32_t newVal)
+{
+	IOQcomICNSS *self = (IOQcomICNSS *)ctx;
+	if (self) self->handleSmp2pInbound(edgeIdx, entryName, oldVal, newVal);
+}
+
+void
+IOQcomICNSS::onFirmwareCrashDetected(const char *reason, uint32_t detail)
+{
+	(void)reason;
+	(void)detail;
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	sweet_wcn3990_on_pdr_down();
+#endif
+}
+
+void
+IOQcomICNSS::onSleepPowerSave(bool enable)
+{
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	sweet_wcn3990_set_power_save(enable);
+#else
+	(void)enable;
+#endif
+}
+
+void
+IOQcomICNSS::triggerFirmwareCrashRecovery(const char *reason, uint32_t detail)
+{
+	if (!fLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+	bool fire = false;
+	uint32_t count = 0u;
+	IOLockLock(fLock);
+	if (!fStopping && !fPdrRecoveryNeeded) {
+		fPdrRecoveryNeeded = true;
+		count = ++fCrashDetectCount;
+		fire = true;
+	}
+	IOLockUnlock(fLock);
+	if (!fire) return;
+	SWEET_LOG_WARN("SWEET ICNSS: planID=W6 phase=crash-detect reason=%s detail=%#x count=%u\n",
+	    reason ? reason : "unknown", detail, count);
+	onFirmwareCrashDetected(reason, detail);
+}
+
+void
+IOQcomICNSS::bindSmp2pController(IOQcomSMP2P *smp2p)
+{
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	if (!smp2p || !fLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+	bool shouldBind = false;
+	IOLockLock(fLock);
+	if (!fStopping && !fSmp2pBound) {
+		smp2p->retain();
+		fSmp2p = smp2p;
+		fSmp2pBound = true;
+		shouldBind = true;
+	}
+	IOLockUnlock(fLock);
+	if (!shouldBind) return;
+	IOReturn r1 = smp2p->registerInboundCallback(kIOQcomSmp2pEdgeMpss, "slave-kernel",
+	    &IOQcomICNSS::smp2pInboundTrampoline, this);
+	IOReturn r2 = smp2p->registerInboundCallback(kIOQcomSmp2pEdgeMpss, "wlan",
+	    &IOQcomICNSS::smp2pInboundTrampoline, this);
+	SWEET_LOG_INFO("SWEET ICNSS: planID=W6 phase=smp2p-bind edge=mpss slave-rc=%d wlan-rc=%d\n",
+	    r1, r2);
+#else
+	(void)smp2p;
+#endif
+}
+
+void
+IOQcomICNSS::handleSmp2pInbound(uint32_t edgeIdx, const char *entryName,
+    uint32_t oldVal, uint32_t newVal)
+{
+	if (edgeIdx != 0u /* kIOQcomSmp2pEdgeMpss */ || !entryName) return;
+	if (strcmp(entryName, "slave-kernel") != 0 && strcmp(entryName, "wlan") != 0) return;
+	/* Bit 0 = kIOQcomSmp2pInFatal (rising edge signals MPSS/WLAN fatal crash). */
+	if ((newVal & 0x1u) != 0u && (oldVal & 0x1u) == 0u) {
+		bool wlanLive = false;
+		if (fLock) {
+			IOLockLock(fLock);
+			wlanLive = !fStopping && (fW3aReady || fWlanModeMission);
+			IOLockUnlock(fLock);
+		}
+		if (wlanLive) {
+			triggerFirmwareCrashRecovery("smp2p-fatal", newVal);
+		}
+	}
+}
+
+void
+IOQcomICNSS::handleSleepWakeEvent(uint32_t pmEvent)
+{
+	if (!fPmLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+	if (pmEvent == kIOQcomIcnssPmEvShutdown) {
+		SWEET_LOG_INFO("SWEET ICNSS: planID=W6 phase=pm-shutdown\n");
+		shutdown();
+		return;
+	}
+	if (pmEvent != kIOQcomIcnssPmEvSleep && pmEvent != kIOQcomIcnssPmEvWake) {
+		return;
+	}
+	bool wantSleep = (pmEvent == kIOQcomIcnssPmEvSleep);
+	bool schedule = false;
+	uint32_t sCnt = 0u, wCnt = 0u;
+	IOLockLock(fPmLock);
+	if (!fPmStopping) {
+		fSystemSleeping = wantSleep;
+		fPmWantSleep    = wantSleep;
+		if (wantSleep) fSleepCount++; else fWakeCount++;
+		sCnt = fSleepCount;
+		wCnt = fWakeCount;
+		if (!fPmWorkPending && fPmWorkCall != NULL) {
+			fPmWorkPending = true;
+			schedule = true;
+		}
+	}
+	IOLockUnlock(fPmLock);
+	SWEET_LOG_INFO("SWEET ICNSS: planID=W6 phase=pm-%s sleep=%u wake=%u\n",
+	    wantSleep ? "sleep" : "wake", sCnt, wCnt);
+	if (schedule) {
+		thread_call_enter(fPmWorkCall);
+	}
+}
+
+void
+IOQcomICNSS::runPmWork(void)
+{
+	if (!fPmLock) return;
+	for (;;) {
+		bool wantSleep = false;
+		bool run = false;
+		IOLockLock(fPmLock);
+		if (!fPmStopping && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) && fPmWorkPending) {
+			wantSleep = fPmWantSleep;
+			fPmWorkPending = false;
+			run = true;
+		} else {
+			fPmWorkPending = false;
+		}
+		IOLockUnlock(fPmLock);
+		if (!run) break;
+		onSleepPowerSave(wantSleep);
+		IOLockLock(fPmLock);
+		bool more = (!fPmStopping && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) && fPmWorkPending);
+		IOLockUnlock(fPmLock);
+		if (!more) break;
+	}
+}
+
+#if !defined(SWEET_ICNSS_HOST_TEST)
+IOReturn
+IOQcomICNSS::sleepWakeNotice(void *target, void *refCon, UInt32 messageType,
+    IOService *provider, void *messageArgument, vm_size_t argSize)
+{
+	(void)refCon; (void)provider; (void)argSize;
+	IOQcomICNSS *self = (IOQcomICNSS *)target;
+	if (!self) return kIOReturnUnsupported;
+	if (messageType == kIOMessageSystemWillSleep) {
+		self->handleSleepWakeEvent(kIOQcomIcnssPmEvSleep);
+		if (messageArgument) {
+			sleepWakeNote *note = (sleepWakeNote *)messageArgument;
+			note->returnValue = 0;
+			acknowledgeSleepWakeNotification(note->powerRef);
+		}
+		return kIOReturnSuccess;
+	}
+	if (messageType == kIOMessageSystemHasPoweredOn) {
+		self->handleSleepWakeEvent(kIOQcomIcnssPmEvWake);
+		return kIOReturnSuccess;
+	}
+	if (messageType == kIOMessageSystemWillRestart || messageType == kIOMessageSystemWillPowerOff) {
+		self->handleSleepWakeEvent(kIOQcomIcnssPmEvShutdown);
+		return kIOReturnSuccess;
+	}
+	return kIOReturnUnsupported;
+}
+
+bool
+IOQcomICNSS::attachPowerPlane(IOService *provider)
+{
+	if (!fPmLock) return false;
+	IOLockLock(fPmLock);
+	if (fPmStopping || fPmRegistered) {
+		bool ok = fPmRegistered && !fPmStopping;
+		IOLockUnlock(fPmLock);
+		return ok;
+	}
+	IOLockUnlock(fPmLock);
+
+	IOService *pmParent = (provider && provider->inPlane(gIOPowerPlane)) ? provider : getPMRootDomain();
+	if (!pmParent) return false;
+
+	PMinit();
+	IOLockLock(fPmLock);
+	fPmInitialized = true;
+	IOLockUnlock(fPmLock);
+
+	pmParent->joinPMtree(this);
+	IOLockLock(fPmLock);
+	fPmJoined = true;
+	IOLockUnlock(fPmLock);
+
+	IOReturn r = registerPowerDriver(this, kIOQcomIcnssPowerStates, kIOQcomIcnssPowerStateCount);
+	if (r != kIOReturnSuccess) {
+		PMstop();
+		IOLockLock(fPmLock);
+		fPmInitialized = false;
+		fPmJoined      = false;
+		fPmRegistered  = false;
+		IOLockUnlock(fPmLock);
+		return false;
+	}
+	IOLockLock(fPmLock);
+	fPmRegistered   = true;
+	fPmCurrentState = (uint32_t)kIOQcomIcnssPowerStateOn;
+	IOLockUnlock(fPmLock);
+	const char *pname = pmParent->getName();
+	SWEET_LOG_INFO("SWEET ICNSS: planID=W6 phase=pm-attach attached=1 parent=%s states=%u\n",
+	    pname ? pname : "unknown", (unsigned)kIOQcomIcnssPowerStateCount);
+	return true;
+}
+
+void
+IOQcomICNSS::detachPowerPlane(void)
+{
+	bool needStop = false;
+	if (fPmLock) {
+		IOLockLock(fPmLock);
+		fPmStopping = true;
+		needStop = fPmInitialized || fPmJoined || fPmRegistered;
+		fPmInitialized = false;
+		fPmJoined      = false;
+		fPmRegistered  = false;
+		IOLockUnlock(fPmLock);
+	}
+	if (needStop) PMstop();
+}
+
+IOReturn
+IOQcomICNSS::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice)
+{
+	(void)whatDevice;
+	if (!fPmLock) return kIOReturnNotReady;
+	IOLockLock(fPmLock);
+	if (fPmStopping || !fPmRegistered) {
+		IOLockUnlock(fPmLock);
+		return kIOReturnNotReady;
+	}
+	if (powerStateOrdinal >= kIOQcomIcnssPowerStateCount) {
+		IOLockUnlock(fPmLock);
+		return kIOReturnBadArgument;
+	}
+	if (powerStateOrdinal == kIOQcomIcnssPowerStateOff) {
+		IOLockUnlock(fPmLock);
+		return kIOReturnUnsupported;
+	}
+	fPmCurrentState = (uint32_t)kIOQcomIcnssPowerStateOn;
+	IOLockUnlock(fPmLock);
+	return kIOPMAckImplied;
+}
+
+IOReturn
+IOQcomICNSS::powerStateWillChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber,
+    IOService *whatDevice)
+{
+	(void)capabilities; (void)whatDevice;
+	if (stateNumber >= kIOQcomIcnssPowerStateCount) return kIOReturnBadArgument;
+	if (stateNumber == kIOQcomIcnssPowerStateOff) return kIOReturnUnsupported;
+	return kIOPMAckImplied;
+}
+
+IOReturn
+IOQcomICNSS::powerStateDidChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber,
+    IOService *whatDevice)
+{
+	(void)capabilities; (void)whatDevice;
+	if (stateNumber >= kIOQcomIcnssPowerStateCount) return kIOReturnBadArgument;
+	if (stateNumber == kIOQcomIcnssPowerStateOff) return kIOReturnUnsupported;
+	return kIOPMAckImplied;
+}
+#endif
+
+void
 IOQcomICNSS::wlfwWatcherTrampoline(void *ctx, bool arrived, uint32_t service,
     uint32_t instance, uint32_t node, uint32_t port)
 {
@@ -2406,7 +2747,6 @@ IOQcomICNSS::handlePdrIndication(uint32_t srcNode, uint32_t srcPort,
 		fPdrAckPending = true;
 		fPdrAckTxnId   = txnId;
 		if (st == 0x0fffffffu && fW3aReady) {
-			fPdrRecoveryNeeded = true;
 			wentDown = true;
 		}
 		if (fPdrCall != NULL) {
@@ -2420,9 +2760,7 @@ IOQcomICNSS::handlePdrIndication(uint32_t srcNode, uint32_t srcPort,
 
 	if (wentDown) {
 		SWEET_LOG_WARN("SWEET ICNSS: planID=W6 phase=pdr-down txn=%u\n", (unsigned)txnId);
-#if !defined(SWEET_ICNSS_HOST_TEST)
-		sweet_wcn3990_on_pdr_down();
-#endif
+		triggerFirmwareCrashRecovery("pdr-down", (uint32_t)txnId);
 	}
 
 	if (shouldAck) {
@@ -2510,13 +2848,17 @@ IOQcomICNSS::handleWlfwServiceEvent(bool arrived, uint32_t service, uint32_t ins
 
 	bool shouldProbe = false;
 	bool shouldRecover = false;
+	bool unexpectedVanish = false;
 	IOLockLock(fLock);
 	if (!fStopping) {
+		bool wasLive = (fW3aReady || fWlanModeMission);
 		fWlfwArrived  = arrived;
 		fWlfwInstance = instance;
 		fWlfwNode     = node;
 		fWlfwPort     = port;
-		if (arrived && fPdrRecoveryNeeded && !fPdrRecoverScheduled && fRecoverCall != NULL) {
+		if (!arrived && wasLive) {
+			unexpectedVanish = true;
+		} else if (arrived && fPdrRecoveryNeeded && !fPdrRecoverScheduled && fRecoverCall != NULL) {
 			fPdrRecoveryNeeded   = false;
 			fPdrRecoverScheduled = true;
 			shouldRecover = true;
@@ -2531,7 +2873,9 @@ IOQcomICNSS::handleWlfwServiceEvent(bool arrived, uint32_t service, uint32_t ins
 	    "SWEET ICNSS: planID=W0 phase=wlfw-svc arrived=%u svc=%u inst=%#x node=%u port=%u\n",
 	    arrived ? 1u : 0u, service, instance, node, port);
 
-	if (shouldRecover) {
+	if (unexpectedVanish) {
+		triggerFirmwareCrashRecovery("wlfw-vanish", instance);
+	} else if (shouldRecover) {
 		thread_call_enter(fRecoverCall);
 	} else if (shouldProbe) {
 		thread_call_enter(fProbeCall);
@@ -3191,6 +3535,9 @@ IOQcomICNSS::handleWlfwIndication(uint32_t srcNode, uint32_t srcPort,
 	if (needWake) {
 		wakeIndicationWaiters();
 	}
+	if (msgId == kIOQcomWlfwIndFatal) {
+		triggerFirmwareCrashRecovery("wlfw-fatal", tlvLen);
+	}
 
 	if (count <= 16u) {
 		SWEET_LOG_INFO(
@@ -3232,12 +3579,15 @@ IOQcomICNSS::start(IOService *provider)
 	fIovaPool.reset(fIovaBase, fIovaSize);
 
 	fLock        = IOLockAlloc();
+	fPmLock      = IOLockAlloc();
 	fIndWaitLock = IOSimpleLockAlloc();
 	fBindCall    = thread_call_allocate(&IOQcomICNSS::bindWorkTrampoline, (thread_call_param_t)this);
 	fProbeCall   = thread_call_allocate(&IOQcomICNSS::probeWorkTrampoline, (thread_call_param_t)this);
 	fPdrCall     = thread_call_allocate(&IOQcomICNSS::pdrWorkTrampoline, (thread_call_param_t)this);
 	fRecoverCall = thread_call_allocate(&IOQcomICNSS::recoverWorkTrampoline, (thread_call_param_t)this);
-	if (!fLock || !fIndWaitLock || !fBindCall || !fProbeCall || !fPdrCall || !fRecoverCall) {
+	fPmWorkCall  = thread_call_allocate(&IOQcomICNSS::pmWorkTrampoline, (thread_call_param_t)this);
+	if (!fLock || !fPmLock || !fIndWaitLock || !fBindCall || !fProbeCall ||
+	    !fPdrCall || !fRecoverCall || !fPmWorkCall) {
 		releaseResources();
 		IOService::stop(provider);
 		fSuperStarted = false;
@@ -3296,6 +3646,17 @@ IOQcomICNSS::start(IOService *provider)
 		fQrtrNotifier = IOQcomQRTR::watchController(
 		    &IOQcomICNSS::qrtrMatchedHandler, this);
 	}
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	(void)attachPowerPlane(provider);
+	fPowerNotice = registerPrioritySleepWakeInterest(&IOQcomICNSS::sleepWakeNotice, this);
+	IOQcomSMP2P *smp2p = IOQcomSMP2P::copyController();
+	if (smp2p) {
+		bindSmp2pController(smp2p);
+		smp2p->release();
+	} else {
+		fSmp2pNotifier = IOQcomSMP2P::watchController(&IOQcomICNSS::smp2pMatchedHandler, this);
+	}
+#endif
 
 	tryScheduleBindWork();
 
@@ -3399,10 +3760,21 @@ IOQcomICNSS::copySnapshot(IOQcomIcnssSnapshot *out)
 	out->ce0Ctrl1        = fCe0Ctrl1;
 	out->ce1Ctrl1        = fCe1Ctrl1;
 	out->smmuCbFsr       = fSmmuCbFsr;
-	out->w3aReady        = fW3aReady;
-	out->indCount        = fIndCount;
-	out->writes          = fWrites;
+	out->w3aReady         = fW3aReady;
+	out->smp2pBound       = fSmp2pBound;
+	out->crashDetectCount = fCrashDetectCount;
+	out->pdrRecoveryCount = fPdrRecoveryCount;
+	out->indCount         = fIndCount;
+	out->writes           = fWrites;
 	IOLockUnlock(fLock);
+	if (fPmLock) {
+		IOLockLock(fPmLock);
+		out->pmAttached     = fPmRegistered && !fPmStopping;
+		out->systemSleeping = fSystemSleeping;
+		out->sleepCount     = fSleepCount;
+		out->wakeCount      = fWakeCount;
+		IOLockUnlock(fPmLock);
+	}
 	return kIOReturnSuccess;
 }
 
@@ -3421,10 +3793,22 @@ IOQcomICNSS::shutdown(void)
 	sweet_wcn3990_stop();
 #endif
 
+	if (fPowerNotice) {
+		fPowerNotice->remove();
+		fPowerNotice = NULL;
+	}
+	if (fSmp2pNotifier) {
+		fSmp2pNotifier->remove();
+		fSmp2pNotifier = NULL;
+	}
 	if (fQrtrNotifier) {
 		fQrtrNotifier->remove();
 		fQrtrNotifier = NULL;
 	}
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	detachPowerPlane();
+#endif
+	if (fPmWorkCall)  thread_call_cancel_wait(fPmWorkCall);
 	if (fBindCall)    thread_call_cancel_wait(fBindCall);
 	if (fProbeCall)   thread_call_cancel_wait(fProbeCall);
 	if (fPdrCall)     thread_call_cancel_wait(fPdrCall);
@@ -3448,6 +3832,7 @@ IOQcomICNSS::shutdown(void)
 	}
 
 	IOQcomQRTR *qrtr = NULL;
+	IOQcomSMP2P *smp2p = NULL;
 	uint32_t wlfwWatchId = 0u, pdrWatchId = 0u;
 	SweetRPMh *rpmh = NULL;
 	uint64_t rpmhCid = 0ULL;
@@ -3459,6 +3844,9 @@ IOQcomICNSS::shutdown(void)
 		fW3aReady    = false;
 		qrtr         = fQrtr;
 		fQrtr        = NULL;
+		smp2p        = fSmp2p;
+		fSmp2p       = NULL;
+		fSmp2pBound  = false;
 		wlfwWatchId  = fQrtrBound ? fQrtrWatchId : 0u;
 		pdrWatchId   = fPdrWatchId;
 		fQrtrBound   = false;
@@ -3479,12 +3867,17 @@ IOQcomICNSS::shutdown(void)
 		qrtr->release();
 	}
 #if !defined(SWEET_ICNSS_HOST_TEST)
+	if (smp2p) {
+		(void)smp2p->unregisterInboundCallback(kIOQcomSmp2pEdgeMpss,
+		    &IOQcomICNSS::smp2pInboundTrampoline, this);
+		smp2p->release();
+	}
 	if (rpmh) {
 		if (rpmhCid != 0ULL) (void)rpmh->detachConsumer(rpmhCid);
 		rpmh->release();
 	}
 #else
-	(void)rpmh; (void)rpmhCid;
+	(void)smp2p; (void)rpmh; (void)rpmhCid;
 #endif
 
 	gIcnssSlot.unpublish(this);
@@ -3493,12 +3886,14 @@ IOQcomICNSS::shutdown(void)
 void
 IOQcomICNSS::releaseResources(void)
 {
+	if (fPmWorkCall)  { thread_call_free(fPmWorkCall);  fPmWorkCall  = NULL; }
 	if (fBindCall)    { thread_call_free(fBindCall);    fBindCall    = NULL; }
 	if (fProbeCall)   { thread_call_free(fProbeCall);   fProbeCall   = NULL; }
 	if (fPdrCall)     { thread_call_free(fPdrCall);     fPdrCall     = NULL; }
 	if (fRecoverCall) { thread_call_free(fRecoverCall); fRecoverCall = NULL; }
 	if (fProvider)    { fProvider->release();              fProvider    = NULL; }
 	if (fIndWaitLock) { IOSimpleLockFree(fIndWaitLock);    fIndWaitLock = NULL; }
+	if (fPmLock)      { IOLockFree(fPmLock);               fPmLock      = NULL; }
 	if (fLock)        { IOLockFree(fLock);                 fLock        = NULL; }
 }
 
