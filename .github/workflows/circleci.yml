@@ -1100,7 +1100,10 @@ jobs:
             require_marker xnu/bsd/dev/sweet_wifi_net.c 'phase=early-attach'
             require_marker xnu/bsd/dev/sweet_apple80211.c 'sweet_wcn3990_cancel_scan()'
             require_marker xnu/bsd/dev/sweet_apple80211.c 'phase=a80211-scan-suppressed'
+            require_marker xnu/bsd/dev/sweet_apple80211.c 'phase=a80211-assoc'
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'phase=sta-leave'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'phase=scan-prune'
+            require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'phase=sta-join-early'
             require_marker xnu/iokit/Kernel/arm/IOQcomWcn3990.cpp 'kWcnWmiCmdPeerFlushTids'
             require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W6 phase=pdr-recover-done'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then

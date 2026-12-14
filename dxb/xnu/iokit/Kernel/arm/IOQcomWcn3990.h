@@ -667,6 +667,7 @@ private:
 	void     handleHttRx(const uint8_t *payload, uint32_t len);
 	void     handleWmiEventRx(const uint8_t *payload, uint32_t len);
 	void     recordScanBss(const WcnScanBss &bss);
+	void     pruneStaleScanBss(const uint16_t *scannedFreqs, uint32_t scannedCount, bool passive, uint64_t nowMs);
 	IOReturn htcSend(uint8_t eid, uint32_t ceId, const void *payload, uint32_t len);
 	IOReturn wmiSendCmd(uint32_t cmdId, const void *tlv, uint32_t tlvLen);
 	IOReturn setupHtt(void);

@@ -2643,7 +2643,7 @@ IOQcomWcn3990::recordScanBss(const WcnScanBss &bss)
 				}
 				if (bss.security != kWcnSecOpen) fBssList[i].security = bss.security;
 				revealed = true;
-			} else if (bss.ieLen > fBssList[i].ieLen) {
+			} else if ((bss.ssidLen > 0u || fBssList[i].ssidLen == 0u) && bss.ieLen > fBssList[i].ieLen) {
 				fBssList[i].ieLen = bss.ieLen;
 				memcpy(fBssList[i].ies, bss.ies, bss.ieLen);
 			}
@@ -2677,6 +2677,42 @@ IOQcomWcn3990::recordScanBss(const WcnScanBss &bss)
 		return;
 	}
 	IOLockUnlock(fLock);
+}
+
+void
+IOQcomWcn3990::pruneStaleScanBss(const uint16_t *scannedFreqs, uint32_t scannedCount, bool passive, uint64_t nowMs)
+{
+	if (!fLock) return;
+	uint32_t evicted = 0u, remain = 0u;
+	IOLockLock(fLock);
+	uint32_t dst = 0u;
+	for (uint32_t i = 0u; i < fBssCount; ++i) {
+		const WcnScanBss &b = fBssList[i];
+		bool isJoined = (fStaState == kWcnStaRun && memcmp(b.bssid, fJoinBssid, 6u) == 0);
+		uint64_t ageMs = (nowMs >= b.lastSeenMs) ? (nowMs - b.lastSeenMs) : 0ULL;
+		bool onScannedChan = false;
+		if (!passive && scannedFreqs && scannedCount > 0u) {
+			for (uint32_t c = 0u; c < scannedCount; ++c) {
+				if (scannedFreqs[c] == b.freqMhz) {
+					onScannedChan = true;
+					break;
+				}
+			}
+		}
+		bool stale = !isJoined && ((onScannedChan && ageMs > 12000ULL) || ageMs > 25000ULL);
+		if (stale) {
+			evicted++;
+		} else {
+			if (dst != i) fBssList[dst] = fBssList[i];
+			dst++;
+		}
+	}
+	fBssCount = dst;
+	remain    = dst;
+	IOLockUnlock(fLock);
+	if (evicted > 0u) {
+		SWEET_LOG_INFO("SWEET WIFI: planID=W3b phase=scan-prune evicted=%u remain=%u\n", evicted, remain);
+	}
 }
 
 void
@@ -3552,8 +3588,16 @@ IOQcomWcn3990::triggerScan(const uint16_t *freqsMhz, uint32_t count,
 	IOLockLock(fLock);
 	fScanInProgress = false;
 	if (fStaState == kWcnStaScan) fStaState = kWcnStaInit;
+	uint64_t doneMs = wcnNowMs();
+	fLastScanDoneMs = doneMs;
+	IOLockUnlock(fLock);
+
+	if (scanDone && !aborted) {
+		pruneStaleScanBss(useFreqs, useCount, passive, doneMs);
+	}
+
+	IOLockLock(fLock);
 	uint32_t bssCount = fBssCount;
-	fLastScanDoneMs = wcnNowMs();
 	fW3bReady = (scanDone && !aborted) || (bssCount > 0u);
 	IOLockUnlock(fLock);
 
@@ -3665,8 +3709,18 @@ IOQcomWcn3990::leaveNetwork(void)
 IOReturn
 IOQcomWcn3990::joinNetwork(const WcnJoinConfig &cfg)
 {
-	if (!fVdevCreated || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
-	if (!cfg.hasBssid && cfg.ssidLen == 0u) return kIOReturnBadArgument;
+	if (!fVdevCreated || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		SWEET_LOG_INFO("SWEET WIFI: planID=W4a phase=sta-join-early result=%d reason=not-ready\n",
+		    kIOReturnNotReady);
+		emitLinkEvent(kWcnLinkEvAssocDone, kIOReturnNotReady);
+		return kIOReturnNotReady;
+	}
+	if (!cfg.hasBssid && cfg.ssidLen == 0u) {
+		SWEET_LOG_INFO("SWEET WIFI: planID=W4a phase=sta-join-early result=%d reason=bad-arg\n",
+		    kIOReturnBadArgument);
+		emitLinkEvent(kWcnLinkEvAssocDone, kIOReturnBadArgument);
+		return kIOReturnBadArgument;
+	}
 
 	/* Cleanly leave any prior association first. */
 	(void)leaveNetwork();
@@ -3715,8 +3769,22 @@ IOQcomWcn3990::joinNetwork(const WcnJoinConfig &cfg)
 		IOLockUnlock(fLock);
 	}
 
+	if (found && target.ssidLen == 0u && cfg.ssidLen > 0u) {
+		/* Hidden BSS matched by BSSID: adopt caller's SSID so PBKDF2 & AssocReq succeed! */
+		uint8_t sl = (cfg.ssidLen <= 32u) ? cfg.ssidLen : 32u;
+		target.ssidLen = sl;
+		memcpy(target.ssidRaw, cfg.ssid, sl);
+		memcpy(target.ssid, cfg.ssid, sl);
+		target.ssid[sl] = '\0';
+	}
+
 	if (!found) {
-		if (!cfg.hasBssid || cfg.freqMhz < 2412u) return kIOReturnNotFound;
+		if (!cfg.hasBssid || cfg.freqMhz < 2412u) {
+			SWEET_LOG_INFO("SWEET WIFI: planID=W4a phase=sta-join-early result=%d reason=not-found slen=%u\n",
+			    kIOReturnNotFound, (unsigned)cfg.ssidLen);
+			emitLinkEvent(kWcnLinkEvAssocDone, kIOReturnNotFound);
+			return kIOReturnNotFound;
+		}
 		memcpy(target.bssid, cfg.bssid, 6u);
 		target.freqMhz        = cfg.freqMhz;
 		target.channel        = ioQcomWcnFreqToChannel(cfg.freqMhz);
@@ -3743,10 +3811,17 @@ IOQcomWcn3990::joinNetwork(const WcnJoinConfig &cfg)
 		} else {
 			if (!ioQcomWpaPbkdf2Sha1(cfg.passphrase, cfg.passphraseLen,
 			    target.ssidRaw, target.ssidLen, pmk)) {
+				SWEET_LOG_INFO(
+				    "SWEET WIFI: planID=W4a phase=sta-join-early result=%d reason=pbkdf2 pass=%u slen=%u\n",
+				    kIOReturnBadArgument, (unsigned)cfg.passphraseLen, (unsigned)target.ssidLen);
+				emitLinkEvent(kWcnLinkEvAssocDone, kIOReturnBadArgument);
 				return kIOReturnBadArgument;
 			}
 		}
 		if (!ioQcomWpaBuildRsnIe(useSha256, target.hasPmfCapable, rsnIe, (uint32_t)sizeof(rsnIe), &rsnIeLen)) {
+			SWEET_LOG_INFO("SWEET WIFI: planID=W4a phase=sta-join-early result=%d reason=rsn\n",
+			    kIOReturnBadArgument);
+			emitLinkEvent(kWcnLinkEvAssocDone, kIOReturnBadArgument);
 			return kIOReturnBadArgument;
 		}
 	}

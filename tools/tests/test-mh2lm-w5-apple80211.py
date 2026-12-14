@@ -47,7 +47,9 @@ assert 'sweet_wifi_early_attach' in net_c and 'sweet_wifi_early_attach()' in (XN
 assert 'lck_mtx_sleep(&g_a80211_lock' in a80211_c and 'KEV_IEEE80211_CLASS' in a80211_c
 assert 'sweet_wcn3990_cancel_scan()' in a80211_c
 assert 'g_sta_scan_in_flight' in a80211_c and 'phase=a80211-scan-suppressed' in a80211_c
+assert 'phase=a80211-assoc' in a80211_c and 'case 106:' in a80211_c and 'case 86:' in a80211_c
 assert 'phase=sta-leave' in wcn_cpp and 'kWcnWmiCmdPeerFlushTids' in wcn_cpp
+assert 'phase=scan-prune' in wcn_cpp and 'phase=sta-join-early' in wcn_cpp
 assert 'fJoinM4TxDone' in wcn_cpp, "M4 completion must be event-driven via HTT_T2H_TX_COMPL_IND!"
 print("PASS: W4b+W5 static invariants (files registered, zero sleep/polling, IO80211/en0/KEV wiring)")
 
@@ -133,6 +135,8 @@ int main(void) {
     assert(sweet_a80211_parse_assoc_req(&req, &jreq) == 0 && jreq.hasPmk && jreq.pmk[0] == 0xab);
     req.auth_upper = SWEET_A80211_AUTH_WPA3_SAE;
     assert(sweet_a80211_parse_assoc_req(&req, &jreq) == EINVAL);
+    req.auth_upper = SWEET_A80211_AUTH_WPA3_SAE | 0x08u; /* mixed WPA2/WPA3 PMK allowed */
+    assert(sweet_a80211_parse_assoc_req(&req, &jreq) == 0 && jreq.hasPmk);
 
     /* 5. SCAN_REQ parsing (6 GHz filtered out, passive flag, >64 -> all channels) */
     struct sweet_a80211_scan_request sreq;
@@ -184,7 +188,7 @@ MUTATIONS = [
     ("M5_wrong_rate_div", "(uint32_t)(bss->ies[pos + 2u + i] & 0x7fu) / 2u",
                           "(uint32_t)(bss->ies[pos + 2u + i] & 0x7fu)"),
     ("M6_allow_short_psk", "asked->key_length >= 8u && asked->key_length <= 63u", "asked->key_length >= 4u"),
-    ("M7_allow_sae_pmk", "if ((asked->auth_upper & SWEET_A80211_AUTH_WPA3_SAE) != 0u) return EINVAL;", ""),
+    ("M7_allow_sae_pmk", "(asked->auth_upper & SWEET_A80211_AUTH_WPA3_SAE) != 0u &&\n\t\t    (asked->auth_upper & 0x08u /* WPA2_PSK */) == 0u", "false"),
     ("M8_wrong_eauth_code", "if (err == 80 /* EAUTH */) return 21u;", "if (err == 80 /* EAUTH */) return 2u;"),
     ("M9_wrong_run_state", "case 5u: return 4u; /* RUN */", "case 5u: return 5u; /* RUN */"),
     ("M10_allow_empty_6g_scan", "if (n == 0u) return EINVAL;", "if (n == 99u) return EINVAL;"),
