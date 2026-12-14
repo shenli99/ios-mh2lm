@@ -1096,6 +1096,8 @@ jobs:
             # 0281: InterfaceNamer ConfigureNewInterfaces, hidden SSID directed scan, instant scan abort, power toggle fix & W6 PDR recovery.
             require_marker xnu/bsd/dev/sweet_wifi_net.c 'ConfigureNewInterfaces'
             require_marker xnu/bsd/kern/bsd_init.c 'sweet_wifi_ensure_ifnamer_control()'
+            require_marker xnu/bsd/kern/bsd_init.c 'sweet_wifi_early_attach()'
+            require_marker xnu/bsd/dev/sweet_wifi_net.c 'phase=early-attach'
             require_marker xnu/bsd/dev/sweet_apple80211.c 'sweet_wcn3990_cancel_scan()'
             require_marker xnu/iokit/Kernel/arm/IOQcomICNSS.cpp 'SWEET ICNSS: planID=W6 phase=pdr-recover-done'
             if grep -Eq '0x(1042|1043|1061|1070|1340|1342|1365|1366|1370)' xnu/bsd/dev/sweet_battery_runtime.h; then

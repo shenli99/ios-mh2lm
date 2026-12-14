@@ -3528,6 +3528,26 @@ IOQcomICNSS::free(void)
 	IOService::free();
 }
 
+extern "C" bool
+sweet_icnss_read_factory_mac(uint8_t macOut[6])
+{
+	if (!macOut) return false;
+	IOQcomICNSS *ctrl = IOQcomICNSS::copyController();
+	if (ctrl) {
+		bool ok = ctrl->copyWlanMac(macOut) || ctrl->readFtmWlanMac(macOut);
+		ctrl->release();
+		if (ok) return true;
+	}
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	uint32_t got = 0u;
+	if (sweet_ufs_ctrl_read_partition("ftm", (uint64_t)kIOQcomIcnssFtmMacOffset,
+	    macOut, 6u, &got) == 0 && got == 6u && ioQcomIcnssValidateMac(macOut)) {
+		return true;
+	}
+#endif
+	return false;
+}
+
 extern "C" void
 sweet_icnss_shutdown(void)
 {

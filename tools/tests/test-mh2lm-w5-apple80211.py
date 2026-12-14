@@ -43,6 +43,7 @@ assert "no_kextd" in master_mh2lm, "MASTER.arm64.mh2lm must enable no_kextd so I
 assert 'IFNET_SUBFAMILY_WIFI' in net_c and 'IFM_IEEE80211' in net_c
 assert 'KEV_DL_LINK_ON' in net_c and 'sweet_apple80211_ioctl(' in net_c
 assert 'ConfigureNewInterfaces' in net_c and 'sweet_wifi_ensure_ifnamer_control' in (XNU / "bsd/kern/bsd_init.c").read_text()
+assert 'sweet_wifi_early_attach' in net_c and 'sweet_wifi_early_attach()' in (XNU / "bsd/kern/bsd_init.c").read_text()
 assert 'lck_mtx_sleep(&g_a80211_lock' in a80211_c and 'KEV_IEEE80211_CLASS' in a80211_c
 assert 'sweet_wcn3990_cancel_scan()' in a80211_c
 assert 'fJoinM4TxDone' in wcn_cpp, "M4 completion must be event-driven via HTT_T2H_TX_COMPL_IND!"

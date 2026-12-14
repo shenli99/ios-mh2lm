@@ -20,6 +20,7 @@
 #include <net/if_types.h>
 #include <net/kpi_interface.h>
 #include <netinet/in.h>
+#include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/fcntl.h>
 #include <sys/kern_event.h>
@@ -51,6 +52,7 @@ static struct {
 	uint32_t tx_trace_cnt;
 	uint32_t rx_trace_cnt;
 	uint32_t ioctl_log_cnt;
+	uint32_t flags_log_cnt;
 } g_wifi_net;
 
 /*
@@ -284,10 +286,21 @@ sweet_wifi_net_ioctl(ifnet_t ifp, u_long command, void *data)
 		error = sweet_apple80211_ioctl(command, data);
 		return error;
 	}
-	if (command == SIOCSIFADDR || command == SIOCSIFFLAGS ||
-	    command == SIOCGIFMEDIA32 || command == SIOCGIFMEDIA64) {
+	if (command == SIOCSIFADDR || command == SIOCSIFFLAGS) {
+		uint32_t cnt = __atomic_fetch_add(&g_wifi_net.flags_log_cnt, 1u, __ATOMIC_RELAXED);
+		if (cnt < 64u) {
+			char who[24];
+			memset(who, 0, sizeof(who));
+			proc_selfname(who, sizeof(who));
+			SWEET_LOG_INFO(
+			    "SWEET WIFI: planID=W4b phase=en0-ioctl cmd=%#lx flags=%#x link=%u err=%d proc=%s\n",
+			    (unsigned long)command, (unsigned)ifnet_flags(ifp),
+			    __atomic_load_n(&g_wifi_net.link_up, __ATOMIC_ACQUIRE) ? 1u : 0u,
+			    error, who);
+		}
+	} else if (command == SIOCGIFMEDIA32 || command == SIOCGIFMEDIA64) {
 		uint32_t cnt = __atomic_fetch_add(&g_wifi_net.ioctl_log_cnt, 1u, __ATOMIC_RELAXED);
-		if (cnt < 32u) {
+		if (cnt < 8u) {
 			char who[24];
 			memset(who, 0, sizeof(who));
 			proc_selfname(who, sizeof(who));
@@ -301,11 +314,41 @@ sweet_wifi_net_ioctl(ifnet_t ifp, u_long command, void *data)
 	return error;
 }
 
+/*
+ * Attach en0 + IO80211Controller/SweetWLANInterface BEFORE launchd and configd start!
+ * iOS 16.7.16 configd's PreferencesMonitor calls SCNetworkSetEstablishDefaultConfiguration()
+ * once when InterfaceNamer posts *COMPLETE* (when IOKit busy==0). Publishing en0 here
+ * guarantees configd creates the native "Wi-Fi" DHCP network service on the very first pass.
+ */
+void
+sweet_wifi_early_attach(void)
+{
+	uint32_t wifiMode = 1u;
+	uint32_t icnssMode = 4u;
+	(void)PE_parse_boot_argn("sweetwifi", &wifiMode, sizeof(wifiMode));
+	(void)PE_parse_boot_argn("sweeticnss", &icnssMode, sizeof(icnssMode));
+	if (wifiMode != 1u || icnssMode < 4u) {
+		return;
+	}
+
+	uint8_t mac[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
+	bool fromFtm = sweet_icnss_read_factory_mac(mac);
+	bool ok = sweet_wifi_net_attach(mac);
+	SWEET_LOG_INFO(
+	    "SWEET WIFI: planID=W5 phase=early-attach result=%d mac-src=%s mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
+	    ok ? 0 : -1, fromFtm ? "ftm" : "fallback",
+	    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
 bool
 sweet_wifi_net_attach(const uint8_t mac[6])
 {
 	if (!mac) return false;
 	if (__atomic_exchange_n(&g_wifi_net.attached, true, __ATOMIC_ACQ_REL)) {
+		ifnet_t existing = __atomic_load_n(&g_wifi_net.ifp, __ATOMIC_ACQUIRE);
+		if (existing) {
+			ifnet_set_lladdr(existing, mac, ETHER_ADDR_LEN);
+		}
 		return true;
 	}
 

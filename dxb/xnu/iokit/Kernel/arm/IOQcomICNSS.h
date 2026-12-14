@@ -556,6 +556,7 @@ protected:
 extern "C" {
 #endif
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
+bool sweet_icnss_read_factory_mac(uint8_t macOut[6]);
 void sweet_icnss_shutdown(void);
 #endif
 #ifdef __cplusplus

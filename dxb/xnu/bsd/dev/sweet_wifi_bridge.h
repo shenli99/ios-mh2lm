@@ -80,10 +80,14 @@ void sweet_wlan_iokit_publish(const char *ifname, const uint8_t mac[6]);
 
 /* ---- Implemented by bsd/dev/sweet_wifi_net.c ---- */
 void sweet_wifi_ensure_ifnamer_control(void);
+void sweet_wifi_early_attach(void);
 bool sweet_wifi_net_attach(const uint8_t mac[6]);
 void sweet_wifi_net_detach(void);
 void sweet_wifi_net_input(const uint8_t *ethFrame, uint32_t len);
 void sweet_wifi_net_set_link(bool up);
+
+/* ---- Implemented by iokit/Kernel/arm/IOQcomICNSS.cpp ---- */
+bool sweet_icnss_read_factory_mac(uint8_t macOut[6]);
 
 /* ---- Implemented by bsd/dev/sweet_apple80211.c ---- */
 void sweet_apple80211_init(void);

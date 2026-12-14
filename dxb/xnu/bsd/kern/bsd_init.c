@@ -169,6 +169,7 @@
 #include <sys/fsctl.h>
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 extern void sweet_wifi_ensure_ifnamer_control(void);
+extern void sweet_wifi_early_attach(void);
 #endif
 
 #include <net/init.h>
@@ -1062,6 +1063,7 @@ bsd_init(void)
 
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 	sweet_wifi_ensure_ifnamer_control();
+	sweet_wifi_early_attach();
 #endif
 
 #if XNU_TARGET_OS_OSX

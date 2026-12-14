@@ -3187,7 +3187,10 @@ IOReturn
 IOQcomWcn3990::sendEthernetFrame(const uint8_t *ethFrame, uint32_t len, bool noEncrypt, uint16_t *msduIdOut)
 {
 	if (!ethFrame || len < 14u || len > 1522u) return kIOReturnBadArgument;
-	return sendHttTxFrame(ethFrame, len, kWcnHttTxPktTypeEth, kWcnHttTxExtTidNonQos, noEncrypt, 0u, msduIdOut);
+	/* Match ath10k_htt_tx_get_tid: QoS Best-Effort TID 0 for normal data on QoS peer,
+	 * NON_QOS for unencrypted EAPOL handshake frames. */
+	uint8_t tid = noEncrypt ? kWcnHttTxExtTidNonQos : 0u;
+	return sendHttTxFrame(ethFrame, len, kWcnHttTxPktTypeEth, tid, noEncrypt, 0u, msduIdOut);
 }
 
 IOReturn
@@ -3958,12 +3961,14 @@ IOQcomWcn3990::startRuntime(IOQcomICNSS *icnss, bool isRecovery)
 	    isRecovery ? 1u : 0u, bssCount, kWcnHttTxSlots, kWcnHttRxRingEntries, fSvcInfo.hasMgmtTxWmi ? 1u : 0u);
 
 #if !defined(SWEET_ICNSS_HOST_TEST)
-	/* W4b+W5: Register BSD en0 + IO80211Controller/IONetworkInterface + Apple80211 station! */
+	/* W4b+W5: Register BSD en0 + IO80211Controller/IONetworkInterface + Apple80211 station!
+	 * en0 is already attached early before configd so notify wifid that radio & initial scan are ready. */
 	setRxDataCallback(wcnBridgeRxData, NULL);
 	setLinkCallback(wcnBridgeLinkEvent, NULL);
 	(void)sweet_wifi_net_attach(fWlanMac);
-	if (isRecovery) {
-		emitLinkEvent(kWcnLinkEvPowerChanged, 1);
+	emitLinkEvent(kWcnLinkEvPowerChanged, 1);
+	if (!isRecovery && bssCount > 0u) {
+		emitLinkEvent(kWcnLinkEvScanDone, 0);
 	}
 
 	/* Optional boot-arg test join: sweetwifi_join=<SSID> [sweetwifi_psk=<PASSPHRASE>]. */
