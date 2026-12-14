@@ -653,14 +653,23 @@ private:
 		bool     initialized;
 	};
 
+	static const uint32_t kWcnCeDataPipeMask = (1u << 1) | (1u << 4);
+	static const uint32_t kWcnCeCtrlPipeMask = ((1u << kWcnCePipeMax) - 1u) & ~kWcnCeDataPipeMask;
+
 	static void ceIrqTrampoline(void *ctx, uint32_t ceIdx);
-	static void ceWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
+	static void ceCtrlWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
+	static void ceDataWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
+	void        drainCePipesMask(uint32_t *pendingMask);
 
 	IOReturn initCopyEngines(void);
 	void     teardownCopyEngines(bool hwAlive = false);
 	IOReturn initTxPipe(uint32_t ceId, uint32_t nentries, uint32_t bufSize = kWcnCeBufSize);
 	IOReturn initRxPipe(uint32_t ceId, uint32_t nentries);
 	void     postInitialRxBuffers(uint32_t ceId);
+	IOReturn ceSendScatter(uint32_t ceId, uint8_t transferId,
+	    const void *seg0, uint32_t len0,
+	    const void *seg1, uint32_t len1,
+	    const void *seg2, uint32_t len2);
 	IOReturn ceSendPacket(uint32_t ceId, uint8_t transferId, const void *data, uint32_t len);
 	void     serviceCePipe(uint32_t ceId);
 	void     handleRxPacket(uint32_t ceId, const uint8_t *data, uint32_t len);
@@ -670,6 +679,8 @@ private:
 	void     handleWmiEventRx(const uint8_t *payload, uint32_t len);
 	void     recordScanBss(const WcnScanBss &bss);
 	void     pruneStaleScanBss(const uint16_t *scannedFreqs, uint32_t scannedCount, bool passive, uint64_t nowMs);
+	IOReturn htcSend2(uint8_t eid, uint32_t ceId,
+	    const void *seg0, uint32_t len0, const void *seg1, uint32_t len1);
 	IOReturn htcSend(uint8_t eid, uint32_t ceId, const void *payload, uint32_t len);
 	IOReturn wmiSendCmd(uint32_t cmdId, const void *tlv, uint32_t tlvLen);
 	IOReturn setupHtt(void);
@@ -692,10 +703,20 @@ private:
 	IOSimpleLock  *fWaitLock;
 	uint32_t       fWaitEpoch;
 	uint32_t       fWaitChan;
-	thread_call_t  fCeWorkCall;
-	uint32_t       fCePendingMask;
+	thread_call_t  fCeCtrlWorkCall;
+	thread_call_t  fCeDataWorkCall;
+	uint32_t       fCeCtrlPendingMask;
+	uint32_t       fCeDataPendingMask;
 	bool           fStopping;
 	bool           fStopped;
+
+	/* W5.5a: Preallocated per-domain scratch buffers (zero large arrays on 16 KiB kernel stack). */
+	uint8_t        fCeCtrlRxScratch[kWcnCeBufSize];
+	uint8_t        fCeDataRxScratch[kWcnCeBufSize];
+	uint8_t        fHttRxEthScratch[1600];
+	uint8_t        fEapolPlainScratch[512];
+	WcnScanBss     fCtrlBssScratch;
+	uint32_t       fDataRxZeroCopy;
 
 	IOQcomIcnssDmaBuf fRriDma;
 	CePipe            fPipes[kWcnCePipeMax];

@@ -22,6 +22,7 @@ Verifies:
             (dmaLiveCount=0, IRQs detached).
       * T4: 12/12 targeted W3b mutations killed.
 """
+import re
 import subprocess
 import sys
 import tempfile
@@ -48,7 +49,28 @@ assert "sweet_wcn3990_run_scan(this)" in icnss_cpp
 assert "sweet_wcn3990_stop();" in icnss_cpp
 assert "IOSleep(" not in wcn_cpp, "IOQcomWcn3990.cpp must not poll with IOSleep()"
 assert "ldoc10" not in wcn_cpp and "ldoc10" not in wcn_h
-print("PASS: W3b static invariants (files.arm64, ICNSS wiring, zero IOSleep, zero ldoc10)")
+# W5.5a: Split control/data CE thread_calls, scatter TX, zero-copy Eth2 RX, zero >=256B stack arrays.
+assert "fCeCtrlWorkCall" in wcn_cpp and "fCeDataWorkCall" in wcn_cpp
+assert "ceSendScatter(" in wcn_cpp and "htcSend2(" in wcn_cpp
+assert "fDataRxZeroCopy" in wcn_cpp and "WcnHeapBuf" in wcn_cpp
+wcn_lines = wcn_cpp.splitlines()
+for idx_l, ln in enumerate(wcn_lines, 1):
+    st = ln.strip()
+    if st.startswith(("static ", "const ", "//", "*")):
+        continue
+    ctx_window = "\n".join(wcn_lines[max(0, idx_l - 6):idx_l])
+    if "WcnJoinScratch" in ctx_window:
+        continue
+    m_arr = re.search(r"\b(?:uint8_t|char)\s+(\w+)\s*\[\s*([0-9A-Za-z_\-\s]+)\s*\]", st)
+    if m_arr:
+        sz_tok = m_arr.group(2).strip()
+        assert not ((sz_tok.isdigit() and int(sz_tok) >= 256) or "kWcnCeBufSize" in sz_tok), (
+            f"W5.5a stack violation at IOQcomWcn3990.cpp:{idx_l}: {st}"
+        )
+    assert not re.match(r"^WcnScanBss\s+[A-Za-z_]\w*\s*;", st), (
+        f"W5.5a stack WcnScanBss violation at IOQcomWcn3990.cpp:{idx_l}: {st}"
+    )
+print("PASS: W3b static invariants (files.arm64, ICNSS wiring, zero IOSleep, zero ldoc10, W5.5a zero >=256B stack)")
 
 # ---- 2. Minimal XNU mock headers for ASan/UBSan compilation ----
 MOCK_HEADERS = {
@@ -1871,8 +1893,8 @@ MUTATIONS = [
      "teardownCopyEngines(false);",
      "teardownCopyEngines(true);"),
     ("M14_skip_need_credit_update_flag",
-     "pkt[1] = (eid == fWmiEid && fHtcCredits > 0u) ? kWcnHtcFlagNeedCreditUpdate : 0u;",
-     "pkt[1] = 0u;"),
+     "hdr[1] = (eid == fWmiEid && fHtcCredits > 0u) ? kWcnHtcFlagNeedCreditUpdate : 0u;",
+     "hdr[1] = 0u;"),
     ("M15_skip_setup_htt",
      "rc = setupHtt();",
      "rc = kIOReturnSuccess;"),
@@ -1918,6 +1940,9 @@ MUTATIONS = [
     ("M29_wrong_htt_tx_frag_paddr_off",
      "wcnPutLe64(outHttPayload +  8u, fragDescOrBufPaddr);",
      "wcnPutLe64(outHttPayload +  6u, fragDescOrBufPaddr);"),
+    ("M30_skip_data_ce_dispatch",
+     "__atomic_fetch_or(&fCeDataPendingMask, bit, __ATOMIC_ACQ_REL);",
+     "/* MUTATED: drop data CE pending bit */"),
 ]
 
 killed = 0
