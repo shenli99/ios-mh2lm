@@ -659,7 +659,7 @@ IOQcomAdreno640::hwSetupGmuSmmu(void **persistVa, void **icacheVa,
 	static const uint32_t kFlags[kIOQcomGmuDmaBufCount] = {
 		kIOQcomIommuProtRead | kIOQcomIommuProtWrite | kIOQcomIommuProtPriv,
 		kIOQcomIommuProtRead | kIOQcomIommuProtWrite | kIOQcomIommuProtPriv,
-		kIOQcomIommuProtRead | kIOQcomIommuProtWrite | kIOQcomIommuProtPriv,
+		kIOQcomIommuProtRead | kIOQcomIommuProtWrite | kIOQcomIommuProtPriv | kIOQcomIommuProtExec,
 		kIOQcomIommuProtRead | kIOQcomIommuProtWrite,
 		kIOQcomIommuProtRead | kIOQcomIommuProtWrite | kIOQcomIommuProtPriv,
 	};
@@ -722,7 +722,13 @@ IOQcomAdreno640::hwTeardownGmuSmmu(uint32_t *gfsrOut, uint32_t *cbFsrOut)
 	if (cbFsrOut && fGmuCbToken != 0ULL) {
 		IOQcomSmmuCbFaultStatus cf;
 		memset(&cf, 0, sizeof(cf));
-		if (fGpuSmmu->queryContextFault(fGmuCb, &cf) == kIOReturnSuccess) *cbFsrOut = cf.fsr;
+		if (fGpuSmmu->queryContextFault(fGmuCb, &cf) == kIOReturnSuccess) {
+			*cbFsrOut = cf.fsr;
+			if ((cf.fsr & 0xC00001FEu) != 0u) {
+				SWEET_LOG_ERROR("SWEET GPU: planID=G1 phase=smmu-fault cb=%u fsr=0x%x far=0x%llx synr=0x%x\n",
+				    fGmuCb, cf.fsr, (unsigned long long)cf.far, cf.fsynr0);
+			}
+		}
 	}
 
 	if (fGmuSmrToken != 0ULL) {
@@ -1026,6 +1032,13 @@ IOQcomAdreno640::loadGmuFirmwareBlocks(const uint8_t *fwBuf, uint32_t fwLen,
 		off += bsize;
 	}
 	hwDmaBarrier();
+#if !defined(SWEET_GPU_HOST_TEST)
+	const IOQcomIommuPageOps *ops = IOQcomSMMU::kernelPageOps();
+	if (ops && ops->cleanRange) {
+		ops->cleanRange(ops->ctx, icacheVa, kIOQcomGmuIcacheSize);
+		ops->cleanRange(ops->ctx, dcacheVa, kIOQcomGmuDcacheSize);
+	}
+#endif
 	return (off == fwLen);
 }
 
@@ -1552,7 +1565,9 @@ cleanup:
 	IOFreeData(perfCmd, sizeof(IOQcomHfiDcvsTableCmd));
 	IOFreeData(bwCmd, sizeof(IOQcomHfiBwTableCmd));
 
-	bool passed = (rc == kIOReturnSuccess) && (smmuGfsr == 0u) && (smmuCbFsr == 0u);
+	/* QSMMU-500 sets CB_FSR bit 10 (0x400 = FORMAT) on clean AArch64 CBs;
+	 * mask against ARM SMMU FSR_FAULT (0xC00001FE: MULTI|SS|UUT|ASF|TLBLKF|TLBMCF|EF|PF|TF|AFF). */
+	bool passed = (rc == kIOReturnSuccess) && (smmuGfsr == 0u) && ((smmuCbFsr & 0xC00001FEu) == 0u);
 
 	IOLockLock(fLock);
 	fG1Done         = true;

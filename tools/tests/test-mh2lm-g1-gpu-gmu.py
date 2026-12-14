@@ -340,19 +340,28 @@ static void testIommuPriv() {
     IOQcomIommuDomain dom;
     assert(dom.init(kIOQcomIommuDomainStage1, 2u, &ops) == kIOReturnSuccess);
 
-    /* Map GMU privileged page (persist_mem @ 0x60000000) and unpriv page (hfi_mem @ 0x60100000). */
+    /* Map GMU privileged page (persist_mem @ 0x60000000), executable icache_mem @ 0x00004000,
+     * and unpriv page (hfi_mem @ 0x60100000). */
     assert(dom.map(0x60000000ULL, 0x90000000ULL, 4096u,
         kIOQcomIommuProtRead | kIOQcomIommuProtWrite | kIOQcomIommuProtPriv) == kIOReturnSuccess);
+    assert(dom.map(0x00004000ULL, 0x90004000ULL, 4096u,
+        kIOQcomIommuProtRead | kIOQcomIommuProtWrite | kIOQcomIommuProtPriv | kIOQcomIommuProtExec) == kIOReturnSuccess);
     assert(dom.map(0x60100000ULL, 0x90010000ULL, 4096u,
         kIOQcomIommuProtRead | kIOQcomIommuProtWrite) == kIOReturnSuccess);
 
-    uint64_t paPriv = 0, paUnpriv = 0, ptePriv = 0, pteUnpriv = 0;
+    uint64_t paPriv = 0, paExec = 0, paUnpriv = 0, ptePriv = 0, pteExec = 0, pteUnpriv = 0;
     assert(dom.translate(0x60000000ULL, &paPriv, &ptePriv) == kIOReturnSuccess);
+    assert(dom.translate(0x00004000ULL, &paExec, &pteExec) == kIOReturnSuccess);
     assert(dom.translate(0x60100000ULL, &paUnpriv, &pteUnpriv) == kIOReturnSuccess);
-    assert(paPriv == 0x90000000ULL && paUnpriv == 0x90010000ULL);
+    assert(paPriv == 0x90000000ULL && paExec == 0x90004000ULL && paUnpriv == 0x90010000ULL);
     /* AP[1] (bit 6) MUST be 0 for PRIV and 1 for non-PRIV! */
     assert((ptePriv   & kIOQcomPteApUnpriv) == 0ULL);
+    assert((pteExec   & kIOQcomPteApUnpriv) == 0ULL);
     assert((pteUnpriv & kIOQcomPteApUnpriv) == kIOQcomPteApUnpriv);
+    /* PXN/UXN MUST be set on non-exec pages and CLEARED on kIOQcomIommuProtExec (GMU icache)! */
+    assert((ptePriv   & (kIOQcomPtePxn | kIOQcomPteUxn)) == (kIOQcomPtePxn | kIOQcomPteUxn));
+    assert((pteUnpriv & (kIOQcomPtePxn | kIOQcomPteUxn)) == (kIOQcomPtePxn | kIOQcomPteUxn));
+    assert((pteExec   & (kIOQcomPtePxn | kIOQcomPteUxn)) == 0ULL);
     assert((ptePriv   & kIOQcomPteApRdOnly) == 0ULL);
     assert((pteUnpriv & kIOQcomPteApRdOnly) == 0ULL);
     dom.destroy();
@@ -659,6 +668,7 @@ public:
     uint32_t simHfiVer       = 0x20000001u; /* branch=1 (modern OOB) by default */
     uint32_t simGmuFwVer     = 0x20010500u;
     uint32_t simSmmuGfsr     = 0u;
+    uint32_t simSmmuCbFsr    = 0x00000400u; /* QSMMU-500 clean AArch64 FORMAT bit */
     bool     failCm3Boot     = false;
     bool     failHfiStartMsg = false;
     bool     cxPowered       = false;
@@ -726,7 +736,7 @@ public:
     void hwTeardownGmuSmmu(uint32_t *gfsr, uint32_t *cbFsr) override {
         smmuActive = false;
         if (gfsr) *gfsr = simSmmuGfsr;
-        if (cbFsr) *cbFsr = 0u;
+        if (cbFsr) *cbFsr = simSmmuCbFsr;
     }
     uint32_t hwReadCore32(uint32_t off) const override {
         auto it = coreRegs.find(off); return (it == coreRegs.end()) ? 0u : it->second;
@@ -824,7 +834,7 @@ static void testG1Bringup(uint32_t hfiVer) {
     assert(snap.hfiVersion == hfiVer);
     assert(snap.gmuFwVersion == 0x20010500u);
     assert(snap.gxPwrClkStatus == 0u && snap.rbbmStatus == 0x10u);
-    assert(snap.smmuGfsr == 0u && snap.smmuCbFsr == 0u);
+    assert(snap.smmuGfsr == 0u && snap.smmuCbFsr == 0x00000400u);
     assert(drv->oobSetSeen && drv->oobClrSeen && drv->rsccOffSeen);
     assert(!drv->cxPowered && !drv->smmuActive); /* Clean teardown! */
     /* Verify ICACHE & DCACHE payloads landed in SMMU DMA buffers */
@@ -991,8 +1001,11 @@ with tempfile.TemporaryDirectory(prefix="g1-gpu-gmu-") as tmp:
          "const bool legacyOob = ((hfiVer & 0x1Fu) == 0u);",
          "const bool legacyOob = false;"),
         ("M12_g1_ignore_smmu_fault", "IOQcomAdreno640.cpp",
-         "bool passed = (rc == kIOReturnSuccess) && (smmuGfsr == 0u) && (smmuCbFsr == 0u);",
+         "bool passed = (rc == kIOReturnSuccess) && (smmuGfsr == 0u) && ((smmuCbFsr & 0xC00001FEu) == 0u);",
          "bool passed = (rc == kIOReturnSuccess);"),
+        ("M13_iommu_drop_exec_check", "IOQcomIommuDomain.cpp",
+         "if ((flags & kIOQcomIommuProtExec) == 0u) {",
+         "if (true || (flags & kIOQcomIommuProtExec) == 0u) {"),
     ]
     for name, fname, old, new in mutations:
         mut = dict(base_files)

@@ -66,9 +66,10 @@ enum : uint32_t {
 	kIOQcomIommuMemDevice    = (1u << 2), /* Device-nGnRnE (default Normal-NC) */
 	kIOQcomIommuMemCacheable = (1u << 3), /* Normal WB-RWA */
 	kIOQcomIommuProtPriv     = (1u << 4), /* Privileged-only (omits AP_UNPRIV; GMU IOMMU_PRIV) */
+	kIOQcomIommuProtExec     = (1u << 5), /* Executable (omits PXN/UXN; GMU icache_mem) */
 	kIOQcomIommuValidFlags   = (kIOQcomIommuProtRead | kIOQcomIommuProtWrite |
 	                            kIOQcomIommuMemDevice | kIOQcomIommuMemCacheable |
-	                            kIOQcomIommuProtPriv),
+	                            kIOQcomIommuProtPriv | kIOQcomIommuProtExec),
 };
 
 struct IOQcomIommuPageOps {
