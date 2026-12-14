@@ -30,7 +30,7 @@ IOQcomWcn3990::handleEapolRx(const uint8_t *ethFrame, uint32_t ethLen, bool isRe
 		/* EAPOL-Key M1: derive PTK and transmit signed M2 (unencrypted).
 		 * If M1 arrives before WMI_PEER_ASSOC + WMI_VDEV_UP finish, defer it cleanly
 		 * so M2 is never sent into a non-UP VDEV and silently dropped by firmware! */
-		uint8_t ptk[48], bssid[6], mac[6], rsnIe[32], snonce[32];
+		uint8_t ptk[48], bssid[6], mac[6], rsnIe[64], snonce[32];
 		uint32_t rsnLen = 0u;
 		bool useSha256 = false;
 		bool deferred = false;
@@ -57,7 +57,8 @@ IOQcomWcn3990::handleEapolRx(const uint8_t *ethFrame, uint32_t ethLen, bool isRe
 			rsnLen = fJoinRsnIeLen;
 			if (rsnLen > sizeof(rsnIe)) rsnLen = (uint32_t)sizeof(rsnIe);
 			if (rsnLen > 0u) memcpy(rsnIe, fJoinRsnIe, rsnLen);
-			useSha256 = fJoinUseSha256 || (kVer == kWpaKeyInfoVerAesCmac);
+			useSha256 = fJoinUseSha256 || fJoinUseSae ||
+			    (kVer == kWpaKeyInfoVerAesCmac) || (kVer == kWpaKeyInfoVerSae);
 		}
 		IOLockUnlock(fStateLock);
 		if (deferred || !validState || rsnLen == 0u) return;
@@ -108,6 +109,9 @@ IOQcomWcn3990::handleEapolRx(const uint8_t *ethFrame, uint32_t ethLen, bool isRe
 		uint32_t gtkLen = 0u;
 		uint8_t gtkIdx = 0u;
 		bool gotGtk = false;
+		uint8_t igtk[16], igtkIpn[6];
+		uint16_t igtkId = 0u;
+		bool gotIgtk = false;
 		if (msg.keyData && msg.keyDataLen > 0u) {
 			if (isEncKd) {
 				uint32_t plainLen = 0u;
@@ -115,10 +119,14 @@ IOQcomWcn3990::handleEapolRx(const uint8_t *ethFrame, uint32_t ethLen, bool isRe
 				    fEapolPlainScratch, (uint32_t)sizeof(fEapolPlainScratch), &plainLen)) {
 					gotGtk = ioQcomWpaExtractGtkKde(fEapolPlainScratch, plainLen,
 					    gtk, (uint32_t)sizeof(gtk), &gtkLen, &gtkIdx);
+					gotIgtk = ioQcomWpaExtractIgtkKde(fEapolPlainScratch, plainLen,
+					    igtk, &igtkId, igtkIpn);
 				}
 			} else {
 				gotGtk = ioQcomWpaExtractGtkKde(msg.keyData, msg.keyDataLen,
 				    gtk, (uint32_t)sizeof(gtk), &gtkLen, &gtkIdx);
+				gotIgtk = ioQcomWpaExtractIgtkKde(msg.keyData, msg.keyDataLen,
+				    igtk, &igtkId, igtkIpn);
 			}
 		}
 
@@ -145,6 +153,12 @@ IOQcomWcn3990::handleEapolRx(const uint8_t *ethFrame, uint32_t ethLen, bool isRe
 				fJoinGtkLen   = gtkLen;
 				fJoinGtkIdx   = gtkIdx;
 				fJoinGtkReady = true;
+			}
+			if (gotIgtk) {
+				memcpy(fJoinIgtk, igtk, 16u);
+				memcpy(fJoinIgtkIpn, igtkIpn, 6u);
+				fJoinIgtkId    = igtkId;
+				fJoinIgtkReady = true;
 			}
 			__atomic_store_n(&fJoinM4MsduId, m4MsduId, __ATOMIC_RELEASE);
 			/* Strict lock order fStateLock -> fTxLock: check if M4 TX already completed. */
@@ -177,6 +191,16 @@ IOQcomWcn3990::handleEapolRx(const uint8_t *ethFrame, uint32_t ethLen, bool isRe
 		    ioQcomWpaAesKeyUnwrap(ptk + 16u, msg.keyData, msg.keyDataLen,
 		        fEapolPlainScratch, (uint32_t)sizeof(fEapolPlainScratch), &plainLen) &&
 		    ioQcomWpaExtractGtkKde(fEapolPlainScratch, plainLen, gtk, (uint32_t)sizeof(gtk), &gtkLen, &gtkIdx)) {
+			uint8_t reIgtk[16], reIpn[6];
+			uint16_t reIgtkId = 0u;
+			if (ioQcomWpaExtractIgtkKde(fEapolPlainScratch, plainLen, reIgtk, &reIgtkId, reIpn)) {
+				IOLockLock(fStateLock);
+				memcpy(fJoinIgtk, reIgtk, 16u);
+				memcpy(fJoinIgtkIpn, reIpn, 6u);
+				fJoinIgtkId    = reIgtkId;
+				fJoinIgtkReady = true;
+				IOLockUnlock(fStateLock);
+			}
 			uint8_t keyTlv[192];
 			uint32_t keyTlvLen = 0u;
 			if (ioQcomWcnEncodeWmiVdevInstallKey(0u, bssid, gtkIdx, kWcnWmiKeyFlagGroup,
@@ -190,15 +214,14 @@ IOQcomWcn3990::handleEapolRx(const uint8_t *ethFrame, uint32_t ethLen, bool isRe
 			uint32_t g2Len = 0u;
 			if (ioQcomWpaBuildEapolM4(msg.replayCounter, ptk, kVer,
 			    g2Frame + 14u, (uint32_t)sizeof(g2Frame) - 14u, &g2Len)) {
-				/* Clear Pairwise bit for Group Key M2 and recompute MIC? Build M4 has pairwise bit,
-				 * so clear pairwise bit for Group M2 explicitly using kVer. */
+				/* Clear Pairwise bit for Group Key M2 and recompute MIC using kVer. */
 				g2Frame[14u + 6u] &= (uint8_t)(~kWpaKeyInfoPairwise);
 				memset(g2Frame + 14u + 81u, 0, 16u);
 				if (kVer == kWpaKeyInfoVerHmacSha1) {
 					uint8_t d[20];
 					ioQcomWpaHmacSha1(ptk, 16u, g2Frame + 14u, g2Len, d);
 					memcpy(g2Frame + 14u + 81u, d, 16u);
-				} else if (kVer == kWpaKeyInfoVerAesCmac) {
+				} else if (kVer == kWpaKeyInfoVerAesCmac || kVer == kWpaKeyInfoVerSae) {
 					uint8_t d[16];
 					if (ioQcomWpaAesCmac128(ptk, g2Frame + 14u, g2Len, d)) {
 						memcpy(g2Frame + 14u + 81u, d, 16u);

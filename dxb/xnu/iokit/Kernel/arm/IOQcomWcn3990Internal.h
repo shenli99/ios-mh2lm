@@ -6,6 +6,7 @@
 
 #include "IOQcomWcn3990.h"
 #include "IOQcomWpaCrypto.h"
+#include "IOQcomSaeCrypto.h"
 
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 

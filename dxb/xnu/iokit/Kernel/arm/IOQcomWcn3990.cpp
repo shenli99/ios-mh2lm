@@ -124,11 +124,22 @@ IOQcomWcn3990::IOQcomWcn3990(void)
       fJoinFreqMhz(0u),
       fJoinSecured(false),
       fJoinUseSha256(false),
+      fJoinUseSae(false),
+      fJoinPmfActive(false),
       fJoinRsnIeLen(0u),
       fJoinPtkReady(false),
       fJoinGtkLen(0u),
       fJoinGtkIdx(0u),
       fJoinGtkReady(false),
+      fJoinIgtkId(0u),
+      fJoinIgtkReady(false),
+      fSaeCommitRx(false),
+      fSaeAntiClogRx(false),
+      fSaeConfirmRx(false),
+      fSaeCommitStatus(0xffffu),
+      fSaeConfirmStatus(0xffffu),
+      fSaeTokenLen(0u),
+      fSaePeerSendConfirm(0u),
       fJoinM4Sent(false),
       fJoinM4MsduId(0xffffu),
       fJoinM4TxDone(false),
@@ -182,6 +193,13 @@ IOQcomWcn3990::IOQcomWcn3990(void)
 	memset(fJoinSnonce, 0, sizeof(fJoinSnonce));
 	memset(fJoinPtk, 0, sizeof(fJoinPtk));
 	memset(fJoinGtk, 0, sizeof(fJoinGtk));
+	memset(fJoinIgtk, 0, sizeof(fJoinIgtk));
+	memset(fJoinIgtkIpn, 0, sizeof(fJoinIgtkIpn));
+	memset(fSaePeerScalar, 0, sizeof(fSaePeerScalar));
+	memset(fSaePeerElemX, 0, sizeof(fSaePeerElemX));
+	memset(fSaePeerElemY, 0, sizeof(fSaePeerElemY));
+	memset(fSaeToken, 0, sizeof(fSaeToken));
+	memset(fSaePeerConfirm, 0, sizeof(fSaePeerConfirm));
 	memset(fCeCtrlRxScratch, 0, sizeof(fCeCtrlRxScratch));
 	memset(fCeDataRxScratch, 0, sizeof(fCeDataRxScratch));
 	memset(fHttRxEthScratch, 0, sizeof(fHttRxEthScratch));
@@ -216,6 +234,7 @@ IOQcomWcn3990::resolveWaitTarget(const bool *flag, WcnWaitDomain *domOut, IOLock
 	} else if (flag == &fPeerMapSeen || flag == &fPeerUnmapSeen ||
 	           flag == &fVdevStartRespSeen || flag == &fVdevStoppedSeen ||
 	           flag == &fAuthRespSeen || flag == &fAssocRespSeen ||
+	           flag == &fSaeCommitRx || flag == &fSaeConfirmRx ||
 	           flag == &fJoinM4Sent || flag == &fJoinM4TxDone ||
 	           flag == &fSecIndSeen || flag == &fMgmtTxComplSeen) {
 		dom = kWcnWaitJoin;
@@ -476,18 +495,53 @@ IOQcomWcn3990::handleWmiEventRx(const uint8_t *payload, uint32_t len)
 					__atomic_fetch_add(&fMgmtParseFail, 1u, __ATOMIC_RELAXED);
 				}
 			} else if (ftype == 0u && fsub == 11u) {
-				uint16_t authSeq = 0u, st = 0xffffu;
 				uint8_t bssid[6];
 				IOLockLock(fStateLock);
 				memcpy(bssid, fJoinBssid, 6u);
 				IOLockUnlock(fStateLock);
-				if (ioQcomWcnParseAuthResp(meta.frame, meta.bufLen, bssid, &authSeq, &st) &&
-				    authSeq == 2u) {
-					IOLockLock(fStateLock);
-					fAuthRespStatus = st;
-					fAuthRespSeen   = true;
-					IOLockUnlock(fStateLock);
-					wakeWaiters(kWcnWaitJoin);
+				if (meta.bufLen >= 30u && wcnLe16(meta.frame + 24u) == kWpaAuthAlgSae) {
+					WcnSaeParsedAuth saeRx;
+					if (ioQcomSaeParseAuthFrame(meta.frame, meta.bufLen, bssid, &saeRx)) {
+						IOLockLock(fStateLock);
+						if (saeRx.hasAntiClogToken) {
+							fSaeCommitStatus = saeRx.status;
+							fSaeTokenLen = saeRx.tokenLen;
+							if (saeRx.tokenLen > 0u) memcpy(fSaeToken, saeRx.token, saeRx.tokenLen);
+							fSaeAntiClogRx = true;
+							fSaeCommitRx   = true;
+						} else if (saeRx.hasCommit) {
+							fSaeCommitStatus = saeRx.status;
+							memcpy(fSaePeerScalar, saeRx.peerScalar, 32u);
+							memcpy(fSaePeerElemX,  saeRx.peerElemX,  32u);
+							memcpy(fSaePeerElemY,  saeRx.peerElemY,  32u);
+							fSaeAntiClogRx = false;
+							fSaeCommitRx   = true;
+						} else if (saeRx.hasConfirm) {
+							fSaeConfirmStatus   = saeRx.status;
+							fSaePeerSendConfirm = saeRx.peerSendConfirm;
+							memcpy(fSaePeerConfirm, saeRx.peerConfirm, 32u);
+							fSaeConfirmRx = true;
+						} else if (saeRx.authSeq == kWpaSaeSeqCommit) {
+							fSaeCommitStatus = saeRx.status;
+							fSaeAntiClogRx   = false;
+							fSaeCommitRx     = true;
+						} else if (saeRx.authSeq == kWpaSaeSeqConfirm) {
+							fSaeConfirmStatus = saeRx.status;
+							fSaeConfirmRx     = true;
+						}
+						IOLockUnlock(fStateLock);
+						wakeWaiters(kWcnWaitJoin);
+					}
+				} else {
+					uint16_t authSeq = 0u, st = 0xffffu;
+					if (ioQcomWcnParseAuthResp(meta.frame, meta.bufLen, bssid, &authSeq, &st) &&
+					    authSeq == 2u) {
+						IOLockLock(fStateLock);
+						fAuthRespStatus = st;
+						fAuthRespSeen   = true;
+						IOLockUnlock(fStateLock);
+						wakeWaiters(kWcnWaitJoin);
+					}
 				}
 			} else if (ftype == 0u && (fsub == 1u || fsub == 3u)) {
 				uint16_t st = 0xffffu, aid = 0u;
@@ -505,13 +559,41 @@ IOQcomWcn3990::handleWmiEventRx(const uint8_t *payload, uint32_t len)
 				}
 			} else if (ftype == 0u && (fsub == 10u || fsub == 12u) && meta.bufLen >= 26u) {
 				bool matched = false;
+				bool bcastDrop = false;
+				bool bcastDa = ((meta.frame[4] & 1u) != 0u);
+				bool checkBip = false;
+				uint8_t igtk[16];
+				uint16_t igtkId = 0u;
 				uint16_t reason = wcnLe16(meta.frame + 24u);
 				IOLockLock(fStateLock);
 				if (fStaState >= kWcnStaAuth && memcmp(meta.frame + 16u, fJoinBssid, 6u) == 0) {
-					fStaState = kWcnStaInit;
-					matched = true;
+					if (bcastDa && fJoinPmfActive && fJoinIgtkReady) {
+						memcpy(igtk, fJoinIgtk, 16u);
+						igtkId   = fJoinIgtkId;
+						checkBip = true;
+					} else {
+						fStaState = kWcnStaInit;
+						matched = true;
+					}
 				}
 				IOLockUnlock(fStateLock);
+				if (checkBip) {
+					if (ioQcomWpaVerifyBipCmac128(igtk, igtkId, meta.frame, meta.bufLen)) {
+						IOLockLock(fStateLock);
+						if (fStaState >= kWcnStaAuth && memcmp(meta.frame + 16u, fJoinBssid, 6u) == 0) {
+							fStaState = kWcnStaInit;
+							matched   = true;
+						}
+						IOLockUnlock(fStateLock);
+					} else {
+						bcastDrop = true;
+					}
+					memset(igtk, 0, sizeof(igtk));
+				}
+				if (bcastDrop) {
+					SWEET_LOG_INFO("SWEET WIFI: planID=W7c phase=pmf-bip-drop sub=%u reason=%u len=%u\n",
+					    (unsigned)fsub, (unsigned)reason, meta.bufLen);
+				}
 				if (matched) {
 					SWEET_LOG_INFO("SWEET WIFI: planID=W4a phase=ap-deauth sub=%u reason=%u\n",
 					    (unsigned)fsub, (unsigned)reason);
@@ -1155,8 +1237,20 @@ IOQcomWcn3990::leaveNetwork(void)
 	fPeerMapSeen   = false;
 	fApPeerId      = 0xffffu;
 	fJoinSecured   = false;
+	fJoinUseSha256 = false;
+	fJoinUseSae    = false;
+	fJoinPmfActive = false;
 	fJoinPtkReady  = false;
 	fJoinGtkReady  = false;
+	fJoinIgtkReady = false;
+	fJoinIgtkId    = 0u;
+	fSaeCommitRx      = false;
+	fSaeAntiClogRx    = false;
+	fSaeConfirmRx     = false;
+	fSaeCommitStatus  = 0xffffu;
+	fSaeConfirmStatus = 0xffffu;
+	fSaeTokenLen      = 0u;
+	fSaePeerSendConfirm = 0u;
 	fJoinM4Sent    = false;
 	__atomic_store_n(&fJoinM4MsduId, (uint16_t)0xffffu, __ATOMIC_RELEASE);
 	fJoinVdevUp    = false;
@@ -1168,6 +1262,13 @@ IOQcomWcn3990::leaveNetwork(void)
 	memset(fJoinPmk, 0, sizeof(fJoinPmk));
 	memset(fJoinPtk, 0, sizeof(fJoinPtk));
 	memset(fJoinGtk, 0, sizeof(fJoinGtk));
+	memset(fJoinIgtk, 0, sizeof(fJoinIgtk));
+	memset(fJoinIgtkIpn, 0, sizeof(fJoinIgtkIpn));
+	memset(fSaePeerScalar, 0, sizeof(fSaePeerScalar));
+	memset(fSaePeerElemX, 0, sizeof(fSaePeerElemX));
+	memset(fSaePeerElemY, 0, sizeof(fSaePeerElemY));
+	memset(fSaeToken, 0, sizeof(fSaeToken));
+	memset(fSaePeerConfirm, 0, sizeof(fSaePeerConfirm));
 	IOLockUnlock(fStateLock);
 
 	if (hadPeer || hadVdevStart) {
@@ -1201,10 +1302,12 @@ IOQcomWcn3990::joinNetwork(const WcnJoinConfig &cfg)
 
 	/* Resolve target BSS from scan cache (heap scratch keeps joinNetwork stack tiny). */
 	struct WcnJoinScratch {
-		WcnScanBss target;
-		uint8_t    tlv[256];
-		uint8_t    assocReq[256];
-		uint8_t    pendM1[256];
+		WcnScanBss  target;
+		WcnSaeState sae;
+		uint8_t     tlv[256];
+		uint8_t     assocReq[256];
+		uint8_t     saeFrame[256];
+		uint8_t     pendM1[256];
 	};
 	WcnHeapBuf jbuf(sizeof(WcnJoinScratch));
 	if (!jbuf.ptr) {
@@ -1284,31 +1387,46 @@ IOQcomWcn3990::joinNetwork(const WcnJoinConfig &cfg)
 		}
 	}
 
+	bool useSae = (target.security == kWcnSecWpa3Sae) ||
+	    (target.security == kWcnSecWpa23 && cfg.security == kWcnSecWpa3Sae && cfg.passphraseLen > 0u);
 	bool secured = (target.security == kWcnSecWpa2 || target.security == kWcnSecWpa23 ||
-	    cfg.hasPmk || cfg.passphraseLen > 0u);
+	    target.security == kWcnSecWpa3Sae || cfg.hasPmk || cfg.passphraseLen > 0u);
+	bool usePmf = secured && (useSae || target.hasPmfRequired || target.hasPmfCapable);
 	uint8_t pmk[32];
 	memset(pmk, 0, sizeof(pmk));
-	uint8_t rsnIe[32];
+	uint8_t rsnIe[64];
+	memset(rsnIe, 0, sizeof(rsnIe));
 	uint32_t rsnIeLen = 0u;
-	bool useSha256 = cfg.useSha256Akm || target.hasSha256Akm;
+	bool useSha256 = useSae || cfg.useSha256Akm || target.hasSha256Akm;
 	if (secured) {
-		if (cfg.hasPmk) {
-			memcpy(pmk, cfg.pmk, 32u);
-		} else {
-			if (!ioQcomWpaPbkdf2Sha1(cfg.passphrase, cfg.passphraseLen,
-			    target.ssidRaw, target.ssidLen, pmk)) {
+		if (useSae) {
+			if (cfg.passphraseLen == 0u) {
 				SWEET_LOG_INFO(
-				    "SWEET WIFI: planID=W4a phase=sta-join-early result=%d reason=pbkdf2 pass=%u slen=%u\n",
-				    kIOReturnBadArgument, (unsigned)cfg.passphraseLen, (unsigned)target.ssidLen);
+				    "SWEET WIFI: planID=W7c phase=sta-join-early result=%d reason=sae-nopass\n",
+				    kIOReturnBadArgument);
 				emitLinkEvent(kWcnLinkEvAssocDone, kIOReturnBadArgument);
 				return kIOReturnBadArgument;
 			}
-		}
-		if (!ioQcomWpaBuildRsnIe(useSha256, target.hasPmfCapable, rsnIe, (uint32_t)sizeof(rsnIe), &rsnIeLen)) {
-			SWEET_LOG_INFO("SWEET WIFI: planID=W4a phase=sta-join-early result=%d reason=rsn\n",
-			    kIOReturnBadArgument);
-			emitLinkEvent(kWcnLinkEvAssocDone, kIOReturnBadArgument);
-			return kIOReturnBadArgument;
+		} else {
+			if (cfg.hasPmk) {
+				memcpy(pmk, cfg.pmk, 32u);
+			} else {
+				if (!ioQcomWpaPbkdf2Sha1(cfg.passphrase, cfg.passphraseLen,
+				    target.ssidRaw, target.ssidLen, pmk)) {
+					SWEET_LOG_INFO(
+					    "SWEET WIFI: planID=W4a phase=sta-join-early result=%d reason=pbkdf2 pass=%u slen=%u\n",
+					    kIOReturnBadArgument, (unsigned)cfg.passphraseLen, (unsigned)target.ssidLen);
+					emitLinkEvent(kWcnLinkEvAssocDone, kIOReturnBadArgument);
+					return kIOReturnBadArgument;
+				}
+			}
+			if (!ioQcomWpaBuildRsnIe(useSha256, usePmf, rsnIe, (uint32_t)sizeof(rsnIe), &rsnIeLen,
+			    false, target.hasPmfRequired, NULL)) {
+				SWEET_LOG_INFO("SWEET WIFI: planID=W4a phase=sta-join-early result=%d reason=rsn\n",
+				    kIOReturnBadArgument);
+				emitLinkEvent(kWcnLinkEvAssocDone, kIOReturnBadArgument);
+				return kIOReturnBadArgument;
+			}
 		}
 	}
 
@@ -1326,6 +1444,8 @@ IOQcomWcn3990::joinNetwork(const WcnJoinConfig &cfg)
 	fJoinFreqMhz       = target.freqMhz;
 	fJoinSecured       = secured;
 	fJoinUseSha256     = useSha256;
+	fJoinUseSae        = useSae;
+	fJoinPmfActive     = usePmf;
 	memcpy(fJoinPmk, pmk, 32u);
 	fJoinRsnIeLen      = rsnIeLen;
 	if (rsnIeLen > 0u) memcpy(fJoinRsnIe, rsnIe, rsnIeLen);
@@ -1341,6 +1461,17 @@ IOQcomWcn3990::joinNetwork(const WcnJoinConfig &cfg)
 	fJoinPtkReady      = false;
 	fPowerSaveActive   = false;
 	fJoinGtkReady      = false;
+	fJoinIgtkReady     = false;
+	fJoinIgtkId        = 0u;
+	memset(fJoinIgtk, 0, sizeof(fJoinIgtk));
+	memset(fJoinIgtkIpn, 0, sizeof(fJoinIgtkIpn));
+	fSaeCommitRx       = false;
+	fSaeAntiClogRx     = false;
+	fSaeConfirmRx      = false;
+	fSaeCommitStatus   = 0xffffu;
+	fSaeConfirmStatus  = 0xffffu;
+	fSaeTokenLen       = 0u;
+	fSaePeerSendConfirm = 0u;
 	fJoinM4Sent        = false;
 	__atomic_store_n(&fJoinM4MsduId, (uint16_t)0xffffu, __ATOMIC_RELEASE);
 	fJoinVdevUp        = false;
@@ -1355,6 +1486,7 @@ IOQcomWcn3990::joinNetwork(const WcnJoinConfig &cfg)
 	fSecIndSeen        = false;
 	IOLockUnlock(fStateLock);
 	uint32_t rxDropBefore = __atomic_load_n(&fDataRxDropped, __ATOMIC_RELAXED);
+	memset(&js->sae, 0, sizeof(js->sae));
 
 	uint8_t *tlv = js->tlv;
 	uint32_t tlvCap = (uint32_t)sizeof(js->tlv);
@@ -1380,10 +1512,10 @@ IOQcomWcn3990::joinNetwork(const WcnJoinConfig &cfg)
 	fPeerCreated = true;
 	if (!waitFlag(&fPeerMapSeen, 2000u)) { rc = kIOReturnTimeout; goto fail; }
 
-	/* 2. WMI_VDEV_START_REQUEST on target channel (with 40/80 MHz centerFreq1 & phyMode) -> wait RESP. */
+	/* 2. WMI_VDEV_START_REQUEST on target channel (with 40/80 MHz centerFreq1, phyMode & PMF) -> wait RESP. */
 	if (!ioQcomWcnEncodeWmiVdevStart(0u, target.freqMhz, target.beaconInterval, 1u,
 	    target.ssidRaw, target.ssidLen, tlv, tlvCap, &tlen,
-	    chanSel.centerFreq1, chanSel.phyMode, chanSel.ht40Plus) ||
+	    chanSel.centerFreq1, chanSel.phyMode, chanSel.ht40Plus, usePmf) ||
 	    (rc = wmiSendCmd(kWcnWmiCmdVdevStartRequest, tlv, tlen)) != kIOReturnSuccess) {
 		goto fail;
 	}
@@ -1393,8 +1525,113 @@ IOQcomWcn3990::joinNetwork(const WcnJoinConfig &cfg)
 	}
 	fVdevStarted = true;
 
-	/* 3. 802.11 Open System Authentication Req -> wait Auth Resp (seq 2, status 0). */
-	{
+	/* 3. 802.11 Authentication: WPA3-SAE Dragonfly (alg=3, Commit + Confirm) or Open System (alg=0). */
+	if (useSae) {
+		uint8_t randEnt[32], maskEnt[32];
+#if !defined(SWEET_ICNSS_HOST_TEST)
+		read_random(randEnt, (unsigned int)sizeof(randEnt));
+		read_random(maskEnt, (unsigned int)sizeof(maskEnt));
+#else
+		for (uint32_t i = 0u; i < 32u; ++i) {
+			randEnt[i] = (uint8_t)(0x21u + i * 3u);
+			maskEnt[i] = (uint8_t)(0x73u + i * 5u);
+		}
+#endif
+		bool prepOk = ioQcomSaePrepareCommit(&js->sae, fWlanMac, target.bssid,
+		    cfg.passphrase, cfg.passphraseLen, randEnt, maskEnt);
+		memset(randEnt, 0, sizeof(randEnt));
+		memset(maskEnt, 0, sizeof(maskEnt));
+		if (!prepOk) {
+			rc = kIOReturnBadArgument;
+			goto fail;
+		}
+		uint32_t slen = 0u;
+		if (!ioQcomSaeBuildCommitFrame(target.bssid, fWlanMac, fMgmtSeqNum++,
+		    &js->sae, NULL, 0u, js->saeFrame, (uint32_t)sizeof(js->saeFrame), &slen) ||
+		    (rc = sendMgmtFrame(js->saeFrame, slen, target.freqMhz)) != kIOReturnSuccess) {
+			goto fail;
+		}
+		if (!waitFlag(&fSaeCommitRx, 2000u)) {
+			rc = kIOReturnTimeout;
+			goto fail;
+		}
+		/* Handle AP Anti-Clogging Token (status 76) once per IEEE 802.11-2020 §12.4.8.6.4. */
+		bool gotAntiClog = false;
+		uint8_t acTok[64];
+		uint32_t acTokLen = 0u;
+		IOLockLock(fStateLock);
+		if (fSaeAntiClogRx && fSaeCommitStatus == kWpaStatusAntiCloggingReq && fSaeTokenLen > 0u) {
+			gotAntiClog = true;
+			acTokLen = (fSaeTokenLen <= sizeof(acTok)) ? fSaeTokenLen : (uint32_t)sizeof(acTok);
+			memcpy(acTok, fSaeToken, acTokLen);
+			fSaeCommitRx     = false;
+			fSaeAntiClogRx   = false;
+			fSaeCommitStatus = 0xffffu;
+		}
+		IOLockUnlock(fStateLock);
+		if (gotAntiClog) {
+			if (!ioQcomSaeBuildCommitFrame(target.bssid, fWlanMac, fMgmtSeqNum++,
+			    &js->sae, acTok, acTokLen, js->saeFrame, (uint32_t)sizeof(js->saeFrame), &slen) ||
+			    (rc = sendMgmtFrame(js->saeFrame, slen, target.freqMhz)) != kIOReturnSuccess) {
+				goto fail;
+			}
+			if (!waitFlag(&fSaeCommitRx, 2000u)) {
+				rc = kIOReturnTimeout;
+				goto fail;
+			}
+		}
+		uint16_t commitSt = 0xffffu;
+		bool antiClogAgain = false;
+		uint8_t peerScalar[32], peerElemX[32], peerElemY[32];
+		IOLockLock(fStateLock);
+		commitSt      = fSaeCommitStatus;
+		antiClogAgain = fSaeAntiClogRx;
+		memcpy(peerScalar, fSaePeerScalar, 32u);
+		memcpy(peerElemX,  fSaePeerElemX,  32u);
+		memcpy(peerElemY,  fSaePeerElemY,  32u);
+		IOLockUnlock(fStateLock);
+		if (commitSt != kWpaStatusSuccess || antiClogAgain ||
+		    !ioQcomSaeProcessPeerCommit(&js->sae, peerScalar, peerElemX, peerElemY)) {
+			fAuthRespStatus = (commitSt != 0xffffu) ? commitSt : 1u;
+			rc = kIOReturnNotPermitted;
+			goto fail;
+		}
+		if (!ioQcomSaeBuildConfirmFrame(target.bssid, fWlanMac, fMgmtSeqNum++,
+		    &js->sae, js->saeFrame, (uint32_t)sizeof(js->saeFrame), &slen) ||
+		    (rc = sendMgmtFrame(js->saeFrame, slen, target.freqMhz)) != kIOReturnSuccess) {
+			goto fail;
+		}
+		if (!waitFlag(&fSaeConfirmRx, 2000u)) {
+			rc = kIOReturnTimeout;
+			goto fail;
+		}
+		uint16_t confSt = 0xffffu, peerSc = 0u;
+		uint8_t peerConf[32];
+		IOLockLock(fStateLock);
+		confSt = fSaeConfirmStatus;
+		peerSc = fSaePeerSendConfirm;
+		memcpy(peerConf, fSaePeerConfirm, 32u);
+		IOLockUnlock(fStateLock);
+		if (confSt != kWpaStatusSuccess ||
+		    !ioQcomSaeVerifyPeerConfirm(&js->sae, peerSc, peerConf)) {
+			fAuthRespStatus = (confSt != 0xffffu) ? confSt : 1u;
+			rc = kIOReturnNotPermitted;
+			goto fail;
+		}
+		memcpy(pmk, js->sae.pmk, 32u);
+		if (!ioQcomWpaBuildRsnIe(true, true, rsnIe, (uint32_t)sizeof(rsnIe), &rsnIeLen,
+		    true, true, js->sae.pmkid)) {
+			rc = kIOReturnBadArgument;
+			goto fail;
+		}
+		IOLockLock(fStateLock);
+		fAuthRespStatus = 0u;
+		memcpy(fJoinPmk, pmk, 32u);
+		fJoinRsnIeLen = rsnIeLen;
+		memcpy(fJoinRsnIe, rsnIe, rsnIeLen);
+		IOLockUnlock(fStateLock);
+		ioQcomSaeZeroState(&js->sae);
+	} else {
 		uint8_t authReq[64];
 		uint32_t alen = 0u;
 		if (!ioQcomWcnBuildAuthReq(target.bssid, fWlanMac, fMgmtSeqNum++,
@@ -1443,6 +1680,7 @@ IOQcomWcn3990::joinNetwork(const WcnJoinConfig &cfg)
 		pa.vdevId       = 0u;
 		pa.assocId      = fAssocAid ? fAssocAid : 1u;
 		pa.flags        = kWcnWmiPeerFlagAuth | kWcnWmiPeerFlagQos | chanSel.peerFlags |
+		                  (usePmf ? kWcnWmiPeerFlagPmf : 0u) |
 		                  (secured ? (kWcnWmiPeerFlagNeedPtk4Way | kWcnWmiPeerFlagNeedGtk2Way) : 0u);
 		pa.caps         = target.capInfo ? target.capInfo : 0x0421u;
 		pa.listenIntval = 10u;
@@ -1548,20 +1786,23 @@ IOQcomWcn3990::joinNetwork(const WcnJoinConfig &cfg)
 	IOLockUnlock(fStateLock);
 
 	SWEET_LOG_INFO(
-	    "SWEET WIFI: planID=W4a phase=sta-join result=0 ch=%u(%uMHz/%uMHz m=%u %ux%u %uMbps) aid=%u peer=%u sec=%s keys=%u m1=%u(%u) m2=%u m3=%u bssid=%02x:%02x:%02x:%02x:%02x:%02x\n",
+	    "SWEET WIFI: planID=W4a phase=sta-join result=0 ch=%u(%uMHz/%uMHz m=%u %ux%u %uMbps) aid=%u peer=%u sec=%s sae=%u pmf=%u keys=%u m1=%u(%u) m2=%u m3=%u bssid=%02x:%02x:%02x:%02x:%02x:%02x\n",
 	    (unsigned)target.channel, (unsigned)target.freqMhz, (unsigned)chanSel.bwMhz,
 	    (unsigned)chanSel.phyMode, (unsigned)chanSel.nss, (unsigned)chanSel.nss,
 	    (unsigned)chanSel.rateMbps, (unsigned)fAssocAid,
 	    (unsigned)fApPeerId, ioQcomWcnSecurityName(target.security),
-	    fKeysInstalled ? 1u : 0u,
+	    useSae ? 1u : 0u, usePmf ? 1u : 0u, fKeysInstalled ? 1u : 0u,
 	    (unsigned)fJoinM1Rx, (unsigned)fJoinM1Deferred, (unsigned)fJoinM2Tx, (unsigned)fJoinM3Rx,
 	    target.bssid[0], target.bssid[1], target.bssid[2],
 	    target.bssid[3], target.bssid[4], target.bssid[5]);
+	memset(pmk, 0, sizeof(pmk));
 	emitLinkEvent(kWcnLinkEvAssocDone, 0);
 	emitLinkEvent(kWcnLinkEvLinkUp, 0);
 	return kIOReturnSuccess;
 
 fail:
+	ioQcomSaeZeroState(&js->sae);
+	memset(pmk, 0, sizeof(pmk));
 	SWEET_LOG_INFO(
 	    "SWEET WIFI: planID=W4a phase=sta-join result=%d state=%u auth=%u assoc=%u m1=%u(%u) m2=%u m3=%u micf=%u kv=%u m4=%u rxdrop=%u\n",
 	    rc, (unsigned)fStaState, (unsigned)fAuthRespStatus,

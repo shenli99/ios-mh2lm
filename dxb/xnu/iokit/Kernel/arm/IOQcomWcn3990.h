@@ -602,7 +602,8 @@ void ioQcomWcnSelectChannelMode(const WcnScanBss &bss, uint32_t localChains, Wcn
 bool ioQcomWcnEncodeWmiVdevStart(uint32_t vdevId, uint16_t freqMhz, uint16_t bcnInterval,
     uint8_t dtimPeriod, const uint8_t *ssid, uint32_t ssidLen,
     uint8_t *buf, uint32_t cap, uint32_t *lenOut,
-    uint16_t centerFreq1 = 0u, uint8_t phyMode = 0xffu, bool ht40Plus = false);
+    uint16_t centerFreq1 = 0u, uint8_t phyMode = 0xffu, bool ht40Plus = false,
+    bool pmfEnabled = false);
 bool ioQcomWcnEncodeWmiVdevUp(uint32_t vdevId, uint32_t assocId, const uint8_t bssid[6],
     uint8_t *buf, uint32_t cap, uint32_t *lenOut);
 bool ioQcomWcnEncodeWmiVdevDown(uint32_t vdevId, uint8_t *buf, uint32_t cap, uint32_t *lenOut);
@@ -923,8 +924,10 @@ private:
 	uint16_t       fJoinFreqMhz;
 	bool           fJoinSecured;
 	bool           fJoinUseSha256;
+	bool           fJoinUseSae;
+	bool           fJoinPmfActive;
 	uint8_t        fJoinPmk[32];
-	uint8_t        fJoinRsnIe[32];
+	uint8_t        fJoinRsnIe[64];
 	uint32_t       fJoinRsnIeLen;
 	uint8_t        fJoinSnonce[32];
 	uint8_t        fJoinPtk[48];
@@ -933,6 +936,23 @@ private:
 	uint32_t       fJoinGtkLen;
 	uint8_t        fJoinGtkIdx;
 	bool           fJoinGtkReady;
+	uint8_t        fJoinIgtk[16];
+	uint16_t       fJoinIgtkId;
+	uint8_t        fJoinIgtkIpn[6];
+	bool           fJoinIgtkReady;
+	/* W7c WPA3-SAE Dragonfly handshake RX scratch */
+	bool           fSaeCommitRx;
+	bool           fSaeAntiClogRx;
+	bool           fSaeConfirmRx;
+	uint16_t       fSaeCommitStatus;
+	uint16_t       fSaeConfirmStatus;
+	uint8_t        fSaePeerScalar[32];
+	uint8_t        fSaePeerElemX[32];
+	uint8_t        fSaePeerElemY[32];
+	uint8_t        fSaeToken[64];
+	uint32_t       fSaeTokenLen;
+	uint16_t       fSaePeerSendConfirm;
+	uint8_t        fSaePeerConfirm[32];
 	bool           fJoinM4Sent;
 	uint16_t       fJoinM4MsduId;
 	bool           fJoinM4TxDone;

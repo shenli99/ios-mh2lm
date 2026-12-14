@@ -52,6 +52,7 @@ wcn_all_src = wcn_internal_h + "\n" + "\n".join(wcn_units.values())
 for _uname in WCN_UNIT_NAMES:
     assert f"iokit/Kernel/arm/{_uname}" in files_arm64, f"Missing {_uname} in files.arm64"
 assert "iokit/Kernel/arm/IOQcomWpaCrypto.cpp" in files_arm64
+assert "iokit/Kernel/arm/IOQcomSaeCrypto.cpp" in files_arm64
 assert "sweet_wcn3990_start_runtime(this, isRecovery)" in icnss_cpp
 assert "sweet_wcn3990_stop_for_recovery();" in icnss_cpp
 assert "sweet_wcn3990_on_pdr_down();" in icnss_cpp
@@ -75,7 +76,7 @@ for _uname, _utxt in wcn_units.items():
         st = ln.strip()
         if st.startswith(("static ", "const ", "//", "*")):
             continue
-        ctx_window = "\n".join(_ulines[max(0, idx_l - 6):idx_l])
+        ctx_window = "\n".join(_ulines[max(0, idx_l - 10):idx_l])
         if "WcnJoinScratch" in ctx_window:
             continue
         m_arr = re.search(r"\b(?:uint8_t|char)\s+(\w+)\s*\[\s*([0-9A-Za-z_\-\s]+)\s*\]", st)
@@ -347,6 +348,7 @@ public:
 HARNESS_CPP = r"""
 #include "IOQcomWcn3990.h"
 #include "IOQcomWpaCrypto.h"
+#include "IOQcomSaeCrypto.h"
 #include "IOQcomICNSS.h"
 #include "IOQcomQRTR.h"
 #include "IOQcomQMI.h"
@@ -1119,6 +1121,30 @@ public:
 	uint8_t apPmk[32] = {};
 	uint8_t apPtk[48] = {};
 	uint8_t apGtk[16] = { 0x91,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0x9b,0x9c,0x9d,0x9e,0x9f,0xa0 };
+	/* W7c WPA3-SAE + 802.11w PMF simulated AP state */
+	bool simSaeMode = false;
+	bool simSaeRequireAntiClog = false;
+	bool sawSaeAntiClogRetry = false;
+	bool sawVdevStartPmf = false;
+	bool sawPeerAssocPmf = false;
+	bool sawSaeConfirmTx = false;
+	uint32_t saeCommitRxCount = 0u;
+	WcnSaeState apSae = {};
+	uint8_t apIgtk[16] = { 0x31,0x32,0x33,0x34,0x35,0x36,0x37,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x3e,0x3f,0x40 };
+	uint16_t apIgtkId = 4u;
+	uint8_t apAcTok[16] = { 0xa1,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,0xa8,0xa9,0xaa,0xab,0xac,0xad,0xae,0xaf,0xb0 };
+
+	void injectMgmtFrame(uint32_t freq, const uint8_t *rf, uint32_t rlen)
+	{
+		std::vector<uint8_t> mt;
+		uint8_t mh[24] = {};
+		wrLe32(mh + 0, freq);
+		wrLe32(mh + 4, 50u);
+		wrLe32(mh + 16, rlen);
+		putTlv(mt, kWcnWmiTagMgmtRxHdr, mh, sizeof(mh));
+		putTlv(mt, kWcnWmiTagArrayByte, rf, (uint16_t)rlen);
+		injectWmiEvent(kWcnWmiEvMgmtRx, mt, false);
+	}
 
 	void injectHttRxEthernet(const uint8_t *ethFrame, uint32_t ethLen, bool setMsduDone = true)
 	{
@@ -1467,6 +1493,7 @@ public:
 			} else if (cmdId == kWcnWmiCmdVdevStartRequest) {
 				sawVdevStart = true;
 				assert(tlvLen == 108u && rdLe16(tlv + 0) == 72u && rdLe16(tlv + 2) == kWcnWmiTagVdevStartCmd);
+				if ((rdLe32(tlv + 4 + 16) & (1u << 1)) != 0u) sawVdevStartPmf = true;
 				std::vector<uint8_t> sr;
 				uint8_t sb[16] = {};
 				putTlv(sr, kWcnWmiTagVdevStartRespEv, sb, sizeof(sb));
@@ -1479,22 +1506,58 @@ public:
 				assert(frm != nullptr && flen >= 24u);
 				uint8_t sub = (uint8_t)((frm[0] >> 4) & 0xfu);
 				auto sendMgmtEv = [&](const uint8_t *rf, uint32_t rlen) {
-					std::vector<uint8_t> mt;
-					uint8_t mh[24] = {};
-					wrLe32(mh + 0, 2437u);
-					wrLe32(mh + 4, 50u);
-					wrLe32(mh + 16, rlen);
-					putTlv(mt, kWcnWmiTagMgmtRxHdr, mh, sizeof(mh));
-					putTlv(mt, kWcnWmiTagArrayByte, rf, (uint16_t)rlen);
-					injectWmiEvent(kWcnWmiEvMgmtRx, mt, false);
+					injectMgmtFrame(simSaeMode ? 5745u : 2437u, rf, rlen);
 				};
-				if (sub == 11u) { /* Auth Req -> send Auth Resp seq 2 status 0 */
+				if (sub == 11u) { /* Auth Req -> Open or WPA3-SAE Dragonfly */
 					sawAuthTx = true;
-					uint8_t resp[30] = {};
-					resp[0] = 0xb0u;
-					memcpy(resp + 4, staMac, 6); memcpy(resp + 10, apBssid, 6); memcpy(resp + 16, apBssid, 6);
-					wrLe16(resp + 26, 2u); wrLe16(resp + 28, 0u);
-					sendMgmtEv(resp, sizeof(resp));
+					uint16_t aAlg = (flen >= 30u) ? rdLe16(frm + 24) : 0u;
+					uint16_t aSeq = (flen >= 30u) ? rdLe16(frm + 26) : 0u;
+					if (simSaeMode && aAlg == kWpaAuthAlgSae && aSeq == kWpaSaeSeqCommit) {
+						saeCommitRxCount++;
+						assert(flen >= 32u && rdLe16(frm + 30) == kWpaSaeGroupP256);
+						if (simSaeRequireAntiClog && saeCommitRxCount == 1u) {
+							/* First Commit -> AP demands Anti-Clogging Token (status 76) */
+							uint8_t ac[32 + 16] = {};
+							ac[0] = 0xb0u;
+							memcpy(ac + 4, staMac, 6); memcpy(ac + 10, apBssid, 6); memcpy(ac + 16, apBssid, 6);
+							wrLe16(ac + 24, kWpaAuthAlgSae); wrLe16(ac + 26, kWpaSaeSeqCommit);
+							wrLe16(ac + 28, kWpaStatusAntiCloggingReq); wrLe16(ac + 30, kWpaSaeGroupP256);
+							memcpy(ac + 32, apAcTok, sizeof(apAcTok));
+							sendMgmtEv(ac, sizeof(ac));
+						} else {
+							uint32_t off = 32u;
+							if (simSaeRequireAntiClog) {
+								assert(flen == 32u + sizeof(apAcTok) + 96u);
+								assert(memcmp(frm + 32u, apAcTok, sizeof(apAcTok)) == 0);
+								sawSaeAntiClogRetry = true;
+								off += (uint32_t)sizeof(apAcTok);
+							} else {
+								assert(flen == 32u + 96u);
+							}
+							assert(ioQcomSaeProcessPeerCommit(&apSae, frm + off, frm + off + 32u, frm + off + 64u));
+							memcpy(apPmk, apSae.pmk, 32u);
+							/* Send AP Commit + AP Confirm BACK-TO-BACK (like hostapd!) */
+							uint8_t apCommit[192], apConfirm[96];
+							uint32_t cLen = 0u, cfLen = 0u;
+							assert(ioQcomSaeBuildCommitFrame(staMac, apBssid, 1u, &apSae, nullptr, 0u, apCommit, sizeof(apCommit), &cLen));
+							memcpy(apCommit + 16, apBssid, 6);
+							assert(ioQcomSaeBuildConfirmFrame(staMac, apBssid, 2u, &apSae, apConfirm, sizeof(apConfirm), &cfLen));
+							memcpy(apConfirm + 16, apBssid, 6);
+							sendMgmtEv(apCommit, cLen);
+							sendMgmtEv(apConfirm, cfLen);
+						}
+					} else if (simSaeMode && aAlg == kWpaAuthAlgSae && aSeq == kWpaSaeSeqConfirm) {
+						assert(flen == 64u);
+						uint16_t staSc = rdLe16(frm + 30);
+						assert(ioQcomSaeVerifyPeerConfirm(&apSae, staSc, frm + 32));
+						sawSaeConfirmTx = true;
+					} else {
+						uint8_t resp[30] = {};
+						resp[0] = 0xb0u;
+						memcpy(resp + 4, staMac, 6); memcpy(resp + 10, apBssid, 6); memcpy(resp + 16, apBssid, 6);
+						wrLe16(resp + 26, 2u); wrLe16(resp + 28, 0u);
+						sendMgmtEv(resp, sizeof(resp));
+					}
 				} else if (sub == 0u) { /* Assoc Req -> send Assoc Resp status 0 AID 5 */
 					sawAssocTx = true;
 					uint8_t resp[30] = {};
@@ -1515,6 +1578,7 @@ public:
 				sawPeerAssoc = true;
 				assert(rdLe16(tlv + 0) == 76u && rdLe16(tlv + 2) == kWcnWmiTagPeerAssocCmd);
 				assert((rdLe32(tlv + 4 + 20) & kWcnWmiPeerFlagNeedPtk4Way) != 0u);
+				if ((rdLe32(tlv + 4 + 20) & kWcnWmiPeerFlagPmf) != 0u) sawPeerAssocPmf = true;
 				if (wantCreditUpdate) injectCreditOnly(1u, 1u);
 			} else if (cmdId == kWcnWmiCmdVdevUp) {
 				sawVdevUp = true;
@@ -1526,8 +1590,10 @@ public:
 				m1[12] = 0x88; m1[13] = 0x8e;
 				m1[14 + 0] = 0x02; m1[14 + 1] = 0x03; m1[14 + 2] = 0x00; m1[14 + 3] = 95;
 				m1[14 + 4] = 0x02;
-				/* KeyInfo = ver(2) | Pairwise | Ack = 0x008a */
-				m1[14 + 5] = 0x00; m1[14 + 6] = 0x8a;
+				/* KeyInfo = ver(0 for SAE, 2 for WPA2) | Pairwise | Ack */
+				uint16_t m1Ki = (uint16_t)((simSaeMode ? kWpaKeyInfoVerSae : kWpaKeyInfoVerHmacSha1) |
+				    kWpaKeyInfoPairwise | kWpaKeyInfoAck);
+				m1[14 + 5] = (uint8_t)(m1Ki >> 8); m1[14 + 6] = (uint8_t)(m1Ki & 0xffu);
 				m1[14 + 7] = 0x00; m1[14 + 8] = 16;
 				m1[14 + 16] = 1; /* replay_counter = 1 */
 				for (uint32_t i = 0; i < 32; ++i) apAnonce[i] = (uint8_t)(0x10u + i);
@@ -1627,18 +1693,27 @@ public:
 				if (eth[12] == 0x88u && eth[13] == 0x8eu) {
 					WcnEapolKeyMsg km;
 					assert(ioQcomWpaParseEapolKey(eth + 14, flen - 14u, &km));
+					uint16_t expVer = simSaeMode ? kWpaKeyInfoVerSae : kWpaKeyInfoVerHmacSha1;
 					if ((km.keyInfo & kWpaKeyInfoSecure) == 0u) {
 						/* EAPOL M2 */
 						assert((flags0 & kWcnHttTxFlags0NoEncrypt) != 0u);
-						assert(ioQcomWpaDerivePtk(apPmk, apBssid, staMac, apAnonce, km.nonce, false, apPtk));
-						assert(ioQcomWpaVerifyEapolMic(eth + 14, flen - 14u, apPtk, kWpaKeyInfoVerHmacSha1));
-						/* Build M3 with RFC3394 wrapped GTK KDE (keyIdx=1) */
-						uint8_t kdPlain[24] = {};
+						assert(ioQcomWpaDerivePtk(apPmk, apBssid, staMac, apAnonce, km.nonce, simSaeMode, apPtk));
+						assert(ioQcomWpaVerifyEapolMic(eth + 14, flen - 14u, apPtk, expVer));
+						/* Build M3 with RFC3394 wrapped GTK KDE (keyIdx=1) + optional IGTK KDE (PMF) */
+						std::vector<uint8_t> kdPlain(simSaeMode ? 56u : 24u, 0u);
 						kdPlain[0] = 0xdd; kdPlain[1] = 22;
 						kdPlain[2] = 0x00; kdPlain[3] = 0x0f; kdPlain[4] = 0xac; kdPlain[5] = 0x01;
 						kdPlain[6] = 0x01; kdPlain[7] = 0x00;
-						memcpy(kdPlain + 8, apGtk, 16);
-						auto wrapped = hostAesKeyWrap(apPtk + 16, kdPlain, sizeof(kdPlain));
+						memcpy(kdPlain.data() + 8, apGtk, 16);
+						if (simSaeMode) {
+							kdPlain[24] = 0xdd; kdPlain[25] = 28;
+							kdPlain[26] = 0x00; kdPlain[27] = 0x0f; kdPlain[28] = 0xac; kdPlain[29] = 0x09;
+							kdPlain[30] = (uint8_t)(apIgtkId & 0xffu); kdPlain[31] = (uint8_t)(apIgtkId >> 8);
+							kdPlain[32] = 1; kdPlain[33] = 2; kdPlain[34] = 3;
+							memcpy(kdPlain.data() + 38, apIgtk, 16);
+							kdPlain[54] = 0xdd; kdPlain[55] = 0x00; /* IEEE 802.11 padding */
+						}
+						auto wrapped = hostAesKeyWrap(apPtk + 16, kdPlain.data(), (uint32_t)kdPlain.size());
 						std::vector<uint8_t> m3(14 + kWpaEapolKeyFixedLen + wrapped.size(), 0u);
 						memcpy(m3.data() + 0, staMac, 6); memcpy(m3.data() + 6, apBssid, 6);
 						m3[12] = 0x88; m3[13] = 0x8e;
@@ -1646,7 +1721,7 @@ public:
 						m3[14 + 0] = 0x02; m3[14 + 1] = 0x03;
 						m3[14 + 2] = (uint8_t)(bodyLen >> 8); m3[14 + 3] = (uint8_t)(bodyLen & 0xffu);
 						m3[14 + 4] = 0x02;
-						uint16_t ki = kWpaKeyInfoVerHmacSha1 | kWpaKeyInfoPairwise | kWpaKeyInfoInstall |
+						uint16_t ki = expVer | kWpaKeyInfoPairwise | kWpaKeyInfoInstall |
 						              kWpaKeyInfoAck | kWpaKeyInfoMic | kWpaKeyInfoSecure | kWpaKeyInfoEncKeyData;
 						m3[14 + 5] = (uint8_t)(ki >> 8); m3[14 + 6] = (uint8_t)(ki & 0xffu);
 						m3[14 + 7] = 0x00; m3[14 + 8] = 16;
@@ -1655,14 +1730,20 @@ public:
 						m3[14 + 97] = (uint8_t)(wrapped.size() >> 8);
 						m3[14 + 98] = (uint8_t)(wrapped.size() & 0xffu);
 						memcpy(m3.data() + 14 + 99, wrapped.data(), wrapped.size());
-						uint8_t mic20[20];
-						ioQcomWpaHmacSha1(apPtk, 16u, m3.data() + 14, (uint32_t)(m3.size() - 14), mic20);
-						memcpy(m3.data() + 14 + 81, mic20, 16);
+						if (simSaeMode) {
+							uint8_t cmac16[16];
+							assert(ioQcomWpaAesCmac128(apPtk, m3.data() + 14, (uint32_t)(m3.size() - 14), cmac16));
+							memcpy(m3.data() + 14 + 81, cmac16, 16);
+						} else {
+							uint8_t mic20[20];
+							ioQcomWpaHmacSha1(apPtk, 16u, m3.data() + 14, (uint32_t)(m3.size() - 14), mic20);
+							memcpy(m3.data() + 14 + 81, mic20, 16);
+						}
 						injectHttRxEthernet(m3.data(), (uint32_t)m3.size());
 					} else {
 						/* EAPOL M4 */
 						assert((flags0 & kWcnHttTxFlags0NoEncrypt) != 0u);
-						assert(ioQcomWpaVerifyEapolMic(eth + 14, flen - 14u, apPtk, kWpaKeyInfoVerHmacSha1));
+						assert(ioQcomWpaVerifyEapolMic(eth + 14, flen - 14u, apPtk, expVer));
 					}
 				}
 			}
@@ -1875,6 +1956,63 @@ static void runT4W4aStaJoinAndDataPlane(void)
 		assert(isnap.dmaLiveCount == 0u && isnap.dmaLiveBytes == 0u);
 	}
 
+	/* 7. W7c End-to-End WPA3-SAE (Anti-Clogging + back-to-back Commit/Confirm) + 802.11w PMF + BIP-CMAC-128 */
+	{
+		SimWcn3990 drv3;
+		drv3.sim = icnss;
+		drv3.simSaeMode = true;
+		drv3.simSaeRequireAntiClog = true;
+		const uint8_t ap2Bssid[6] = { 0x10, 0x20, 0x30, 0x40, 0x50, 0x02 };
+		memcpy(drv3.apBssid, ap2Bssid, 6u);
+		uint8_t apR[32], apM[32];
+		for (uint32_t i = 0; i < 32; ++i) { apR[i] = (uint8_t)(0x55 + i * 7); apM[i] = (uint8_t)(0x91 + i * 11); }
+		assert(ioQcomSaePrepareCommit(&drv3.apSae, ap2Bssid, drv3.staMac,
+		    (const uint8_t *)"wpa3secret99", 12u, apR, apM));
+
+		assert(drv3.startRuntime(icnss, false, false) == kIOReturnSuccess);
+		WcnJoinConfig scfg = {};
+		memcpy(scfg.ssid, "Lab5G", 5); scfg.ssidLen = 5;
+		memcpy(scfg.passphrase, "wpa3secret99", 12); scfg.passphraseLen = 12;
+		scfg.security = kWcnSecWpa3Sae;
+		assert(drv3.joinNetwork(scfg) == kIOReturnSuccess);
+		assert(drv3.getStaState() == kWcnStaRun);
+		assert(drv3.sawSaeAntiClogRetry && drv3.sawSaeConfirmTx);
+		assert(drv3.sawVdevStartPmf && drv3.sawPeerAssocPmf);
+		assert(drv3.sawPtkInstall && drv3.sawGtkInstall && drv3.sawPeerAuthorize);
+
+		/* Spoofed broadcast Deauth (no MMIE) MUST be dropped under 802.11w PMF! */
+		uint8_t spoofDeauth[26] = {};
+		spoofDeauth[0] = 0xc0u;
+		memset(spoofDeauth + 4, 0xff, 6);
+		memcpy(spoofDeauth + 10, ap2Bssid, 6);
+		memcpy(spoofDeauth + 16, ap2Bssid, 6);
+		spoofDeauth[24] = 3u;
+		drv3.injectMgmtFrame(5745u, spoofDeauth, sizeof(spoofDeauth));
+		assert(drv3.getStaState() == kWcnStaRun);
+
+		/* Valid BIP-CMAC-128 signed broadcast Deauth MUST disconnect cleanly! */
+		uint8_t validDeauth[26 + 18] = {};
+		memcpy(validDeauth, spoofDeauth, 26);
+		uint8_t *mmie = validDeauth + 26;
+		mmie[0] = 76u; mmie[1] = 16u;
+		mmie[2] = (uint8_t)(drv3.apIgtkId & 0xffu); mmie[3] = (uint8_t)(drv3.apIgtkId >> 8);
+		mmie[4] = 1u; mmie[5] = 2u; mmie[6] = 3u;
+		uint8_t aad[20 + 20] = {};
+		aad[0] = validDeauth[0];
+		aad[1] = (uint8_t)(validDeauth[1] & ~(0x08u | 0x10u | 0x20u));
+		memcpy(aad + 2, validDeauth + 4, 18);
+		memcpy(aad + 20, validDeauth + 24, 20);
+		uint8_t cmac16[16];
+		assert(ioQcomWpaAesCmac128(drv3.apIgtk, aad, sizeof(aad), cmac16));
+		memcpy(mmie + 10, cmac16, 8);
+		drv3.injectMgmtFrame(5745u, validDeauth, sizeof(validDeauth));
+		assert(drv3.getStaState() == kWcnStaInit);
+
+		drv3.stop(false, true);
+		assert(icnss->copySnapshot(&isnap) == kIOReturnSuccess);
+		assert(isnap.dmaLiveCount == 0u && isnap.dmaLiveBytes == 0u);
+	}
+
 	icnss->stopForSim();
 	icnss->release();
 }
@@ -1909,6 +2047,7 @@ _DEEP_BSD.mkdir(parents=True, exist_ok=True)
 for _name in ("IOQcomQRTR.h", "IOQcomQRTR.cpp", "IOQcomQMI.h", "IOQcomQMI.cpp",
               "IOQcomICNSS.h", "IOQcomICNSS.cpp", "IOQcomServiceReady.h",
               "IOQcomWpaCrypto.h", "IOQcomWpaCrypto.cpp",
+              "IOQcomSaeCrypto.h", "IOQcomSaeCrypto.cpp",
               "IOQcomWcn3990.h", "IOQcomWcn3990Internal.h", *WCN_UNIT_NAMES):
     (_DEEP_ARM / _name).write_text((arm_dir / _name).read_text())
 
@@ -1952,7 +2091,8 @@ for _bi, _cs in enumerate([
     _STATIC_OBJS.append(str(_bo))
 
 for _src in (_DEEP_ARM / "IOQcomQRTR.cpp", _DEEP_ARM / "IOQcomQMI.cpp",
-             _DEEP_ARM / "IOQcomICNSS.cpp", _DEEP_ARM / "IOQcomWpaCrypto.cpp", _HARNESS_PATH):
+             _DEEP_ARM / "IOQcomICNSS.cpp", _DEEP_ARM / "IOQcomWpaCrypto.cpp",
+             _DEEP_ARM / "IOQcomSaeCrypto.cpp", _HARNESS_PATH):
     _oo = _TD_PATH / (_src.stem + ".o")
     _cp = subprocess.run(["clang++", *_BASE_FLAGS, "-c", str(_src), "-o", str(_oo)],
                          capture_output=True, text=True)
@@ -2125,6 +2265,15 @@ MUTATIONS = [
     ("M37_skip_skipInitialScan_guard",
      "if (!skipInitialScan) {\n\t\t/* Run initial 2.4G/5G scan",
      "if (true || !skipInitialScan) {\n\t\t/* Run initial 2.4G/5G scan"),
+    ("M38_skip_vdev_start_pmf",
+     "wcnPutLe32(c + 16u, pmfEnabled ? (1u << 1) : 0u);",
+     "wcnPutLe32(c + 16u, 0u);"),
+    ("M39_skip_peer_assoc_pmf",
+     "(usePmf ? kWcnWmiPeerFlagPmf : 0u)",
+     "0u"),
+    ("M40_skip_bip_bcast_check",
+     "if (bcastDa && fJoinPmfActive && fJoinIgtkReady) {",
+     "if (false && bcastDa && fJoinPmfActive && fJoinIgtkReady) {"),
 ]
 
 killed = 0

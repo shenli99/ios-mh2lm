@@ -96,7 +96,7 @@ int main(void) {
     sweet_a80211_fill_card_caps(caps);
     /* bits 2,3,6 -> byte 0 = 0x4c; bits 9,10,14 -> byte 1 = 0x46; bits 17,19 -> byte 2 = 0x0a */
     assert(caps[0] == 0x4cu && caps[1] == 0x46u && caps[2] == 0x0au);
-    assert((caps[9] & 0x08u) == 0u); /* No premature WPA3-SAE bit */
+    assert((caps[9] & 0x08u) == 0x08u); /* W7c WPA3-SAE bit 75 enabled */
 
     /* 3. SCAN_RESULT formatting + rate extraction + callerRoom clamp */
     SweetWifiBss bss;
@@ -133,8 +133,12 @@ int main(void) {
     req.key_cipher = SWEET_A80211_CIPHER_PASSPHRASE;
     req.key_length = 11; memcpy(req.key, "supersecret", 11);
     memcpy(req.bssid, bmac, 6);
-    assert(sweet_a80211_parse_assoc_req(&req, &jreq) == 0 && jreq.security == kSweetWifiSecWpa2);
+    assert(sweet_a80211_parse_assoc_req(&req, &jreq) == 0 && jreq.security == kSweetWifiSecWpa2 && !jreq.useSha256Akm);
     assert(jreq.hasBssid && jreq.passphraseLen == 11 && memcmp(jreq.passphrase, "supersecret", 11) == 0);
+
+    req.auth_upper = SWEET_A80211_AUTH_WPA3_SAE;
+    assert(sweet_a80211_parse_assoc_req(&req, &jreq) == 0 && jreq.security == kSweetWifiSecWpa3Sae && jreq.useSha256Akm);
+    req.auth_upper = 0;
 
     req.key_length = 6; /* too short */
     assert(sweet_a80211_parse_assoc_req(&req, &jreq) == EINVAL);
@@ -218,8 +222,8 @@ int main(void) {
 MUTATIONS = [
     ("M1_wrong_6ghz_filter", "(ch->flags & SWEET_A80211_CH_6GHZ) != 0u", "false"),
     ("M2_wrong_dfs_active", "((flags & kSweetWifiChanFlagPassive) != 0u) ? 0u : SWEET_A80211_CH_ACTIVE", "SWEET_A80211_CH_ACTIVE"),
-    ("M3_wrong_caps_bit", "static const uint8_t kCaps[] = { 2u, 3u, 6u, 9u, 10u, 14u, 17u, 19u };",
-                          "static const uint8_t kCaps[] = { 2u, 3u, 6u, 9u, 10u, 14u, 17u, 20u };"),
+    ("M3_wrong_caps_bit", "static const uint8_t kCaps[] = { 2u, 3u, 6u, 9u, 10u, 14u, 17u, 19u, 75u };",
+                          "static const uint8_t kCaps[] = { 2u, 3u, 6u, 9u, 10u, 14u, 17u, 20u, 75u };"),
     ("M4_skip_room_clamp", "bss->ieLen <= room", "true"),
     ("M5_wrong_rate_div", "(uint32_t)(bss->ies[pos + 2u + i] & 0x7fu) / 2u",
                           "(uint32_t)(bss->ies[pos + 2u + i] & 0x7fu)"),
@@ -231,6 +235,8 @@ MUTATIONS = [
     ("M11_skip_directed_filter", "if (filter->ssidCount == 0u) {", "if (filter->ssidCount >= 0u) { return true; } if (0) {"),
     ("M12_skip_probe_flag", "((bss->flags & kSweetWifiBssFlagProbeResp) != 0u) ? 0x01u : 0x00u", "0x00u"),
     ("M13_leak_hidden_on_bcast", "if (!filter->hasBssid && (bss->flags & kSweetWifiBssFlagHiddenBeacon) != 0u) {", "if (false) {"),
+    ("M14_skip_wpa3_sae_sec", "out->security      = isSae ? kSweetWifiSecWpa3Sae : kSweetWifiSecWpa2;",
+                              "out->security      = kSweetWifiSecWpa2;"),
 ]
 
 def run_test(c_src_text, td, sanitize=True):

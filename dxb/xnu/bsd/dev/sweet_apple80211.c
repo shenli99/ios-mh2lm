@@ -273,10 +273,9 @@ sweet_a80211_fill_card_caps(uint8_t bits13[13])
 {
 	memset(bits13, 0, 13u);
 	/* iOS 16 IO80211 CARD_CAPABILITIES: 13 raw bytes (no leading version word).
-	 * Bits {2,3,6,9,10,14,17,19} = WPA2, AES, AES-CCMP, WME, PM, ShortSlot, ShortPreamble, SGI20.
-	 * Intentionally omits WPA3-SAE (byte 9 bit 3) until Dragonfly is implemented so WPA2/3 APs
-	 * cleanly associate via WPA2-PSK! */
-	static const uint8_t kCaps[] = { 2u, 3u, 6u, 9u, 10u, 14u, 17u, 19u };
+	 * Bits {2,3,6,9,10,14,17,19} = WPA2, AES, AES-CCMP, WME, PM, ShortSlot, ShortPreamble, SGI20;
+	 * Bit 75 (byte 9 bit 3) = WPA3-SAE + 802.11w PMF (W7c Dragonfly P-256). */
+	static const uint8_t kCaps[] = { 2u, 3u, 6u, 9u, 10u, 14u, 17u, 19u, 75u };
 	for (uint32_t i = 0u; i < (uint32_t)sizeof(kCaps); ++i) {
 		bits13[kCaps[i] / 8u] |= (uint8_t)(1u << (kCaps[i] % 8u));
 	}
@@ -342,7 +341,9 @@ sweet_a80211_parse_assoc_req(const struct sweet_a80211_assoc *asked, SweetWifiJo
 	}
 	if (asked->key_cipher == SWEET_A80211_CIPHER_PASSPHRASE &&
 	    asked->key_length >= 8u && asked->key_length <= 63u) {
-		out->security      = kSweetWifiSecWpa2;
+		bool isSae = ((asked->auth_upper & SWEET_A80211_AUTH_WPA3_SAE) != 0u);
+		out->security      = isSae ? kSweetWifiSecWpa3Sae : kSweetWifiSecWpa2;
+		out->useSha256Akm  = isSae;
 		out->passphraseLen = (uint8_t)asked->key_length;
 		memcpy(out->passphrase, asked->key, asked->key_length);
 		return 0;

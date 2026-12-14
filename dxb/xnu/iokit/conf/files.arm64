@@ -92,4 +92,5 @@ iokit/Kernel/arm/IOQcomWcn3990Transport.cpp                       optional iokit
 iokit/Kernel/arm/IOQcomWcn3990Eapol.cpp                           optional iokitcpp
 iokit/Kernel/arm/IOQcomWcn3990Bridge.cpp                          optional iokitcpp
 iokit/Kernel/arm/IOQcomWpaCrypto.cpp                              optional iokitcpp
+iokit/Kernel/arm/IOQcomSaeCrypto.cpp                              optional iokitcpp
 iokit/Kernel/arm/IOQcomWlanInterface.cpp                          optional iokitcpp

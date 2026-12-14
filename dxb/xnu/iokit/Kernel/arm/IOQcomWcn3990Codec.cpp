@@ -984,7 +984,7 @@ bool
 ioQcomWcnEncodeWmiVdevStart(uint32_t vdevId, uint16_t freqMhz, uint16_t bcnInterval,
     uint8_t dtimPeriod, const uint8_t *ssid, uint32_t ssidLen,
     uint8_t *buf, uint32_t cap, uint32_t *lenOut,
-    uint16_t centerFreq1, uint8_t phyMode, bool ht40Plus)
+    uint16_t centerFreq1, uint8_t phyMode, bool ht40Plus, bool pmfEnabled)
 {
 	if (!buf || !lenOut || freqMhz < 2412u || ssidLen > 32u || (ssidLen > 0u && !ssid)) {
 		return false;
@@ -1002,7 +1002,7 @@ ioQcomWcnEncodeWmiVdevStart(uint32_t vdevId, uint16_t freqMhz, uint16_t bcnInter
 	wcnPutLe32(c +  4u, 0u); /* requestor_id */
 	wcnPutLe32(c +  8u, bcnInterval ? (uint32_t)bcnInterval : 100u);
 	wcnPutLe32(c + 12u, dtimPeriod ? (uint32_t)dtimPeriod : 1u);
-	wcnPutLe32(c + 16u, 0u); /* flags */
+	wcnPutLe32(c + 16u, pmfEnabled ? (1u << 1) : 0u); /* WMI_VDEV_START_PMF_ENABLED */
 	wcnPutLe32(c + 20u, ssidLen);
 	if (ssidLen > 0u) memcpy(c + 24u, ssid, ssidLen);
 	/* bcn_tx_rate(56), bcn_tx_power(60), num_noa_descr(64), disable_hw_ack(68) = 0 */

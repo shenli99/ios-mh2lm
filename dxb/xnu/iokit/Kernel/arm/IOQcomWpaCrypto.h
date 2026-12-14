@@ -23,8 +23,9 @@ enum : uint16_t {
 	kWpaEapolTypeKey        = 3u,
 	kWpaKeyDescTypeRsn      = 2u,
 
-	/* IEEE 802.11i Key Information bits (big-endian on wire). */
+	/* IEEE 802.11i / 802.11-2020 Key Information bits (big-endian on wire). */
 	kWpaKeyInfoVerMask      = 0x0007u,
+	kWpaKeyInfoVerSae       = 0u, /* WPA3-SAE AKM-08: KDF-SHA-256 + AES-128-CMAC MIC */
 	kWpaKeyInfoVerHmacSha1  = 2u, /* AES-CCMP + HMAC-SHA1-128 MIC */
 	kWpaKeyInfoVerAesCmac   = 3u, /* AES-CCMP + AES-128-CMAC MIC (SHA-256 AKM) */
 	kWpaKeyInfoPairwise     = (1u << 3),
@@ -83,8 +84,17 @@ bool ioQcomWpaVerifyEapolMic(const uint8_t *ethPayload, uint32_t len,
 bool ioQcomWpaExtractGtkKde(const uint8_t *keyData, uint32_t keyDataLen,
     uint8_t *outGtk, uint32_t outGtkCap, uint32_t *outGtkLen, uint8_t *outKeyIdx);
 
+/* Extract 802.11w IGTK KDE (OUI 00:0f:ac:09: 2B keyId + 6B IPN + 16B IGTK). */
+bool ioQcomWpaExtractIgtkKde(const uint8_t *keyData, uint32_t keyDataLen,
+    uint8_t outIgtk16[16], uint16_t *outKeyId, uint8_t outIpn6[6]);
+
+/* Verify IEEE 802.11w BIP-CMAC-128 MMIE (IE 76, 18 B) on broadcast/multicast mgmt frame. */
+bool ioQcomWpaVerifyBipCmac128(const uint8_t igtk16[16], uint16_t expectedKeyId,
+    const uint8_t *mgmtFrame, uint32_t frameLen);
+
 bool ioQcomWpaBuildRsnIe(bool useSha256Akm, bool pmfCapable,
-    uint8_t *outBuf, uint32_t cap, uint32_t *outLen);
+    uint8_t *outBuf, uint32_t cap, uint32_t *outLen,
+    bool useSaeAkm = false, bool pmfRequired = false, const uint8_t *pmkid16 = NULL);
 
 bool ioQcomWpaBuildEapolM2(const uint8_t replayCounter[8], const uint8_t snonce[32],
     const uint8_t *rsnIe, uint32_t rsnIeLen,

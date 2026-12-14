@@ -138,11 +138,14 @@ static bool
 wpaAes128EcbEncrypt(const uint8_t key16[16], const uint8_t in16[16], uint8_t out16[16])
 {
 	br_aes_ct_cbcenc_keys cx;
+	alignas(4) uint8_t alignedKey[16];
 	uint8_t iv[16];
+	memcpy(alignedKey, key16, 16u);
 	memset(iv, 0, sizeof(iv));
 	memcpy(out16, in16, 16u);
-	br_aes_ct_cbcenc_init(&cx, key16, 16u);
+	br_aes_ct_cbcenc_init(&cx, alignedKey, 16u);
 	br_aes_ct_cbcenc_run(&cx, iv, out16, 16u);
+	wpaZeroMem(alignedKey, sizeof(alignedKey));
 	wpaZeroMem((volatile uint8_t *)&cx, sizeof(cx));
 	return true;
 }
@@ -151,11 +154,14 @@ static bool
 wpaAes128EcbDecrypt(const uint8_t key16[16], const uint8_t in16[16], uint8_t out16[16])
 {
 	br_aes_ct_cbcdec_keys cx;
+	alignas(4) uint8_t alignedKey[16];
 	uint8_t iv[16];
+	memcpy(alignedKey, key16, 16u);
 	memset(iv, 0, sizeof(iv));
 	memcpy(out16, in16, 16u);
-	br_aes_ct_cbcdec_init(&cx, key16, 16u);
+	br_aes_ct_cbcdec_init(&cx, alignedKey, 16u);
 	br_aes_ct_cbcdec_run(&cx, iv, out16, 16u);
+	wpaZeroMem(alignedKey, sizeof(alignedKey));
 	wpaZeroMem((volatile uint8_t *)&cx, sizeof(cx));
 	return true;
 }
@@ -192,7 +198,7 @@ wpaComputeEapolMic(const uint8_t *msg, uint32_t msgLen,
 		wpaZeroMem(d, sizeof(d));
 		return true;
 	}
-	if (keyDescVer == kWpaKeyInfoVerAesCmac) {
+	if (keyDescVer == kWpaKeyInfoVerAesCmac || keyDescVer == kWpaKeyInfoVerSae) {
 		return ioQcomWpaAesCmac128(kck16, tmp, msgLen, outMic16);
 	}
 	return false;
@@ -613,13 +619,86 @@ ioQcomWpaExtractGtkKde(const uint8_t *keyData, uint32_t keyDataLen,
 }
 
 bool
-ioQcomWpaBuildRsnIe(bool useSha256Akm, bool pmfCapable,
-    uint8_t *outBuf, uint32_t cap, uint32_t *outLen)
+ioQcomWpaExtractIgtkKde(const uint8_t *keyData, uint32_t keyDataLen,
+    uint8_t outIgtk16[16], uint16_t *outKeyId, uint8_t outIpn6[6])
 {
-	if (!outBuf || !outLen || cap < 22u) {
+	if (!keyData || !outIgtk16 || !outKeyId) return false;
+	uint32_t pos = 0u;
+	while (pos + 2u <= keyDataLen) {
+		uint8_t elemId = keyData[pos];
+		if (elemId == 0xdd && keyData[pos + 1u] == 0u) break;
+		uint8_t elemLen = keyData[pos + 1u];
+		pos += 2u;
+		if (pos + elemLen > keyDataLen) break;
+		/* IGTK KDE: OUI 00:0f:ac, Data Type 09, 2B KeyID (LE), 6B IPN, 16B IGTK (total elemLen=28). */
+		if (elemId == 0xdd && elemLen == 28u &&
+		    keyData[pos + 0u] == 0x00u && keyData[pos + 1u] == 0x0fu &&
+		    keyData[pos + 2u] == 0xacu && keyData[pos + 3u] == 0x09u) {
+			*outKeyId = (uint16_t)((uint16_t)keyData[pos + 4u] | ((uint16_t)keyData[pos + 5u] << 8));
+			if (outIpn6) memcpy(outIpn6, keyData + pos + 6u, 6u);
+			memcpy(outIgtk16, keyData + pos + 12u, 16u);
+			return true;
+		}
+		pos += elemLen;
+	}
+	return false;
+}
+
+bool
+ioQcomWpaVerifyBipCmac128(const uint8_t igtk16[16], uint16_t expectedKeyId,
+    const uint8_t *mgmtFrame, uint32_t frameLen)
+{
+	/* Minimum: 24B 802.11 mgmt header + 2B fixed body + 18B MMIE (IE 76, len 16). */
+	if (!igtk16 || !mgmtFrame || frameLen < 24u + 18u || frameLen > 244u) {
 		return false;
 	}
-	/* Standard 22-byte RSN IE: CCMP-128 group + CCMP-128 pairwise + PSK (AKM 2 or 6). */
+	const uint8_t *mmie = mgmtFrame + frameLen - 18u;
+	if (mmie[0] != 76u || mmie[1] != 16u) return false;
+	uint16_t keyId = (uint16_t)((uint16_t)mmie[2] | ((uint16_t)mmie[3] << 8));
+	if (keyId != expectedKeyId) return false;
+
+	/* IEEE 802.11-2020 §12.5.4.4 BIP AAD: FC(2, retry/pwr/moredata masked) || A1(6) || A2(6) || A3(6)
+	 * || management body up to MMIE || MMIE(10B hdr+keyId+ipn) || zero(8B). */
+	uint32_t bodyLen = frameLen - 24u;
+	uint32_t aadLen = 20u + bodyLen;
+	uint8_t aad[240];
+	if (aadLen > sizeof(aad)) return false;
+
+	aad[0] = mgmtFrame[0];
+	aad[1] = (uint8_t)(mgmtFrame[1] & ~(0x08u | 0x10u | 0x20u)); /* Mask Retry|PwrMgt|MoreData */
+	memcpy(aad +  2u, mgmtFrame +  4u, 6u); /* A1 */
+	memcpy(aad +  8u, mgmtFrame + 10u, 6u); /* A2 */
+	memcpy(aad + 14u, mgmtFrame + 16u, 6u); /* A3 */
+	memcpy(aad + 20u, mgmtFrame + 24u, bodyLen);
+	memset(aad + aadLen - 8u, 0, 8u); /* Zero MIC field in MMIE */
+
+	uint8_t cmac[16];
+	bool ok = ioQcomWpaAesCmac128(igtk16, aad, aadLen, cmac) &&
+	    wpaConstTimeEq(cmac, mmie + 10u, 8u);
+	wpaZeroMem(cmac, sizeof(cmac));
+	return ok;
+}
+
+bool
+ioQcomWpaBuildRsnIe(bool useSha256Akm, bool pmfCapable,
+    uint8_t *outBuf, uint32_t cap, uint32_t *outLen,
+    bool useSaeAkm, bool pmfRequired, const uint8_t *pmkid16)
+{
+	if (!outBuf || !outLen) {
+		return false;
+	}
+	bool wantPmf = useSaeAkm || pmfRequired || pmfCapable;
+	bool wantMfpr = useSaeAkm || pmfRequired;
+	uint32_t extra = 0u;
+	if (wantPmf) {
+		extra = 2u + (pmkid16 ? 16u : 0u) + 4u; /* PMKID count + [PMKID] + BIP-CMAC-128 GMCS */
+	} else if (pmkid16) {
+		extra = 2u + 16u;
+	}
+	uint32_t total = 22u + extra;
+	if (cap < total) return false;
+
+	/* Standard 22-byte RSN IE base: CCMP-128 group + CCMP-128 pairwise + AKM (2=PSK, 6=PSK-SHA256, 8=SAE). */
 	static const uint8_t kBase[22] = {
 		0x30u, 20u,
 		0x01u, 0x00u,                         /* Version 1 */
@@ -627,17 +706,37 @@ ioQcomWpaBuildRsnIe(bool useSha256Akm, bool pmfCapable,
 		0x01u, 0x00u,                         /* Pairwise count: 1 */
 		0x00u, 0x0fu, 0xacu, 0x04u,           /* Pairwise cipher: CCMP-128 */
 		0x01u, 0x00u,                         /* AKM count: 1 */
-		0x00u, 0x0fu, 0xacu, 0x02u,           /* AKM: PSK (2) or PSK-SHA256 (6) */
+		0x00u, 0x0fu, 0xacu, 0x02u,           /* AKM: PSK (2), PSK-SHA256 (6), or SAE (8) */
 		0x00u, 0x00u                          /* RSN Capabilities */
 	};
 	memcpy(outBuf, kBase, 22u);
-	if (useSha256Akm) {
+	outBuf[1] = (uint8_t)(total - 2u);
+	if (useSaeAkm) {
+		outBuf[19] = 0x08u;
+	} else if (useSha256Akm) {
 		outBuf[19] = 0x06u;
 	}
-	if (pmfCapable) {
-		outBuf[20] = 0x80u; /* MFPC (bit 7) */
+	if (wantPmf) {
+		outBuf[20] = (uint8_t)(0x80u | (wantMfpr ? 0x40u : 0x00u)); /* MFPC (bit 7) | MFPR (bit 6) */
 	}
-	*outLen = 22u;
+	uint32_t pos = 22u;
+	if (wantPmf || pmkid16) {
+		wpaPutLe16(outBuf + pos, pmkid16 ? 1u : 0u);
+		pos += 2u;
+		if (pmkid16) {
+			memcpy(outBuf + pos, pmkid16, 16u);
+			pos += 16u;
+		}
+	}
+	if (wantPmf) {
+		/* Group Management Cipher Suite: 00:0f:ac:06 (BIP-CMAC-128). */
+		outBuf[pos + 0u] = 0x00u;
+		outBuf[pos + 1u] = 0x0fu;
+		outBuf[pos + 2u] = 0xacu;
+		outBuf[pos + 3u] = 0x06u;
+		pos += 4u;
+	}
+	*outLen = pos;
 	return true;
 }
 
