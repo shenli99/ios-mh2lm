@@ -503,10 +503,11 @@ int main(){
      assert(gdscWrites.size() == 1u && gdscWrites[0].first == 0x3000u && gdscWrites[0].second == 0x80000001u);
     }
 
-    /* --- Step D: SweetPanelCoreArcPark lower Display ARC off Turbo --- */
+    /* --- Step D: SweetPanelCoreArcPark lower Display ARC off Turbo to LowSVS
+     * (keeping MMCX >= 64 for live disp_cc_pll0 even when no peer consumer votes!) --- */
     h.m->fLifecycle.phase = SweetPanelCoreArcPark;
     h.m->fCoreParkArcToken = 0;
-    assert(h.m->fRPMh->requestDisplayPower(h.m->fRPMhConsumer, SweetDisplayOff, &h.m->fCoreParkArcToken) == kIOReturnSuccess);
+    assert(h.m->fRPMh->requestDisplayPower(h.m->fRPMhConsumer, SweetDisplayLowSVS, &h.m->fCoreParkArcToken) == kIOReturnSuccess);
     SweetDisplayPowerStatus arcLow = {};
     for(unsigned k = 0; k < 256; ++k){
      h.step();
@@ -514,12 +515,12 @@ int main(){
         arcLow.state == SweetRPMhComplete) break;
     }
     assert(arcLow.state == SweetRPMhComplete && arcLow.result == kIOReturnSuccess && !arcLow.uncertain);
-    assert(arcLow.corner == (cycle == 0u ? SweetDisplayLowSVS : SweetDisplayOff));
-    assert(arcLow.appliedLevels[2] < 384u && arcLow.appliedLevels[1] < 384u);
+    assert(arcLow.corner == SweetDisplayLowSVS);
+    assert(arcLow.appliedLevels[2] == 64u && arcLow.appliedLevels[1] < 384u);
     h.m->fManagedARC = 0;
     h.m->fCoreParkArcToken = 0;
     h.m->fCoreArcParked = true;
-    IOLog("SWEET MDSS CORE: arc-park op=lower own=0 agg=%u applied=%u/%u/%u known=%#x token=%llu\n",
+    IOLog("SWEET MDSS CORE: arc-park op=lower own=1 agg=%u applied=%u/%u/%u known=%#x token=%llu\n",
           (unsigned)arcLow.corner, arcLow.appliedLevels[0], arcLow.appliedLevels[1],
           arcLow.appliedLevels[2], arcLow.known, (unsigned long long)arcLow.token);
 
@@ -623,7 +624,7 @@ int main(){
     if(cycle == 0u){
      assert(hasMsg("SWEET CLOCK: planID=C5 resource=cc2:0x3 consumer=SweetMDSS phase=gdsc-collapse result=0 domain=0 gdscr=0x3000 stopped=0xf users=0 before=0x80000000 want=0x80000001 after=0x1 pwr-on=0 stores=1 "));
      assert(hasMsg("SWEET MDSS CORE: gdsc-park op=collapse domain=0 before=0x80000000 want=0x80000001 after=0x1 pwr-on=0 stores=1 "));
-     assert(hasMsg("SWEET MDSS CORE: arc-park op=lower own=0 agg=1 applied="));
+     assert(hasMsg("SWEET MDSS CORE: arc-park op=lower own=1 agg=1 applied="));
      assert(hasMsg("SWEET MDSS CORE: arc-park op=raise own=4 agg=4 applied="));
      assert(hasMsg("SWEET CLOCK: planID=C5 resource=cc2:0x3 consumer=SweetMDSS phase=gdsc-power-on result=0 domain=0 gdscr=0x3000 before=0x1 want=0 after=0x80000000 pwr-on=1 detail=cold-transition stores=1 "));
      assert(hasMsg("SWEET MDSS CORE: gdsc-park op=power-on domain=0 before=0x1 want=0 after=0x80000000 pwr-on=1 detail=cold-transition stores=1 "));

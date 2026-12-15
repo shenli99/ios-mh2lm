@@ -246,13 +246,26 @@ IOReturn SweetMDSS::beginLifecycle(unsigned op,SweetScanoutPool *pool,uint64_t *
   bool collapsedWake=poweredDown && parked && fLifecycleSupplyCycle && fCoreGdscCollapsed && fCoreArcParked && fCoreQuiescentParked;
   bool quiescentWake=!collapsedWake && poweredDown && parked && fLifecycleSupplyCycle && fCoreQuiescentParked;
   if (collapsedWake) {
-   /* L1-3 wake admission: MDSS Core GDSC is collapsed, ARC is lowered, branch=0
-    * is OFF and CN0=0, so verify DISPCC-only coreReadyCollapsed() and software
-    * state with ZERO 0xae00000 (MDSS/DSI) reads. */
-   if (fScanoutState!=SweetScanoutActive || fManagedState!=ManagedParked ||
-       fManagedClock || fManagedBandwidth || fManagedConfigBandwidth || fManagedARC || fNoCClockToken || fManagedToken ||
-       fLinkPhase!=LinkDormant || fHostPhase!=HostDormant || fLinkSuspendedMask!=linkParkedMask() ||
-       !displayClientsValid() || !lifecyclePanelRailsValid() || !coreReadyCollapsed()) return kIOReturnNotReady;
+   /* L1-3 wake admission: MDSS Core GDSC is collapsed, ARC is lowered to
+    * LowSVS (retaining MMCX for live disp_cc_pll0), branch=0 is OFF and
+    * CN0=0, so verify DISPCC-only coreReadyCollapsed() and software state
+    * with ZERO 0xae00000 (MDSS/DSI) reads. */
+   bool swOk=fScanoutState==SweetScanoutActive && fManagedState==ManagedParked &&
+       !fManagedClock && !fManagedBandwidth && !fManagedConfigBandwidth && !fManagedARC && !fNoCClockToken && !fManagedToken &&
+       fLinkPhase==LinkDormant && fHostPhase==HostDormant && fLinkSuspendedMask==linkParkedMask();
+   bool cliOk=swOk && displayClientsValid();
+   bool railOk=cliOk && lifecyclePanelRailsValid();
+   bool coreOk=railOk && coreReadyCollapsed();
+   if (!coreOk) {
+    SweetDispPllQuery p0={},p1={}; SweetDispDomainQuery dq={};
+    (void)sweet_disp_pll_door_query(kSweetDispPll0,&p0);
+    (void)sweet_disp_pll_door_query(kSweetDispPll1,&p1);
+    (void)sweet_disp_domain_door_query(kSweetDispDomainMdssCoreGdsc,&dq);
+    SWEET_LOG_ERROR("SWEET PANEL: collapsed-wake rejected sw=%u cli=%u rail=%u core=%u gdsc=%#x p0=%#x/%u p1=%#x/%x\n",
+        swOk?1u:0u,cliOk?1u:0u,railOk?1u:0u,coreOk?1u:0u,
+        dq.gdscr,p0.mode,p0.ready?1u:0u,p1.mode,p1.lVal);
+    return kIOReturnNotReady;
+   }
   } else if (quiescentWake) {
    /* L1-2 wake admission: branch=0 (AHB) is OFF and CN0=0, so verify DISPCC-only
     * coreReadyQuiescent() and software state with ZERO 0xae00000 (MDSS/DSI) reads. */
@@ -544,7 +557,11 @@ void SweetMDSS::advanceLifecycle(void)
    finishLifecycle(grc,"core GDSC collapse failed");publishLifecycle();return;
   }
   fCoreParkArcToken=0;
-  IOReturn arcRc=fRPMh->requestDisplayPower(fRPMhConsumer,SweetDisplayOff,&fCoreParkArcToken);
+  /* SM8150 dispcc-sm8150.c: disp_cc_pll0 (1380 MHz, C6-10 inherited/unparked)
+   * and disp_cc_pll1 standby retention live on vdd_mm (mmcx.lvl). Lower display
+   * ARC from Turbo to LowSVS (not Off) so MMCX never collapses out from under
+   * live disp_cc_pll0 when no peer consumer holds an ARC vote. */
+  IOReturn arcRc=fRPMh->requestDisplayPower(fRPMhConsumer,SweetDisplayLowSVS,&fCoreParkArcToken);
   if (arcRc!=kIOReturnSuccess || !fCoreParkArcToken) {
    fCoreParkArcToken=0;
    finishLifecycle(arcRc ? arcRc : kIOReturnIOError,"core ARC park lower admission failed");publishLifecycle();return;
@@ -560,13 +577,13 @@ void SweetMDSS::advanceLifecycle(void)
    finishLifecycle(rc ? rc : kIOReturnIOError,"core ARC park lower failed");return;
   }
   if (st.state!=SweetRPMhComplete) return;
-  if (st.result!=kIOReturnSuccess || st.corner>=SweetDisplayTurbo) {
+  if (st.result!=kIOReturnSuccess || st.corner<SweetDisplayLowSVS || st.corner>=SweetDisplayTurbo) {
    finishLifecycle(st.result ? st.result : kIOReturnIOError,"core ARC park lower proof absent");return;
   }
   fManagedARC=0;fCoreParkArcToken=0;fCoreArcParked=true;
   setProperty("SweetDisplayCoreArcParked",true);
-  SWEET_LOG_INFO("SWEET MDSS CORE: arc-park op=lower own=0 agg=%u applied=%u/%u/%u known=%#x token=%llu\n",
-      (unsigned)st.corner,st.appliedLevels[0],st.appliedLevels[1],st.appliedLevels[2],
+  SWEET_LOG_INFO("SWEET MDSS CORE: arc-park op=lower own=%u agg=%u applied=%u/%u/%u known=%#x token=%llu\n",
+      (unsigned)SweetDisplayLowSVS,(unsigned)st.corner,st.appliedLevels[0],st.appliedLevels[1],st.appliedLevels[2],
       st.known,(unsigned long long)st.token);
   finishLifecycle(kIOReturnSuccess,"core GDSC/ARC/clocks/PLL1/RSC/CN0 parked");
   publishLifecycle();return;
