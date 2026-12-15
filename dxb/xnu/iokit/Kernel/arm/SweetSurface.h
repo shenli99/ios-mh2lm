@@ -43,6 +43,9 @@ public:
 	bool                      scanoutPrepared; /* D2: prepare(kIODirectionInOut) active */
 	int8_t                    scanoutPoolSlot; /* D2b: pre-reserved ZC pool slot, or -1 */
 	volatile uint32_t         drawn;           /* G3: latest GPU fence writing this surface (0 = idle) */
+	volatile uint32_t         gpuDirty;        /* G6: GPU wrote DRAM since last CPU D-cache invalidate */
+	uint32_t                  origPixelFormat; /* diagnostic: requested format before downgrade */
+	uint32_t                  purgeable;       /* IOSurfaceSetPurgeable state */
 
 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
 	void free() APPLE_KEXT_OVERRIDE;

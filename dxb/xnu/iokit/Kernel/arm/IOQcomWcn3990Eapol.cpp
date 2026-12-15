@@ -164,7 +164,7 @@ IOQcomWcn3990::handleEapolRx(const uint8_t *ethFrame, uint32_t ethLen, bool isRe
 			/* Strict lock order fStateLock -> fTxLock: check if M4 TX already completed. */
 			IOLockLock(fTxLock);
 			bool m4Cleared = (m4MsduId < kWcnHttTxSlots &&
-			    (fHttTxInFlightMask & (1ULL << m4MsduId)) == 0ULL);
+			    (fHttTxInFlightBits[m4MsduId >> 6] & (1ULL << (m4MsduId & 63u))) == 0ULL);
 			IOLockUnlock(fTxLock);
 			if (m4Cleared) {
 				fJoinM4TxDone = true;

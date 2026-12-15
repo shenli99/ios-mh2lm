@@ -376,6 +376,7 @@ IOQcomAdrenoUserClient::hwAttachSurfaceDrawn(void *surfaceOpaque, uint32_t fence
 	if (surfaceOpaque && fence != 0u) {
 		SweetSurface *s = (SweetSurface *)surfaceOpaque;
 		__atomic_store_n(&s->drawn, fence, __ATOMIC_RELEASE);
+		__atomic_store_n(&s->gpuDirty, 1u, __ATOMIC_RELEASE);
 	}
 #else
 	(void)surfaceOpaque; (void)fence;
@@ -408,8 +409,10 @@ IOQcomAdrenoUserClient::hwReleaseSurface(void *surfaceOpaque)
 void
 IOQcomAdrenoUserClient::hwCleanCpuCache(const void *va, size_t len)
 {
+	/* Use dc civac (clean + invalidate) so non-coherent Adreno 640 writes in DRAM
+	 * are never masked by stale resident ARM64 CPU D-cache lines on later reads. */
 	if (fGpu && va && len > 0u) {
-		fGpu->hwCleanDmaRange(va, len);
+		fGpu->hwInvalidateDmaRange(va, len);
 	}
 }
 
@@ -717,12 +720,18 @@ IOQcomAdrenoUserClient::handleGemCpuPrep(QcomGpuGemCpuPrep *req)
 		return kIOReturnBadArgument;
 	}
 	uint32_t fence = slot->fence;
+	void *cpuVa = slot->surfaceOpaque ? slot->cpuVa : NULL;
+	size_t flushSz = slot->surfaceOpaque ? (size_t)slot->flushSize : 0u;
 	IOLockUnlock(fLock);
 
-	if (fence == 0u || (req->op & kMsmPrepNoSync) != 0u) {
-		return kIOReturnSuccess;
+	IOReturn rc = kIOReturnSuccess;
+	if (fence != 0u && (req->op & kMsmPrepNoSync) == 0u) {
+		rc = fGpu->waitFenceDeadlineNs(fence, gpuTimespecToNs(req->timeout));
 	}
-	return fGpu->waitFenceDeadlineNs(fence, gpuTimespecToNs(req->timeout));
+	if (rc == kIOReturnSuccess && cpuVa && flushSz > 0u) {
+		hwCleanCpuCache(cpuVa, flushSz);
+	}
+	return rc;
 }
 
 IOReturn

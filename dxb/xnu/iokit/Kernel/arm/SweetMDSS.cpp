@@ -248,6 +248,8 @@ class SweetMDSS : public SweetDisplayBackend {
  SweetScanoutStatus fScanoutStatus;
  /* D1 hardware A/B page-flip + PP0_TX_DONE completion + D3 per-frame kickoff (under fGate). */
  bool fFlipEnabled, fFlipInFlight, fFlipLatched, fFlipFallback;
+ bool fDeferredBrightnessPending;
+ uint32_t fDeferredBrightnessLevel;
  bool fKickoffEnabled, fKickoffActive, fKickoffFallback;
  uint64_t fActiveScanoutPA, fFlipPendingPA, fFlipNextSeq, fFlipPendingSeq, fFlipCompletedSeq;
  uint64_t fFlipSubmitFrame, fFlipLatchFrame, fFlipDeadlineNs;
@@ -1218,6 +1220,18 @@ IOReturn SweetMDSS::brightnessAction(OSObject *owner,void *arg,void *,void *,voi
  SweetMDSS *s=(SweetMDSS *)owner;
  if (!s->fAccepting || s->isInactive() || s->fDsiPoisoned) return kIOReturnNotReady;
  uint32_t level=*(uint32_t *)arg;
+ /*
+  * When a 60 Hz hardware page flip is actively transferring pixels to the panel,
+  * defer DCS 0x51 until PP0_TX_DONE (completeFlipLocked) instead of pausing TE
+  * and busy-waiting up to 16 ms inside dp_dcs_write() while holding fGate.
+  */
+ if (s->fFlipEnabled && s->fFlipInFlight && !s->lifecycleBlocked() && !s->dsiBusy()) {
+  s->fDeferredBrightnessLevel=level;
+  s->fDeferredBrightnessPending=true;
+  s->fPanelBrightnessTarget=level;
+  return kIOReturnSuccess;
+ }
+ s->fDeferredBrightnessPending=false;
  const uint32_t words[2]={0xc0390003u,
      0xff000051u | ((level >> 8) << 8) | ((level & 0xffu) << 16)};
  IOReturn rc=writeAction(s,(void *)words,(void *)(uintptr_t)2,(void *)(uintptr_t)1,NULL);
@@ -1284,6 +1298,7 @@ SweetMDSS::stopAction(OSObject *owner,void *,void *,void *,void *)
 {
  SweetMDSS *self=(SweetMDSS *)owner;
  self->fAccepting=false;
+ self->fDeferredBrightnessPending=false;
  if (self->fLifecycleEnabled && self->fLifecycle.token)
   self->finishLifecycle(kIOReturnAborted,"provider stopped",true);
  if (self->fLifecycleTimer) self->fLifecycleTimer->cancelTimeout();

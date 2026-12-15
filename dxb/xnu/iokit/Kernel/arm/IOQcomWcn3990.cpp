@@ -22,8 +22,10 @@ IOQcomWcn3990::IOQcomWcn3990(void)
       fDataRxZeroCopy(0u),
       fHostChunkCount(0u),
       fHttRxWriteIdx(0u),
-      fHttTxInFlightMask(0ULL),
+      fHttTxInFlightCount(0u),
+      fHttTxNextSlot(0u),
       fHttTxIdle(true),
+      fHttTxHasSpace(true),
       fMgmtTxNextSlot(0u),
       fMgmtSeqNum(1u),
       fScanNextId(1u),
@@ -175,7 +177,8 @@ IOQcomWcn3990::IOQcomWcn3990(void)
 	memset(&fHttRxIdxDma, 0, sizeof(fHttRxIdxDma));
 	memset(fHttRxBufChunks, 0, sizeof(fHttRxBufChunks));
 	memset(&fHttFragDescDma, 0, sizeof(fHttFragDescDma));
-	memset(&fHttTxBufDma, 0, sizeof(fHttTxBufDma));
+	memset(fHttTxBufChunks, 0, sizeof(fHttTxBufChunks));
+	memset(fHttTxInFlightBits, 0, sizeof(fHttTxInFlightBits));
 	memset(&fMgmtTxBufDma, 0, sizeof(fMgmtTxBufDma));
 	memset(fHostChunksDma, 0, sizeof(fHostChunksDma));
 	memset(fHostChunks, 0, sizeof(fHostChunks));
@@ -226,7 +229,7 @@ IOQcomWcn3990::resolveWaitTarget(const bool *flag, WcnWaitDomain *domOut, IOLock
 {
 	WcnWaitDomain dom = kWcnWaitCtrl;
 	IOLock *lk = fStateLock;
-	if (flag == &fWmiHasCredits || flag == &fHttTxIdle) {
+	if (flag == &fWmiHasCredits || flag == &fHttTxIdle || flag == &fHttTxHasSpace) {
 		dom = kWcnWaitTx;
 		lk  = fTxLock;
 	} else if (flag == &fScanCompleted || flag == &fScanHwDone) {
@@ -1184,7 +1187,7 @@ IOQcomWcn3990::leaveNetwork(void)
 		/* 1. Drain any in-flight HTT data TX slots event-driven before VDEV/peer teardown. */
 		(void)waitFlag(&fHttTxIdle, 300u);
 		IOLockLock(fTxLock);
-		txRem = fHttTxInFlightMask;
+		txRem = (uint64_t)fHttTxInFlightCount;
 		IOLockUnlock(fTxLock);
 	}
 	if (hadPeer && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {

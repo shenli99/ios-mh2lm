@@ -626,7 +626,12 @@ IOQcomWcn3990::handleHttRx(const uint8_t *payload, uint32_t len)
 			IOLockLock(fTxLock);
 			for (uint32_t i = 0u; i < cnt; ++i) {
 				if (ids[i] < kWcnHttTxSlots) {
-					fHttTxInFlightMask &= ~(1ULL << ids[i]);
+					uint32_t w = ids[i] >> 6;
+					uint64_t bit = 1ULL << (ids[i] & 63u);
+					if ((fHttTxInFlightBits[w] & bit) != 0ULL) {
+						fHttTxInFlightBits[w] &= ~bit;
+						if (fHttTxInFlightCount > 0u) fHttTxInFlightCount--;
+					}
 				}
 				if (m4Id != 0xffffu && ids[i] == m4Id) {
 					m4Hit = true;
@@ -634,7 +639,11 @@ IOQcomWcn3990::handleHttRx(const uint8_t *payload, uint32_t len)
 				fDataTxCompleted++;
 				if (status != 0u) fDataTxErrors++;
 			}
-			if (fHttTxInFlightMask == 0ULL && !fHttTxIdle) {
+			if (fHttTxInFlightCount < kWcnHttTxSlots && !fHttTxHasSpace) {
+				fHttTxHasSpace = true;
+				wakeTx = true;
+			}
+			if (fHttTxInFlightCount == 0u && !fHttTxIdle) {
 				fHttTxIdle = true;
 				wakeTx = true;
 			}
@@ -756,15 +765,20 @@ IOQcomWcn3990::freeHttResources(void)
 {
 	if (!fIcnss) return;
 	if (fMgmtTxBufDma.size   != 0u) fIcnss->freeDma(&fMgmtTxBufDma);
-	if (fHttTxBufDma.size    != 0u) fIcnss->freeDma(&fHttTxBufDma);
+	for (uint32_t c = 0u; c < kWcnHttTxBufChunkCount; ++c) {
+		if (fHttTxBufChunks[c].size != 0u) fIcnss->freeDma(&fHttTxBufChunks[c]);
+	}
 	if (fHttFragDescDma.size != 0u) fIcnss->freeDma(&fHttFragDescDma);
 	for (uint32_t c = 0u; c < kWcnHttRxBufChunkCount; ++c) {
 		if (fHttRxBufChunks[c].size != 0u) fIcnss->freeDma(&fHttRxBufChunks[c]);
 	}
 	if (fHttRxIdxDma.size    != 0u) fIcnss->freeDma(&fHttRxIdxDma);
 	if (fHttRxRingDma.size   != 0u) fIcnss->freeDma(&fHttRxRingDma);
-	fHttTxInFlightMask = 0ULL;
+	memset(fHttTxInFlightBits, 0, sizeof(fHttTxInFlightBits));
+	fHttTxInFlightCount = 0u;
+	fHttTxNextSlot = 0u;
 	fHttTxIdle = true;
+	fHttTxHasSpace = true;
 	fHttRxWriteIdx = 0u;
 }
 
@@ -789,15 +803,17 @@ IOQcomWcn3990::setupHtt(void)
 	}
 	rc = fIcnss->allocDma(20480u, &fHttFragDescDma);
 	if (rc != kIOReturnSuccess) goto fail;
-	rc = fIcnss->allocDma((size_t)kWcnHttTxSlots * kWcnCeBufSize, &fHttTxBufDma);
-	if (rc != kIOReturnSuccess) goto fail;
+	for (uint32_t c = 0u; c < kWcnHttTxBufChunkCount; ++c) {
+		rc = fIcnss->allocDma((size_t)kWcnHttTxBufsPerChunk * kWcnCeBufSize, &fHttTxBufChunks[c]);
+		if (rc != kIOReturnSuccess) goto fail;
+		memset(fHttTxBufChunks[c].va, 0, fHttTxBufChunks[c].size);
+	}
 	rc = fIcnss->allocDma((size_t)kWcnMgmtTxSlots * kWcnCeBufSize, &fMgmtTxBufDma);
 	if (rc != kIOReturnSuccess) goto fail;
 
 	memset(fHttRxRingDma.va, 0, fHttRxRingDma.size);
 	memset(fHttRxIdxDma.va, 0, fHttRxIdxDma.size);
 	memset(fHttFragDescDma.va, 0, fHttFragDescDma.size);
-	memset(fHttTxBufDma.va, 0, fHttTxBufDma.size);
 	memset(fMgmtTxBufDma.va, 0, fMgmtTxBufDma.size);
 
 	{
@@ -868,28 +884,48 @@ IOReturn
 IOQcomWcn3990::sendHttTxFrame(const uint8_t *frame, uint32_t len, uint8_t pktType,
     uint8_t extTid, bool noEncrypt, uint16_t offchanFreq, uint16_t *msduIdOut)
 {
-	if (!frame || len == 0u || len > 1600u || !fHttTxBufDma.va || !fHttFragDescDma.va ||
+	if (!frame || len == 0u || len > 1600u || !fHttTxBufChunks[0].va || !fHttFragDescDma.va ||
 	    fHttEid == 0u || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
 		return kIOReturnNotReady;
 	}
 	if (fPipes[4].initialized) serviceCePipe(4u);
 
 	uint32_t slot = kWcnHttTxSlots;
-	IOLockLock(fTxLock);
-	for (uint32_t i = 0u; i < kWcnHttTxSlots; ++i) {
-		if ((fHttTxInFlightMask & (1ULL << i)) == 0ULL) {
-			fHttTxInFlightMask |= (1ULL << i);
-			fHttTxIdle = false;
-			slot = i;
-			break;
+	for (uint32_t attempt = 0u; attempt < 2u; ++attempt) {
+		IOLockLock(fTxLock);
+		uint32_t start = fHttTxNextSlot;
+		for (uint32_t n = 0u; n < kWcnHttTxSlots; ++n) {
+			uint32_t cand = (start + n) & (kWcnHttTxSlots - 1u);
+			uint32_t w = cand >> 6;
+			uint64_t bit = 1ULL << (cand & 63u);
+			if ((fHttTxInFlightBits[w] & bit) == 0ULL) {
+				fHttTxInFlightBits[w] |= bit;
+				fHttTxInFlightCount++;
+				fHttTxNextSlot = (cand + 1u) & (kWcnHttTxSlots - 1u);
+				fHttTxIdle = false;
+				if (fHttTxInFlightCount >= kWcnHttTxSlots) {
+					fHttTxHasSpace = false;
+				}
+				slot = cand;
+				break;
+			}
 		}
+		if (slot >= kWcnHttTxSlots) {
+			fHttTxHasSpace = false;
+		}
+		IOLockUnlock(fTxLock);
+		if (slot < kWcnHttTxSlots || attempt == 1u) break;
+		/* Event-driven backpressure on HTT_T2H_TX_COMPL_IND (zero IOSleep). */
+		(void)waitFlag(&fHttTxHasSpace, 20u);
+		if (fPipes[4].initialized) serviceCePipe(4u);
 	}
-	IOLockUnlock(fTxLock);
 	if (slot >= kWcnHttTxSlots) return kIOReturnNoSpace;
 	if (msduIdOut) *msduIdOut = (uint16_t)slot;
 
-	uint8_t *bufVa = (uint8_t *)fHttTxBufDma.va + (size_t)slot * kWcnCeBufSize;
-	uint64_t bufIova = fHttTxBufDma.iova + (uint64_t)slot * kWcnCeBufSize;
+	uint32_t txChunk = slot / kWcnHttTxBufsPerChunk;
+	uint32_t txOff   = slot % kWcnHttTxBufsPerChunk;
+	uint8_t *bufVa   = (uint8_t *)fHttTxBufChunks[txChunk].va + (size_t)txOff * kWcnCeBufSize;
+	uint64_t bufIova = fHttTxBufChunks[txChunk].iova + (uint64_t)txOff * kWcnCeBufSize;
 	memcpy(bufVa, frame, len);
 
 	uint64_t fragOrBufPaddr = bufIova;
@@ -910,16 +946,28 @@ IOQcomWcn3990::sendHttTxFrame(const uint8_t *frame, uint32_t len, uint8_t pktTyp
 	    fragOrBufPaddr, 0xffffu, offchanFreq, frame, len,
 	    httPayload, (uint32_t)sizeof(httPayload), &httLen)) {
 		IOLockLock(fTxLock);
-		fHttTxInFlightMask &= ~(1ULL << slot);
-		if (fHttTxInFlightMask == 0ULL) fHttTxIdle = true;
+		uint32_t w = slot >> 6;
+		uint64_t bit = 1ULL << (slot & 63u);
+		if ((fHttTxInFlightBits[w] & bit) != 0ULL) {
+			fHttTxInFlightBits[w] &= ~bit;
+			if (fHttTxInFlightCount > 0u) fHttTxInFlightCount--;
+		}
+		fHttTxHasSpace = (fHttTxInFlightCount < kWcnHttTxSlots);
+		if (fHttTxInFlightCount == 0u) fHttTxIdle = true;
 		IOLockUnlock(fTxLock);
 		return kIOReturnBadArgument;
 	}
 	IOReturn rc = htcSend(fHttEid, 4u, httPayload, httLen);
 	if (rc != kIOReturnSuccess) {
 		IOLockLock(fTxLock);
-		fHttTxInFlightMask &= ~(1ULL << slot);
-		if (fHttTxInFlightMask == 0ULL) fHttTxIdle = true;
+		uint32_t w = slot >> 6;
+		uint64_t bit = 1ULL << (slot & 63u);
+		if ((fHttTxInFlightBits[w] & bit) != 0ULL) {
+			fHttTxInFlightBits[w] &= ~bit;
+			if (fHttTxInFlightCount > 0u) fHttTxInFlightCount--;
+		}
+		fHttTxHasSpace = (fHttTxInFlightCount < kWcnHttTxSlots);
+		if (fHttTxInFlightCount == 0u) fHttTxIdle = true;
 		IOLockUnlock(fTxLock);
 		return rc;
 	}

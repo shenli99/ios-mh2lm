@@ -50,9 +50,30 @@ enum {
 	kSweetSurfaceCreate             = 0,
 	kSweetSurfaceLookup             = 4,
 	kSweetSurfaceLimits             = 13,
+	kSweetSurfaceSetPurgeable       = 20,
 	kSweetSurfaceLookupFromPort     = 34,
 	kSweetSurfaceCreatePort         = 35,
 };
+
+static inline void
+sweet_surface_dc_civac(const void *va, size_t len)
+{
+#if defined(__aarch64__)
+	if (va != NULL && len > 0u) {
+		const uintptr_t line = 64u;
+		uintptr_t p   = (uintptr_t)va & ~(line - 1u);
+		uintptr_t end = (uintptr_t)va + len;
+		__asm__ volatile("dsb sy" ::: "memory");
+		while (p < end) {
+			__asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+			p += line;
+		}
+		__asm__ volatile("dsb sy" ::: "memory");
+	}
+#else
+	(void)va; (void)len;
+#endif
+}
 
 enum {
 	kSweetSurfaceTrapIncrementUse   = 0,
@@ -415,6 +436,9 @@ sweet_surface_alloc(void)
 	}
 	s->scanoutPoolSlot = -1;
 	s->drawn = 0u;
+	s->gpuDirty = 0u;
+	s->origPixelFormat = 0u;
+	s->purgeable = 0u;
 	s->state = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
 	    kIODirectionInOut | kIOMemoryKernelUserShared, page_size, page_size);
 	if (s->state == NULL) {
@@ -499,6 +523,7 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
 	s->elementWidth = (uint8_t)sweet_dict_u32(props, "IOSurfaceElementWidth", 1);
 	s->elementHeight = (uint8_t)sweet_dict_u32(props, "IOSurfaceElementHeight", 1);
 	s->pixelFormat = sweet_dict_u32(props, "IOSurfacePixelFormat", 0);
+	s->origPixelFormat = s->pixelFormat;
 	s->cacheMode = sweet_dict_u32(props, "IOSurfaceCacheMode", 0);
 	s->offset = sweet_dict_u32(props, "IOSurfaceOffset", 0);
 	/*
@@ -989,6 +1014,9 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 			ret = kIOReturnNoMemory;
 		} else {
 			bzero(mem->getBytesNoCopy(), s->allocSize);
+			/* Flush & evict dirty zero lines from CPU D-cache so non-coherent Adreno 640
+			 * renders can never be clobbered by later CPU cache evictions. */
+			sweet_surface_dc_civac(mem->getBytesNoCopy(), s->allocSize);
 			s->memory = mem;
 			s->mapCache = kIOMapDefaultCache;
 			if (!sweet_surface_publish(s)) {
@@ -1009,8 +1037,8 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 		sweet_surface_creates_logged++;
 		uint32_t displayable = props->getObject("IOSurfaceIsDisplayable") != NULL;
 		uint32_t gpu = props->getObject("IOSurfaceIsGPUAddressable") != NULL;
-		IOLog("SWEET SURF: %s create id %u parent %u %ux%u fmt 0x%x bpe %u bpr %u planes %u size %u alloc %u cache %#x offset %u displayable=%u gpu=%u keys %u -> 0x%x\n",
-		    name, s->id, s->parentID, s->width, s->height, s->pixelFormat, s->bytesPerElement,
+		IOLog("SWEET SURF: %s create id %u parent %u %ux%u fmt 0x%x(req 0x%x) bpe %u bpr %u planes %u size %u alloc %u cache %#x offset %u displayable=%u gpu=%u keys %u -> 0x%x\n",
+		    name, s->id, s->parentID, s->width, s->height, s->pixelFormat, s->origPixelFormat, s->bytesPerElement,
 		    s->bytesPerRow, s->planeCount, s->allocSize, s->allocSize, s->cacheMode,
 		    s->offset, displayable, gpu, props->getCount(), ret);
 	}
@@ -1063,6 +1091,28 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		OSSafeReleaseNULL(obj);
 		sweet_surf_log_once("sel", selector);
 		return ret;
+	}
+	case kSweetSurfaceSetPurgeable: {
+		if (args->scalarInputCount < 2) {
+			return kIOReturnBadArgument;
+		}
+		SweetSurface *s = sweet_surface_copy((uint32_t)arg0);
+		if (s == NULL) {
+			return kIOReturnNotFound;
+		}
+		IOLockLock(sweet_surface_lock);
+		uint32_t oldState = s->purgeable;
+		if (args->scalarInput[1] != 3u) {
+			s->purgeable = (uint32_t)args->scalarInput[1];
+		}
+		IOLockUnlock(sweet_surface_lock);
+		if (args->scalarOutputCount >= 1) {
+			args->scalarOutput[0] = oldState;
+			args->scalarOutputCount = 1;
+		}
+		s->release();
+		sweet_surf_log_once("sel", selector);
+		return kIOReturnSuccess;
 	}
 	case kSweetSurfaceCreatePort: {
 		SweetSurface *s = sweet_surface_copy((uint32_t)arg0);
@@ -1133,6 +1183,16 @@ IOSurfaceRootUserClient::trapLock(void *id, __unused void *options, void *seedOu
 	if (s == NULL) {
 		return kIOReturnNotFound;
 	}
+	/* If Adreno 640 (non-coherent SMMU) wrote this surface in DRAM, wait for the
+	 * GPU fence and invalidate stale ARM64 CPU D-cache lines before CPU reads/writes. */
+	if (__atomic_load_n(&s->gpuDirty, __ATOMIC_ACQUIRE) != 0u) {
+		(void)s->waitDrawn(500u);
+		uintptr_t kva = s->kernelAddress();
+		if (kva != 0u && s->allocSize > 0u) {
+			sweet_surface_dc_civac((const void *)kva, s->allocSize);
+		}
+		__atomic_store_n(&s->gpuDirty, 0u, __ATOMIC_RELEASE);
+	}
 	IOReturn ret = sweet_surface_seed_out(s, seedOut, false);
 	s->release();
 	return ret;
@@ -1146,8 +1206,16 @@ IOSurfaceRootUserClient::trapUnlock(void *id, void *options, void *seedOut,
 	if (s == NULL) {
 		return kIOReturnNotFound;
 	}
-	IOReturn ret = sweet_surface_seed_out(s, seedOut,
-	    !((uintptr_t)options & kIOSurfaceLockReadOnly));
+	const bool writable = !((uintptr_t)options & kIOSurfaceLockReadOnly);
+	if (writable) {
+		/* Flush CPU writes (e.g. WebKit CoreText glyphs) to DRAM & evict CPU lines
+		 * before bumping seed so non-coherent GPU immediately sees fresh pixels. */
+		uintptr_t kva = s->kernelAddress();
+		if (kva != 0u && s->allocSize > 0u) {
+			sweet_surface_dc_civac((const void *)kva, s->allocSize);
+		}
+	}
+	IOReturn ret = sweet_surface_seed_out(s, seedOut, writable);
 	s->release();
 	return ret;
 }

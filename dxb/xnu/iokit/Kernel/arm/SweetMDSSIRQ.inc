@@ -230,6 +230,13 @@ SweetMDSS::completeFlipLocked(const vm_offset_t top)
   fKickoffActive=true;
   SWEET_LOG_INFO("SWEET MDSS KICK: planID=D3 phase=enable autorefresh=0 ctl-start=1\n");
  }
+ /* Flush any brightness slider update coalesced during this frame right at
+  * PP0_TX_DONE vblank start (line idle, DSI idle -> 0 us wait, 0 dropped frames). */
+ if (fDeferredBrightnessPending && !lifecycleBlocked() && !dsiBusy()) {
+  uint32_t lvl=fDeferredBrightnessLevel;
+  fDeferredBrightnessPending=false;
+  (void)brightnessAction(this,&lvl,NULL,NULL,NULL);
+ }
 }
 void
 SweetMDSS::pauseIRQ(void)
@@ -255,6 +262,7 @@ SweetMDSS::pauseIRQ(void)
   dp_wr(tear,8,MDSS_RDPTR_BIT);
  }
  fFlipInFlight=false; fFlipLatched=false; fKickoffActive=false;
+ fDeferredBrightnessPending=false;
  __atomic_store_n(&gMdssPanicDisplayOn,0u,__ATOMIC_RELEASE);
  if (fIrqPhase==2 && fIrqTimer) fIrqTimer->cancelTimeout();
  if (fWindowFrames) reportIRQ(true);

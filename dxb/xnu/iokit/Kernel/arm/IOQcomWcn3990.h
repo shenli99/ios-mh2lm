@@ -47,7 +47,9 @@ enum : uint32_t {
 	kWcnHttRxBufSize            = 1920u, /* HTT_RX_BUF_SIZE (multiple of 128B) */
 	kWcnHttFragDescCount        = 256u,  /* 256 * 72B = 18432B in 20KiB DMA */
 	kWcnHttFragDescSize64       = 72u,   /* sizeof(struct htt_msdu_ext_desc_64) */
-	kWcnHttTxSlots              = 64u,   /* 64 * 2048B = 128KiB contiguous DMA */
+	kWcnHttTxSlots              = 256u,  /* 4 x 64 * 2048B = 512KiB in 128KiB DMA chunks */
+	kWcnHttTxBufChunkCount      = 4u,
+	kWcnHttTxBufsPerChunk       = 64u,   /* 128 KiB contiguous per DMA chunk */
 	kWcnMgmtTxSlots             = 16u,   /* 16 * 2048B = 32KiB contiguous DMA */
 	kWcnHttRxDescSize           = 360u,  /* sizeof(struct htt_rx_desc) on WCN3990 (0x168) */
 	kWcnHttRxAttnOff            = 4u,    /* offsetof(htt_rx_desc, attention.flags) */
@@ -806,14 +808,17 @@ private:
 	IOQcomIcnssDmaBuf fHttRxIdxDma;
 	IOQcomIcnssDmaBuf fHttRxBufChunks[kWcnHttRxBufChunkCount];
 	IOQcomIcnssDmaBuf fHttFragDescDma;
-	IOQcomIcnssDmaBuf fHttTxBufDma;
+	IOQcomIcnssDmaBuf fHttTxBufChunks[kWcnHttTxBufChunkCount];
 	IOQcomIcnssDmaBuf fMgmtTxBufDma;
 	IOQcomIcnssDmaBuf fHostChunksDma[kWcnMaxHostMemChunks];
 	WcnWmiHostMemChunk fHostChunks[kWcnMaxHostMemChunks];
 	uint32_t          fHostChunkCount;
 	uint32_t          fHttRxWriteIdx;
-	uint64_t          fHttTxInFlightMask;
+	uint64_t          fHttTxInFlightBits[4];
+	uint32_t          fHttTxInFlightCount;
+	uint32_t          fHttTxNextSlot;
 	bool              fHttTxIdle;
+	bool              fHttTxHasSpace;
 	uint32_t          fMgmtTxNextSlot;
 	uint16_t          fMgmtSeqNum;
 	uint32_t          fScanNextId;

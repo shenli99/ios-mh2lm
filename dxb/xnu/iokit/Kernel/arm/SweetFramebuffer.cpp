@@ -374,7 +374,7 @@ class AppleARMBacklight : public IOService {
 	uint32_t            fReqLevel, fReqMs;
 	uint32_t            fLevel;         /* last level written; > max until the first write */
 	uint32_t            fFrom, fTo;
-	uint64_t            fStart, fPeriod;
+	uint64_t            fStart, fPeriod, fLastWriteAbs, fMinStepAbs;
 	unsigned            fLogged;
 
 	static void step(OSObject *owner, IOTimerEventSource *sender);
@@ -425,6 +425,8 @@ AppleARMBacklight::start(IOService *provider)
 		return false;
 	}
 	fLevel = SWEET_BL_MAX + 1;
+	fLastWriteAbs = 0;
+	clock_interval_to_absolutetime_interval(16, kMillisecondScale, &fMinStepAbs);
 	fTimerAdded=true;
 	int mdss=0;
 	(void)PE_parse_boot_argn("sweetmdss",&mdss,sizeof(mdss));
@@ -511,6 +513,16 @@ AppleARMBacklight::step(OSObject *owner, IOTimerEventSource *sender)
 		done = false;
 	}
 	if (level != bl->fLevel) {
+		/* Coalesce rapid fade=0 slider drags to at most 1 write per 16 ms frame. */
+		if (done && bl->fLastWriteAbs != 0 && now >= bl->fLastWriteAbs &&
+		    (now - bl->fLastWriteAbs) < bl->fMinStepAbs) {
+			uint64_t remNs = 0;
+			absolutetime_to_nanoseconds(bl->fMinStepAbs - (now - bl->fLastWriteAbs), &remNs);
+			uint32_t remUs = (uint32_t)((remNs + 999ULL) / 1000ULL);
+			if (remUs < 1000u) remUs = 1000u;
+			sender->setTimeoutUS(remUs);
+			return;
+		}
 		int rc;
 		if (bl->fMDSS) {
 			SweetDisplayBackend *backend=bl->fBackendClient->copyBackend();
@@ -528,6 +540,7 @@ AppleARMBacklight::step(OSObject *owner, IOTimerEventSource *sender)
 		} else rc=sweet_display_brightness_set(level);
 		if (rc != 0) return; /* backend logs hardware failures; next request retries */
 		bl->fLevel = level;
+		bl->fLastWriteAbs = now;
 		bl->publish();
 	}
 	if (!done) {
