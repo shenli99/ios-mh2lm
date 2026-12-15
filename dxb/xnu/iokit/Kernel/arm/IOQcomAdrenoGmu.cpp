@@ -307,4 +307,118 @@ ioQcomGmuHfiRingRead(void *hfiMemVa, uint32_t queueIdx,
 	return (int32_t)sz;
 }
 
+IOQcomAdrenoDvfsLevel
+ioQcomAdrenoDvfsLevelForTier(uint32_t tier, uint32_t maxFreqIdx)
+{
+	if (maxFreqIdx < kGmuDefaultFreqIdxBin0) maxFreqIdx = kGmuDefaultFreqIdxBin0;
+	if (maxFreqIdx > 6u) maxFreqIdx = 6u;
+
+	/* SM8150 V2 Bin 0 (maxFreqIdx=5) / Bin 1 (maxFreqIdx=6) paired GX OPP + DDR BW ladder. */
+	static const IOQcomAdrenoDvfsLevel kTiers[kGmuDvfsTierCount] = {
+		{ 1u,  3u, 257u }, /* kGmuDvfsTierLow:  257 MHz / 1.8 GB/s */
+		{ 2u,  5u, 345u }, /* kGmuDvfsTierMid:  345 MHz / 2.7 GB/s */
+		{ 4u,  9u, 499u }, /* kGmuDvfsTierHigh: 499 MHz / 6.2 GB/s */
+		{ 5u, 10u, 585u }, /* kGmuDvfsTierPeak: 585 MHz / 7.2 GB/s */
+	};
+	static const uint32_t kFreqMhzByIdx[7] = { 0u, 257u, 345u, 427u, 499u, 585u, 675u };
+
+	if (tier >= kGmuDvfsTierCount) tier = kGmuDvfsTierPeak;
+	IOQcomAdrenoDvfsLevel lvl = kTiers[tier];
+	if (lvl.freqIdx > maxFreqIdx) {
+		lvl.freqIdx = maxFreqIdx;
+		lvl.freqMhz = kFreqMhzByIdx[lvl.freqIdx];
+	}
+	return lvl;
+}
+
+void
+ioQcomAdrenoDvfsInit(IOQcomAdrenoDvfsState *st, uint32_t speedBin, uint64_t nowMs)
+{
+	if (!st) return;
+	memset(st, 0, sizeof(*st));
+	st->maxFreqIdx      = (speedBin == 1u) ? 6u : kGmuActiveFreqIdxBin0;
+	IOQcomAdrenoDvfsLevel peak = ioQcomAdrenoDvfsLevelForTier(kGmuDvfsTierPeak, st->maxFreqIdx);
+	st->currentTier     = kGmuDvfsTierPeak;
+	st->currentFreqIdx  = peak.freqIdx;
+	st->currentBwIdx    = peak.bwIdx;
+	st->lastSubmitMs    = nowMs;
+	st->windowStartMs   = nowMs;
+	st->submitsInWindow = 0u;
+}
+
+bool
+ioQcomAdrenoDvfsOnSubmit(IOQcomAdrenoDvfsState *st, uint64_t nowMs,
+    uint32_t *newFreqIdxOut, uint32_t *newBwIdxOut)
+{
+	if (!st) return false;
+	if (nowMs < st->windowStartMs || (nowMs - st->windowStartMs) >= kGmuDvfsBurstWindowMs) {
+		st->windowStartMs   = nowMs;
+		st->submitsInWindow = 1u;
+	} else if (st->submitsInWindow < 0xFFFFFFFFu) {
+		st->submitsInWindow++;
+	}
+	if (nowMs >= st->lastSubmitMs) {
+		st->lastSubmitMs = nowMs;
+	}
+
+	uint32_t targetTier = st->currentTier;
+	if (st->submitsInWindow >= 2u || st->currentTier >= kGmuDvfsTierMid) {
+		targetTier = kGmuDvfsTierPeak;
+	} else if (st->currentTier < kGmuDvfsTierHigh) {
+		targetTier = kGmuDvfsTierHigh;
+	}
+
+	IOQcomAdrenoDvfsLevel lvl = ioQcomAdrenoDvfsLevelForTier(targetTier, st->maxFreqIdx);
+	if (lvl.freqIdx == st->currentFreqIdx && lvl.bwIdx == st->currentBwIdx) {
+		st->currentTier = targetTier;
+		return false;
+	}
+	st->currentTier    = targetTier;
+	st->currentFreqIdx = lvl.freqIdx;
+	st->currentBwIdx   = lvl.bwIdx;
+	st->transitions++;
+	st->rampUps++;
+	if (newFreqIdxOut) *newFreqIdxOut = lvl.freqIdx;
+	if (newBwIdxOut)   *newBwIdxOut   = lvl.bwIdx;
+	return true;
+}
+
+bool
+ioQcomAdrenoDvfsOnTick(IOQcomAdrenoDvfsState *st, uint64_t nowMs, bool gpuBusy,
+    uint32_t *newFreqIdxOut, uint32_t *newBwIdxOut)
+{
+	if (!st) return false;
+	if (gpuBusy) {
+		if (nowMs >= st->lastSubmitMs) {
+			st->lastSubmitMs = nowMs;
+		}
+		return false;
+	}
+	if (nowMs <= st->lastSubmitMs) return false;
+
+	uint64_t idleMs = nowMs - st->lastSubmitMs;
+	uint32_t targetTier = st->currentTier;
+	if (idleMs >= kGmuDvfsDownToLowMs) {
+		targetTier = kGmuDvfsTierLow;
+	} else if (idleMs >= kGmuDvfsDownToMidMs && st->currentTier > kGmuDvfsTierMid) {
+		targetTier = kGmuDvfsTierMid;
+	} else {
+		return false;
+	}
+
+	IOQcomAdrenoDvfsLevel lvl = ioQcomAdrenoDvfsLevelForTier(targetTier, st->maxFreqIdx);
+	if (lvl.freqIdx == st->currentFreqIdx && lvl.bwIdx == st->currentBwIdx) {
+		st->currentTier = targetTier;
+		return false;
+	}
+	st->currentTier    = targetTier;
+	st->currentFreqIdx = lvl.freqIdx;
+	st->currentBwIdx   = lvl.bwIdx;
+	st->transitions++;
+	st->stepDowns++;
+	if (newFreqIdxOut) *newFreqIdxOut = lvl.freqIdx;
+	if (newBwIdxOut)   *newBwIdxOut   = lvl.bwIdx;
+	return true;
+}
+
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

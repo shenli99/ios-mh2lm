@@ -88,6 +88,7 @@
 #import <Foundation/Foundation.h>
 #include <sys/sysctl.h>
 #include <sys/stat.h>
+#include <dirent.h>
 #include <fcntl.h>
 #import <Metal/Metal.h>
 #import <objc/message.h>
@@ -1608,6 +1609,56 @@ hm_ca_nearest(NSString *frag)
 			bestCost = cost;
 		}
 	}
+	if (best == nil) {
+		/* Pass 2A/2B (G6): relaxed stand-in when the library lacks an exact (T,B,D,A,S,L) tuple
+		 * (e.g. Safari control bar TbimBdinA3Xhfc_Isrc_IsrcM1). Always keep D, A (varyings), S, L
+		 * and input count identical; prefer exact blend B with relaxed image sampler T (Pass 2A)
+		 * before relaxing B with exact T (Pass 2B). */
+		for (int relaxPass = 0; relaxPass < 2 && best == nil; relaxPass++) {
+			for (NSString *candidate in hm_ca_frag_vert) {
+				if (![candidate hasPrefix:prefix] || hm_ca_variants[candidate] == nil) {
+					continue;
+				}
+				NSString *have = [candidate substringFromIndex:[prefix length]];
+				NSTextCheckingResult *h = [form firstMatchInString:have options:0 range:NSMakeRange(0, [have length])];
+				if (h == nil) continue;
+				BOOL same = YES;
+				for (NSUInteger i = 3; same && i <= 6; i++) {
+					same = [part(w, i, want) isEqualToString:part(h, i, have)];
+				}
+				if (!same) continue;
+				NSString *wantT = part(w, 1, want), *haveT = part(h, 1, have);
+				NSString *wantB = part(w, 2, want), *haveB = part(h, 2, have);
+				NSInteger cost = 0;
+				if (relaxPass == 0) {
+					/* Pass 2A: keep blend B identical, allow equivalent non-empty T (e.g. Tbim <-> Timg). */
+					if (![wantB isEqualToString:haveB]) continue;
+					if ([wantT length] == 0 || [haveT length] == 0) continue;
+					cost += [wantT isEqualToString:haveT] ? 0 : 200;
+				} else {
+					/* Pass 2B: keep sampler T identical, relax blend B (prefer plain default blend). */
+					if (![wantT isEqualToString:haveT]) continue;
+					cost += ([haveB length] == 0) ? 500 : 1000;
+				}
+				NSString *wantFlags = part(w, 7, want), *haveFlags = part(h, 7, have);
+				NSArray *wantIn = [part(w, 8, want) componentsSeparatedByString:@"_"], *haveIn = [part(h, 8, have) componentsSeparatedByString:@"_"];
+				if ([wantIn count] != [haveIn count]) continue;
+				for (NSUInteger i = 0; i < [wantIn count]; i++) {
+					cost += [wantIn[i] isEqualToString:haveIn[i]] ? 0 : 100 + labs((long)[haveIn[i] length] - (long)[wantIn[i] length]);
+				}
+				for (NSUInteger i = 0; i < [wantFlags length]; i++) {
+					cost += [haveFlags rangeOfString:[wantFlags substringWithRange:NSMakeRange(i, 1)]].location == NSNotFound ? 3 : 0;
+				}
+				for (NSUInteger i = 0; i < [haveFlags length]; i++) {
+					cost += [wantFlags rangeOfString:[haveFlags substringWithRange:NSMakeRange(i, 1)]].location == NSNotFound ? 10 : 0;
+				}
+				if (cost < bestCost || (cost == bestCost && [candidate compare:best] == NSOrderedAscending)) {
+					best = candidate;
+					bestCost = cost;
+				}
+			}
+		}
+	}
 	@synchronized (told) {
 		if (told[frag] == nil) {
 			told[frag] = @YES;
@@ -2084,6 +2135,67 @@ hm_opt_has(const char *token)
 }
 
 static bool
+hm_verbose_on(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		on = hm_opt_has("metal_verbose=1") ? 1 : 0;
+	}
+	return on != 0;
+}
+
+static void
+hm_prewarm_dir_stages(const char *dirPath, int depth, unsigned *filesLeft, size_t *bytesLeft, uint8_t *buf, size_t bufSz)
+{
+	if (depth > 2 || *filesLeft == 0 || *bytesLeft == 0) return;
+	DIR *d = opendir(dirPath);
+	if (!d) return;
+	struct dirent *de;
+	char sub[512];
+	while ((de = readdir(d)) != NULL && *filesLeft > 0 && *bytesLeft > 0) {
+		if (de->d_name[0] == '.') continue;
+		int n = snprintf(sub, sizeof(sub), "%s/%s", dirPath, de->d_name);
+		if (n <= 0 || (size_t)n >= sizeof(sub)) continue;
+		struct stat st;
+		if (stat(sub, &st) != 0) continue;
+		if (S_ISDIR(st.st_mode)) {
+			hm_prewarm_dir_stages(sub, depth + 1, filesLeft, bytesLeft, buf, bufSz);
+		} else if (S_ISREG(st.st_mode) && strstr(de->d_name, ".stage") != NULL) {
+			int fd = open(sub, O_RDONLY);
+			if (fd >= 0) {
+				ssize_t r;
+				while (*bytesLeft > 0 && (r = read(fd, buf, bufSz)) > 0) {
+					*bytesLeft = ((size_t)r >= *bytesLeft) ? 0 : (*bytesLeft - (size_t)r);
+				}
+				close(fd);
+				(*filesLeft)--;
+			}
+		}
+	}
+	closedir(d);
+}
+
+static void
+hm_prewarm_cache_async(void)
+{
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+			hm_ca_load();
+			const char *dir = getenv("HAKIOS_METAL_CACHE");
+			if (!dir || dir[0] == 0) dir = HM_CACHE_DIR;
+			uint8_t *buf = (uint8_t *)malloc(16384);
+			if (buf != NULL) {
+				unsigned filesLeft = 512u;
+				size_t bytesLeft = 8u * 1024u * 1024u;
+				hm_prewarm_dir_stages(dir, 0, &filesLeft, &bytesLeft, buf, 16384);
+				free(buf);
+			}
+		});
+	});
+}
+
+static bool
 hm_proc_allowed(const char *name)
 {
 	char args[1024] = "";
@@ -2193,6 +2305,7 @@ hm_proc_allowed(const char *name)
 		 [_name UTF8String], (unsigned)port,
 		 hakios_metal_has_compiler() ? "in this build" : "NOT in this build (make ios MESA=1): every pipeline will be refused",
 		 _targetName);
+	hm_prewarm_cache_async();
 	return self;
 }
 
@@ -3095,7 +3208,7 @@ hm_describe_function(id f)
 	{
 		NSString *fetches = hm_vertex_descriptor_fetch([descriptor vertexDescriptor]);
 
-		if (fetches != nil) {
+		if (fetches != nil && (hm_verbose_on() || hm_tracing())) {
 			hm_print("%s fetches through %s\n", hakios_metal_program_name(program), [fetches UTF8String]);
 		}
 	}
@@ -3140,9 +3253,11 @@ hm_describe_function(id f)
 				}
 			}
 		}
-		hm_print("linked %s (%p) for pixel format %u: the vertex stage binds %u resources, the fragment stage %u; fragment constants not 0:%s\n",
-			 hakios_metal_program_name(program), (void *)program, format, hakios_metal_program_resource_count(program, 0),
-			 hakios_metal_program_resource_count(program, 1), [set UTF8String]);
+		if (hm_verbose_on() || hm_tracing()) {
+			hm_print("linked %s (%p) for pixel format %u: the vertex stage binds %u resources, the fragment stage %u; fragment constants not 0:%s\n",
+				 hakios_metal_program_name(program), (void *)program, format, hakios_metal_program_resource_count(program, 0),
+				 hakios_metal_program_resource_count(program, 1), [set UTF8String]);
+		}
 	}
 	{
 		HakiosMetalRenderPipelineState *state = [[HakiosMetalRenderPipelineState alloc] initWithHakiosDevice:self program:program descriptor:descriptor];

@@ -162,6 +162,25 @@ struct IOQcomAdrenoBcmInfo {
 	uint32_t enableMask;
 };
 
+struct IOQcomAdrenoDvfsLevel {
+	uint32_t freqIdx;
+	uint32_t bwIdx;
+	uint32_t freqMhz;
+};
+
+struct IOQcomAdrenoDvfsState {
+	uint32_t maxFreqIdx;
+	uint32_t currentTier;
+	uint32_t currentFreqIdx;
+	uint32_t currentBwIdx;
+	uint64_t lastSubmitMs;
+	uint64_t windowStartMs;
+	uint32_t submitsInWindow;
+	uint64_t transitions;
+	uint64_t rampUps;
+	uint64_t stepDowns;
+};
+
 struct IOQcomAdrenoSnapshot {
 	bool     ready;
 	bool     reconDone;
@@ -310,6 +329,20 @@ public:
 	virtual uint64_t faultCount(void);
 	virtual IOReturn getParam(uint32_t param, uint64_t *valueOut);
 
+	/* G6: Display sleep GMU slumber + load-aware OPP DVFS. */
+	void     onDisplaySleep(bool sleeping);
+	IOReturn enterSlumber(void);
+	IOReturn exitSlumber(void);
+	void     handleDvfsTick(void);
+	bool     isInSlumber(void) const { return fRtSlumber; }
+	uint64_t slumberCount(void) const { return fSlumberCount; }
+	uint64_t wakeCount(void) const { return fWakeCount; }
+	uint32_t currentDvfsFreqIdx(void) const { return fDvfs.currentFreqIdx; }
+	uint32_t currentDvfsBwIdx(void) const { return fDvfs.currentBwIdx; }
+#if defined(SWEET_GPU_HOST_TEST)
+	void     setHostNowMs(uint64_t ms) { fHostNowMs = ms; }
+#endif
+
 	/* Exposed so host tests can execute G0 recon & G1/G2/G3 bring-up synchronously. */
 	void     runG0ReconWork(void);
 	IOReturn runG1BringupSelfTest(bool runG2 = false);
@@ -319,13 +352,23 @@ public:
 protected:
 	static void ufsReadyTrampoline(void *ctx);
 	static void reconWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
+	static void pmWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
+	static void dvfsWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 	static void gpuInterruptAction(OSObject *target, void *refCon, IOService *nub, int source);
 	static bool surfaceWaitTrampoline(void *ctx, uint32_t fence, uint32_t timeoutMs);
 
 	IOReturn ensureRuntimeFirmwareLocked(void);
-	IOReturn bringUpRuntimeHardwareLocked(bool isRecovery);
-	void     tearDownRuntimeHardwareLocked(bool preserveUserDomain);
+	IOReturn bringUpRuntimeHardwareLocked(bool isRecovery, bool isSlumberWake = false);
+	void     tearDownRuntimeHardwareLocked(bool preserveUserDomain, bool cleanSlumber = false);
 	IOReturn recoverFromHangLocked(void);
+	IOReturn enterSlumberLocked(void);
+	IOReturn exitSlumberLocked(void);
+	void     pmWork(void);
+	uint64_t nowMs(void) const;
+	IOReturn setDvfsLevelLocked(uint32_t freqIdx, uint32_t bwIdx);
+	void     armDvfsTimerLocked(uint32_t delayMs);
+	void     cancelDvfsTimerLocked(void);
+	void     dvfsOnSubmitLocked(void);
 	IOReturn hwReprogramUserSmmu(void);
 	void     hwUnprogramUserSmmuKeepDomain(uint32_t *userCbFsrOut);
 	void     publishG3Services(void);
@@ -364,6 +407,16 @@ protected:
 	IOService    *fHakiosGpuSvc;
 	IOService    *fAccelSvc;
 	thread_call_t fReconCall;
+	thread_call_t fPmCall;
+	thread_call_t fDvfsCall;
+	volatile bool fDisplaySleeping;
+	bool          fRtSlumber;
+	uint64_t      fSlumberCount;
+	uint64_t      fWakeCount;
+	IOQcomAdrenoDvfsState fDvfs;
+	bool          fDvfsTimerArmed;
+	uint64_t      fDvfsLastLogMs;
+	uint64_t      fHostNowMs;
 	uint32_t      fFenceWaitChan;
 	bool          fGpuIrqRegistered;
 	volatile bool fGpuIrqActive;
@@ -521,5 +574,13 @@ protected:
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */
 #endif /* __cplusplus */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+void sweet_gpu_on_display_sleep(bool sleeping);
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* IOQCOM_ADRENO640_H */

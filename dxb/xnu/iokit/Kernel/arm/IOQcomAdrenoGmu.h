@@ -170,6 +170,17 @@ enum : uint32_t {
 	kGmuDefaultBwIdxBin0               = 3u, /* 451 MHz DDR (slumber floor) */
 	kGmuActiveFreqIdxBin0              = 5u, /* 585 MHz (Bin 0 max active OPP) */
 	kGmuActiveBwIdxBin0                = 10u, /* 7.2 GB/s (1804 MHz LPDDR4X active BW) */
+
+	/* G6 Load-Aware OPP DVFS tiers (pure, host-testable policy). */
+	kGmuDvfsTierLow                    = 0u, /* 257 MHz / 1.8 GB/s (idle) */
+	kGmuDvfsTierMid                    = 1u, /* 345 MHz / 2.7 GB/s (light / cooldown) */
+	kGmuDvfsTierHigh                   = 2u, /* 499 MHz / 6.2 GB/s (moderate / burst start) */
+	kGmuDvfsTierPeak                   = 3u, /* 585 MHz / 7.2 GB/s (active rendering) */
+	kGmuDvfsTierCount                  = 4u,
+	kGmuDvfsBurstWindowMs              = 100u,
+	kGmuDvfsDownToMidMs                = 250u,
+	kGmuDvfsDownToLowMs                = 1000u,
+	kGmuDvfsTickMs                     = 250u,
 };
 
 static inline uint32_t
@@ -308,6 +319,14 @@ bool     ioQcomGmuHfiRingWrite(void *hfiMemVa, uint32_t queueIdx,
     const uint32_t *msg, uint32_t dwords);
 int32_t  ioQcomGmuHfiRingRead(void *hfiMemVa, uint32_t queueIdx,
     uint32_t *out, uint32_t maxDwords);
+
+/* Pure, host-testable G6 OPP DVFS policy (zero hardware access). */
+IOQcomAdrenoDvfsLevel ioQcomAdrenoDvfsLevelForTier(uint32_t tier, uint32_t maxFreqIdx);
+void     ioQcomAdrenoDvfsInit(IOQcomAdrenoDvfsState *st, uint32_t speedBin, uint64_t nowMs);
+bool     ioQcomAdrenoDvfsOnSubmit(IOQcomAdrenoDvfsState *st, uint64_t nowMs,
+    uint32_t *newFreqIdxOut, uint32_t *newBwIdxOut);
+bool     ioQcomAdrenoDvfsOnTick(IOQcomAdrenoDvfsState *st, uint64_t nowMs, bool gpuBusy,
+    uint32_t *newFreqIdxOut, uint32_t *newBwIdxOut);
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */
 #endif /* __cplusplus */

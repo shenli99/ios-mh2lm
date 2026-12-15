@@ -127,6 +127,26 @@ SweetPlatformExpert::processTopLevel(IORegistryEntry *root)
 		createNubs(this, IODTFindMatchingEntries(armio, kIODTExclusive, NULL));
 		armio->release();
 	}
+
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	/*
+	 * Override /device-tree/product artwork-display-gamut from "P3" to "sRGB"
+	 * in memory (zero ADT binary diff) so CoreAnimation Metal natively requests
+	 * 8-bit single-plane 'BGRA' display surfaces instead of 10-bit wide-gamut
+	 * 'b3a8' (which otherwise triggered per-frame IOSurface re-allocation and
+	 * 86% copy-fallbacks).
+	 */
+	IORegistryEntry *product = root->childFromPath("product", gIODTPlane);
+	if (product != NULL) {
+		OSData *srgb = OSData::withBytes("sRGB", 5);
+		if (srgb != NULL) {
+			product->setProperty("artwork-display-gamut", srgb);
+			srgb->release();
+			IOLog("SWEET: display gamut set to sRGB (zero ADT diff)\n");
+		}
+		product->release();
+	}
+#endif
 }
 
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
