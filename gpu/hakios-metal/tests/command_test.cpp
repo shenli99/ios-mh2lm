@@ -220,6 +220,33 @@ TEST(buffers_are_given_back) {
     CHECK_EQ(r.fake->liveBuffers(), 0u);
 }
 
+TEST(pooled_buffers_are_reused_and_drained) {
+    auto fake = std::make_unique<FakeGpu>();
+    FakeGpu* f = fake.get();
+    {
+        Gpu gpu(std::move(fake));
+        gpu.setBoPoolBytes(16ull << 20);
+        std::string why;
+        uint64_t addr1 = 0;
+        {
+            auto a = newBuffer(gpu, 1 << 20, &why, true);
+            CHECK(a != nullptr);
+            addr1 = a->gpuAddress();
+            static_cast<uint8_t*>(a->contents())[0] = 0xAB;
+            CHECK_EQ(gpu.allocatedBytes(), 1ull << 20);
+        }
+        CHECK_EQ(gpu.allocatedBytes(), 0ull);
+        CHECK_EQ(f->liveBuffers(), 1u);
+        {
+            auto b = newBuffer(gpu, 1 << 20, &why, true);
+            CHECK(b != nullptr);
+            CHECK_EQ(b->gpuAddress(), addr1);
+            CHECK_EQ(static_cast<uint8_t*>(b->contents())[0], 0u);
+            CHECK_EQ(f->liveBuffers(), 1u);
+        }
+    }
+}
+
 TEST(a_bad_stream_is_a_hang_the_kernel_resets_the_gpu_for) {
     // a packet the real GPU hangs on, with the kernel's gpu_recover=1: the hung submission's own wait fails, FAULTS
     // counts the reset, and the GPU takes work again

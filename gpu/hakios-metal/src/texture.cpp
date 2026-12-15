@@ -472,7 +472,7 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
             refuse(why, "no UBWC layout for a " + n(desc.width) + " x " + n(desc.height) + " texture on this chip");
             return nullptr;
         }
-        std::shared_ptr<Buffer> buffer = newBuffer(gpu, l.size, why);
+        std::shared_ptr<Buffer> buffer = newBuffer(gpu, l.size, why, /*zeroOnReuse=*/false);
         if (buffer == nullptr) return nullptr;
         uint32_t bw = 0, bh = 0;
         fdl6_get_ubwc_blockwidth(&l, &bw, &bh);
@@ -492,7 +492,7 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
         return nullptr;
 #endif
     }
-    std::shared_ptr<Buffer> buffer = newBuffer(gpu, bytes, why);
+    std::shared_ptr<Buffer> buffer = newBuffer(gpu, bytes, why, /*zeroOnReuse=*/false);
     if (buffer == nullptr) {
         return nullptr;
     }

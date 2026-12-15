@@ -56,14 +56,19 @@ std::shared_ptr<Buffer> bufferAt(uint64_t address, uint64_t* offset) {
 std::atomic<uint32_t> gBuffersMade{0}, gBuffersReused{0};
 std::atomic<uint64_t> gBytesMade{0};
 
-std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why) {
-    gBuffersMade++;
-    gBytesMade += length;
+std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why, bool zeroOnReuse) {
     int error = 0;
-    std::unique_ptr<Bo> bo = gpu.newBo(length, kBoWriteCombined, &error);
+    bool reused = false;
+    std::unique_ptr<Bo> bo = gpu.newPooledBo(length, kBoWriteCombined, zeroOnReuse, &reused, &error);
     if (bo == nullptr) {
         *why = "the driver gave no buffer of " + std::to_string(length) + " bytes: " + strerror(error);
         return nullptr;
+    }
+    if (reused) {
+        gBuffersReused++;
+    } else {
+        gBuffersMade++;
+        gBytesMade += length;
     }
     return addressed(new Buffer(std::move(bo), length));
 }

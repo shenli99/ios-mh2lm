@@ -219,6 +219,7 @@ bool hakios_metal_chip_known(uint32_t chip) { return chip == 0 || chip == a6xx::
 static hakios_metal_device* deviceOn(std::unique_ptr<Transport> t) {
     auto* d = new hakios_metal_device;
     d->gpu = std::make_unique<Gpu>(std::move(t));
+    d->gpu->setBoPoolBytes(64ull << 20);
     return d;
 }
 

@@ -11,7 +11,9 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -144,6 +146,7 @@ private:
     void* cpu_;
     bool owned_ = true;   // false: another Bo owns the handle (Gpu::disown)
     bool counted_ = false;   // in Gpu::allocatedBytes: memory this driver asked for (not an IOSurface's)
+    bool pooled_ = false;    // return handle+mapping to Gpu::pool_ on destruction instead of kGemClose
 };
 
 struct BoUse {
@@ -154,6 +157,7 @@ struct BoUse {
 class Gpu {
 public:
     explicit Gpu(std::unique_ptr<Transport> transport) : t_(std::move(transport)) {}
+    ~Gpu();
 
     // what the driver says about the GPU (kParam...): 0 and *value, or an errno
     int param(uint32_t which, uint64_t* value);
@@ -164,6 +168,9 @@ public:
 
     // a buffer of SIZE bytes (rounded up to a page), its GPU address and its mapping; nullptr with *error set
     std::unique_ptr<Bo> newBo(uint64_t size, uint32_t flags, int* error);
+    // pooled variant for transient GPU textures/buffers (avoids 500+ MB/2s SMMU map/unmap churn in WebKit.GPU)
+    void setBoPoolBytes(uint64_t maxBytes);
+    std::unique_ptr<Bo> newPooledBo(uint64_t size, uint32_t flags, bool zeroOnReuse, bool* reused, int* error);
     // the bytes of every Bo newBo made and that is still the GPU's: MTLDevice's currentAllocatedSize, which a game
     // sizes what it keeps resident by (Resident Evil 4 asks)
     uint64_t allocatedBytes() const { return allocated_.load(std::memory_order_relaxed); }
@@ -197,7 +204,18 @@ public:
 
 private:
     friend class Bo;
+    struct PooledEntry {
+        uint32_t handle;
+        uint64_t size;
+        uint64_t iova;
+        void* cpu;
+    };
     std::atomic<uint64_t> allocated_{0};
+    std::mutex poolLock_;
+    std::map<uint64_t, std::vector<PooledEntry>> pool_;
+    uint64_t poolBytes_ = 0;
+    uint64_t poolCapBytes_ = 0;
+    bool destroying_ = false;
     void release(Bo& bo);
     std::unique_ptr<Transport> t_;
 };

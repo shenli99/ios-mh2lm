@@ -1573,6 +1573,43 @@ hm_ca_nearest(NSString *frag)
 	if (w == nil) {
 		return nil;
 	}
+	/* Input matching rules verified against QuartzCore AIR LLVM IR:
+	 *  - M1 suffix (e.g. IsrcM1) reads MRT [[color(1)]] with NO texture sample, whereas non-M1
+	 *    (Isrc) samples texture slot 3! Never mix M1 with non-M1 (fixes TimgA3Xhf_IsrcM1 ->
+	 *    TimgA3Xhfcx_IsrcM1 so WebKit.GPU reads color(1) instead of stale Bing wallpaper!).
+	 *  - Isrg is 2-channel RG8Unorm (LA88) swizzled .rrrg -> alpha is channel .g (index 1)!
+	 *    On alpha-only blend/material ops (Bvcm/Bdso/Bpld/Bpll), Igrn (.gggg, channel 1) is
+	 *    bit-for-bit identical to Isrg, whereas Isrc/Ialp read .a = 1.0 everywhere (which
+	 *    painted Safari's bottom toolbar backdrop solid dark gray-black!).
+	 *  - Prefer same 4-char base channel (e.g. Igrn -> IgrnCcl over Ialp).
+	 *  - Prefer analytic SDF pairs (Isqr <-> Icir) over sampled Ialp. */
+	NSInteger (^inputCost)(NSString *, NSArray *, NSArray *) = ^NSInteger(NSString *wantB, NSArray *wantIn, NSArray *haveIn) {
+		if ([wantIn count] != [haveIn count]) return -1;
+		BOOL alphaOnlyBlend = [wantB isEqualToString:@"Bvcm"] || [wantB isEqualToString:@"Bdso"] ||
+		                      [wantB isEqualToString:@"Bpld"] || [wantB isEqualToString:@"Bpll"];
+		NSInteger c = 0;
+		for (NSUInteger i = 0; i < [wantIn count]; i++) {
+			NSString *wi = wantIn[i], *hi = haveIn[i];
+			if ([wi isEqualToString:hi]) continue;
+			if ([wi hasSuffix:@"M1"] != [hi hasSuffix:@"M1"]) return -1;
+			long lenDiff = labs((long)[hi length] - (long)[wi length]);
+			if ([wi length] >= 4 && [hi length] >= 4 &&
+			    [[wi substringToIndex:4] isEqualToString:[hi substringToIndex:4]]) {
+				c += 15 + lenDiff;
+			} else if (alphaOnlyBlend && [wi hasPrefix:@"Isrg"] && [hi hasPrefix:@"Igrn"]) {
+				c += 12 + lenDiff;
+			} else if (alphaOnlyBlend && [wi hasPrefix:@"Isrg"] &&
+			           ([hi hasPrefix:@"Isrc"] || [hi hasPrefix:@"Ialp"])) {
+				c += 250 + lenDiff;
+			} else if (([wi hasPrefix:@"Isqr"] && [hi hasPrefix:@"Icir"]) ||
+			           ([wi hasPrefix:@"Icir"] && [hi hasPrefix:@"Isqr"])) {
+				c += 25 + lenDiff;
+			} else {
+				c += 100 + lenDiff;
+			}
+		}
+		return c;
+	};
 	for (NSString *candidate in hm_ca_frag_vert) {
 		if (![candidate hasPrefix:prefix] || hm_ca_variants[candidate] == nil) {
 			continue;
@@ -1590,27 +1627,9 @@ hm_ca_nearest(NSString *frag)
 		}
 		NSString *wantFlags = part(w, 7, want), *haveFlags = part(h, 7, have);
 		NSArray *wantIn = [part(w, 8, want) componentsSeparatedByString:@"_"], *haveIn = [part(h, 8, have) componentsSeparatedByString:@"_"];
-
-		if ([wantIn count] != [haveIn count]) {
-			continue;
-		}
-		for (NSUInteger i = 0; i < [wantIn count]; i++) {
-			/* Prefer same 4-char base input channel (e.g. Igrn -> IgrnCcl over Igrn -> Ialp,
-			 * because Ialp reads .a=1.0 on RG88/LA88 glyph masks and draws a solid square!). */
-			NSString *wi = wantIn[i], *hi = haveIn[i];
-			if ([wi isEqualToString:hi]) {
-				continue;
-			}
-			long lenDiff = labs((long)[hi length] - (long)[wi length]);
-			if ([wi length] >= 4 && [hi length] >= 4 &&
-			    [[wi substringToIndex:4] isEqualToString:[hi substringToIndex:4]]) {
-				cost += 15 + lenDiff;
-			} else if ([wi hasPrefix:@"Isrg"] && [hi hasPrefix:@"Isrc"]) {
-				cost += 40 + lenDiff;
-			} else {
-				cost += 100 + lenDiff;
-			}
-		}
+		NSInteger ic = inputCost(part(w, 2, want), wantIn, haveIn);
+		if (ic < 0) continue;
+		cost += ic;
 		for (NSUInteger i = 0; i < [wantFlags length]; i++) {
 			cost += [haveFlags rangeOfString:[wantFlags substringWithRange:NSMakeRange(i, 1)]].location == NSNotFound ? 3 : 0;
 		}
@@ -1641,22 +1660,9 @@ hm_ca_nearest(NSString *frag)
 			NSInteger cost = 50;
 			NSString *wantFlags = part(w, 7, want), *haveFlags = part(h, 7, have);
 			NSArray *wantIn = [part(w, 8, want) componentsSeparatedByString:@"_"], *haveIn = [part(h, 8, have) componentsSeparatedByString:@"_"];
-			if ([wantIn count] != [haveIn count]) continue;
-			for (NSUInteger i = 0; i < [wantIn count]; i++) {
-				NSString *wi = wantIn[i], *hi = haveIn[i];
-				if ([wi isEqualToString:hi]) {
-					continue;
-				}
-				long lenDiff = labs((long)[hi length] - (long)[wi length]);
-				if ([wi length] >= 4 && [hi length] >= 4 &&
-				    [[wi substringToIndex:4] isEqualToString:[hi substringToIndex:4]]) {
-					cost += 15 + lenDiff;
-				} else if ([wi hasPrefix:@"Isrg"] && [hi hasPrefix:@"Isrc"]) {
-					cost += 40 + lenDiff;
-				} else {
-					cost += 100 + lenDiff;
-				}
-			}
+			NSInteger ic = inputCost(part(w, 2, want), wantIn, haveIn);
+			if (ic < 0) continue;
+			cost += ic;
 			for (NSUInteger i = 0; i < [wantFlags length]; i++) {
 				cost += [haveFlags rangeOfString:[wantFlags substringWithRange:NSMakeRange(i, 1)]].location == NSNotFound ? 3 : 0;
 			}
@@ -1672,8 +1678,7 @@ hm_ca_nearest(NSString *frag)
 	if (best == nil) {
 		/* Pass 3A (G6): keep B, D, A (varyings), S, L and input count identical, relax T only
 		 * within compatible sampler families (e.g. Tvdk -> Tvcm VibrantColorMatrix in backboardd)
-		 * so backboardd avoids ~100 ms unspecialized uber-shaders. NEVER relax blend B (swapping
-		 * Bdin DestinationIn -> Bcpy Copy in WebKit.GPU punches alpha=0 holes through clipped layers!). */
+		 * so backboardd avoids ~100 ms unspecialized uber-shaders. NEVER relax blend B. */
 		for (NSString *candidate in hm_ca_frag_vert) {
 			if (![candidate hasPrefix:prefix] || hm_ca_variants[candidate] == nil) {
 				continue;
@@ -1699,22 +1704,9 @@ hm_ca_nearest(NSString *frag)
 			}
 			NSString *wantFlags = part(w, 7, want), *haveFlags = part(h, 7, have);
 			NSArray *wantIn = [part(w, 8, want) componentsSeparatedByString:@"_"], *haveIn = [part(h, 8, have) componentsSeparatedByString:@"_"];
-			if ([wantIn count] != [haveIn count]) continue;
-			for (NSUInteger i = 0; i < [wantIn count]; i++) {
-				NSString *wi = wantIn[i], *hi = haveIn[i];
-				if ([wi isEqualToString:hi]) {
-					continue;
-				}
-				long lenDiff = labs((long)[hi length] - (long)[wi length]);
-				if ([wi length] >= 4 && [hi length] >= 4 &&
-				    [[wi substringToIndex:4] isEqualToString:[hi substringToIndex:4]]) {
-					cost += 15 + lenDiff;
-				} else if ([wi hasPrefix:@"Isrg"] && [hi hasPrefix:@"Isrc"]) {
-					cost += 40 + lenDiff;
-				} else {
-					cost += 100 + lenDiff;
-				}
-			}
+			NSInteger ic = inputCost(part(w, 2, want), wantIn, haveIn);
+			if (ic < 0) continue;
+			cost += ic;
 			for (NSUInteger i = 0; i < [wantFlags length]; i++) {
 				cost += [haveFlags rangeOfString:[wantFlags substringWithRange:NSMakeRange(i, 1)]].location == NSNotFound ? 3 : 0;
 			}

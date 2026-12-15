@@ -40,6 +40,25 @@ uint64_t Gpu::faults() {
     return param(kParamFaults, &v) == 0 ? v : 0;
 }
 
+Gpu::~Gpu() {
+    std::map<uint64_t, std::vector<PooledEntry>> drain;
+    {
+        std::lock_guard<std::mutex> g(poolLock_);
+        destroying_ = true;
+        drain.swap(pool_);
+        poolBytes_ = 0;
+    }
+    for (auto& kv : drain) {
+        for (const PooledEntry& e : kv.second) {
+            if (e.cpu != nullptr) {
+                t_->unmap(e.handle, e.cpu);
+            }
+            DrmGemClose c{e.handle, 0};
+            t_->call(kGemClose, &c, sizeof(c));
+        }
+    }
+}
+
 std::unique_ptr<Bo> Gpu::newBo(uint64_t size, uint32_t flags, int* error) {
     *error = 0;
     if (size == 0) {
@@ -70,6 +89,56 @@ std::unique_ptr<Bo> Gpu::newBo(uint64_t size, uint32_t flags, int* error) {
     std::unique_ptr<Bo> bo(new Bo(*this, n.handle, n.size, info.value, cpu));
     bo->counted_ = true;
     allocated_ += n.size;
+    return bo;
+}
+
+void Gpu::setBoPoolBytes(uint64_t maxBytes) {
+    std::lock_guard<std::mutex> g(poolLock_);
+    poolCapBytes_ = maxBytes;
+}
+
+std::unique_ptr<Bo> Gpu::newPooledBo(uint64_t size, uint32_t flags, bool zeroOnReuse, bool* reused, int* error) {
+    if (reused != nullptr) *reused = false;
+    *error = 0;
+    if (size == 0) {
+        *error = EINVAL;
+        return nullptr;
+    }
+    const uint64_t aligned = (size + kPage - 1) & ~(kPage - 1);
+    constexpr uint64_t kMaxPooledEntryBytes = 16ull << 20;
+    bool allowPool = false;
+    if (flags == kBoWriteCombined && aligned <= kMaxPooledEntryBytes) {
+        PooledEntry hit{};
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> g(poolLock_);
+            allowPool = (poolCapBytes_ > 0);
+            if (allowPool) {
+                auto it = pool_.find(aligned);
+                if (it != pool_.end() && !it->second.empty()) {
+                    hit = it->second.back();
+                    it->second.pop_back();
+                    poolBytes_ -= hit.size;
+                    found = true;
+                }
+            }
+        }
+        if (found) {
+            if (zeroOnReuse && hit.cpu != nullptr) {
+                memset(hit.cpu, 0, hit.size);
+            }
+            std::unique_ptr<Bo> bo(new Bo(*this, hit.handle, hit.size, hit.iova, hit.cpu));
+            bo->counted_ = true;
+            bo->pooled_ = true;
+            allocated_ += hit.size;
+            if (reused != nullptr) *reused = true;
+            return bo;
+        }
+    }
+    std::unique_ptr<Bo> bo = newBo(size, flags, error);
+    if (bo != nullptr && allowPool && bo->size_ <= kMaxPooledEntryBytes) {
+        bo->pooled_ = true;
+    }
     return bo;
 }
 
@@ -113,6 +182,15 @@ void Gpu::release(Bo& bo) {
     if (bo.counted_) {
         allocated_ -= bo.size_;
         bo.counted_ = false;
+    }
+    if (bo.pooled_ && bo.cpu_ != nullptr) {
+        std::lock_guard<std::mutex> g(poolLock_);
+        if (!destroying_ && poolCapBytes_ > 0 && poolBytes_ + bo.size_ <= poolCapBytes_) {
+            pool_[bo.size_].push_back(PooledEntry{bo.handle_, bo.size_, bo.iova_, bo.cpu_});
+            poolBytes_ += bo.size_;
+            bo.owned_ = false;
+            return;
+        }
     }
     if (bo.cpu_ != nullptr) {
         t_->unmap(bo.handle_, bo.cpu_);
