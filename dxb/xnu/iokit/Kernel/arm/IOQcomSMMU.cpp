@@ -557,13 +557,20 @@ IOQcomSMMU::scanArrivalHardwareLocked(void)
 		}
 	}
 
-	/* Also reserve any CB arriving with non-zero CBAR (defense-in-depth). */
+	/* Also reserve any CB arriving with non-zero CBAR (defense-in-depth).
+	 * On gpu-smmu (0x02ca0000) after normal slumber (gpu_cx_gdsc skip-disable),
+	 * unprogramContextBank() clears SCTLR=0 & CBA2R=0 while Stage-1-only views may
+	 * retain non-zero CBAR.TYPE; require cba2r != 0 on gpu-smmu so waking from
+	 * slumber never falsely locks out our own CB0/CB1. */
 	for (uint32_t k = 0; k < fNumCb; ++k) {
 		uint32_t cbar = readRegister(kIOQcomSmmuGr1CbarBase + k * 4u);
 		uint32_t cba2r = readRegister(kIOQcomSmmuGr1Cba2rBase + k * 4u);
 		fCbSlots[k].arrivalCbar = cbar;
 		fCbSlots[k].arrivalCba2r = cba2r;
-		if (cbar != 0u && fCbSlots[k].state == kIOQcomSmmuSlotFree) {
+		bool activeUnref = (fPhysBase == (vm_offset_t)kIOQcomGpuSmmuPa)
+		    ? (cbar != 0u && cba2r != 0u)
+		    : (cbar != 0u);
+		if (activeUnref && fCbSlots[k].state == kIOQcomSmmuSlotFree) {
 			fCbSlots[k].state = kIOQcomSmmuSlotReserved;
 			fCbSlots[k].owner = "firmware";
 			fCbSlots[k].firmwareOwned = true;
@@ -1167,6 +1174,9 @@ IOQcomSMMU::unprogramContextBank(uint32_t cb, uint64_t cbToken)
 	writeCb32Locked(cb, kIOQcomSmmuCbSctlr, 0u);
 	(void)tlbSyncLocked(cb);
 	writeGr1CbLocked(cb, kIOQcomSmmuGr1Cba2rBase + cb * 4u, 0u);
+	if (fPhysBase == (vm_offset_t)kIOQcomGpuSmmuPa) {
+		writeGr1CbLocked(cb, kIOQcomSmmuGr1CbarBase + cb * 4u, 0u);
+	}
 
 	uint32_t rbSctlr = readCb32Locked(cb, kIOQcomSmmuCbSctlr);
 	uint32_t rbCbar  = readRegister(kIOQcomSmmuGr1CbarBase + cb * 4u);
