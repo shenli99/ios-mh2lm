@@ -1623,12 +1623,8 @@ hm_ca_nearest(NSString *frag)
 		}
 	}
 	if (best == nil) {
-		/* Pass 2 (G6): safe relaxed stand-in only when semantics stay compatible.
-		 * Never swap distinct filter/blend ops (e.g. Tvdk VibrantDark -> Tcim ColorMul turned
-		 * Safari's frosted-glass toolbar black; Bdin -> Bcpy broke mask clipping). Only relax
-		 * the optional S[0-9] suffix (e.g. Tm1aA3S1Xhf_Icir_Icir -> Tm1aA3Xhfcx_Icir_Icir) while
-		 * keeping T, B, D, A (varyings), L, and input count identical; distinct filters/blends
-		 * fall back to QuartzCore's own module (specialized by hm_spec and cached on disk). */
+		/* Pass 2 (G6): relax optional S[0-9] suffix only (e.g. Tm1aA3S1Xhf_Icir_Icir -> Tm1aA3Xhfcx_Icir_Icir),
+		 * keeping T, B, D, A (varyings), L, and input count identical. */
 		for (NSString *candidate in hm_ca_frag_vert) {
 			if (![candidate hasPrefix:prefix] || hm_ca_variants[candidate] == nil) {
 				continue;
@@ -1670,6 +1666,75 @@ hm_ca_nearest(NSString *frag)
 			if (cost < bestCost || (cost == bestCost && [candidate compare:best] == NSOrderedAscending)) {
 				best = candidate;
 				bestCost = cost;
+			}
+		}
+	}
+	if (best == nil) {
+		/* Pass 3A/3B (G6): fast precompiled pipeline stand-in so QuartzCore never falls back to its
+		 * ~10,000-insn unspecialized uber-shader (which caused 103-114 ms GPU frame spikes on Safari).
+		 * Always keep D, A (varyings), S, L and input count identical:
+		 *   - Pass 3A: keep B identical, relax T — strongly prefer same 2-char T family (e.g. Tvdk -> Tvcm
+		 *     VibrantColorMatrix over Tcim ColorMul).
+		 *   - Pass 3B: keep T identical, relax B (e.g. TbimBdin -> TbimBcpy). */
+		for (int relaxPass = 0; relaxPass < 2 && best == nil; relaxPass++) {
+			for (NSString *candidate in hm_ca_frag_vert) {
+				if (![candidate hasPrefix:prefix] || hm_ca_variants[candidate] == nil) {
+					continue;
+				}
+				NSString *have = [candidate substringFromIndex:[prefix length]];
+				NSTextCheckingResult *h = [form firstMatchInString:have options:0 range:NSMakeRange(0, [have length])];
+				if (h == nil) continue;
+				BOOL same = YES;
+				for (NSUInteger i = 3; same && i <= 6; i++) {
+					same = [part(w, i, want) isEqualToString:part(h, i, have)];
+				}
+				if (!same) continue;
+				NSString *wantT = part(w, 1, want), *haveT = part(h, 1, have);
+				NSString *wantB = part(w, 2, want), *haveB = part(h, 2, have);
+				NSInteger cost = 0;
+				if (relaxPass == 0) {
+					if (![wantB isEqualToString:haveB]) continue;
+					if ([wantT length] == 0 || [haveT length] == 0) continue;
+					if ([wantT isEqualToString:haveT]) {
+						cost += 0;
+					} else if ([wantT length] >= 2 && [haveT length] >= 2 &&
+					           [[wantT substringToIndex:2] isEqualToString:[haveT substringToIndex:2]]) {
+						cost += 100; /* same T family: e.g. Tvdk -> Tvcm */
+					} else {
+						cost += 300;
+					}
+				} else {
+					if (![wantT isEqualToString:haveT]) continue;
+					cost += ([haveB length] == 0) ? 500 : 1000;
+				}
+				NSString *wantFlags = part(w, 7, want), *haveFlags = part(h, 7, have);
+				NSArray *wantIn = [part(w, 8, want) componentsSeparatedByString:@"_"], *haveIn = [part(h, 8, have) componentsSeparatedByString:@"_"];
+				if ([wantIn count] != [haveIn count]) continue;
+				for (NSUInteger i = 0; i < [wantIn count]; i++) {
+					NSString *wi = wantIn[i], *hi = haveIn[i];
+					if ([wi isEqualToString:hi]) {
+						continue;
+					}
+					long lenDiff = labs((long)[hi length] - (long)[wi length]);
+					if ([wi length] >= 4 && [hi length] >= 4 &&
+					    [[wi substringToIndex:4] isEqualToString:[hi substringToIndex:4]]) {
+						cost += 15 + lenDiff;
+					} else if ([wi hasPrefix:@"Isrg"] && [hi hasPrefix:@"Isrc"]) {
+						cost += 40 + lenDiff;
+					} else {
+						cost += 100 + lenDiff;
+					}
+				}
+				for (NSUInteger i = 0; i < [wantFlags length]; i++) {
+					cost += [haveFlags rangeOfString:[wantFlags substringWithRange:NSMakeRange(i, 1)]].location == NSNotFound ? 3 : 0;
+				}
+				for (NSUInteger i = 0; i < [haveFlags length]; i++) {
+					cost += [wantFlags rangeOfString:[haveFlags substringWithRange:NSMakeRange(i, 1)]].location == NSNotFound ? 10 : 0;
+				}
+				if (cost < bestCost || (cost == bestCost && [candidate compare:best] == NSOrderedAscending)) {
+					best = candidate;
+					bestCost = cost;
+				}
 			}
 		}
 	}

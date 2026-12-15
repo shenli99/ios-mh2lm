@@ -120,6 +120,7 @@ public:
     uint32_t desiredWrites[kIOQcomOsmDomainCount][4] = {};
     uint32_t mode = kIOQcomOsmModeDvfs;
     uint64_t nowNs = 1000000000ULL;
+    uint64_t idleTicks[8] = {};
 
     void setupDomain(uint32_t dom, const std::vector<uint32_t> &freqs, bool enabled, bool perCore, uint32_t bootIdx) {
         regs[dom][kIOQcomOsmRegEnable / 4] = enabled ? 1u : 0u;
@@ -150,6 +151,10 @@ public:
             desiredWrites[dom][(off - kIOQcomOsmRegPerfDesired0) / 4]++;
         }
     }
+    uint64_t hwCpuIdleTicks(uint32_t cpu) const override {
+        assert(cpu < 8u);
+        return idleTicks[cpu];
+    }
     uint64_t hwNowNs() const override { return nowNs; }
     uint32_t hwParseModeBootArg() const override { return mode; }
 
@@ -157,8 +162,12 @@ public:
         nowNs += stepMs * 1000000ULL;
         if (fTimer) fTimer->fire();
     }
-    void addCycles(uint32_t dom, uint32_t core, uint32_t delta) {
-        regs[dom][(kIOQcomOsmRegCycleCounter0 + 4u * core) / 4] += delta;
+    void addClusterIdlePct(uint32_t firstCpu, uint32_t cores, uint64_t stepMs, uint32_t idlePct) {
+        uint64_t wallTicks = (stepMs * 1000000ULL * (uint64_t)kIOQcomOsmXoKhz) / 1000000ULL;
+        uint64_t add = (wallTicks * idlePct) / 100ULL;
+        for (uint32_t c = 0; c < cores; ++c) {
+            idleTicks[firstCpu + c] += add;
+        }
     }
 };
 
@@ -212,26 +221,28 @@ int main() {
         assert(osm->desiredWrites[kIOQcomOsmDomainGold][1] == 0u);
         assert(osm->timerRunning());
 
-        // Prime cycle counters (first tick stays max), then run 6 quiet ticks -> steps down to idle floor!
-        osm->addCycles(kIOQcomOsmDomainSilver, 0, 1000u);
-        osm->addCycles(kIOQcomOsmDomainGold, 0, 1000u);
+        // Prime idle counters (first tick stays max), then run 6 quiet ticks (98% idle = 2% busy) -> steps down to idle floor!
+        osm->addClusterIdlePct(0, 4, 200, 98);
+        osm->addClusterIdlePct(4, 3, 200, 98);
         osm->tick(200);
         assert(osm->domainTargetIdx(kIOQcomOsmDomainSilver) == 3u);
         for (int i = 0; i < 6; ++i) {
-            osm->addCycles(kIOQcomOsmDomainSilver, 0, 500000u); // <1% util
-            osm->addCycles(kIOQcomOsmDomainGold, 0, 500000u);
+            osm->addClusterIdlePct(0, 4, 200, 98); // 2% busy
+            osm->addClusterIdlePct(4, 3, 200, 98); // 2% busy
             osm->tick(200);
         }
         assert(osm->domainTargetIdx(kIOQcomOsmDomainSilver) == 1u);
         assert(osm->domainTargetIdx(kIOQcomOsmDomainGold) == 1u);
         assert(osm->domainTargetIdx(kIOQcomOsmDomainL3) == 1u);
 
-        // Busy burst on Gold (>= 25% util) -> Gold & L3 instantly jump to max row (3)!
-        osm->addCycles(kIOQcomOsmDomainSilver, 0, 500000u);
-        osm->addCycles(kIOQcomOsmDomainGold, 0, 120000000u); // ~50% of 1.17 GHz * 0.2s
+        // Busy burst on one Gold core (50% idle = 50% busy >= 20%) -> Gold & L3 instantly jump to max row (3)!
+        osm->addClusterIdlePct(0, 4, 200, 98);
+        osm->addClusterIdlePct(4, 2, 200, 98);
+        osm->addClusterIdlePct(6, 1, 200, 50);
         osm->tick(200);
         assert(osm->domainTargetIdx(kIOQcomOsmDomainGold) == 3u);
         assert(osm->domainTargetIdx(kIOQcomOsmDomainL3) == 3u);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainSilver) == 1u); /* Silver stays cool at idle floor! */
 
         // Display sleep -> ALL enabled domains drop to row 0 (300 MHz) & timer stops (0 wakeups)!
         sweet_cpufreq_on_display_sleep(true);
@@ -247,9 +258,9 @@ int main() {
         assert(osm->domainTargetIdx(kIOQcomOsmDomainSilver) == 3u);
         assert(osm->domainTargetIdx(kIOQcomOsmDomainGold) == 3u);
 
-        // Cycle counter stuck at 0 -> safe fallback to active-max (never stuck at 300 MHz!)
+        // Idle counter stuck at 0 -> safe fallback to active-max (never stuck at low freq!)
         for (int i = 0; i < 6; ++i) {
-            osm->tick(200); // 0 cycles added
+            osm->tick(200); // 0 idle ticks added
         }
         assert(osm->domainTargetIdx(kIOQcomOsmDomainSilver) == 3u);
         assert(osm->domainTargetIdx(kIOQcomOsmDomainGold) == 3u);
@@ -317,9 +328,9 @@ mutations = [
     ("M6_skip_allcore_boost_filter",
      "if (out->entries[i].coreCount != 1u) {",
      "if (true) {"),
-    ("M7_skip_cyccnt_zero_fallback",
-     "d.cycValid = false;",
-     "/* mutated: stay stuck at low freq when cyccnt==0 */"),
+    ("M7_check_only_core0_busy",
+     "for (uint32_t c = 0u; c < d.cores && c < 4u; ++c) {",
+     "for (uint32_t c = 0u; c < 1u; ++c) {"),
 ]
 
 with tempfile.TemporaryDirectory(prefix="p1-cpu-osm-") as td:

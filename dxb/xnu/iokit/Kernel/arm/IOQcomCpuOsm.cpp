@@ -13,6 +13,7 @@
 #include <string.h>
 #define SWEET_LOG_SINK IOLog
 #include "../../../bsd/dev/sweet_log_level.h"
+extern "C" uint64_t sweet_cpu_idle_ticks(unsigned int cpu);
 #endif
 
 /* ---- Pure host-testable SM8150 OSM LUT parser & DVFS policy ---- */
@@ -187,18 +188,22 @@ IOQcomCpuOsm::init(OSDictionary *dictionary)
 
 	fDom[kIOQcomOsmDomainL3].name        = "l3";
 	fDom[kIOQcomOsmDomainL3].physBase    = kIOQcomOsmBaseL3;
+	fDom[kIOQcomOsmDomainL3].firstCpu    = 0u;
 	fDom[kIOQcomOsmDomainL3].cores       = 1u;
 
 	fDom[kIOQcomOsmDomainSilver].name    = "silver";
 	fDom[kIOQcomOsmDomainSilver].physBase = kIOQcomOsmBaseSilver;
+	fDom[kIOQcomOsmDomainSilver].firstCpu = 0u;
 	fDom[kIOQcomOsmDomainSilver].cores   = 4u;
 
 	fDom[kIOQcomOsmDomainGold].name      = "gold";
 	fDom[kIOQcomOsmDomainGold].physBase  = kIOQcomOsmBaseGold;
+	fDom[kIOQcomOsmDomainGold].firstCpu  = 4u;
 	fDom[kIOQcomOsmDomainGold].cores     = 3u;
 
 	fDom[kIOQcomOsmDomainPrime].name     = "prime";
 	fDom[kIOQcomOsmDomainPrime].physBase = kIOQcomOsmBasePrime;
+	fDom[kIOQcomOsmDomainPrime].firstCpu = 7u;
 	fDom[kIOQcomOsmDomainPrime].cores    = 1u;
 	return true;
 }
@@ -270,6 +275,17 @@ IOQcomCpuOsm::hwWrite32(uint32_t dom, uint32_t off, uint32_t val)
 }
 
 uint64_t
+IOQcomCpuOsm::hwCpuIdleTicks(uint32_t cpu) const
+{
+#if !defined(SWEET_CPU_OSM_HOST_TEST)
+	return sweet_cpu_idle_ticks(cpu);
+#else
+	(void)cpu;
+	return 0ULL;
+#endif
+}
+
+uint64_t
 IOQcomCpuOsm::hwNowNs(void) const
 {
 #if !defined(SWEET_CPU_OSM_HOST_TEST)
@@ -328,12 +344,12 @@ IOQcomCpuOsm::probeDomain(uint32_t dom)
 
 	uint32_t cur = hwRead32(dom, kIOQcomOsmRegPerfDesired0) & 0x3Fu;
 	if (cur >= d.lut.numEntries) cur = d.lut.numEntries - 1u;
-	d.bootIdx   = cur;
-	d.curIdx    = cur;
-	d.tier      = kIOQcomOsmTierMax;
-	d.enabled   = true;
-	d.cycValid  = (dom != kIOQcomOsmDomainL3);
-	d.cycPrimed = false;
+	d.bootIdx    = cur;
+	d.curIdx     = cur;
+	d.tier       = kIOQcomOsmTierMax;
+	d.enabled    = true;
+	d.idleValid  = (dom != kIOQcomOsmDomainL3);
+	d.idlePrimed = false;
 
 	uint32_t curMhz = d.lut.entries[cur].freqKhz / 1000u;
 	uint32_t minMhz = d.lut.entries[d.lut.minIdx].freqKhz / 1000u;
@@ -369,38 +385,44 @@ IOQcomCpuOsm::sampleDomainUtilPct(uint32_t dom, uint64_t deltaNs)
 	DomainState &d = fDom[dom];
 	if (!d.enabled || dom == kIOQcomOsmDomainL3 || deltaNs == 0ULL) return 0u;
 
-	uint32_t ncnt = d.perCoreDcvs ? d.cores : 1u;
-	uint64_t maxDeltaCyc = 0ULL;
-	for (uint32_t c = 0u; c < ncnt; ++c) {
-		uint32_t cur = hwRead32(dom, kIOQcomOsmRegCycleCounter0 + 4u * c);
-		if (d.cycPrimed) {
-			uint32_t diff = cur - d.prevCycles[c]; /* unsigned 32-bit wrap-safe */
-			if ((uint64_t)diff > maxDeltaCyc) {
-				maxDeltaCyc = (uint64_t)diff;
-			}
-		}
-		d.prevCycles[c] = cur;
-	}
-	if (!d.cycPrimed) {
-		d.cycPrimed = true;
-		return 100u; /* First sample stays boosted until we have a real delta. */
-	}
-	if (maxDeltaCyc == 0ULL) {
-		if (d.cycValid && ++d.cycZeroTicks >= 4u) {
-			/* Hardware cycle counter not ticking on this domain -> safe active-max fallback. */
-			d.cycValid = false;
-			SWEET_LOG_INFO("SWEET CPUOSM: planID=P1 dom=%s cyccnt=0 fallback=active-max\n", d.name);
-		}
-		return 0u;
-	}
-	d.cycZeroTicks = 0u;
-	d.cycValid = true;
+	/*
+	 * Measure true cluster busyness from SweetCPU's per-CPU PSCI C1/C4 idle
+	 * residency counters (19.2 MHz CNTVCT_EL0 ticks). SM8150 OSM's hardware
+	 * cycle counter is an always-running clock counter (not idle-gated), so
+	 * deriving busy% from real idle residency lets idle screens step down
+	 * smoothly while bursting immediately to max OPP under real CPU load.
+	 */
+	uint64_t wallTicks = (deltaNs * (uint64_t)kIOQcomOsmXoKhz) / 1000000ULL;
+	if (wallTicks == 0ULL) return 100u;
 
-	uint64_t curHz = (uint64_t)d.lut.entries[d.curIdx].freqKhz * 1000ULL;
-	uint64_t maxCyc = (curHz / 1000ULL) * (deltaNs / 1000000ULL);
-	if (maxCyc == 0ULL) return 100u;
-	uint64_t pct = (maxDeltaCyc * 100ULL) / maxCyc;
-	return (pct > 100ULL) ? 100u : (uint32_t)pct;
+	uint32_t maxBusyPct = 0u;
+	bool anyIdleMoved = false;
+	for (uint32_t c = 0u; c < d.cores && c < 4u; ++c) {
+		uint64_t cur = hwCpuIdleTicks(d.firstCpu + c);
+		if (d.idlePrimed) {
+			uint64_t idleDelta = (cur >= d.prevIdleTicks[c]) ? (cur - d.prevIdleTicks[c]) : 0ULL;
+			if (idleDelta > 0ULL) anyIdleMoved = true;
+			uint32_t busyPct = (idleDelta >= wallTicks)
+			    ? 0u
+			    : (uint32_t)(100ULL - ((idleDelta * 100ULL) / wallTicks));
+			if (busyPct > maxBusyPct) maxBusyPct = busyPct;
+		}
+		d.prevIdleTicks[c] = cur;
+	}
+	if (!d.idlePrimed) {
+		d.idlePrimed = true;
+		return 100u;
+	}
+	if (!anyIdleMoved) {
+		/* Either 100% busy on every core OR PSCI idle stats are disabled. */
+		if (d.idleValid && ++d.idleZeroTicks >= 4u) {
+			d.idleValid = false;
+		}
+		return 100u;
+	}
+	d.idleZeroTicks = 0u;
+	d.idleValid = true;
+	return maxBusyPct;
 }
 
 void
@@ -437,7 +459,7 @@ IOQcomCpuOsm::handleTickLocked(void)
 		if (!fDom[dom].enabled) continue;
 		uint32_t util = sampleDomainUtilPct(dom, deltaNs);
 		IOQcomOsmTier nextTier = ioQcomCpuOsmStepTier(
-		    fDom[dom].tier, util, &fDom[dom].quietTicks, false, fDom[dom].cycValid, fMode);
+		    fDom[dom].tier, util, &fDom[dom].quietTicks, false, fDom[dom].idleValid, fMode);
 		fDom[dom].tier = nextTier;
 		uint32_t idx = ioQcomCpuOsmIndexForTier(&fDom[dom].lut, nextTier);
 		writeDomainIdx(dom, idx);
@@ -470,7 +492,7 @@ IOQcomCpuOsm::handleDisplaySleepLocked(bool sleeping)
 	} else {
 		fLastTickNs = hwNowNs();
 		for (uint32_t dom = kIOQcomOsmDomainSilver; dom <= kIOQcomOsmDomainPrime; ++dom) {
-			fDom[dom].cycPrimed = false;
+			fDom[dom].idlePrimed = false;
 		}
 		applyAllTierLocked(kIOQcomOsmTierMax, "wake");
 		if (fTimer && fMode == kIOQcomOsmModeDvfs) {

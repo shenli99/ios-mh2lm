@@ -112,6 +112,8 @@ struct SweetPsciCpuStats {
 	uint64_t c4ClusterResTicks;
 	uint64_t c4EnterTicks;
 	uint32_t c4InFlight; /* 0 = none, 1 = CPU-only 0x40000004, 2 = Cluster D1+C4 0x41000014 */
+	uint32_t c1InFlight; /* 0 = none, 1 = C1/D1 retention in flight */
+	uint64_t c1EnterTicks;
 } __attribute__((aligned(64)));
 
 constexpr int32_t kPsciRetDenied = -3;
@@ -379,6 +381,31 @@ sweet_cpu_psci_resume_from_reset(void)
 	}
 }
 
+extern "C" uint64_t sweet_cpu_idle_ticks(unsigned int cpu);
+extern "C" uint64_t
+sweet_cpu_idle_ticks(unsigned int cpu)
+{
+	if (cpu >= MAX_CPUS) {
+		return 0ULL;
+	}
+	const SweetPsciCpuStats &st = gPsciCpuStats[cpu];
+	uint64_t total = __atomic_load_n(&st.resTicks, __ATOMIC_ACQUIRE);
+	if (__atomic_load_n(&st.c4InFlight, __ATOMIC_ACQUIRE) != 0u) {
+		uint64_t t0 = __atomic_load_n(&st.c4EnterTicks, __ATOMIC_RELAXED);
+		uint64_t now = __builtin_arm_rsr64("CNTVCT_EL0");
+		if (now > t0) {
+			total += (now - t0);
+		}
+	} else if (__atomic_load_n(&st.c1InFlight, __ATOMIC_ACQUIRE) != 0u) {
+		uint64_t t0 = __atomic_load_n(&st.c1EnterTicks, __ATOMIC_RELAXED);
+		uint64_t now = __builtin_arm_rsr64("CNTVCT_EL0");
+		if (now > t0) {
+			total += (now - t0);
+		}
+	}
+	return total;
+}
+
 extern "C" void sweet_cpu_psci_idle(void);
 extern "C" void
 sweet_cpu_psci_idle(void)
@@ -500,7 +527,14 @@ sweet_cpu_psci_idle(void)
 		return;
 	}
 	uint64_t t0 = __builtin_arm_rsr64("CNTVCT_EL0");
+	if (cpu < MAX_CPUS) {
+		__atomic_store_n(&gPsciCpuStats[cpu].c1EnterTicks, t0, __ATOMIC_RELAXED);
+		__atomic_store_n(&gPsciCpuStats[cpu].c1InFlight, 1u, __ATOMIC_RELEASE);
+	}
 	int32_t rc = sweet_psci_call(kPsciCpuSuspend64, state, 0ULL, 0ULL);
+	if (cpu < MAX_CPUS) {
+		__atomic_store_n(&gPsciCpuStats[cpu].c1InFlight, 0u, __ATOMIC_RELEASE);
+	}
 	uint64_t t1 = __builtin_arm_rsr64("CNTVCT_EL0");
 
 	/* Two-tier fail-safe:

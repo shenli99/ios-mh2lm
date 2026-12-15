@@ -128,6 +128,7 @@ public:
 	virtual void     hwUnmapDomain(uint32_t dom);
 	virtual uint32_t hwRead32(uint32_t dom, uint32_t off) const;
 	virtual void     hwWrite32(uint32_t dom, uint32_t off, uint32_t val);
+	virtual uint64_t hwCpuIdleTicks(uint32_t cpu) const;
 	virtual uint64_t hwNowNs(void) const;
 	virtual uint32_t hwParseModeBootArg(void) const;
 
@@ -135,18 +136,19 @@ protected:
 	struct DomainState {
 		const char         *name;
 		uint64_t            physBase;
+		uint32_t            firstCpu;
 		uint32_t            cores;
 		bool                mapped;
 		bool                enabled;
 		bool                perCoreDcvs;
-		bool                cycValid;
-		bool                cycPrimed;
-		uint32_t            cycZeroTicks;
+		bool                idleValid;
+		bool                idlePrimed;
+		uint32_t            idleZeroTicks;
 		uint32_t            bootIdx;
 		uint32_t            curIdx;
 		uint32_t            quietTicks;
 		IOQcomOsmTier       tier;
-		uint32_t            prevCycles[4];
+		uint64_t            prevIdleTicks[4];
 		IOQcomOsmDomainLut  lut;
 		IOMemoryDescriptor *desc;
 		IOMemoryMap        *map;

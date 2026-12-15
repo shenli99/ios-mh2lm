@@ -178,8 +178,8 @@ enum : uint32_t {
 	kGmuDvfsTierPeak                   = 3u, /* 585 MHz / 7.2 GB/s (active rendering) */
 	kGmuDvfsTierCount                  = 4u,
 	kGmuDvfsBurstWindowMs              = 100u,
-	kGmuDvfsDownToMidMs                = 250u,
-	kGmuDvfsDownToLowMs                = 1000u,
+	kGmuDvfsDownToMidMs                = 1000u,
+	kGmuDvfsDownToLowMs                = 3000u,
 	kGmuDvfsTickMs                     = 250u,
 };
 

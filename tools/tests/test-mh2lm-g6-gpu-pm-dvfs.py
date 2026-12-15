@@ -579,16 +579,16 @@ static void testDvfsPolicyPure() {
     assert(!ioQcomAdrenoDvfsOnTick(&st, 2500ULL, true, &f, &b));
     assert(st.currentFreqIdx == 5u && st.lastSubmitMs == 2500ULL);
 
-    /* Idle 100 ms: still PEAK */
-    assert(!ioQcomAdrenoDvfsOnTick(&st, 2600ULL, false, &f, &b));
+    /* Idle 500 ms: still PEAK (hold time 1000 ms avoids mid-animation BW drops) */
+    assert(!ioQcomAdrenoDvfsOnTick(&st, 3000ULL, false, &f, &b));
     assert(st.currentFreqIdx == 5u);
 
-    /* Idle 250 ms: step down to MID (345 MHz / bw=5) */
-    assert(ioQcomAdrenoDvfsOnTick(&st, 2750ULL, false, &f, &b));
+    /* Idle 1000 ms: step down to MID (345 MHz / bw=5) */
+    assert(ioQcomAdrenoDvfsOnTick(&st, 3500ULL, false, &f, &b));
     assert(f == 2u && b == 5u && st.currentTier == kGmuDvfsTierMid);
 
-    /* Idle 1000 ms: step down to LOW (257 MHz / bw=3) */
-    assert(ioQcomAdrenoDvfsOnTick(&st, 3500ULL, false, &f, &b));
+    /* Idle 3000 ms: step down to LOW (257 MHz / bw=3) */
+    assert(ioQcomAdrenoDvfsOnTick(&st, 5500ULL, false, &f, &b));
     assert(f == 1u && b == 3u && st.currentTier == kGmuDvfsTierLow);
 
     /* Already LOW: no redundant vote */
@@ -629,23 +629,23 @@ int main() {
     assert(gpu->submitIb1(&ibAddr, &ibDw, 1u, &f1) == kIOReturnSuccess);
     assert(gpu->isFenceDone(f1));
 
-    /* Idle DVFS step-down: 585 -> 345 -> 257 MHz */
-    gpu->setHostNowMs(1250ULL);
+    /* Idle DVFS step-down: 585 -> 345 (1000 ms) -> 257 MHz (3000 ms) */
+    gpu->setHostNowMs(2000ULL);
     gpu->handleDvfsTick();
     assert(gpu->currentDvfsFreqIdx() == 2u && gpu->currentDvfsBwIdx() == 5u);
     assert(gpu->lastVotedFreq == 2u && gpu->lastVotedBw == 5u);
 
-    gpu->setHostNowMs(2000ULL);
+    gpu->setHostNowMs(4000ULL);
     gpu->handleDvfsTick();
     assert(gpu->currentDvfsFreqIdx() == 1u && gpu->currentDvfsBwIdx() == 3u);
     assert(gpu->lastVotedFreq == 1u && gpu->lastVotedBw == 3u);
 
     /* Burst submit ramps 257 -> 499 -> 585 MHz */
-    gpu->setHostNowMs(2100ULL);
+    gpu->setHostNowMs(4100ULL);
     uint32_t f2 = 0u, f3 = 0u;
     assert(gpu->submitIb1(&ibAddr, &ibDw, 1u, &f2) == kIOReturnSuccess);
     assert(gpu->currentDvfsFreqIdx() == 4u && gpu->lastVotedFreq == 4u);
-    gpu->setHostNowMs(2116ULL);
+    gpu->setHostNowMs(4116ULL);
     assert(gpu->submitIb1(&ibAddr, &ibDw, 1u, &f3) == kIOReturnSuccess);
     assert(gpu->currentDvfsFreqIdx() == 5u && gpu->lastVotedFreq == 5u);
 
@@ -690,13 +690,13 @@ int main() {
     assert(!gpu->isInSlumber() && gpu->cxPowered && gpu->wakeCount() == 2u);
     assert(gpu->isFenceDone(f4));
 
-    /* Idle 250 ms -> 345 MHz, still awake */
-    gpu->setHostNowMs(6250ULL);
+    /* Idle 1000 ms -> 345 MHz, still awake */
+    gpu->setHostNowMs(7000ULL);
     gpu->handleDvfsTick();
     assert(!gpu->isInSlumber() && gpu->currentDvfsFreqIdx() == 2u);
 
-    /* Idle 1000 ms with display still asleep -> steps to 257 MHz AND auto re-enters slumber! */
-    gpu->setHostNowMs(7000ULL);
+    /* Idle 3000 ms with display still asleep -> steps to 257 MHz AND auto re-enters slumber! */
+    gpu->setHostNowMs(9000ULL);
     gpu->handleDvfsTick();
     assert(gpu->isInSlumber() && !gpu->cxPowered && gpu->slumberCount() == 3u);
 
