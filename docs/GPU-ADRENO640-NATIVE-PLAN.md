@@ -104,10 +104,9 @@ SM8150 V2 Adreno 640 (0x06040001, 1 MiB GMEM, GMU + HFI v2 + SQE + ZAP PAS 13)
 
 ---
 
-## 6. 实机后续体验打磨线索（非阻塞，按需跟进）
+## 6. `0320`–`0321` 实机体验打磨闭环记录
 
-基于 `0319` 真机实测日志，定位出 4 条已明确根因的可选体验打磨项（均不影响 G0–G6/W8 闭环）：
-1. **控制中心亮度滑块卡顿（音量滑块已 0 延迟 60 Hz）**：日志实锤为 `SWEET PANEL LINEAGE: fresh frame before brightness; draining IRQ/MDP target=0x1` —— 每次 `CoreBrightness` 微调亮度均触发 MDP/DSI 排空停流再重启，并非 GPU 瓶颈。后续可在 `SweetBacklight`/`SweetMDSS` 对高频亮度事件做帧间合并或免排空发送。
-2. **Safari 网页 `<input>` 输入尾部字符偶发短暂不显**：WebKit GPU 渲染瓦片与 CPU 写入共享 `IOSurface` 同步（或 `SweetSurface` `IOSurfaceSetPurgeable`/每帧新建交换链）待专项优化。
-3. **首次冷开机解锁 1–2s 停顿**：仅首次开机 `SpringBoard`/`backboardd` 冷初始化主屏管线时出现，后续解锁无感。
-4. **开机突发大流量 `en0` `tx_drop`（64-slot TX 环）**：`W8` 单流 128 MiB 稳跑 0 错，但多连接突发（如开机同步拉 8 MB 日志 + Safari 建连）可能短暂打满 64 槽 TX 环，后续可扩至 256 槽或加队列背压。
+1. **100% 硬件零拷贝直扫闭环（`0321` / `e7b060e` / [sweetlog-0321-w7c-zc100.bin](../../logs/sweetlog-0321-w7c-zc100.bin)）**：清除旧磁盘缓存 `com.apple.MobileGestalt.plist`（原写死 `ArtworkDisplayGamut="P3"`）后，`backboardd` 原生申请 `'BGRA'` 且永久乒乓复用 2 张显示表面（`id 2/3`），连续 **`7,294 / 7,294` 帧 100% 零拷贝（`copy-fallbacks=0`, `timeouts=0`）**。
+2. **亮度滑块 vblank 对齐（`0320`–`0321`）**：在 `SweetMDSS::brightnessAction()` 翻页在途时将 DCS `0x51` 合并延后至 `PP0_TX_DONE` 消隐起点发送（0 µs 翻页阻塞），滑块延迟与卡顿大幅消除。
+3. **Safari 网页输入框文字消失根除（`0320`–`0321`）**：在 `SweetSurface`（创建 `bzero` 后与 `trapLock` `gpuDirty` 时 `waitDrawn` + `dc civac`）与 `IOQcomAdrenoUserClient`（`hwCleanCpuCache` 切为 `dc civac`）补齐非一致 SMMU 缓存一致性并去掉重复刷新，输入文字不再消失且首次网页加载恢复即时呈现。
+4. **Wi-Fi 设置 `(i)` 图标闪现蓝色方块根除（`HakiosMetalCA.m`）**：修复 `hm_ca_nearest()` 仅按字符串长度差挑中 `TcimA2S1Xhf_Ialp`（在 `RG88`/`LA88` 掩码上读 `.a = 1.0` 画实心蓝块）而非库内现成的 `TcimA2S1Xhf_IgrnCcl`（正确读 `.g` 通道）的匹配缺陷。

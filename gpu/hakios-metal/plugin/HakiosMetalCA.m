@@ -1595,8 +1595,21 @@ hm_ca_nearest(NSString *frag)
 			continue;
 		}
 		for (NSUInteger i = 0; i < [wantIn count]; i++) {
-			/* (an input that does more than was asked for last: IsrcN3Oc3mtc4 is a colour matrix, not a plain sample) */
-			cost += [wantIn[i] isEqualToString:haveIn[i]] ? 0 : 100 + labs((long)[haveIn[i] length] - (long)[wantIn[i] length]);
+			/* Prefer same 4-char base input channel (e.g. Igrn -> IgrnCcl over Igrn -> Ialp,
+			 * because Ialp reads .a=1.0 on RG88/LA88 glyph masks and draws a solid square!). */
+			NSString *wi = wantIn[i], *hi = haveIn[i];
+			if ([wi isEqualToString:hi]) {
+				continue;
+			}
+			long lenDiff = labs((long)[hi length] - (long)[wi length]);
+			if ([wi length] >= 4 && [hi length] >= 4 &&
+			    [[wi substringToIndex:4] isEqualToString:[hi substringToIndex:4]]) {
+				cost += 15 + lenDiff;
+			} else if ([wi hasPrefix:@"Isrg"] && [hi hasPrefix:@"Isrc"]) {
+				cost += 40 + lenDiff;
+			} else {
+				cost += 100 + lenDiff;
+			}
 		}
 		for (NSUInteger i = 0; i < [wantFlags length]; i++) {
 			cost += [haveFlags rangeOfString:[wantFlags substringWithRange:NSMakeRange(i, 1)]].location == NSNotFound ? 3 : 0;
@@ -1644,7 +1657,19 @@ hm_ca_nearest(NSString *frag)
 				NSArray *wantIn = [part(w, 8, want) componentsSeparatedByString:@"_"], *haveIn = [part(h, 8, have) componentsSeparatedByString:@"_"];
 				if ([wantIn count] != [haveIn count]) continue;
 				for (NSUInteger i = 0; i < [wantIn count]; i++) {
-					cost += [wantIn[i] isEqualToString:haveIn[i]] ? 0 : 100 + labs((long)[haveIn[i] length] - (long)[wantIn[i] length]);
+					NSString *wi = wantIn[i], *hi = haveIn[i];
+					if ([wi isEqualToString:hi]) {
+						continue;
+					}
+					long lenDiff = labs((long)[hi length] - (long)[wi length]);
+					if ([wi length] >= 4 && [hi length] >= 4 &&
+					    [[wi substringToIndex:4] isEqualToString:[hi substringToIndex:4]]) {
+						cost += 15 + lenDiff;
+					} else if ([wi hasPrefix:@"Isrg"] && [hi hasPrefix:@"Isrc"]) {
+						cost += 40 + lenDiff;
+					} else {
+						cost += 100 + lenDiff;
+					}
 				}
 				for (NSUInteger i = 0; i < [wantFlags length]; i++) {
 					cost += [haveFlags rangeOfString:[wantFlags substringWithRange:NSMakeRange(i, 1)]].location == NSNotFound ? 3 : 0;
