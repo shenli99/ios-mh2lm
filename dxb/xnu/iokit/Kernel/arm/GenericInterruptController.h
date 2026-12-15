@@ -134,6 +134,13 @@ public:
 	bool isRegistered(int source) const;
 	bool isEnabled(int source) const;
 	uint64_t getHits(int source) const;
+	uint32_t targetCpuForIntid(int source) const;
+
+	/* Post-SMP E-core SPI spreading and per-CPU IRQ distribution telemetry. */
+	void enableEcoreSpread(void);
+	void logCpuHits(const char *tag) const;
+	static uint64_t affinityFromPhysId(uint32_t physId);
+	static uint32_t clampEcoreCount(uint32_t onlineCpus);
 
 	struct Statistics {
 		uint64_t interrupts;
@@ -188,6 +195,7 @@ private:
 	bool triggerIsLevel(int intid) const;
 	void writeRoute(int intid, uint64_t affinity);
 	uint64_t routeForTarget(uint32_t target) const;
+	uint32_t pickTargetCpu(void);
 	void maskSPI(int intid);
 	void unmaskSPI(int intid);
 	void straySPI(int intid);
@@ -199,6 +207,10 @@ private:
 	int                   fMaxIntID;
 	bool                  fReady;
 	bool                  fMaskStraySPIs;
+	bool                  fSpreadEnabled;
+	bool                  fSpreadActive;
+	uint32_t              fSpreadCpuCount;
+	uint32_t              fSpreadNextCpu;
 	uint32_t              fAdtPhandle;
 	uint32_t              fInterruptCells;
 	/* One INTID-indexed table each, heap allocated: an OSObject is limited
@@ -207,6 +219,8 @@ private:
 	IOService           **fSpecNub;
 	uint64_t             *fHits;
 	uint32_t             *fStray;
+	uint8_t              *fIntidTarget;
+	uint64_t              fCpuHits[8];
 	Statistics            fStats;
 };
 

@@ -49,7 +49,10 @@
 #include "GenericInterruptController.h"
 
 #include <IOKit/IOLib.h>
+#include <kern/cpu_number.h>
 #include <mach/vm_param.h>
+#include <machine/machine_routines.h>
+#include <pexpert/pexpert.h>
 #include <vm/memory_types.h>
 #include <stdint.h>
 
@@ -370,19 +373,59 @@ GenericInterruptController::triggerIsLevel(int intid) const
 }
 
 /*
- * SPIs only, and 0 is the default: every driver on this platform programs
- * IROUTER = 0 today, so an unconfigured route keeps the current behaviour.
- * Routing to another PE comes with the topology work, if it is ever needed.
+ * Translate a logical CPU topology phys_id (MPIDR Aff2:Aff1:Aff0 on SM8150)
+ * into a GICv3 GICD_IROUTER affinity value with IRM=0 (explicit PE routing).
+ */
+uint64_t
+GenericInterruptController::affinityFromPhysId(uint32_t physId)
+{
+	return (uint64_t)(physId & 0x00ffffffu);
+}
+
+/*
+ * Clamp SPI spreading to the 4 Silver E-cores (cpu0..3) so peripheral IRQs
+ * never interrupt Gold/Prime P-cores running foreground UI/WebKit work.
+ */
+uint32_t
+GenericInterruptController::clampEcoreCount(uint32_t onlineCpus)
+{
+	if (onlineCpus <= 1u) {
+		return 1u;
+	}
+	return (onlineCpus > 4u) ? 4u : onlineCpus;
+}
+
+/*
+ * Translate logical CPU target into SM8150 GICv3 GICD_IROUTER affinity
+ * (cpu0..3 -> 0x000, 0x100, 0x200, 0x300). Falls back safely to boot CPU 0
+ * if topology is unavailable or target is out of range.
  */
 uint64_t
 GenericInterruptController::routeForTarget(uint32_t target) const
 {
-	if (target != 0) {
-		SWEET_LOG_ERROR("SWEET GIC: target CPU %u is not translated yet; "
-		    "routing to the boot CPU\n", target);
+	const ml_topology_info_t *topology = ml_get_topology_info();
+
+	if (!topology || !topology->cpus || target >= topology->num_cpus) {
+		if (target != 0u) {
+			SWEET_LOG_WARN("SWEET GIC: target CPU %u out of range; routing to cpu0\n",
+			    target);
+		}
+		return 0ULL;
 	}
 
-	return 0;
+	return affinityFromPhysId(topology->cpus[target].phys_id);
+}
+
+uint32_t
+GenericInterruptController::pickTargetCpu(void)
+{
+	if (!__atomic_load_n(&fSpreadActive, __ATOMIC_ACQUIRE) ||
+	    fSpreadCpuCount <= 1u) {
+		return 0u;
+	}
+
+	return __atomic_fetch_add(&fSpreadNextCpu, 1u, __ATOMIC_RELAXED) %
+	    fSpreadCpuCount;
 }
 
 void
@@ -514,7 +557,12 @@ GenericInterruptController::programSpec(int intid, const SourceSpec *spec)
 	writeGroup(intid, true);   /* Group 1: every NS interrupt arrives there */
 	writePriority(intid, (uint8_t)GIC_SPEC_DEFAULT_PRIORITY);
 	writeTrigger(intid, level);
-	writeRoute(intid, routeForTarget(0));
+	uint32_t target = pickTargetCpu();
+	if (fIntidTarget && intid >= GIC_INTID_SPI_FIRST &&
+	    intid < (int)GIC_VECTOR_COUNT) {
+		fIntidTarget[intid] = (uint8_t)target;
+	}
+	writeRoute(intid, routeForTarget(target));
 }
 
 /*
@@ -867,6 +915,10 @@ GenericInterruptController::dispatch(uint32_t intid)
 
 	__atomic_add_fetch(&fHits[intid], 1ull, __ATOMIC_RELAXED);
 	__atomic_add_fetch(&fStats.handled, 1u, __ATOMIC_RELAXED);
+	int curCpu = cpu_number();
+	if (curCpu >= 0 && curCpu < 8) {
+		__atomic_add_fetch(&fCpuHits[curCpu], 1ull, __ATOMIC_RELAXED);
+	}
 
 	vector->interruptActive = 1;
 	handler(target, refCon, nub, vector->source);
@@ -940,6 +992,89 @@ GenericInterruptController::getHits(int source) const
 	}
 
 	return __atomic_load_n(&fHits[source], __ATOMIC_RELAXED);
+}
+
+uint32_t
+GenericInterruptController::targetCpuForIntid(int source) const
+{
+	if (!fIntidTarget || source < GIC_INTID_SPI_FIRST ||
+	    source >= (int)GIC_VECTOR_COUNT) {
+		return 0u;
+	}
+
+	return fIntidTarget[source];
+}
+
+void
+GenericInterruptController::enableEcoreSpread(void)
+{
+	if (!fReady || !fSpreadEnabled) {
+		SWEET_LOG_INFO("SWEET GIC: spread=0 disabled-by-bootarg\n");
+		return;
+	}
+	if (__atomic_load_n(&fSpreadActive, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+
+	const ml_topology_info_t *topology = ml_get_topology_info();
+	uint32_t online = (topology && topology->cpus) ? topology->num_cpus : 1u;
+	uint32_t ecores = clampEcoreCount(online);
+	if (ecores <= 1u) {
+		SWEET_LOG_INFO("SWEET GIC: spread=0 ecores=1 online=%u\n", online);
+		return;
+	}
+
+	uint32_t rerouted = 0u;
+	uint32_t dist[4] = { 0u, 0u, 0u, 0u };
+
+	IOInterruptState istate = IOSimpleLockLockDisableInterrupt(controllerLock);
+	fSpreadCpuCount = ecores;
+	__atomic_store_n(&fSpreadActive, true, __ATOMIC_RELEASE);
+	for (int intid = GIC_INTID_SPI_FIRST; intid <= fMaxIntID; intid++) {
+		if (!vectors[intid].interruptRegistered) {
+			continue;
+		}
+		uint32_t target = pickTargetCpu();
+		if (fIntidTarget) {
+			fIntidTarget[intid] = (uint8_t)target;
+		}
+		writeRoute(intid, routeForTarget(target));
+		rerouted++;
+		if (target < 4u) {
+			dist[target]++;
+		}
+	}
+	synchronizeIO();
+	IOSimpleLockUnlockEnableInterrupt(controllerLock, istate);
+
+	SWEET_LOG_INFO(
+	    "SWEET GIC: spread=1 ecores=%u rerouted=%u dist=%u/%u/%u/%u routes=%#llx/%#llx/%#llx/%#llx\n",
+	    ecores, rerouted, dist[0], dist[1], dist[2], dist[3],
+	    (unsigned long long)routeForTarget(0),
+	    (unsigned long long)routeForTarget(ecores > 1u ? 1u : 0u),
+	    (unsigned long long)routeForTarget(ecores > 2u ? 2u : 0u),
+	    (unsigned long long)routeForTarget(ecores > 3u ? 3u : 0u));
+}
+
+void
+GenericInterruptController::logCpuHits(const char *tag) const
+{
+	uint64_t c0 = __atomic_load_n(&fCpuHits[0], __ATOMIC_RELAXED);
+	uint64_t c1 = __atomic_load_n(&fCpuHits[1], __ATOMIC_RELAXED);
+	uint64_t c2 = __atomic_load_n(&fCpuHits[2], __ATOMIC_RELAXED);
+	uint64_t c3 = __atomic_load_n(&fCpuHits[3], __ATOMIC_RELAXED);
+	uint64_t other =
+	    __atomic_load_n(&fCpuHits[4], __ATOMIC_RELAXED) +
+	    __atomic_load_n(&fCpuHits[5], __ATOMIC_RELAXED) +
+	    __atomic_load_n(&fCpuHits[6], __ATOMIC_RELAXED) +
+	    __atomic_load_n(&fCpuHits[7], __ATOMIC_RELAXED);
+
+	SWEET_LOG_INFO(
+	    "SWEET GIC: cpu-irqs tag=%s spread=%u c0=%llu c1=%llu c2=%llu c3=%llu other=%llu\n",
+	    tag ? tag : "?", __atomic_load_n(&fSpreadActive, __ATOMIC_RELAXED) ? 1u : 0u,
+	    (unsigned long long)c0, (unsigned long long)c1,
+	    (unsigned long long)c2, (unsigned long long)c3,
+	    (unsigned long long)other);
 }
 
 void
@@ -1030,12 +1165,19 @@ GenericInterruptController::allocateTables(void)
 	fMaxIntID = GIC_INTID_SPI_LAST;
 	fReady = false;
 	fMaskStraySPIs = false;
+	fSpreadEnabled = true;
+	fSpreadActive = false;
+	fSpreadCpuCount = 1u;
+	fSpreadNextCpu = 0u;
 	fAdtPhandle = 0;
 	fInterruptCells = GIC_ADT_CELLS;
 	fStats.interrupts = 0;
 	fStats.handled = 0;
 	fStats.spurious = 0;
 	fStats.stray = 0;
+	for (unsigned int i = 0; i < 8u; i++) {
+		fCpuHits[i] = 0ULL;
+	}
 	fClientCount = 0;
 	for (unsigned int i = 0; i < kClientMax; i++) {
 		fClients[i].nub = NULL;
@@ -1048,9 +1190,10 @@ GenericInterruptController::allocateTables(void)
 	fSpecNub = IONewZero(IOService *, GIC_VECTOR_COUNT);
 	fHits = IONewZero(uint64_t, GIC_VECTOR_COUNT);
 	fStray = IONewZero(uint32_t, GIC_VECTOR_COUNT);
+	fIntidTarget = IONewZero(uint8_t, GIC_VECTOR_COUNT);
 	controllerLock = IOSimpleLockAlloc();
 	if (!vectors || !fSpecData || !fSpecNub || !fHits || !fStray ||
-	    !controllerLock) {
+	    !fIntidTarget || !controllerLock) {
 		return false;
 	}
 	SWEET_LOG_INFO("SWEET GIC: controller lock %p\n", controllerLock);
@@ -1085,6 +1228,10 @@ GenericInterruptController::free(void)
 	if (fStray) {
 		IODelete(fStray, uint32_t, GIC_VECTOR_COUNT);
 		fStray = NULL;
+	}
+	if (fIntidTarget) {
+		IODelete(fIntidTarget, uint8_t, GIC_VECTOR_COUNT);
+		fIntidTarget = NULL;
 	}
 	if (vectors) {
 		for (unsigned int i = 0; i < GIC_VECTOR_COUNT; i++) {
@@ -1196,6 +1343,9 @@ GenericInterruptController::bringUp(void)
 	}
 
 	fMaxIntID = (int)maxIntID;
+	int spreadArg = 1;
+	(void)PE_parse_boot_argn("sweetgicspread", &spreadArg, sizeof(spreadArg));
+	fSpreadEnabled = (spreadArg != 0);
 	fReady = true;
 
 	SWEET_LOG_INFO(
@@ -1333,6 +1483,22 @@ gic_log_enabled(const char *tag)
 {
 	if (gIC) {
 		gIC->logEnabledSPIs(tag);
+	}
+}
+
+extern "C" void
+gic_enable_ecore_spread(void)
+{
+	if (gIC) {
+		gIC->enableEcoreSpread();
+	}
+}
+
+extern "C" void
+gic_log_cpu_hits(const char *tag)
+{
+	if (gIC) {
+		gIC->logCpuHits(tag);
 	}
 }
 

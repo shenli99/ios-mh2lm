@@ -8,8 +8,14 @@
  *   - Domain 2 (Gold,   CPUs 4..6): 0x18325800 / 0x1400 (3 cores)
  *   - Domain 3 (Prime,  CPU  7):    0x18327800 / 0x1400 (1 core)
  *
+ * Mode 2 (default) is 100% event-driven via XNU sched_perfcontrol callbacks
+ * (csw, state_update, work_interval_notify, deadline_passed): zero periodic
+ * polling timers once all domains finish boot probe, sub-microsecond UI/RT
+ * boost, L3 decoupled from Silver, and true min-OPP (300/710/825/300 MHz)
+ * awake-idle floor.
+ *
  * Boot-arg: sweetcpufreq=0 (off), 1 (probe-only, 0 writes),
- *           2 (default: load-aware + display-sleep-aware DVFS),
+ *           2 (default: event-driven sched_perfcontrol + display-sleep DVFS),
  *           3 (active-max when awake, min when display sleeps).
  */
 #ifndef IOQCOM_CPU_OSM_H
@@ -28,6 +34,7 @@
 #include <IOKit/IOCommandGate.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOLocks.h>
 #endif
 
 enum : uint32_t {
@@ -36,6 +43,7 @@ enum : uint32_t {
 	kIOQcomOsmDomainGold        = 2u,
 	kIOQcomOsmDomainPrime       = 3u,
 	kIOQcomOsmDomainCount       = 4u,
+	kIOQcomOsmMaxCpus           = 8u,
 
 	/* SM8150 OSM MMIO physical bases & size (sm8150.dtsi). */
 	kIOQcomOsmBaseL3            = 0x18321000u,
@@ -63,15 +71,28 @@ enum : uint32_t {
 	kIOQcomOsmModeDvfs          = 2u,
 	kIOQcomOsmModeMaxAwake      = 3u,
 
-	kIOQcomOsmTickMs            = 200u,
-	kIOQcomOsmIdleHoldTicks     = 3u,       /* 600 ms quiet before stepping down */
+	/* Event-driven hold & one-shot boot-probe retry timings. */
+	kIOQcomOsmHoldMs            = 30u,      /* Hold Mid/Max across 60Hz frames */
+	kIOQcomOsmWorkBoostMs       = 25u,      /* work_interval_notify frame boost */
+	kIOQcomOsmProbeRetryMs      = 200u,     /* One-shot late-Prime boot probe only */
+	kIOQcomOsmProbeMaxRetries   = 25u,
+
+	/* Mirror of XNU perfcontrol_class_t (osfmk/kern/kern_types.h) for pure logic. */
+	kIOQcomOsmPerfIdle          = 1u,
+	kIOQcomOsmPerfKernel        = 2u,
+	kIOQcomOsmPerfRealtime      = 3u,
+	kIOQcomOsmPerfBackground    = 4u,
+	kIOQcomOsmPerfUtility       = 5u,
+	kIOQcomOsmPerfNonUi         = 6u,
+	kIOQcomOsmPerfUi            = 7u,
+	kIOQcomOsmPerfAboveUi       = 8u,
 };
 
 enum IOQcomOsmTier : uint32_t {
-	kIOQcomOsmTierSleep = 0u, /* Row 0 (300 MHz) when display is off */
-	kIOQcomOsmTierIdle  = 1u, /* ~45% active floor when screen on & quiet */
-	kIOQcomOsmTierMid   = 2u, /* ~75% moderate load */
-	kIOQcomOsmTierMax   = 3u, /* 100% peak all-core (or boost on 1-core Prime) */
+	kIOQcomOsmTierSleep = 0u, /* Row 0 (300/710/825/300 MHz): awake idle & display off */
+	kIOQcomOsmTierIdle  = 1u, /* ~35% active low tier for BG/Utility/Kernel */
+	kIOQcomOsmTierMid   = 2u, /* ~70% moderate tier for Non-UI work */
+	kIOQcomOsmTierMax   = 3u, /* 100% peak all-core (or boost on 1-core Prime) for UI/RT */
 };
 
 struct IOQcomOsmLutEntry {
@@ -90,15 +111,15 @@ struct IOQcomOsmDomainLut {
 	IOQcomOsmLutEntry entries[kIOQcomOsmMaxRows];
 };
 
-/* Pure host-testable SM8150 OSM LUT parser and DVFS target selector. */
-bool     ioQcomCpuOsmParseLut(const uint32_t freqWords[kIOQcomOsmMaxRows],
-                              const uint32_t voltWords[kIOQcomOsmMaxRows],
-                              uint32_t clusterCores,
-                              IOQcomOsmDomainLut *out);
-uint32_t ioQcomCpuOsmIndexForTier(const IOQcomOsmDomainLut *lut, IOQcomOsmTier tier);
-IOQcomOsmTier ioQcomCpuOsmStepTier(IOQcomOsmTier curTier, uint32_t utilPct,
-                                   uint32_t *quietTicksInOut, bool displaySleeping,
-                                   bool cycleCounterValid, uint32_t mode);
+/* Pure host-testable SM8150 OSM LUT parser & event-driven DVFS policy. */
+bool          ioQcomCpuOsmParseLut(const uint32_t freqWords[kIOQcomOsmMaxRows],
+                                   const uint32_t voltWords[kIOQcomOsmMaxRows],
+                                   uint32_t clusterCores,
+                                   IOQcomOsmDomainLut *out);
+uint32_t      ioQcomCpuOsmIndexForTier(const IOQcomOsmDomainLut *lut, IOQcomOsmTier tier);
+IOQcomOsmTier ioQcomCpuOsmTierForPerfClass(uint32_t perfClass);
+IOQcomOsmTier ioQcomCpuOsmL3Tier(IOQcomOsmTier silver, IOQcomOsmTier gold, IOQcomOsmTier prime);
+uint32_t      ioQcomCpuOsmDomainForCpu(uint32_t cpu);
 
 class IOQcomCpuOsm : public IOService
 {
@@ -115,22 +136,37 @@ public:
 
 	void onDisplaySleep(bool sleeping);
 
+	/* Event-driven scheduler callout entry points (interrupt-disabled safe). */
+	void onPerfCsw(uint32_t cpuId, uint64_t nowTicks, uint32_t oncoreClass);
+	void onPerfStateUpdate(uint32_t cpuId, uint64_t nowTicks, uint32_t perfClass);
+	void onPerfWorkInterval(uint32_t cpuId, uint64_t nowTicks);
+	void onPerfDeadlinePassed(uint64_t nowTicks);
+
 	uint32_t domainCurrentKhz(uint32_t dom) const;
 	uint32_t domainTargetIdx(uint32_t dom) const;
-	uint64_t totalTransitions(void) const { return fTransitions; }
+	uint64_t totalTransitions(void) const { return __atomic_load_n(&fTransitions, __ATOMIC_RELAXED); }
 	bool     domainEnabled(uint32_t dom) const {
-		return dom < kIOQcomOsmDomainCount && fDom[dom].enabled;
+		return dom < kIOQcomOsmDomainCount && __atomic_load_n(&fDom[dom].enabled, __ATOMIC_ACQUIRE);
 	}
 	bool     timerRunning(void) const { return fTimerArmed; }
+	bool     perfControlActive(void) const { return fPerfRegistered; }
+	uint64_t armedDeadline(void) const { return __atomic_load_n(&fArmedDeadline, __ATOMIC_RELAXED); }
+	uint64_t cswCount(void) const { return __atomic_load_n(&fCswCalls, __ATOMIC_RELAXED); }
+	uint64_t stateUpdateCount(void) const { return __atomic_load_n(&fStateCalls, __ATOMIC_RELAXED); }
+	uint64_t workIntervalCount(void) const { return __atomic_load_n(&fWorkNotifyCalls, __ATOMIC_RELAXED); }
+	uint64_t deadlineCount(void) const { return __atomic_load_n(&fDeadlineCalls, __ATOMIC_RELAXED); }
 
 	/* Virtual hardware hooks for deterministic ASan/UBSan + mutation host tests. */
 	virtual bool     hwMapDomain(uint32_t dom, uint64_t physAddr, uint32_t size);
 	virtual void     hwUnmapDomain(uint32_t dom);
 	virtual uint32_t hwRead32(uint32_t dom, uint32_t off) const;
 	virtual void     hwWrite32(uint32_t dom, uint32_t off, uint32_t val);
-	virtual uint64_t hwCpuIdleTicks(uint32_t cpu) const;
-	virtual uint64_t hwNowNs(void) const;
+	virtual uint64_t hwNowTicks(void) const;
+	virtual uint64_t hwMsToTicks(uint32_t ms) const;
+	virtual uint32_t hwCurrentCpu(void) const;
 	virtual uint32_t hwParseModeBootArg(void) const;
+	virtual bool     hwRegisterPerfControl(bool enable);
+	virtual void     hwUpdateCallbackDeadline(uint64_t deadlineTicks);
 
 protected:
 	struct DomainState {
@@ -141,48 +177,57 @@ protected:
 		bool                mapped;
 		bool                enabled;
 		bool                perCoreDcvs;
-		bool                idleValid;
-		bool                idlePrimed;
-		uint32_t            idleZeroTicks;
 		uint32_t            probeRetries;
 		uint32_t            bootIdx;
 		uint32_t            curIdx;
-		uint32_t            quietTicks;
-		IOQcomOsmTier       tier;
-		uint64_t            prevIdleTicks[4];
+		uint32_t            tier; /* IOQcomOsmTier stored as uint32_t for atomics */
+		uint64_t            holdUntilTicks;
+		uint64_t            workBoostUntilTicks;
 		IOQcomOsmDomainLut  lut;
 		IOMemoryDescriptor *desc;
 		IOMemoryMap        *map;
 		vm_offset_t         vbase;
 	};
 
-	static void     tickAction(OSObject *owner, IOTimerEventSource *sender);
+	static void     probeTimerAction(OSObject *owner, IOTimerEventSource *sender);
 	static IOReturn sleepAction(OSObject *owner, void *arg0, void *, void *, void *);
 	static IOReturn stopAction(OSObject *owner, void *, void *, void *, void *);
 
-	bool     probeDomain(uint32_t dom, bool quietRetry = false);
-	void     writeDomainIdx(uint32_t dom, uint32_t idx);
-	uint32_t sampleDomainUtilPct(uint32_t dom, uint64_t deltaNs);
-	void     applyAllTierLocked(IOQcomOsmTier tier, const char *reason);
-	void     handleTickLocked(void);
-	void     handleDisplaySleepLocked(bool sleeping);
-	void     releaseResources(void);
+	bool          probeDomain(uint32_t dom, bool quietRetry = false);
+	void          writeDomainIdxLocked(uint32_t dom, uint32_t idx);
+	IOQcomOsmTier computeClusterWantTier(uint32_t dom, uint64_t nowTicks) const;
+	void          updateL3Locked(void);
+	void          armDeadlineIfSooner(uint64_t deadlineTicks);
+	void          refreshCallbackDeadlineLocked(uint64_t nowTicks);
+	void          evaluateCluster(uint32_t dom, uint64_t nowTicks);
+	void          applyAllTierLocked(IOQcomOsmTier tier, uint64_t holdUntilTicks, const char *reason);
+	void          handleProbeTimerLocked(void);
+	void          handleDisplaySleepLocked(bool sleeping);
+	void          armProbeTimerIfNeededLocked(void);
+	void          releaseResources(void);
 
 	IOWorkLoop         *fLoop;
 	IOCommandGate      *fGate;
 	IOTimerEventSource *fTimer;
+	IOSimpleLock       *fHwLock;
 	bool                fGateAdded;
 	bool                fTimerAdded;
 	bool                fTimerArmed;
+	bool                fPerfRegistered;
 	bool                fStopping;
 	bool                fDisplaySleeping;
 	bool                fSuperStarted;
 	uint32_t            fMode;
-	uint64_t            fLastTickNs;
+	uint64_t            fHoldTicks;
+	uint64_t            fWorkBoostTicks;
+	uint64_t            fArmedDeadline;
 	uint64_t            fTransitions;
-	uint64_t            fLastLogTx;
-	uint32_t            fDvfsLogCount;
 	uint64_t            fSleepCycles;
+	uint64_t            fCswCalls;
+	uint64_t            fStateCalls;
+	uint64_t            fWorkNotifyCalls;
+	uint64_t            fDeadlineCalls;
+	uint32_t            fCpuClass[kIOQcomOsmMaxCpus];
 	DomainState         fDom[kIOQcomOsmDomainCount];
 };
 

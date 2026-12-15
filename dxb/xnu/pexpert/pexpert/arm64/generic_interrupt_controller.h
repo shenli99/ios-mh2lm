@@ -186,6 +186,16 @@ void gic_set_stray_policy(int mask);
 void gic_log_enabled(const char *tag);
 
 /*
+ * Activate post-SMP SPI spreading across online Silver E-cores (cpu0..3) and
+ * re-route already-registered SPIs once secondary CPUs are online. No-op when
+ * disabled by boot-arg sweetgicspread=0 or when no controller is installed.
+ */
+void gic_enable_ecore_spread(void);
+
+/* Log per-CPU SPI dispatch counts for live load-balance verification. */
+void gic_log_cpu_hits(const char *tag);
+
+/*
  * There is deliberately no driver-facing registration entry here: a device
  * registers its INTID through IOService::registerInterrupt(), and its ADT
  * node carries the standard 3-cell specifier. See the header comment on the

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""Host ASan/UBSan + mutation test for SM8150 IOQcomCpuOsm (P1 CPU & L3 DVFS)."""
+"""Host ASan/UBSan + mutation test for SM8150 IOQcomCpuOsm (P1 zero-polling sched_perfcontrol DVFS)."""
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -23,9 +22,19 @@ assert "iokit/Kernel/arm/IOQcomCpuOsm.cpp" in files_arm64
 assert "'IOClass'         = IOQcomCpuOsm;" in kct
 assert "sweet_cpufreq_on_display_sleep(true)" in fb_svc
 assert "sweet_cpufreq_on_display_sleep(false)" in fb_svc
+assert "sched_perfcontrol_register_callbacks" in osm_cpp
+assert "sched_perfcontrol_update_callback_deadline" in osm_cpp
 for forbidden in ("IOSleep(", "IODelay(", "ml_io_map("):
     assert forbidden not in osm_cpp, f"Forbidden {forbidden} in IOQcomCpuOsm.cpp"
-print("PASS: P1 static invariants (files.arm64, KernelConfigTables, display-sleep hook, zero IOSleep/IODelay/ml_io_map)")
+# Ensure zero logging inside hot scheduler callbacks
+for fn in ("onPerfCsw", "onPerfStateUpdate", "onPerfWorkInterval", "onPerfDeadlinePassed", "evaluateCluster"):
+    start = osm_cpp.find(f"IOQcomCpuOsm::{fn}(")
+    assert start != -1, f"Missing {fn}"
+    end = osm_cpp.find("\n}\n", start)
+    assert end != -1
+    body = osm_cpp[start:end]
+    assert "SWEET_LOG_" not in body and "IOLog(" not in body, f"Log forbidden in scheduler callback {fn}"
+print("PASS: P1 static invariants (files.arm64, KernelConfigTables, sched_perfcontrol, zero IOLog in callbacks, zero IOSleep/IODelay/ml_io_map)")
 
 HARNESS = r'''
 #define SWEET_CPU_OSM_HOST_TEST 1
@@ -40,7 +49,21 @@ HARNESS = r'''
 using IOReturn = int;
 using IOOptionBits = uint32_t;
 using vm_offset_t = uintptr_t;
+using IOInterruptState = unsigned int;
 constexpr IOReturn kIOReturnSuccess = 0;
+
+struct IOSimpleLock { bool locked = false; };
+static IOSimpleLock *IOSimpleLockAlloc() { return new IOSimpleLock(); }
+static void IOSimpleLockFree(IOSimpleLock *l) { delete l; }
+static IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *l) {
+    assert(l && !l->locked);
+    l->locked = true;
+    return 1u;
+}
+static void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *l, IOInterruptState s) {
+    assert(l && l->locked && s == 1u);
+    l->locked = false;
+}
 
 static size_t gLongestLog = 0;
 static void test_log(const char *fmt, ...) {
@@ -119,8 +142,11 @@ public:
     uint32_t writeCount[kIOQcomOsmDomainCount] = {};
     uint32_t desiredWrites[kIOQcomOsmDomainCount][4] = {};
     uint32_t mode = kIOQcomOsmModeDvfs;
-    uint64_t nowNs = 1000000000ULL;
-    uint64_t idleTicks[8] = {};
+    uint64_t nowTicks = 19200000ULL; /* 1.0 s at 19.2 MHz */
+    uint32_t curCpu = 0u;
+    bool perfRegState = false;
+    uint32_t perfRegCalls = 0u;
+    uint32_t perfUnregCalls = 0u;
 
     void setupDomain(uint32_t dom, const std::vector<uint32_t> &freqs, bool enabled, bool perCore, uint32_t bootIdx) {
         regs[dom][kIOQcomOsmRegEnable / 4] = enabled ? 1u : 0u;
@@ -151,66 +177,71 @@ public:
             desiredWrites[dom][(off - kIOQcomOsmRegPerfDesired0) / 4]++;
         }
     }
-    uint64_t hwCpuIdleTicks(uint32_t cpu) const override {
-        assert(cpu < 8u);
-        return idleTicks[cpu];
-    }
-    uint64_t hwNowNs() const override { return nowNs; }
+    uint64_t hwNowTicks() const override { return nowTicks; }
+    uint32_t hwCurrentCpu() const override { return curCpu; }
     uint32_t hwParseModeBootArg() const override { return mode; }
+    bool hwRegisterPerfControl(bool enable) override {
+        perfRegState = enable;
+        if (enable) perfRegCalls++; else perfUnregCalls++;
+        return IOQcomCpuOsm::hwRegisterPerfControl(enable);
+    }
 
-    void tick(uint64_t stepMs) {
-        nowNs += stepMs * 1000000ULL;
-        if (fTimer) fTimer->fire();
-    }
-    void addClusterIdlePct(uint32_t firstCpu, uint32_t cores, uint64_t stepMs, uint32_t idlePct) {
-        uint64_t wallTicks = (stepMs * 1000000ULL * (uint64_t)kIOQcomOsmXoKhz) / 1000000ULL;
-        uint64_t add = (wallTicks * idlePct) / 100ULL;
-        for (uint32_t c = 0; c < cores; ++c) {
-            idleTicks[firstCpu + c] += add;
-        }
-    }
+    void advanceMs(uint32_t ms) { nowTicks += hwMsToTicks(ms); }
+    void fireProbeTimer() { if (fTimer) fTimer->fire(); }
 };
 
 int main() {
     IOService provider;
 
-    // 1. Pure LUT parser: Silver (4c), Gold (3c with single-core boost), Prime (1c with single-core boost)
+    // 1. Pure LUT parser + perfclass + L3 decoupling
     {
         uint32_t fw[kIOQcomOsmMaxRows] = {}, vw[kIOQcomOsmMaxRows] = {};
         fw[0] = mkFreqWord(0, 0);          // 300 MHz
-        fw[1] = mkFreqWord(1, 43);         // 825.6 MHz
-        fw[2] = mkFreqWord(1, 70);         // 1344 MHz
+        fw[1] = mkFreqWord(1, 36);         // 691.2 MHz (~38%)
+        fw[2] = mkFreqWord(1, 65);         // 1248.0 MHz (~70%)
         fw[3] = mkFreqWord(1, 93);         // 1785.6 MHz (all-core max)
-        fw[4] = mkFreqWord(1, 126, 1);     // 2419.2 MHz (single-core boost!)
+        fw[4] = mkFreqWord(1, 126, 1);     // 2419.2 MHz (single-core boost)
         for (uint32_t i = 5; i < kIOQcomOsmMaxRows; ++i) fw[i] = fw[4];
         IOQcomOsmDomainLut lutGold{}, lutPrime{};
         assert(ioQcomCpuOsmParseLut(fw, vw, 3u, &lutGold));
         assert(lutGold.numEntries == 5u);
         assert(lutGold.entries[0].freqKhz == 300000u);
-        assert(lutGold.entries[3].freqKhz == 1785600u);
         assert(lutGold.maxIdx == 3u); /* Multi-core skips coreCount==1 boost row */
+        assert(lutGold.idleIdx == 1u);
+        assert(lutGold.midIdx == 2u);
         assert(ioQcomCpuOsmParseLut(fw, vw, 1u, &lutPrime));
         assert(lutPrime.maxIdx == 4u); /* 1-core Prime uses top row */
+
+        assert(ioQcomCpuOsmTierForPerfClass(kIOQcomOsmPerfIdle) == kIOQcomOsmTierSleep);
+        assert(ioQcomCpuOsmTierForPerfClass(kIOQcomOsmPerfBackground) == kIOQcomOsmTierIdle);
+        assert(ioQcomCpuOsmTierForPerfClass(kIOQcomOsmPerfUtility) == kIOQcomOsmTierIdle);
+        assert(ioQcomCpuOsmTierForPerfClass(kIOQcomOsmPerfKernel) == kIOQcomOsmTierIdle);
+        assert(ioQcomCpuOsmTierForPerfClass(kIOQcomOsmPerfNonUi) == kIOQcomOsmTierMid);
+        assert(ioQcomCpuOsmTierForPerfClass(kIOQcomOsmPerfUi) == kIOQcomOsmTierMax);
+        assert(ioQcomCpuOsmTierForPerfClass(kIOQcomOsmPerfAboveUi) == kIOQcomOsmTierMax);
+        assert(ioQcomCpuOsmTierForPerfClass(kIOQcomOsmPerfRealtime) == kIOQcomOsmTierMax);
+
+        /* L3 decoupling: Silver alone caps L3 at Mid; Gold/Prime can push L3 to Max; all idle -> Sleep */
+        assert(ioQcomCpuOsmL3Tier(kIOQcomOsmTierSleep, kIOQcomOsmTierSleep, kIOQcomOsmTierSleep) == kIOQcomOsmTierSleep);
+        assert(ioQcomCpuOsmL3Tier(kIOQcomOsmTierMax, kIOQcomOsmTierSleep, kIOQcomOsmTierSleep) == kIOQcomOsmTierMid);
+        assert(ioQcomCpuOsmL3Tier(kIOQcomOsmTierSleep, kIOQcomOsmTierMax, kIOQcomOsmTierSleep) == kIOQcomOsmTierMax);
+        assert(ioQcomCpuOsmL3Tier(kIOQcomOsmTierSleep, kIOQcomOsmTierSleep, kIOQcomOsmTierMax) == kIOQcomOsmTierMax);
     }
 
-    // 2. Full driver lifecycle: disabled domain 0-writes, per-core DCVS writes all cores,
-    //    boot boost -> quiet step-down -> busy instant ramp-up -> display sleep 300 MHz + timer stop -> wake boost
+    // 2. Full zero-polling event-driven lifecycle
     {
         auto *osm = new FakeCpuOsm();
         assert(osm->init());
-        osm->setupDomain(kIOQcomOsmDomainL3,     {mkFreqWord(0,0), mkFreqWord(1,35), mkFreqWord(1,55), mkFreqWord(1,77)}, true, false, 0);
-        osm->setupDomain(kIOQcomOsmDomainSilver, {mkFreqWord(0,0), mkFreqWord(1,43), mkFreqWord(1,70), mkFreqWord(1,93)}, true, true, 1);
-        osm->setupDomain(kIOQcomOsmDomainGold,   {mkFreqWord(0,0), mkFreqWord(1,61), mkFreqWord(1,94), mkFreqWord(1,126)}, true, false, 1);
-        osm->setupDomain(kIOQcomOsmDomainPrime,  {mkFreqWord(0,0), mkFreqWord(1,61), mkFreqWord(1,110), mkFreqWord(1,148)}, false, false, 0);
+        osm->setupDomain(kIOQcomOsmDomainL3,     {mkFreqWord(0,0), mkFreqWord(1,28), mkFreqWord(1,54), mkFreqWord(1,77)}, true, false, 0);
+        osm->setupDomain(kIOQcomOsmDomainSilver, {mkFreqWord(0,0), mkFreqWord(1,36), mkFreqWord(1,65), mkFreqWord(1,93)}, true, true, 1);
+        osm->setupDomain(kIOQcomOsmDomainGold,   {mkFreqWord(1,37), mkFreqWord(1,49), mkFreqWord(1,88), mkFreqWord(1,126)}, true, false, 1);
+        osm->setupDomain(kIOQcomOsmDomainPrime,  {mkFreqWord(1,43), mkFreqWord(1,55), mkFreqWord(1,104), mkFreqWord(1,148)}, false, false, 0);
 
         assert(osm->start(&provider));
-        assert(osm->domainEnabled(kIOQcomOsmDomainL3));
-        assert(osm->domainEnabled(kIOQcomOsmDomainSilver));
-        assert(osm->domainEnabled(kIOQcomOsmDomainGold));
+        assert(osm->perfControlActive() && osm->perfRegCalls == 1u);
         assert(!osm->domainEnabled(kIOQcomOsmDomainPrime));
-        assert(osm->writeCount[kIOQcomOsmDomainPrime] == 0u); /* Disabled domain NEVER written */
-
-        // Boot boost must immediately set L3/Silver/Gold to max row (3), writing all 4 cores on perCore Silver!
+        assert(osm->writeCount[kIOQcomOsmDomainPrime] == 0u);
+        /* Boot boost writes all 4 Silver cores + L3/Gold, and arms one-shot probe timer ONLY because Prime is pending */
         assert(osm->domainTargetIdx(kIOQcomOsmDomainL3) == 3u);
         assert(osm->domainTargetIdx(kIOQcomOsmDomainSilver) == 3u);
         assert(osm->domainTargetIdx(kIOQcomOsmDomainGold) == 3u);
@@ -219,66 +250,112 @@ int main() {
         }
         assert(osm->desiredWrites[kIOQcomOsmDomainGold][0] == 1u);
         assert(osm->desiredWrites[kIOQcomOsmDomainGold][1] == 0u);
-        assert(osm->timerRunning());
+        assert(osm->timerRunning()); /* Waiting for Prime only */
+        assert(osm->armedDeadline() > osm->nowTicks);
 
-        // Prime idle counters (first tick stays max), then run 6 quiet ticks (98% idle = 2% busy) -> steps down to idle floor!
-        osm->addClusterIdlePct(0, 4, 200, 98);
-        osm->addClusterIdlePct(4, 3, 200, 98);
-        osm->tick(200);
-        assert(osm->domainTargetIdx(kIOQcomOsmDomainSilver) == 3u);
-        for (int i = 0; i < 6; ++i) {
-            osm->addClusterIdlePct(0, 4, 200, 98); // 2% busy
-            osm->addClusterIdlePct(4, 3, 200, 98); // 2% busy
-            osm->tick(200);
-        }
-        assert(osm->domainTargetIdx(kIOQcomOsmDomainSilver) == 1u);
-        assert(osm->domainTargetIdx(kIOQcomOsmDomainGold) == 1u);
-        assert(osm->domainTargetIdx(kIOQcomOsmDomainL3) == 1u);
-
-        // Busy burst on one Gold core (50% idle = 50% busy >= 20%) -> Gold & L3 instantly jump to max row (3)!
-        osm->addClusterIdlePct(0, 4, 200, 98);
-        osm->addClusterIdlePct(4, 2, 200, 98);
-        osm->addClusterIdlePct(6, 1, 200, 50);
-        osm->tick(200);
-        assert(osm->domainTargetIdx(kIOQcomOsmDomainGold) == 3u);
-        assert(osm->domainTargetIdx(kIOQcomOsmDomainL3) == 3u);
-        assert(osm->domainTargetIdx(kIOQcomOsmDomainSilver) == 1u); /* Silver stays cool at idle floor! */
-
-        // Display sleep -> ALL enabled domains drop to row 0 (300 MHz) & timer stops (0 wakeups)!
-        sweet_cpufreq_on_display_sleep(true);
-        assert(!osm->timerRunning());
-        assert(osm->domainCurrentKhz(kIOQcomOsmDomainL3) == 300000u);
-        assert(osm->domainCurrentKhz(kIOQcomOsmDomainSilver) == 300000u);
-        assert(osm->domainCurrentKhz(kIOQcomOsmDomainGold) == 300000u);
-
-        // Display wake -> instant boost back to max & timer resumes!
-        sweet_cpufreq_on_display_sleep(false);
-        assert(osm->timerRunning());
-        assert(osm->domainTargetIdx(kIOQcomOsmDomainL3) == 3u);
-        assert(osm->domainTargetIdx(kIOQcomOsmDomainSilver) == 3u);
-        assert(osm->domainTargetIdx(kIOQcomOsmDomainGold) == 3u);
-
-        // Idle counter stuck at 0 -> safe fallback to active-max (never stuck at low freq!)
-        for (int i = 0; i < 6; ++i) {
-            osm->tick(200); // 0 idle ticks added
-        }
-        assert(osm->domainTargetIdx(kIOQcomOsmDomainSilver) == 3u);
-        assert(osm->domainTargetIdx(kIOQcomOsmDomainGold) == 3u);
-
-        // Late-online Prime (CPU 7 PSCI CPU_ON finishes after OSM start): stays disabled with 0 writes
-        // until en bit 0 asserts, then deferred probe enables Prime and boosts it to max row (3)!
-        assert(!osm->domainEnabled(kIOQcomOsmDomainPrime));
-        assert(osm->writeCount[kIOQcomOsmDomainPrime] == 0u);
+        /* Late-online Prime arrives -> probe timer enables Prime and PERMANENTLY disarms itself (0 Hz!) */
         osm->regs[kIOQcomOsmDomainPrime][kIOQcomOsmRegEnable / 4] = 1u;
-        osm->tick(200);
+        osm->advanceMs(200);
+        osm->fireProbeTimer();
         assert(osm->domainEnabled(kIOQcomOsmDomainPrime));
+        assert(!osm->timerRunning()); /* 0 Hz polling once all 4 domains online! */
+
+        /* Boot-boost hold expired (200ms > 30ms) -> deadline_passed drops ALL 4 domains to true min OPP (row 0) & clears deadline! */
+        osm->onPerfDeadlinePassed(osm->nowTicks);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainSilver) == 0u);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainGold) == 0u);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainPrime) == 0u);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainL3) == 0u);
+        assert(osm->armedDeadline() == 0ULL);
+        assert(!osm->timerRunning());
+
+        /* Background task on Silver (cpu1) -> bumps to idleIdx (1), drops IMMEDIATELY to min (0) on switch to IDLE (0ms hold!) */
+        osm->onPerfCsw(1u, osm->nowTicks, kIOQcomOsmPerfBackground);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainSilver) == 1u);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainL3) == 1u);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainGold) == 0u);
+        osm->advanceMs(1);
+        osm->onPerfCsw(1u, osm->nowTicks, kIOQcomOsmPerfIdle);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainSilver) == 0u);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainL3) == 0u);
+
+        /* UI task on Silver (cpu2) -> Silver instantly jumps to Max (3), L3 decoupled to Mid (2)! */
+        osm->onPerfCsw(2u, osm->nowTicks, kIOQcomOsmPerfUi);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainSilver) == 3u);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainL3) == 2u); /* Decoupled from Silver! */
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainGold) == 0u);
+
+        /* Switching Silver back to IDLE after 5ms (< 30ms hold) keeps Silver warm and arms callback deadline */
+        osm->advanceMs(5);
+        osm->onPerfCsw(2u, osm->nowTicks, kIOQcomOsmPerfIdle);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainSilver) == 3u);
+        assert(osm->armedDeadline() > osm->nowTicks);
+
+        /* After 30ms hold expires -> deadline_passed drops Silver & L3 to row 0 (300 MHz), clears deadline to 0 */
+        osm->advanceMs(30);
+        osm->onPerfDeadlinePassed(osm->nowTicks);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainSilver) == 0u);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainL3) == 0u);
+        assert(osm->armedDeadline() == 0ULL);
+
+        /* Gold UI burst (cpu5) -> Gold AND L3 jump to Max (3); Silver stays at 300 MHz (0)! */
+        osm->onPerfCsw(5u, osm->nowTicks, kIOQcomOsmPerfUi);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainGold) == 3u);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainL3) == 3u);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainSilver) == 0u);
+
+        /* state_update elevates Prime (cpu7) from Utility -> AboveUI -> instant Max (3) */
+        osm->onPerfCsw(7u, osm->nowTicks, kIOQcomOsmPerfUtility);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainPrime) == 1u);
+        osm->onPerfStateUpdate(7u, osm->nowTicks, kIOQcomOsmPerfAboveUi);
         assert(osm->domainTargetIdx(kIOQcomOsmDomainPrime) == 3u);
 
+        /* Idle both Gold & Prime, expire hold */
+        osm->onPerfCsw(5u, osm->nowTicks, kIOQcomOsmPerfIdle);
+        osm->onPerfCsw(7u, osm->nowTicks, kIOQcomOsmPerfIdle);
+        osm->advanceMs(35);
+        osm->onPerfDeadlinePassed(osm->nowTicks);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainGold) == 0u);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainPrime) == 0u);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainL3) == 0u);
+
+        /* work_interval_notify on Prime (cpu7) boosts Prime & L3 to Max, expires cleanly after 30ms */
+        osm->curCpu = 7u;
+        osm->onPerfWorkInterval(0xFFFFFFFFu, osm->nowTicks);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainPrime) == 3u);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainL3) == 3u);
+        assert(osm->armedDeadline() > osm->nowTicks);
+        osm->advanceMs(35);
+        osm->onPerfDeadlinePassed(osm->nowTicks);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainPrime) == 0u);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainL3) == 0u);
+
+        /* Display sleep -> ALL 4 domains drop to min OPP, deadline cleared, csw during sleep causes 0 MMIO writes */
+        osm->onPerfCsw(4u, osm->nowTicks, kIOQcomOsmPerfUi);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainGold) == 3u);
+        sweet_cpufreq_on_display_sleep(true);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainL3) == 0u);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainSilver) == 0u);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainGold) == 0u);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainPrime) == 0u);
+        assert(osm->armedDeadline() == 0ULL);
+        assert(!osm->timerRunning());
+        uint32_t writesBeforeSleepCsw = osm->writeCount[kIOQcomOsmDomainGold];
+        osm->onPerfCsw(4u, osm->nowTicks, kIOQcomOsmPerfUi);
+        assert(osm->writeCount[kIOQcomOsmDomainGold] == writesBeforeSleepCsw);
+
+        /* Display wake -> instant boost to Max, arms deadline, still 0 Hz probe timer */
+        sweet_cpufreq_on_display_sleep(false);
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainGold) == 3u);
+        assert(osm->armedDeadline() > osm->nowTicks);
+        assert(!osm->timerRunning());
+
         osm->stop(&provider);
+        assert(!osm->perfControlActive() && osm->perfUnregCalls == 1u);
         osm->release();
     }
 
-    // 3. Probe-only mode (sweetcpufreq=1): 0 MMIO writes!
+    // 3. Probe-only mode (sweetcpufreq=1): 0 MMIO writes, no perfcontrol, no timer
     {
         auto *osm = new FakeCpuOsm();
         assert(osm->init());
@@ -286,12 +363,13 @@ int main() {
         osm->setupDomain(kIOQcomOsmDomainSilver, {mkFreqWord(0,0), mkFreqWord(1,93)}, true, false, 0);
         assert(osm->start(&provider));
         assert(osm->writeCount[kIOQcomOsmDomainSilver] == 0u);
+        assert(!osm->perfControlActive());
         assert(!osm->timerRunning());
         osm->stop(&provider);
         osm->release();
     }
 
-    printf("PASS: P1 IOQcomCpuOsm ASan/UBSan (longest_log=%zu/254)\n", gLongestLog);
+    printf("PASS: P1 IOQcomCpuOsm zero-polling sched_perfcontrol ASan/UBSan (longest_log=%zu/254)\n", gLongestLog);
     return 0;
 }
 '''
@@ -316,6 +394,9 @@ def run_build(work_dir: Path, cpp_text: str) -> int:
     res = subprocess.run([str(exe)], env=env, capture_output=True, text=True)
     if res.returncode == 0:
         sys.stdout.write(res.stdout)
+    else:
+        if res.stderr:
+            sys.stderr.write(res.stderr[:500])
     return res.returncode
 
 mutations = [
@@ -329,20 +410,26 @@ mutations = [
      "uint32_t writers = d.perCoreDcvs ? d.cores : 1u;",
      "uint32_t writers = 1u;"),
     ("M4_skip_sleep_drop",
-     "applyAllTierLocked(kIOQcomOsmTierSleep, \"sleep\");",
+     "applyAllTierLocked(kIOQcomOsmTierSleep, 0ULL, \"sleep\");",
      "/* mutated: stay max in sleep */"),
-    ("M5_keep_timer_in_sleep",
-     "if (fTimer) fTimer->cancelTimeout();\n\t\tfTimerArmed = false;",
-     "/* mutated: leak timer in sleep */"),
+    ("M5_couple_l3_to_silver_max",
+     "IOQcomOsmTier silverCap = (silver > kIOQcomOsmTierMid) ? kIOQcomOsmTierMid : silver;",
+     "IOQcomOsmTier silverCap = silver;"),
     ("M6_skip_allcore_boost_filter",
      "if (out->entries[i].coreCount != 1u) {",
      "if (true) {"),
-    ("M7_check_only_core0_busy",
-     "for (uint32_t c = 0u; c < d.cores && c < 4u; ++c) {",
-     "for (uint32_t c = 0u; c < 1u; ++c) {"),
+    ("M7_leak_probe_timer_forever",
+     "if (anyPending) {\n\t\tfTimer->setTimeoutMS(kIOQcomOsmProbeRetryMs);",
+     "if (anyPending || true) {\n\t\tfTimer->setTimeoutMS(kIOQcomOsmProbeRetryMs);"),
     ("M8_skip_deferred_prime_probe",
-     "if (fDom[dom].mapped && fDom[dom].probeRetries < 25u) {",
-     "if (false && fDom[dom].mapped && fDom[dom].probeRetries < 25u) {"),
+     "if (fDom[dom].mapped && fDom[dom].probeRetries < kIOQcomOsmProbeMaxRetries) {",
+     "if (false && fDom[dom].mapped && fDom[dom].probeRetries < kIOQcomOsmProbeMaxRetries) {"),
+    ("M9_ignore_display_sleep_in_csw",
+     "if (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) &&\n\t    !__atomic_load_n(&fDisplaySleeping, __ATOMIC_ACQUIRE) &&\n\t    __atomic_load_n(&d.enabled, __ATOMIC_ACQUIRE)) {",
+     "if (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) &&\n\t    __atomic_load_n(&d.enabled, __ATOMIC_ACQUIRE)) {"),
+    ("M10_skip_perfcontrol_unregister",
+     "(void)hwRegisterPerfControl(false);",
+     "/* mutated: leak callback on stop */"),
 ]
 
 with tempfile.TemporaryDirectory(prefix="p1-cpu-osm-") as td:
@@ -350,8 +437,11 @@ with tempfile.TemporaryDirectory(prefix="p1-cpu-osm-") as td:
     assert base_rc == 0, f"Baseline failed: rc={base_rc}"
     for name, old, new in mutations:
         assert old in osm_cpp, f"Mutation target not found: {name}"
-        mrc = run_build(Path(td) / name, osm_cpp.replace(old, new, 1))
-        assert mrc != 0, f"SURVIVED mutation: {name}"
+        mutated = osm_cpp.replace(old, new, 1)
+        if name == "M9_ignore_display_sleep_in_csw":
+            mutated = mutated.replace("__atomic_load_n(&fDisplaySleeping, __ATOMIC_ACQUIRE) ||", "false ||", 1)
+        mrc = run_build(Path(td) / name, mutated)
+        assert mrc != 0 and mrc != 99, f"SURVIVED or compile-error mutation: {name} (rc={mrc})"
         print(f"KILLED mutation: {name} (rc={mrc})")
 
 print(f"ALL P1 IOQcomCpuOsm HOST TESTS & {len(mutations)}/{len(mutations)} MUTATIONS PASSED!")

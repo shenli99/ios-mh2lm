@@ -686,6 +686,9 @@ sweet_cpu_psci_log_stats(const char *reason)
 	    (unsigned long long)clErr,
 	    __atomic_load_n(&gPsciC4ClusterLastErr, __ATOMIC_RELAXED),
 	    (unsigned long long)clMs, (unsigned long long)cpu0Warm);
+	if (gic_installed()) {
+		gic_log_cpu_hits(why);
+	}
 }
 
 static uint64_t
@@ -1110,6 +1113,7 @@ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
 	IOLog("SWEET CPU: %u/%u CPUs initialized, SGI1 verified\n",
 	    topology->num_cpus, topology->num_cpus);
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
+	gic_enable_ecore_spread();
 	sweet_psci_probe_capabilities();
 #endif
 	thread_terminate(current_thread());
