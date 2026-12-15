@@ -131,7 +131,10 @@ public:
 #endif
 	}
 
+	static WcnActiveRegistry &shared(void) { return sInstance; }
+
 private:
+	static WcnActiveRegistry sInstance;
 	IOQcomWcn3990 *fActive;
 	bool           fOwned;
 #if !defined(SWEET_ICNSS_HOST_TEST)
@@ -140,12 +143,12 @@ private:
 #endif
 };
 
-static WcnActiveRegistry gWcnRegistry;
+WcnActiveRegistry WcnActiveRegistry::sInstance;
 
 struct WcnActiveRef {
 	IOQcomWcn3990 *drv;
-	WcnActiveRef(void) : drv(gWcnRegistry.acquire()) {}
-	~WcnActiveRef(void) { if (drv) gWcnRegistry.release(drv); }
+	WcnActiveRef(void) : drv(WcnActiveRegistry::shared().acquire()) {}
+	~WcnActiveRef(void) { if (drv) WcnActiveRegistry::shared().release(drv); }
 	IOQcomWcn3990 *operator->(void) const { return drv; }
 	explicit operator bool(void) const { return drv != NULL; }
 	WcnActiveRef(const WcnActiveRef &) = delete;
@@ -344,7 +347,7 @@ sweet_wcn3990_set_radio_power(bool enable)
 		 * graceful WMI teardown (leaveNetwork -> VDEV_DELETE -> PDEV_SUSPEND -> WLAN_MODE=OFF)! */
 		sweet_wcn3990_cancel_scan();
 		bool owned = false;
-		IOQcomWcn3990 *drv = gWcnRegistry.detachAndDrain(NULL, false, false, &owned);
+		IOQcomWcn3990 *drv = WcnActiveRegistry::shared().detachAndDrain(NULL, false, false, &owned);
 		if (drv) {
 			drv->stop(false, true);
 			if (owned) delete drv;
@@ -353,7 +356,7 @@ sweet_wcn3990_set_radio_power(bool enable)
 		return 0;
 	}
 
-	if (gWcnRegistry.peek() != NULL) {
+	if (WcnActiveRegistry::shared().peek() != NULL) {
 		return 0;
 	}
 	IOQcomICNSS *icnss = IOQcomICNSS::copyController();
@@ -381,9 +384,9 @@ sweet_wcn3990_run_scan(IOQcomICNSS *icnss)
 	if (!icnss) return kIOReturnBadArgument;
 	IOQcomWcn3990 *drv = new IOQcomWcn3990();
 	if (!drv) return kIOReturnNoMemory;
-	gWcnRegistry.publishForced(drv, false);
+	WcnActiveRegistry::shared().publishForced(drv, false);
 	IOReturn rc = drv->runBringupAndScan(icnss);
-	(void)gWcnRegistry.detachAndDrain(drv, false, false, NULL);
+	(void)WcnActiveRegistry::shared().detachAndDrain(drv, false, false, NULL);
 	delete drv;
 	return rc;
 }
@@ -392,16 +395,16 @@ IOReturn
 sweet_wcn3990_start_runtime(IOQcomICNSS *icnss, bool isRecovery, bool skipInitialScan)
 {
 	if (!icnss) return kIOReturnBadArgument;
-	if (gWcnRegistry.peek() != NULL) return kIOReturnSuccess;
+	if (WcnActiveRegistry::shared().peek() != NULL) return kIOReturnSuccess;
 	IOQcomWcn3990 *drv = new IOQcomWcn3990();
 	if (!drv) return kIOReturnNoMemory;
-	if (!gWcnRegistry.publishIfEmpty(drv, true)) {
+	if (!WcnActiveRegistry::shared().publishIfEmpty(drv, true)) {
 		delete drv;
 		return kIOReturnSuccess;
 	}
 	IOReturn rc = drv->startRuntime(icnss, isRecovery, skipInitialScan);
 	if (rc != kIOReturnSuccess) {
-		(void)gWcnRegistry.detachAndDrain(drv, false, true, NULL);
+		(void)WcnActiveRegistry::shared().detachAndDrain(drv, false, true, NULL);
 		delete drv;
 	}
 	return rc;
@@ -410,7 +413,7 @@ sweet_wcn3990_start_runtime(IOQcomICNSS *icnss, bool isRecovery, bool skipInitia
 IOQcomWcn3990 *
 sweet_wcn3990_get_active(void)
 {
-	return gWcnRegistry.peek();
+	return WcnActiveRegistry::shared().peek();
 }
 
 void
@@ -431,7 +434,7 @@ void
 sweet_wcn3990_stop_for_recovery(void)
 {
 	bool owned = false;
-	IOQcomWcn3990 *drv = gWcnRegistry.detachAndDrain(NULL, true, true, &owned);
+	IOQcomWcn3990 *drv = WcnActiveRegistry::shared().detachAndDrain(NULL, true, true, &owned);
 	if (!drv || !owned) return;
 	drv->stop(true);
 	delete drv;
@@ -445,7 +448,7 @@ sweet_wcn3990_stop(void)
 		if (active) active->cancelScan();
 	}
 	bool owned = false;
-	IOQcomWcn3990 *drv = gWcnRegistry.detachAndDrain(NULL, false, false, &owned);
+	IOQcomWcn3990 *drv = WcnActiveRegistry::shared().detachAndDrain(NULL, false, false, &owned);
 	if (!drv) return;
 	drv->stop(false);
 	if (owned) delete drv;

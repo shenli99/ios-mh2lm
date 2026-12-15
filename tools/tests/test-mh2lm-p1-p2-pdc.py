@@ -21,8 +21,8 @@ pdc_h = (root / 'iokit/Kernel/arm/IOQcomPDC.h').read_text()
 pdc_cpp = (root / 'iokit/Kernel/arm/IOQcomPDC.cpp').read_text()
 mux_cpp = (root / 'iokit/Kernel/arm/SweetSpmiInterruptMux.cpp').read_text()
 mux_h = (root / 'bsd/dev/sweet_spmi_mux.h').read_text()
-keys_c = (root / 'bsd/dev/sweet_keys.c').read_text()
-board_c = (root / 'bsd/dev/sweet_board.c').read_text()
+keys_cpp = (root / 'iokit/Kernel/arm/SweetPmicKeys.cpp').read_text()
+board_cpp = (root / 'iokit/Kernel/arm/SweetBoard.cpp').read_text()
 files_arm64 = (root / 'iokit/conf/files.arm64').read_text()
 cfg_tables = (root / 'iokit/KernelConfigTables.cpp').read_text()
 
@@ -30,17 +30,17 @@ cfg_tables = (root / 'iokit/KernelConfigTables.cpp').read_text()
 assert 'iokit/Kernel/arm/IOQcomPDC.cpp' in files_arm64
 assert "'IOClass'         = IOQcomPDC;" in cfg_tables
 assert "'IOProviderClass' = IOQcomPDCDevice;" in cfg_tables
-assert 'sweet_pdc_start()' in board_c
-assert board_c.index('sweet_pdc_start()') < board_c.index('sweet_spmi_mux_start()')
+assert 'IOQcomPDC::startPlatform()' in board_cpp
+assert board_cpp.index('IOQcomPDC::startPlatform()') < board_cpp.index('SweetSpmiInterruptMux::startPlatform()')
 
 # Zero direct 0x0b220000 / MUX_PDC_PA / KEYS_PDC_PA in migrated consumers!
 for banned in ('0x0b220000', '0xb220000', 'MUX_PDC_PA', '0x114u'):
     assert banned not in mux_cpp, f'stale {banned} in SweetSpmiInterruptMux.cpp'
 for banned in ('0x0b220000', '0xb220000', 'KEYS_PDC_PA', '0x114u'):
-    assert banned not in keys_c, f'stale {banned} in sweet_keys.c'
+    assert banned not in keys_cpp, f'stale {banned} in SweetPmicKeys.cpp'
 assert 'IOQcomPDC::copyController()' in mux_cpp
 assert 'claimSpi(MUX_INTID, "sweet-spmi-mux"' in mux_cpp
-assert 'sweet_pdc_query_spi(KEYS_PMIC_INTID' in keys_c
+assert 'IOQcomPDC::querySpi(kPmicIntid' in keys_cpp
 
 def strip_includes(txt):
     return re.sub(r'^#include .*$', '', txt, flags=re.M)
@@ -442,11 +442,11 @@ int main() {
     assert(pdc->releasePin(6u, tok) == kIOReturnSuccess);
     assert((mmio[0x0b220000u + 0x10u] & (1u << 6)) == 0);
 
-    // ---- T4: C diagnostic facade (used by sweet_keys.c) ----
-    uint32_t qPin = 0, qBank = 0, qEn = 99, qCfg = 0;
-    assert(sweet_pdc_query_spi(513u, &qPin, &qBank, &qEn, &qCfg) == 0);
-    assert(qPin == 1u && qEn == 0u && qCfg == 4u);
-    assert(sweet_pdc_query_spi(999u, &qPin, &qBank, &qEn, &qCfg) != 0);
+    // ---- T4: C++ diagnostic querySpi helper (used by SweetPmicKeys) ----
+    IOQcomPdcPinState qSt = {};
+    assert(IOQcomPDC::querySpi(513u, &qSt) == kIOReturnSuccess);
+    assert(qSt.pin == 1u && !qSt.enabled && qSt.config == 4u);
+    assert(IOQcomPDC::querySpi(999u, &qSt) != kIOReturnSuccess);
 
     // ---- T5: Real SweetSpmiInterruptMux delegates 100% through IOQcomPDC ----
     auto *muxNub = new SweetSpmiMuxDevice();
@@ -463,7 +463,7 @@ int main() {
     auto noop = [](void *, unsigned) {};
     assert(mux->attachConsumer(consumer, SWEET_MUX_KEYS, SWEET_KEYS_IRQ_ALL, noop, consumer) == kIOReturnSuccess);
     assert((mmio[0x0b220000u + 0x10u] & 2u) != 0);
-    assert(sweet_pdc_query_spi(513u, &qPin, &qBank, &qEn, &qCfg) == 0 && qEn == 1u);
+    assert(IOQcomPDC::querySpi(513u, &qSt) == kIOReturnSuccess && qSt.enabled);
 
     // Detach & stop Mux -> releases pin 1 and disables it via IOQcomPDC.
     mux->detachConsumer(consumer, SWEET_MUX_KEYS, consumer);

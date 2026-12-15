@@ -453,11 +453,12 @@ int main() {
     assert((gPdcRegs[(kIOQcomPdcEnableBankOff + 2 * 4) / 4] & (1u << (90u - 64u))) != 0u);
     assert((gPdcRegs[kIOQcomPdcEnableBankOff / 4] & ((1u << 1) | (1u << 6))) == 0u);
 
-    // C facade sweet_pdc_query_gpio
-    uint32_t qPin = 0, qSpi = 0, qEn = 0, qCfg = 0;
-    assert(sweet_pdc_query_gpio(122u, &qPin, &qSpi, &qEn, &qCfg) == 0);
-    assert(qPin == 90u && qSpi == 602u && qEn == 1u && qCfg == 4u);
-    assert(sweet_pdc_query_gpio(0u, &qPin, &qSpi, &qEn, &qCfg) == -1);
+    // C++ diagnostic queryGpio helper
+    uint32_t qSpi = 0;
+    IOQcomPdcPinState qSt = {};
+    assert(IOQcomPDC::queryGpio(122u, &qSpi, &qSt) == kIOReturnSuccess);
+    assert(qSt.pin == 90u && qSpi == 602u && qSt.enabled && qSt.config == 4u);
+    assert(IOQcomPDC::queryGpio(0u, &qSpi, &qSt) == kIOReturnUnsupported);
 
     // Wake summary reflects 3 claimed, 1 enabled, 72 wakeup GPIOs
     IOQcomPdcWakeSummary ws = {};
@@ -647,9 +648,11 @@ mutations = [
     ('M5_smmu_skip_gpu_clock_gate', 'smmu', 'if (isGpu && !probeGpuClocksOn(&fGpuGccCfgAhb, &fGpuGccMemnoc, &fGpuGccSnoc, &fGpuGccDdrss))', 'if (false && isGpu)'),
     ('M6_smmu_allow_arbitrary_pa', 'smmu', 'if (!smmuIsAllowedPa(pa) || sz < kIOQcomSmmuGrSize)', 'if (sz < kIOQcomSmmuGrSize)'),
     ('M7_smmu_drop_role_prop_match', 'smmu',
-     'return ioQcomWaitForService<IOQcomSMMU>("IOQcomSMMU", gAppsSmmuSlot, timeoutNs,\n\t    "sweet,smmu-role", "apps-smmu");',
-     'return ioQcomWaitForService<IOQcomSMMU>("IOQcomSMMU", gAppsSmmuSlot, timeoutNs, NULL, NULL);'),
-    ('M8_smmu_drop_activate_clock_check', 'smmu', 'if (!probeGpuClocksOn(&fGpuGccCfgAhb, &fGpuGccMemnoc, &fGpuGccSnoc, &fGpuGccDdrss)) {\n\t\tIOLockUnlock(fLock);\n\t\treturn kIOReturnNotReady;\n\t}', 'if (false) { IOLockUnlock(fLock); return kIOReturnNotReady; }'),
+     'return ioQcomWaitForService<IOQcomSMMU>("IOQcomSMMU", sAppsSlot, timeoutNs,\n\t    "sweet,smmu-role", "apps-smmu");',
+     'return ioQcomWaitForService<IOQcomSMMU>("IOQcomSMMU", sAppsSlot, timeoutNs, NULL, NULL);'),
+    ('M8_smmu_drop_activate_clock_check', 'smmu',
+     'if (!probeGpuClocksOn(&fGpuGccCfgAhb, &fGpuGccMemnoc, &fGpuGccSnoc, &fGpuGccDdrss)) {\n\t\tSWEET_LOG_ERROR("SWEET SMMU: planID=G1 phase=gpu-smmu-clk-gate result=%d ahb=0x%x mem=0x%x snoc=0x%x ddr=0x%x\\n",\n\t\t    kIOReturnNotReady, fGpuGccCfgAhb, fGpuGccMemnoc, fGpuGccSnoc, fGpuGccDdrss);\n\t\tIOLockUnlock(fLock);\n\t\treturn kIOReturnNotReady;\n\t}',
+     'if (false) { IOLockUnlock(fLock); return kIOReturnNotReady; }'),
     ('M9_smmu_allow_duplicate_pa', 'smmu', 'if (slot.isOwned()) {', 'if (false && slot.isOwned()) {'),
 ]
 

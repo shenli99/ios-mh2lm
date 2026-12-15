@@ -106,7 +106,6 @@ bsd/dev/random/randomdev.c		standard
 bsd/dev/memdev.c			standard
 bsd/dev/sweet_ufs.c			standard
 bsd/dev/sweet_sample.c			standard
-bsd/dev/sweet_keys.c			standard
 bsd/dev/sweet_spmi.c			standard
 bsd/dev/sweet_charger.c			standard
 bsd/dev/sweet_usb.c			standard

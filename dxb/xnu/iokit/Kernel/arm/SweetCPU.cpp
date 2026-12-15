@@ -37,8 +37,6 @@ extern "C" void ml_io_unmap(vm_offset_t addr, vm_size_t size);
 #endif
 
 class SweetCPU;
-static SweetCPU *sweet_cpus[MAX_CPUS];
-static uint32_t sweet_cpus_registered;
 
 /* SMCCC 1.0: x0 is the signed PSCI result; do not assume x1-x17 survive. */
 static int32_t
@@ -991,9 +989,16 @@ public:
 	void haltCPU(void) APPLE_KEXT_OVERRIDE;
 	void signalCPU(IOCPU *target) APPLE_KEXT_OVERRIDE;
 	const OSSymbol *getCPUName(void) APPLE_KEXT_OVERRIDE;
+
+private:
+	static SweetCPU *sCpus[MAX_CPUS];
+	static uint32_t  sRegistered;
 };
 
 OSDefineMetaClassAndStructors(SweetCPU, IOCPU);
+
+SweetCPU *SweetCPU::sCpus[MAX_CPUS];
+uint32_t  SweetCPU::sRegistered;
 
 bool
 SweetCPU::start(IOService *provider)
@@ -1045,8 +1050,8 @@ SweetCPU::start(IOService *provider)
 	}
 
 	registerService();
-	__atomic_store_n(&sweet_cpus[cpu->cpu_id], this, __ATOMIC_RELEASE);
-	__atomic_add_fetch(&sweet_cpus_registered, 1, __ATOMIC_ACQ_REL);
+	__atomic_store_n(&sCpus[cpu->cpu_id], this, __ATOMIC_RELEASE);
+	__atomic_add_fetch(&sRegistered, 1, __ATOMIC_ACQ_REL);
 	if (cpu == topology->boot_cpu) {
 		thread_t thread;
 		result = kernel_thread_start(&SweetCPU::startAll, NULL, &thread);
@@ -1070,10 +1075,10 @@ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
 
 	uint64_t deadline;
 	nanoseconds_to_deadline(10 * NSEC_PER_SEC, &deadline);
-	while (__atomic_load_n(&sweet_cpus_registered, __ATOMIC_ACQUIRE) != topology->num_cpus) {
+	while (__atomic_load_n(&sRegistered, __ATOMIC_ACQUIRE) != topology->num_cpus) {
 		if (mach_absolute_time() > deadline) {
 			for (unsigned int i = 0; i < topology->num_cpus; i++) {
-				if (__atomic_load_n(&sweet_cpus[i], __ATOMIC_ACQUIRE) == NULL) {
+				if (__atomic_load_n(&sCpus[i], __ATOMIC_ACQUIRE) == NULL) {
 					IOLog("SWEET CPU: cpu=%u NOT registered (IOKit matching timeout)\n", i);
 				}
 			}
@@ -1086,7 +1091,7 @@ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
 		panic("SWEET CPU: expected boot MPIDR 0 and logical CPU 0");
 	}
 	for (unsigned int i = 0; i < topology->num_cpus; i++) {
-		SweetCPU *cpu = __atomic_load_n(&sweet_cpus[i], __ATOMIC_ACQUIRE);
+		SweetCPU *cpu = __atomic_load_n(&sCpus[i], __ATOMIC_ACQUIRE);
 		kern_return_t kr = processor_start(cpu->machProcessor);
 		if (kr != KERN_SUCCESS) {
 			panic("SWEET CPU: cpu=%u processor_start failed: %d", i, kr);
@@ -1107,7 +1112,7 @@ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
 	}
 	/* Publish exactly once, after every selected CPU has completed initCPU(). */
 	ml_cpu_init_completed();
-	__atomic_load_n(&sweet_cpus[topology->boot_cpu->cpu_id], __ATOMIC_ACQUIRE)->cpusRunning();
+	__atomic_load_n(&sCpus[topology->boot_cpu->cpu_id], __ATOMIC_ACQUIRE)->cpusRunning();
 	IOService::publishResource(gIOAllCPUInitializedKey, kOSBooleanTrue);
 	ml_set_max_cpus(topology->max_cpu_id + 1);
 	IOLog("SWEET CPU: %u/%u CPUs initialized, SGI1 verified; clusters=%u E=%u P=%u\n",

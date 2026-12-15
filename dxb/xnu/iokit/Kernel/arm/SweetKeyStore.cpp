@@ -74,22 +74,52 @@ enum {
 	kAKSPrewarm           = 115,
 };
 
-static IOLock               *gAksLock;
-static struct SweetAksEngine gAksEngine;
-static bool                  gAksLoadLogged;
-static bool                  gAksWriteErrLogged;
-static uint64_t              gAksLoggedSel[4];
-static uint64_t              gAksWrapLogCount;
-static uint64_t              gAksFullSyncOk;
-static uint64_t              gAksFullSyncFb;
-static uint64_t              gAksPermRepairs;
+class AppleKeyStoreUserClient;
+
+class AppleKeyStore : public IOService {
+	OSDeclareDefaultStructors(AppleKeyStore);
+	friend class AppleKeyStoreUserClient;
+
+public:
+	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+
+private:
+	static IOLock               *sLock;
+	static struct SweetAksEngine sEngine;
+	static bool                  sLoadLogged;
+	static bool                  sWriteErrLogged;
+	static uint64_t              sLoggedSel[4];
+	static uint64_t              sWrapLogCount;
+	static uint64_t              sFullSyncOk;
+	static uint64_t              sFullSyncFb;
+	static uint64_t              sPermRepairs;
+
+	static void enforcePermissions(vnode_t vp, vfs_context_t vctx);
+	static bool isStorageWritable(void *ctx);
+	static int  readSlot(void *ctx, uint32_t slotIdx, uint8_t buf[SWEET_AKS_SLOT_SIZE]);
+	static int  writeSlot(void *ctx, uint32_t slotIdx, const uint8_t buf[SWEET_AKS_SLOT_SIZE]);
+	static void randomBytes(void *ctx, uint8_t *buf, size_t len);
+	static void logLoadStateLocked(bool created);
+};
+
+OSDefineMetaClassAndStructors(AppleKeyStore, IOService);
+
+IOLock               *AppleKeyStore::sLock;
+struct SweetAksEngine AppleKeyStore::sEngine;
+bool                  AppleKeyStore::sLoadLogged;
+bool                  AppleKeyStore::sWriteErrLogged;
+uint64_t              AppleKeyStore::sLoggedSel[4];
+uint64_t              AppleKeyStore::sWrapLogCount;
+uint64_t              AppleKeyStore::sFullSyncOk;
+uint64_t              AppleKeyStore::sFullSyncFb;
+uint64_t              AppleKeyStore::sPermRepairs;
 
 /* =========================================================================
  * XNU VFS Persistence Callbacks (0600 root:wheel, NOFOLLOW, F_FULLFSYNC)
  * ========================================================================= */
 
-static void
-sweetAksEnforcePermissions(vnode_t vp, vfs_context_t vctx)
+void
+AppleKeyStore::enforcePermissions(vnode_t vp, vfs_context_t vctx)
 {
 	struct vnode_attr va;
 	VATTR_INIT(&va);
@@ -112,12 +142,12 @@ sweetAksEnforcePermissions(vnode_t vp, vfs_context_t vctx)
 	VATTR_SET(&setva, va_uid,  (uid_t)SWEET_AKS_EXPECTED_UID);
 	VATTR_SET(&setva, va_gid,  (gid_t)SWEET_AKS_EXPECTED_GID);
 	if (vnode_setattr(vp, &setva, vctx) == 0) {
-		gAksPermRepairs++;
+		sPermRepairs++;
 	}
 }
 
-static bool
-sweetAksIsStorageWritable(__unused void *ctx)
+bool
+AppleKeyStore::isStorageWritable(__unused void *ctx)
 {
 	vfs_context_t vctx = vfs_context_kernel();
 	vnode_t vp = NULL;
@@ -130,8 +160,8 @@ sweetAksIsStorageWritable(__unused void *ctx)
 	return writable;
 }
 
-static int
-sweetAksReadSlot(__unused void *ctx, uint32_t slotIdx, uint8_t buf[SWEET_AKS_SLOT_SIZE])
+int
+AppleKeyStore::readSlot(__unused void *ctx, uint32_t slotIdx, uint8_t buf[SWEET_AKS_SLOT_SIZE])
 {
 	vfs_context_t vctx = vfs_context_kernel();
 	vnode_t vp = NULL;
@@ -162,8 +192,8 @@ sweetAksReadSlot(__unused void *ctx, uint32_t slotIdx, uint8_t buf[SWEET_AKS_SLO
 	return -1;
 }
 
-static int
-sweetAksWriteSlot(__unused void *ctx, uint32_t slotIdx, const uint8_t buf[SWEET_AKS_SLOT_SIZE])
+int
+AppleKeyStore::writeSlot(__unused void *ctx, uint32_t slotIdx, const uint8_t buf[SWEET_AKS_SLOT_SIZE])
 {
 	vfs_context_t vctx = vfs_context_kernel();
 	vnode_t vp = NULL;
@@ -172,21 +202,21 @@ sweetAksWriteSlot(__unused void *ctx, uint32_t slotIdx, const uint8_t buf[SWEET_
 	int err = vnode_open(SWEET_AKS_BAG_PATH, O_CREAT | FREAD | FWRITE,
 	    (int)SWEET_AKS_EXPECTED_MODE, VNODE_LOOKUP_NOFOLLOW, &vp, vctx);
 	if (err != 0 || vp == NULL) {
-		if (!gAksWriteErrLogged) {
-			gAksWriteErrLogged = true;
+		if (!sWriteErrLogged) {
+			sWriteErrLogged = true;
 			IOLog("SWEET AKS: cannot open %s for write (err=%d)\n", SWEET_AKS_BAG_PATH, err);
 		}
 		return -1;
 	}
 	if (!vnode_isreg(vp)) {
 		vnode_close(vp, FREAD | FWRITE, vctx);
-		if (!gAksWriteErrLogged) {
-			gAksWriteErrLogged = true;
+		if (!sWriteErrLogged) {
+			sWriteErrLogged = true;
 			IOLog("SWEET AKS: refusing non-regular store %s\n", SWEET_AKS_BAG_PATH);
 		}
 		return -1;
 	}
-	sweetAksEnforcePermissions(vp, vctx);
+	enforcePermissions(vp, vctx);
 
 	err = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)buf, (int)SWEET_AKS_SLOT_SIZE,
 	    (off_t)slotIdx * (off_t)SWEET_AKS_SLOT_SIZE, UIO_SYSSPACE, IO_SYNC,
@@ -195,11 +225,11 @@ sweetAksWriteSlot(__unused void *ctx, uint32_t slotIdx, const uint8_t buf[SWEET_
 		int fullErr = VNOP_IOCTL(vp, F_FULLFSYNC, (caddr_t)NULL, 0, vctx);
 		int policy = sweet_aks_select_sync_policy(fullErr);
 		if (policy == SWEET_AKS_SYNC_FULL_OK) {
-			gAksFullSyncOk++;
+			sFullSyncOk++;
 		} else {
 			int fsErr = VNOP_FSYNC(vp, MNT_WAIT, vctx);
 			if (policy == SWEET_AKS_SYNC_FALLBACK_FSYNC && fsErr == 0) {
-				gAksFullSyncFb++;
+				sFullSyncFb++;
 			} else if (fsErr != 0) {
 				err = fsErr;
 			} else if (policy == SWEET_AKS_SYNC_ERR) {
@@ -209,41 +239,41 @@ sweetAksWriteSlot(__unused void *ctx, uint32_t slotIdx, const uint8_t buf[SWEET_
 	}
 	vnode_close(vp, FREAD | FWRITE, vctx);
 	if (err != 0 || resid != 0) {
-		if (!gAksWriteErrLogged) {
-			gAksWriteErrLogged = true;
+		if (!sWriteErrLogged) {
+			sWriteErrLogged = true;
 			IOLog("SWEET AKS: write slot %u failed (err=%d resid=%d)\n", slotIdx, err, resid);
 		}
 		return -1;
 	}
-	gAksWriteErrLogged = false;
+	sWriteErrLogged = false;
 	return 0;
 }
 
-static void
-sweetAksRandomBytes(__unused void *ctx, uint8_t *buf, size_t len)
+void
+AppleKeyStore::randomBytes(__unused void *ctx, uint8_t *buf, size_t len)
 {
 	read_random(buf, (u_int)len);
 }
 
-static void
-sweetAksLogLoadStateLocked(bool created)
+void
+AppleKeyStore::logLoadStateLocked(bool created)
 {
-	if (!gAksEngine.loaded || gAksLoadLogged) {
+	if (!sEngine.loaded || sLoadLogged) {
 		return;
 	}
-	gAksLoadLogged = true;
-	if (gAksEngine.damaged) {
+	sLoadLogged = true;
+	if (sEngine.damaged) {
 		IOLog("SWEET AKS: keybag DAMAGED (fail-closed; boot with sweet_aks_reset=1 to recover)\n");
 	} else {
 		IOLog("SWEET AKS: keybag %s slot=%d gen=%llu uuid=%02x%02x%02x%02x fsync=%llu/%llu perm=%llu\n",
 		    created ? "created" : "loaded",
-		    gAksEngine.newestSlot,
-		    (unsigned long long)gAksEngine.record.generation,
-		    gAksEngine.record.bagUUID[0], gAksEngine.record.bagUUID[1],
-		    gAksEngine.record.bagUUID[2], gAksEngine.record.bagUUID[3],
-		    (unsigned long long)gAksFullSyncOk,
-		    (unsigned long long)gAksFullSyncFb,
-		    (unsigned long long)gAksPermRepairs);
+		    sEngine.newestSlot,
+		    (unsigned long long)sEngine.record.generation,
+		    sEngine.record.bagUUID[0], sEngine.record.bagUUID[1],
+		    sEngine.record.bagUUID[2], sEngine.record.bagUUID[3],
+		    (unsigned long long)sFullSyncOk,
+		    (unsigned long long)sFullSyncFb,
+		    (unsigned long long)sPermRepairs);
 	}
 }
 
@@ -251,24 +281,15 @@ sweetAksLogLoadStateLocked(bool created)
  * IOKit Service & UserClient
  * ========================================================================= */
 
-class AppleKeyStore : public IOService {
-	OSDeclareDefaultStructors(AppleKeyStore);
-
-public:
-	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
-};
-
-OSDefineMetaClassAndStructors(AppleKeyStore, IOService);
-
 bool
 AppleKeyStore::start(IOService *provider)
 {
 	if (!IOService::start(provider)) {
 		return false;
 	}
-	if (gAksLock == NULL) {
-		gAksLock = IOLockAlloc();
-		if (gAksLock == NULL) {
+	if (sLock == NULL) {
+		sLock = IOLockAlloc();
+		if (sLock == NULL) {
 			return false;
 		}
 	}
@@ -278,17 +299,17 @@ AppleKeyStore::start(IOService *provider)
 
 	struct SweetAksOps ops;
 	memset(&ops, 0, sizeof(ops));
-	ops.readSlot          = sweetAksReadSlot;
-	ops.writeSlot         = sweetAksWriteSlot;
-	ops.randomBytes       = sweetAksRandomBytes;
-	ops.isStorageWritable = sweetAksIsStorageWritable;
+	ops.readSlot          = &AppleKeyStore::readSlot;
+	ops.writeSlot         = &AppleKeyStore::writeSlot;
+	ops.randomBytes       = &AppleKeyStore::randomBytes;
+	ops.isStorageWritable = &AppleKeyStore::isStorageWritable;
 
-	IOLockLock(gAksLock);
-	gAksLoadLogged = false;
-	gAksWriteErrLogged = false;
-	sweet_aks_engine_init(&gAksEngine, &ops, resetArg != 0u);
-	bool cryptoGood = gAksEngine.cryptoGood;
-	IOLockUnlock(gAksLock);
+	IOLockLock(sLock);
+	sLoadLogged = false;
+	sWriteErrLogged = false;
+	sweet_aks_engine_init(&sEngine, &ops, resetArg != 0u);
+	bool cryptoGood = sEngine.cryptoGood;
+	IOLockUnlock(sLock);
 
 	setProperty(kIOUserClientClassKey, "AppleKeyStoreUserClient");
 	registerService();
@@ -408,7 +429,7 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	size_t outLen = 0u;
 	bool hasStructOut = false;
 
-	/* Read OOL/inline inputs BEFORE acquiring gAksLock (zero lock nesting with VM prepare). */
+	/* Read OOL/inline inputs BEFORE acquiring AppleKeyStore::sLock (zero lock nesting with VM prepare). */
 	if (selector == kAKSWrapKey || selector == kAKSUnwrapKey || selector == kAKSSetConfiguration) {
 		ret = sweet_aks_struct_in(args, inBuf, sizeof(inBuf), &inLen);
 	}
@@ -417,7 +438,7 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	bool shouldLogWrap = false;
 	bool firstSeenSel = false;
 
-	IOLockLock(gAksLock);
+	IOLockLock(AppleKeyStore::sLock);
 
 	switch (selector) {
 	case kAKSOpen:
@@ -438,7 +459,7 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		break;
 
 	case kAKSNotifyStateSet:
-		gAksEngine.notifyState = true;
+		AppleKeyStore::sEngine.notifyState = true;
 		args->scalarOutputCount = 0;
 		break;
 
@@ -447,7 +468,7 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 			ret = kIOReturnBadArgument;
 			break;
 		}
-		args->scalarOutput[0] = gAksEngine.notifyState ? 1u : 0u;
+		args->scalarOutput[0] = AppleKeyStore::sEngine.notifyState ? 1u : 0u;
 		args->scalarOutputCount = 1;
 		break;
 
@@ -471,11 +492,11 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 
 	case kAKSGeneration: {
 		bool created = false;
-		(void)sweet_aks_engine_ensure_loaded(&gAksEngine, &created);
-		sweetAksLogLoadStateLocked(created);
+		(void)sweet_aks_engine_ensure_loaded(&AppleKeyStore::sEngine, &created);
+		AppleKeyStore::logLoadStateLocked(created);
 		if (out_scalars >= 1u) {
-			args->scalarOutput[0] = (gAksEngine.loaded && !gAksEngine.damaged)
-			    ? gAksEngine.record.generation : 0u;
+			args->scalarOutput[0] = (AppleKeyStore::sEngine.loaded && !AppleKeyStore::sEngine.damaged)
+			    ? AppleKeyStore::sEngine.record.generation : 0u;
 			args->scalarOutputCount = 1;
 		}
 		break;
@@ -483,7 +504,7 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 
 	case kAKSGetDeviceState:
 	case kAKSGetExtDeviceState: {
-		bool graceSet = (gAksEngine.loaded && !gAksEngine.damaged && gAksEngine.record.gracePeriod > 0u);
+		bool graceSet = (AppleKeyStore::sEngine.loaded && !AppleKeyStore::sEngine.damaged && AppleKeyStore::sEngine.record.gracePeriod > 0u);
 		outLen = sweet_aks_der_device_state(outBuf, SWEET_AKS_LOCK_STATE, 0u, graceSet);
 		hasStructOut = true;
 		args->scalarOutputCount = 0;
@@ -491,7 +512,7 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	}
 
 	case kAKSGetConfiguration: {
-		uint32_t gp = (gAksEngine.loaded && !gAksEngine.damaged) ? gAksEngine.record.gracePeriod : 0u;
+		uint32_t gp = (AppleKeyStore::sEngine.loaded && !AppleKeyStore::sEngine.damaged) ? AppleKeyStore::sEngine.record.gracePeriod : 0u;
 		outLen = sweet_aks_der_configuration(outBuf, gp);
 		hasStructOut = true;
 		args->scalarOutputCount = 0;
@@ -502,13 +523,13 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		args->scalarOutputCount = 0;
 		if (ret == kIOReturnSuccess) {
 			bool created = false;
-			int lrc = sweet_aks_engine_ensure_loaded(&gAksEngine, &created);
-			sweetAksLogLoadStateLocked(created);
+			int lrc = sweet_aks_engine_ensure_loaded(&AppleKeyStore::sEngine, &created);
+			AppleKeyStore::logLoadStateLocked(created);
 			uint32_t grace = 0u;
 			if (lrc == 0 && sweet_aks_parse_grace_der(inBuf, inLen, &grace) &&
-			    gAksEngine.record.gracePeriod != grace) {
-				gAksEngine.record.gracePeriod = grace;
-				(void)sweet_aks_persist_next(&gAksEngine);
+			    AppleKeyStore::sEngine.record.gracePeriod != grace) {
+				AppleKeyStore::sEngine.record.gracePeriod = grace;
+				(void)sweet_aks_persist_next(&AppleKeyStore::sEngine);
 			}
 		}
 		break;
@@ -517,15 +538,15 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	case kAKSGetBagUUID: {
 		args->scalarOutputCount = 0;
 		bool created = false;
-		int lrc = sweet_aks_engine_ensure_loaded(&gAksEngine, &created);
-		sweetAksLogLoadStateLocked(created);
+		int lrc = sweet_aks_engine_ensure_loaded(&AppleKeyStore::sEngine, &created);
+		AppleKeyStore::logLoadStateLocked(created);
 		if (lrc == 1) {
 			ret = kIOReturnNotReady;
 		} else if (lrc < 0) {
 			ret = kIOReturnNotPermitted;
 		} else {
-			memcpy(outBuf, gAksEngine.record.bagUUID, sizeof(gAksEngine.record.bagUUID));
-			outLen = sizeof(gAksEngine.record.bagUUID);
+			memcpy(outBuf, AppleKeyStore::sEngine.record.bagUUID, sizeof(AppleKeyStore::sEngine.record.bagUUID));
+			outLen = sizeof(AppleKeyStore::sEngine.record.bagUUID);
 			hasStructOut = true;
 		}
 		break;
@@ -539,9 +560,9 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		}
 		if (ret == kIOReturnSuccess) {
 			bool created = false;
-			(void)sweet_aks_engine_ensure_loaded(&gAksEngine, &created);
-			sweetAksLogLoadStateLocked(created);
-			ret = (IOReturn)sweet_aks_bag_wrap(&gAksEngine, (uint32_t)arg1,
+			(void)sweet_aks_engine_ensure_loaded(&AppleKeyStore::sEngine, &created);
+			AppleKeyStore::logLoadStateLocked(created);
+			ret = (IOReturn)sweet_aks_bag_wrap(&AppleKeyStore::sEngine, (uint32_t)arg1,
 			    inBuf, inLen, outBuf);
 			if (ret == kIOReturnSuccess) {
 				outLen = inLen + SWEET_AKS_KW_OVERHEAD;
@@ -556,8 +577,8 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		} else {
 			args->scalarOutputCount = 0;
 		}
-		gAksWrapLogCount++;
-		shouldLogWrap = (ret != kIOReturnSuccess) || (gAksWrapLogCount <= 24u) || ((gAksWrapLogCount % 100u) == 0u);
+		AppleKeyStore::sWrapLogCount++;
+		shouldLogWrap = (ret != kIOReturnSuccess) || (AppleKeyStore::sWrapLogCount <= 24u) || ((AppleKeyStore::sWrapLogCount % 100u) == 0u);
 		break;
 	}
 
@@ -569,17 +590,17 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		}
 		if (ret == kIOReturnSuccess) {
 			bool created = false;
-			(void)sweet_aks_engine_ensure_loaded(&gAksEngine, &created);
-			sweetAksLogLoadStateLocked(created);
-			ret = (IOReturn)sweet_aks_bag_unwrap(&gAksEngine, (uint32_t)arg1,
+			(void)sweet_aks_engine_ensure_loaded(&AppleKeyStore::sEngine, &created);
+			AppleKeyStore::logLoadStateLocked(created);
+			ret = (IOReturn)sweet_aks_bag_unwrap(&AppleKeyStore::sEngine, (uint32_t)arg1,
 			    inBuf, inLen, outBuf);
 			if (ret == kIOReturnSuccess) {
 				outLen = inLen - SWEET_AKS_KW_OVERHEAD;
 				hasStructOut = true;
 			}
 		}
-		gAksWrapLogCount++;
-		shouldLogWrap = (ret != kIOReturnSuccess) || (gAksWrapLogCount <= 24u) || ((gAksWrapLogCount % 100u) == 0u);
+		AppleKeyStore::sWrapLogCount++;
+		shouldLogWrap = (ret != kIOReturnSuccess) || (AppleKeyStore::sWrapLogCount <= 24u) || ((AppleKeyStore::sWrapLogCount % 100u) == 0u);
 		break;
 	}
 
@@ -589,19 +610,19 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		break;
 	}
 
-	wrapOk  = gAksEngine.stats.wrapOk;
-	wrapErr = gAksEngine.stats.wrapErr;
-	unwOk   = gAksEngine.stats.unwrapOk;
-	unwErr  = gAksEngine.stats.unwrapErr;
+	wrapOk  = AppleKeyStore::sEngine.stats.wrapOk;
+	wrapErr = AppleKeyStore::sEngine.stats.wrapErr;
+	unwOk   = AppleKeyStore::sEngine.stats.unwrapOk;
+	unwErr  = AppleKeyStore::sEngine.stats.unwrapErr;
 
-	if (selector < 256u && !(gAksLoggedSel[selector / 64u] & (1ULL << (selector % 64u)))) {
-		gAksLoggedSel[selector / 64u] |= (1ULL << (selector % 64u));
+	if (selector < 256u && !(AppleKeyStore::sLoggedSel[selector / 64u] & (1ULL << (selector % 64u)))) {
+		AppleKeyStore::sLoggedSel[selector / 64u] |= (1ULL << (selector % 64u));
 		firstSeenSel = true;
 	}
 
-	IOLockUnlock(gAksLock);
+	IOLockUnlock(AppleKeyStore::sLock);
 
-	/* Write OOL/inline output AFTER releasing gAksLock. */
+	/* Write OOL/inline output AFTER releasing AppleKeyStore::sLock. */
 	if (ret == kIOReturnSuccess && hasStructOut) {
 		ret = sweet_aks_struct_out(args, outBuf, (uint32_t)outLen);
 	}

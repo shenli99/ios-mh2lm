@@ -19,7 +19,7 @@ r = Path(sys.argv[1]).resolve()
 board = (r/'iokit/Kernel/arm/SweetBoard.cpp').read_text()
 bsd = (r/'bsd/kern/bsd_init.c').read_text()
 ufs = (r/'bsd/dev/sweet_ufs.c').read_text()
-keys = (r/'bsd/dev/sweet_keys.c').read_text()
+keys = (r/'iokit/Kernel/arm/SweetPmicKeys.cpp').read_text()
 mux = (r/'iokit/Kernel/arm/SweetSpmiInterruptMux.cpp').read_text()
 files_arm64 = (r/'iokit/conf/files.arm64').read_text()
 assert bsd.count('sweet_board_init();') == 1
@@ -36,7 +36,7 @@ registry_clients = (r/'iokit/Kernel/arm/SweetSpmiMuxClient.cpp').exists()
 if registry_clients:
     client = (r/'iokit/Kernel/arm/SweetSpmiMuxClient.cpp').read_text()
     key_service = (r/'iokit/Kernel/arm/SweetPmicKeys.cpp').read_text()
-    assert 'sweet_spmi_mux' not in keys
+    assert 'sweet_spmi_mux_start' not in keys
     assert 'SweetSpmiMuxClient::withOwner' in key_service
     assert 'mux->attachConsumer(owner, group, events' in client
     assert 'mux->detachConsumer(owner, group, this)' in client

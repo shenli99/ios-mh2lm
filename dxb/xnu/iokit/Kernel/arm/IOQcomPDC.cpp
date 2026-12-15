@@ -948,46 +948,31 @@ IOQcomPDC::startPlatform(void)
 	return ready ? 0 : -1;
 }
 
-extern "C" int
-sweet_pdc_query_spi(uint32_t spi, uint32_t *pin_out, uint32_t *bank_out,
-    uint32_t *enabled_out, uint32_t *config_out)
+IOReturn
+IOQcomPDC::querySpi(uint32_t spi, IOQcomPdcPinState *out)
 {
+	if (!out) return kIOReturnBadArgument;
 	uint32_t pin = 0;
-	if (!IOQcomPDC::lookupPinForSpi(spi, &pin)) return -1;
-	IOQcomPDC *ctrl = IOQcomPDC::copyController();
-	if (!ctrl) return -1;
-	IOQcomPdcPinState st = {};
-	IOReturn rc = ctrl->queryPin(pin, &st);
+	if (!lookupPinForSpi(spi, &pin)) return kIOReturnUnsupported;
+	IOQcomPDC *ctrl = copyController();
+	if (!ctrl) return kIOReturnNotReady;
+	IOReturn rc = ctrl->queryPin(pin, out);
 	ctrl->release();
-	if (rc != kIOReturnSuccess) return -1;
-	if (pin_out) *pin_out = st.pin;
-	if (bank_out) *bank_out = st.bankValue;
-	if (enabled_out) *enabled_out = st.enabled ? 1u : 0u;
-	if (config_out) *config_out = st.config;
-	return 0;
+	return rc;
 }
 
-extern "C" int
-sweet_pdc_query_gpio(uint32_t gpio, uint32_t *pin_out, uint32_t *spi_out,
-    uint32_t *enabled_out, uint32_t *config_out)
+IOReturn
+IOQcomPDC::queryGpio(uint32_t gpio, uint32_t *spiOut, IOQcomPdcPinState *out)
 {
+	if (!out) return kIOReturnBadArgument;
 	uint32_t pin = 0, spi = 0;
-	if (!IOQcomPDC::lookupPinForGpio(gpio, &pin, &spi)) return -1;
-	IOQcomPDC *ctrl = IOQcomPDC::copyController();
-	if (!ctrl) return -1;
-	IOQcomPdcPinState st = {};
-	IOReturn rc = ctrl->queryPin(pin, &st);
+	if (!lookupPinForGpio(gpio, &pin, &spi)) return kIOReturnUnsupported;
+	IOQcomPDC *ctrl = copyController();
+	if (!ctrl) return kIOReturnNotReady;
+	IOReturn rc = ctrl->queryPin(pin, out);
 	ctrl->release();
-	if (rc != kIOReturnSuccess) return -1;
-	if (pin_out) *pin_out = pin;
-	if (spi_out) *spi_out = spi;
-	if (enabled_out) *enabled_out = st.enabled ? 1u : 0u;
-	if (config_out) *config_out = st.config;
-	return 0;
+	if (rc == kIOReturnSuccess && spiOut) *spiOut = spi;
+	return rc;
 }
 
-#else
-#include <stdint.h>
-extern "C" int sweet_pdc_query_spi(uint32_t, uint32_t *, uint32_t *, uint32_t *, uint32_t *) { return -1; }
-extern "C" int sweet_pdc_query_gpio(uint32_t, uint32_t *, uint32_t *, uint32_t *, uint32_t *) { return -1; }
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

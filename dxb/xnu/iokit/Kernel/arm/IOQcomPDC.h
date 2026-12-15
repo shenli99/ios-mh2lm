@@ -16,18 +16,6 @@
 #include <stdbool.h>
 
 #ifdef __cplusplus
-extern "C" {
-#endif
-
-/* Read-only C query facades for BSD diagnostics (replaces private 0x0b220000 map). */
-int sweet_pdc_query_spi(uint32_t spi, uint32_t *pin_out, uint32_t *bank_out,
-    uint32_t *enabled_out, uint32_t *config_out);
-int sweet_pdc_query_gpio(uint32_t gpio, uint32_t *pin_out, uint32_t *spi_out,
-    uint32_t *enabled_out, uint32_t *config_out);
-
-#ifdef __cplusplus
-}
-
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 #include <IOKit/IOService.h>
 #include <IOKit/IOLocks.h>
@@ -152,6 +140,8 @@ public:
 
 	/* Read-only diagnostics & IOKit Power Plane state. */
 	IOReturn queryPin(uint32_t pin, IOQcomPdcPinState *out);
+	static IOReturn querySpi(uint32_t spi, IOQcomPdcPinState *out);
+	static IOReturn queryGpio(uint32_t gpio, uint32_t *spiOut, IOQcomPdcPinState *out);
 	IOReturn copySnapshot(IOQcomPdcSnapshot *out);
 	IOReturn copyWakeSummary(IOQcomPdcWakeSummary *out);
 	IOReturn copyPowerPlaneState(IOQcomPdcPowerPlaneState *out);

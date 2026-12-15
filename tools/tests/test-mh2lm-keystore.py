@@ -57,11 +57,11 @@ def run_static_checks() -> None:
     em_start = drv_code.index("AppleKeyStoreUserClient::externalMethod(")
     em_body = drv_code[em_start:]
     idx_in = em_body.index("sweet_aks_struct_in(")
-    idx_lock = em_body.index("IOLockLock(gAksLock);")
-    idx_unlock = em_body.index("IOLockUnlock(gAksLock);")
+    idx_lock = em_body.index("IOLockLock(AppleKeyStore::sLock);")
+    idx_unlock = em_body.index("IOLockUnlock(AppleKeyStore::sLock);")
     idx_out = em_body.index("sweet_aks_struct_out(")
     assert idx_in < idx_lock < idx_unlock < idx_out, (
-        "IOMemoryDescriptor struct_in/struct_out must run strictly outside gAksLock!"
+        "IOMemoryDescriptor struct_in/struct_out must run strictly outside AppleKeyStore::sLock!"
     )
 
     # Required selectors handled
