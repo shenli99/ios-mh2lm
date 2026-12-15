@@ -1623,64 +1623,53 @@ hm_ca_nearest(NSString *frag)
 		}
 	}
 	if (best == nil) {
-		/* Pass 2A/2B (G6): relaxed stand-in when the library lacks an exact (T,B,D,A,S,L) tuple
-		 * (e.g. Safari control bar TbimBdinA3Xhfc_Isrc_IsrcM1). Always keep D, A (varyings), S, L
-		 * and input count identical; prefer exact blend B with relaxed image sampler T (Pass 2A)
-		 * before relaxing B with exact T (Pass 2B). */
-		for (int relaxPass = 0; relaxPass < 2 && best == nil; relaxPass++) {
-			for (NSString *candidate in hm_ca_frag_vert) {
-				if (![candidate hasPrefix:prefix] || hm_ca_variants[candidate] == nil) {
+		/* Pass 2 (G6): safe relaxed stand-in only when semantics stay compatible.
+		 * Never swap distinct filter/blend ops (e.g. Tvdk VibrantDark -> Tcim ColorMul turned
+		 * Safari's frosted-glass toolbar black; Bdin -> Bcpy broke mask clipping). Only relax
+		 * the optional S[0-9] suffix (e.g. Tm1aA3S1Xhf_Icir_Icir -> Tm1aA3Xhfcx_Icir_Icir) while
+		 * keeping T, B, D, A (varyings), L, and input count identical; distinct filters/blends
+		 * fall back to QuartzCore's own module (specialized by hm_spec and cached on disk). */
+		for (NSString *candidate in hm_ca_frag_vert) {
+			if (![candidate hasPrefix:prefix] || hm_ca_variants[candidate] == nil) {
+				continue;
+			}
+			NSString *have = [candidate substringFromIndex:[prefix length]];
+			NSTextCheckingResult *h = [form firstMatchInString:have options:0 range:NSMakeRange(0, [have length])];
+			if (h == nil) continue;
+			BOOL same = YES;
+			for (NSUInteger i = 1; same && i <= 6; i++) {
+				if (i == 5) continue; /* allow S[0-9]? mismatch only */
+				same = [part(w, i, want) isEqualToString:part(h, i, have)];
+			}
+			if (!same) continue;
+			NSInteger cost = 50;
+			NSString *wantFlags = part(w, 7, want), *haveFlags = part(h, 7, have);
+			NSArray *wantIn = [part(w, 8, want) componentsSeparatedByString:@"_"], *haveIn = [part(h, 8, have) componentsSeparatedByString:@"_"];
+			if ([wantIn count] != [haveIn count]) continue;
+			for (NSUInteger i = 0; i < [wantIn count]; i++) {
+				NSString *wi = wantIn[i], *hi = haveIn[i];
+				if ([wi isEqualToString:hi]) {
 					continue;
 				}
-				NSString *have = [candidate substringFromIndex:[prefix length]];
-				NSTextCheckingResult *h = [form firstMatchInString:have options:0 range:NSMakeRange(0, [have length])];
-				if (h == nil) continue;
-				BOOL same = YES;
-				for (NSUInteger i = 3; same && i <= 6; i++) {
-					same = [part(w, i, want) isEqualToString:part(h, i, have)];
-				}
-				if (!same) continue;
-				NSString *wantT = part(w, 1, want), *haveT = part(h, 1, have);
-				NSString *wantB = part(w, 2, want), *haveB = part(h, 2, have);
-				NSInteger cost = 0;
-				if (relaxPass == 0) {
-					/* Pass 2A: keep blend B identical, allow equivalent non-empty T (e.g. Tbim <-> Timg). */
-					if (![wantB isEqualToString:haveB]) continue;
-					if ([wantT length] == 0 || [haveT length] == 0) continue;
-					cost += [wantT isEqualToString:haveT] ? 0 : 200;
+				long lenDiff = labs((long)[hi length] - (long)[wi length]);
+				if ([wi length] >= 4 && [hi length] >= 4 &&
+				    [[wi substringToIndex:4] isEqualToString:[hi substringToIndex:4]]) {
+					cost += 15 + lenDiff;
+				} else if ([wi hasPrefix:@"Isrg"] && [hi hasPrefix:@"Isrc"]) {
+					cost += 40 + lenDiff;
 				} else {
-					/* Pass 2B: keep sampler T identical, relax blend B (prefer plain default blend). */
-					if (![wantT isEqualToString:haveT]) continue;
-					cost += ([haveB length] == 0) ? 500 : 1000;
+					cost += 100 + lenDiff;
 				}
-				NSString *wantFlags = part(w, 7, want), *haveFlags = part(h, 7, have);
-				NSArray *wantIn = [part(w, 8, want) componentsSeparatedByString:@"_"], *haveIn = [part(h, 8, have) componentsSeparatedByString:@"_"];
-				if ([wantIn count] != [haveIn count]) continue;
-				for (NSUInteger i = 0; i < [wantIn count]; i++) {
-					NSString *wi = wantIn[i], *hi = haveIn[i];
-					if ([wi isEqualToString:hi]) {
-						continue;
-					}
-					long lenDiff = labs((long)[hi length] - (long)[wi length]);
-					if ([wi length] >= 4 && [hi length] >= 4 &&
-					    [[wi substringToIndex:4] isEqualToString:[hi substringToIndex:4]]) {
-						cost += 15 + lenDiff;
-					} else if ([wi hasPrefix:@"Isrg"] && [hi hasPrefix:@"Isrc"]) {
-						cost += 40 + lenDiff;
-					} else {
-						cost += 100 + lenDiff;
-					}
-				}
-				for (NSUInteger i = 0; i < [wantFlags length]; i++) {
-					cost += [haveFlags rangeOfString:[wantFlags substringWithRange:NSMakeRange(i, 1)]].location == NSNotFound ? 3 : 0;
-				}
-				for (NSUInteger i = 0; i < [haveFlags length]; i++) {
-					cost += [wantFlags rangeOfString:[haveFlags substringWithRange:NSMakeRange(i, 1)]].location == NSNotFound ? 10 : 0;
-				}
-				if (cost < bestCost || (cost == bestCost && [candidate compare:best] == NSOrderedAscending)) {
-					best = candidate;
-					bestCost = cost;
-				}
+			}
+			for (NSUInteger i = 0; i < [wantFlags length]; i++) {
+				cost += [haveFlags rangeOfString:[wantFlags substringWithRange:NSMakeRange(i, 1)]].location == NSNotFound ? 3 : 0;
+			}
+			for (NSUInteger i = 0; i < [haveFlags length]; i++) {
+				cost += [wantFlags rangeOfString:[haveFlags substringWithRange:NSMakeRange(i, 1)]].location == NSNotFound ? 10 : 0;
+			}
+			if (cost < bestCost || (cost == bestCost && [candidate compare:best] == NSOrderedAscending)) {
+				best = candidate;
+				bestCost = cost;
 			}
 		}
 	}

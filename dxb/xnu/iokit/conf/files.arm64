@@ -100,3 +100,4 @@ iokit/Kernel/arm/IOQcomAdrenoGmu.cpp                              optional iokit
 iokit/Kernel/arm/IOQcomAdrenoCp.cpp                               optional iokitcpp
 iokit/Kernel/arm/IOQcomAdrenoUserClient.cpp                       optional iokitcpp
 iokit/Kernel/arm/IOQcomAdreno640.cpp                              optional iokitcpp
+iokit/Kernel/arm/IOQcomCpuOsm.cpp                                 optional iokitcpp
