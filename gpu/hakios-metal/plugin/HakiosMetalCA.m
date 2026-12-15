@@ -4810,11 +4810,11 @@ HM_REFUSES_OUT_LOUD
 		return nil;
 	}
 	{
-		/* mh2lm G5: deferred recording ON by default (overridable via metal_defer=0) so draw encoding
-		 * runs on a worker thread off backboardd's render thread. */
-		if (!hm_opt_has("metal_defer=0")) {
+		/* Opt-in only (metal_defer=1): deferred recording posts hakios_metal_cb_commit onto a worker thread,
+		 * which races with AppleCLCD::SwapEnd checking SweetSurface::drawn synchronously unless explicitly requested. */
+		if (hm_opt_has("metal_defer=1")) {
 			hakios_metal_queue_set_deferred(_queue, 1);
-			HM_ONCE("command buffers recorded deferred, by a thread of hakios-metal's (default on; metal_defer=0 disables)\n");
+			HM_ONCE("command buffers recorded deferred, by a thread of hakios-metal's (metal_defer=1)\n");
 		}
 	}
 	_device = [device retain];

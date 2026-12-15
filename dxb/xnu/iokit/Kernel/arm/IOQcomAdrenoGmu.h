@@ -166,8 +166,10 @@ enum : uint32_t {
 	kHfiMaxBwCmds                      = 8u,
 	kGmuFwSupportedVerA640             = 0x20000000u,
 	kGmuDdrBwLevelsV2                  = 12u,
-	kGmuDefaultFreqIdxBin0             = 1u, /* 257 MHz (lowest active OPP) */
-	kGmuDefaultBwIdxBin0               = 3u, /* 451 MHz DDR */
+	kGmuDefaultFreqIdxBin0             = 1u, /* 257 MHz (lowest active OPP, slumber floor) */
+	kGmuDefaultBwIdxBin0               = 3u, /* 451 MHz DDR (slumber floor) */
+	kGmuActiveFreqIdxBin0              = 5u, /* 585 MHz (Bin 0 max active OPP) */
+	kGmuActiveBwIdxBin0                = 10u, /* 7.2 GB/s (1804 MHz LPDDR4X active BW) */
 };
 
 static inline uint32_t

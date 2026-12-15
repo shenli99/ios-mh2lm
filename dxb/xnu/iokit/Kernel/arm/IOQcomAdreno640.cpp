@@ -1755,8 +1755,8 @@ IOQcomAdreno640::bootGmuAndPowerGx(const uint8_t *gmuFwBuf, uint32_t gmuFwLen,
 		IOQcomHfiGxBwPerfVoteCmd vcmd;
 		vcmd.hdr     = ioQcomHfiMakeHdr(kH2fMsgGxBwPerfVote, (uint32_t)sizeof(vcmd), kHfiMsgTypeCmd, 0u);
 		vcmd.ackType = kHfiDcvsAckBlock;
-		vcmd.freq    = kGmuDefaultFreqIdxBin0;
-		vcmd.bw      = kGmuDefaultBwIdxBin0;
+		vcmd.freq    = kGmuActiveFreqIdxBin0;
+		vcmd.bw      = kGmuActiveBwIdxBin0;
 		rc = sendHfiSync(hfiVa, (uint32_t *)&vcmd, (uint32_t)(sizeof(vcmd) >> 2), ack);
 	}
 	if (rc != kIOReturnSuccess) {

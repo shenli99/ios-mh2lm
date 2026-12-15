@@ -71,7 +71,10 @@ AppleCLCD::auditScanout(void)
       v.cbar,v.cba2r,v.sctlr,v.ttbcr,v.ttbrHi,v.ttbrLo,v.mairHi,v.mairLo,v.cbFault,v.farHi,v.farLo);
  uint64_t expectedPA=fOwnScanoutActive ?
      (fZcFrontSurface ? fZcFrontSurface->scanoutPhys() : fScanoutPool->physical(fFlipFrontIdx)) : fPhys;
- bool layoutOK=v.address==expectedPA &&
+ uint64_t pendingPA=(fOwnScanoutActive && fFlipInFlight) ?
+     ((fFlipPendingIsZc && fZcPendingSurface) ? fZcPendingSurface->scanoutPhys() : fScanoutPool->physical(fFlipPendingIdx)) : 0ULL;
+ bool addrOK=(v.address==expectedPA) || (pendingPA!=0ULL && v.address==pendingPA);
+ bool layoutOK=addrOK &&
      v.stride==(fOwnScanoutActive ? 4608u : fRowBytes) && v.xy==(fOwnScanoutActive ? 0x00300016u : 0u) &&
      v.size==0x09240438u && v.out==0x09240438u && !v.outXY && v.format==0x237ffu &&
      v.unpack==0x03020001u && v.op==0x80000000u && !v.secure;
