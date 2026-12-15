@@ -8,25 +8,6 @@
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 #include "SweetDisplayBackend.h"
 extern "C" void (*sweet_mdss_panic_hook)(void);
-static vm_offset_t gMdssPanicSspp, gMdssPanicCtl, gMdssPanicIntf1;
-static unsigned gMdssPanicDisplayOn;
-static void
-sweet_mdss_panic_restore_display(void)
-{
- if (!__atomic_load_n(&gMdssPanicDisplayOn,__ATOMIC_ACQUIRE)) return;
- vm_offset_t sspp=__atomic_load_n(&gMdssPanicSspp,__ATOMIC_ACQUIRE);
- vm_offset_t ctl=__atomic_load_n(&gMdssPanicCtl,__ATOMIC_ACQUIRE);
- vm_offset_t intf=__atomic_load_n(&gMdssPanicIntf1,__ATOMIC_ACQUIRE);
- if (!sspp || !ctl || !intf) return;
- *(volatile uint32_t *)(sspp+0x08)=0u;
- *(volatile uint32_t *)(sspp+0x24)=4320u;
- *(volatile uint32_t *)(sspp+0x14)=0x9d200000u;
- *(volatile uint32_t *)(ctl+0x18)=1u;
- *(volatile uint32_t *)(intf+0x2b4)=0x80000001u;
-#if defined(__aarch64__)
- __asm__ volatile("dsb sy" ::: "memory");
-#endif
-}
 #include "SweetScanoutPool.h"
 #include "SweetRPMh.h"
 #include "SweetPanelPins.h"
@@ -674,6 +655,9 @@ class SweetMDSS : public SweetDisplayBackend {
  vm_offset_t dp_gcc,dp_dispcc,dp_sspp,dp_ctl,dp_intf1,dp_intf2,dp_dsi,dp_smmu,dp_smmu_gr1,dp_smmu_cb2;
  static uint32_t dp_rd(vm_offset_t,uint32_t);
  static void dp_wr(vm_offset_t,uint32_t,uint32_t);
+ static void panicRestoreDisplay(void);
+ static vm_offset_t sPanicSspp, sPanicCtl, sPanicIntf1;
+ static unsigned sPanicDisplayOn;
  static int dp_poll(vm_offset_t,uint32_t,uint32_t,uint32_t,unsigned);
  static int dp_poll_us(vm_offset_t,uint32_t,uint32_t,uint32_t,unsigned,unsigned);
  static void dp_dump(const char *,vm_offset_t,uint32_t,uint32_t);
@@ -717,6 +701,26 @@ public:
  IOReturn dcsWrite(const uint32_t *,unsigned) APPLE_KEXT_OVERRIDE;
 };
 OSDefineMetaClassAndStructors(SweetMDSS,SweetDisplayBackend);
+vm_offset_t SweetMDSS::sPanicSspp, SweetMDSS::sPanicCtl, SweetMDSS::sPanicIntf1;
+unsigned SweetMDSS::sPanicDisplayOn;
+
+void
+SweetMDSS::panicRestoreDisplay(void)
+{
+ if (!__atomic_load_n(&sPanicDisplayOn,__ATOMIC_ACQUIRE)) return;
+ vm_offset_t sspp=__atomic_load_n(&sPanicSspp,__ATOMIC_ACQUIRE);
+ vm_offset_t ctl=__atomic_load_n(&sPanicCtl,__ATOMIC_ACQUIRE);
+ vm_offset_t intf=__atomic_load_n(&sPanicIntf1,__ATOMIC_ACQUIRE);
+ if (!sspp || !ctl || !intf) return;
+ *(volatile uint32_t *)(sspp+0x08)=0u;
+ *(volatile uint32_t *)(sspp+0x24)=4320u;
+ *(volatile uint32_t *)(sspp+0x14)=0x9d200000u;
+ *(volatile uint32_t *)(ctl+0x18)=1u;
+ *(volatile uint32_t *)(intf+0x2b4)=0x80000001u;
+#if defined(__aarch64__)
+ __asm__ volatile("dsb sy" ::: "memory");
+#endif
+}
 
 bool
 SweetMDSS::start(IOService *provider)
@@ -772,10 +776,10 @@ SweetMDSS::start(IOService *provider)
  /* Continuous splash is already on. No reset/init sequence is replayed. */
  fPanelState=PanelOn;
  publishPanelState();
- __atomic_store_n(&gMdssPanicSspp,dp_sspp,__ATOMIC_RELEASE);
- __atomic_store_n(&gMdssPanicCtl,dp_ctl,__ATOMIC_RELEASE);
- __atomic_store_n(&gMdssPanicIntf1,dp_intf1,__ATOMIC_RELEASE);
- __atomic_store_n(&gMdssPanicDisplayOn,1u,__ATOMIC_RELEASE);
+ __atomic_store_n(&sPanicSspp,dp_sspp,__ATOMIC_RELEASE);
+ __atomic_store_n(&sPanicCtl,dp_ctl,__ATOMIC_RELEASE);
+ __atomic_store_n(&sPanicIntf1,dp_intf1,__ATOMIC_RELEASE);
+ __atomic_store_n(&sPanicDisplayOn,1u,__ATOMIC_RELEASE);
  int probe=1; (void)PE_parse_boot_argn("sweetdispprobe",&probe,sizeof(probe));
  if (probe) fProbe->setTimeoutMS(30000);
  setProperty("SweetDisplayBackendVersion",1ULL,32);
@@ -1332,7 +1336,7 @@ void
 SweetMDSS::stop(IOService *provider)
 {
  __atomic_store_n(&sweet_mdss_panic_hook,(void (*)(void))NULL,__ATOMIC_RELEASE);
- __atomic_store_n(&gMdssPanicDisplayOn,0u,__ATOMIC_RELEASE);
+ __atomic_store_n(&sPanicDisplayOn,0u,__ATOMIC_RELEASE);
  if (fGateAdded) (void)fGate->runAction(stopAction);
  stopNoCIRQ();
  closeDisplayResources();

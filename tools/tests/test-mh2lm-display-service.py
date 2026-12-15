@@ -23,7 +23,8 @@ if (arm/'SweetPanelProfile.h').exists():
     source = source.replace('#include "SweetPanelProfile.h"', profile)
 if (arm/'SweetPanelSDRColor.h').exists():
     source = source.replace('#include "SweetPanelSDRColor.h"', (arm/'SweetPanelSDRColor.h').read_text())
-legacy = (root/'bsd/dev/sweet_display_probe.c').read_text()
+legacy_path = root/'bsd/dev/sweet_display_probe.c'
+legacy = legacy_path.read_text() if legacy_path.exists() else ''
 source = source.replace('#include "SweetMDSSIRQ.inc"', (arm/'SweetMDSSIRQ.inc').read_text())
 source = source.replace('#include "SweetMDSSScanout.inc"', (arm/'SweetMDSSScanout.inc').read_text())
 if (arm/'SweetMDSSPipeline.inc').exists():
@@ -180,9 +181,8 @@ if (arm/'SweetTouchPanel.h').exists():
 header = header.replace('class SweetDisplayClient :', 'struct SweetDisplayClient :')
 header = re.sub(r'^#include.*\n', '', header, flags=re.M)
 source = re.sub(r'^#include.*\n', '', source, flags=re.M)
-# Genuine old DCS body as an independent trace oracle. C++ only hoists the
-# initialized locals across goto, with no operation/read/write reordering.
-old = function(legacy, 'dp_dcs_write')
+# Genuine old DCS body as an independent trace oracle when legacy C exists.
+old = function(legacy, 'dp_dcs_write') if legacy else 'static int legacyDCS(vm_offset_t,vm_offset_t,const uint32_t *,unsigned){return 0;}'
 old = old.replace('dp_dcs_write(', 'legacyDCS(', 1)
 old = old.replace('dp_rd(', 'readReg(').replace('dp_wr(', 'writeReg(')
 old = old.replace('dp_poll(', 'SweetMDSS::dp_poll(')

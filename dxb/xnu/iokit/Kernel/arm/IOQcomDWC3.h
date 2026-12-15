@@ -186,6 +186,12 @@ public:
 	IOReturn powerStateDidChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 
 	static IOQcomDWC3 *copyController(void);
+	static void        notifyLinkStatic(uint32_t linkState, uint32_t dsts);
+	static void        notifyConfigStatic(bool configured, uint32_t maxMa, uint32_t dsts);
+	static int         getUsbCurrentStatic(uint32_t *stateOut, uint32_t *maxMaOut);
+	static void        setCurrentSinkStatic(sweet_dwc3_current_cb_t cb, void *context);
+	static void        setVbusHookStatic(sweet_dwc3_vbus_hook_t hook);
+	static void        notifyVbusStatic(bool present);
 
 	IOReturn copySnapshot(IOQcomDwc3Snapshot *out);
 	void     recordGadgetState(bool running, uint32_t dsts);
@@ -268,6 +274,22 @@ private:
 	bool     probePowerParent(char *nameBuf, unsigned nameSize) const;
 	void     fillPowerPlaneState(IOQcomDwc3PowerPlaneState *out) const;
 	void     ensurePdcWakeClaimed(void);
+
+	static IOLock       *sinkLock(void);
+	static IOSimpleLock *globalLock(void);
+	static void          publishUsbCurrent(uint32_t state, uint32_t maxMa);
+
+	static IOQcomDWC3             *sController;
+	static IOSimpleLock           *sGlobalLock;
+	static IOLock                 *sSinkLock;
+	static sweet_dwc3_current_cb_t sCurrentCb;
+	static void                   *sCurrentCtx;
+	static sweet_dwc3_vbus_hook_t  sVbusHook;
+	static uint32_t                sUsbState;
+	static uint32_t                sUsbMaxMa;
+	static bool                    sUsbConfigured;
+	static uint32_t                sUsbConfiguredMa;
+	static uint32_t                sUsbUnconfMa;
 };
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

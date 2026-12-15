@@ -142,6 +142,9 @@ class IOQcomQRTR;
 
 typedef bool (*IOQcomQrtrReadyCallback)(void *ctx, IOQcomQRTR *ctrl);
 
+template <typename T>
+struct IOQcomSingletonSlot;
+
 class IOQcomQRTR : public IOService
 {
 	OSDeclareDefaultStructors(IOQcomQRTR)
@@ -283,6 +286,9 @@ protected:
 	uint64_t      fTxPackets;
 	uint64_t      fCtrlPackets;
 	uint64_t      fRxErrors;
+
+private:
+	static IOQcomSingletonSlot<IOQcomQRTR> sSlot;
 };
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

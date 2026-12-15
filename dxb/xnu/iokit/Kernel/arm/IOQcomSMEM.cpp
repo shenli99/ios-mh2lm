@@ -143,16 +143,16 @@ smemReadReg0(IOService *provider, uint64_t *paOut, uint64_t *sizeOut)
 	return (*paOut != 0ULL && *sizeOut != 0ULL);
 }
 
-static IOQcomSingletonSlot<IOQcomSMEM> gSmemSlot = { NULL, NULL };
 
 } /* namespace */
 
 OSDefineMetaClassAndStructors(IOQcomSMEM, IOService);
+IOQcomSingletonSlot<IOQcomSMEM> IOQcomSMEM::sSlot = { NULL, NULL };
 
 IOQcomSMEM *
 IOQcomSMEM::copyController(void)
 {
-	return gSmemSlot.copy();
+	return sSlot.copy();
 }
 
 IONotifier *
@@ -164,7 +164,7 @@ IOQcomSMEM::watchController(IOQcomSmemReadyCallback cb, void *ctx)
 IOQcomSMEM *
 IOQcomSMEM::waitForController(uint64_t timeoutNs)
 {
-	return ioQcomWaitForService<IOQcomSMEM>("IOQcomSMEM", gSmemSlot, timeoutNs);
+	return ioQcomWaitForService<IOQcomSMEM>("IOQcomSMEM", sSlot, timeoutNs);
 }
 
 bool
@@ -356,7 +356,7 @@ IOQcomSMEM::start(IOService *provider)
 		return false;
 	}
 
-	if (gSmemSlot.isOwned()) {
+	if (sSlot.isOwned()) {
 		SWEET_LOG_WARN("SWEET SMEM: planID=H1 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
 		releaseResources();
@@ -404,7 +404,7 @@ IOQcomSMEM::start(IOService *provider)
 		return false;
 	}
 
-	/* Ready-before-publish: bind IOQcomTcsrMutex BEFORE exposing gSmemSlot / registerService().
+	/* Ready-before-publish: bind IOQcomTcsrMutex BEFORE exposing sSlot / registerService().
 	 * If TCSR is not yet published, stay quiet and subscribe asynchronously (zero IOSleep polling). */
 	IOQcomTcsrMutex *tcsr = IOQcomTcsrMutex::copyController();
 	if (tcsr) {
@@ -474,7 +474,7 @@ IOQcomSMEM::publishReady(void)
 	fPublished = true;
 	IOLockUnlock(fLock);
 
-	if (!gSmemSlot.publish(this)) {
+	if (!sSlot.publish(this)) {
 		IOLockLock(fLock);
 		fPublished = false;
 		fReady = false;
@@ -863,7 +863,7 @@ IOQcomSMEM::copySnapshot(IOQcomSmemSnapshot *out)
 void
 IOQcomSMEM::shutdown(void)
 {
-	gSmemSlot.unpublish(this);
+	sSlot.unpublish(this);
 	IONotifier *notifier = NULL;
 	if (fLock) {
 		IOLockLock(fLock);

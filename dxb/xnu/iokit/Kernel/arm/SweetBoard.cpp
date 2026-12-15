@@ -20,6 +20,7 @@
 #include "IOQcomGPIDMA.h"
 #include "IOQcomRscSleepTcs.h"
 #include "SweetPlatformProbe.h"
+#include "SweetPmicKeys.h"
 #include "../../../bsd/dev/sweet_spmi_mux.h"
 #include "../../../bsd/dev/sweet_adc5_service.h"
 #endif
@@ -29,16 +30,8 @@
 
 extern "C" {
 void sweet_board_init(void);
-void sweet_keys_init(void);
-void sweet_touch_init(void);
 void sweet_usb_probe(void);
 void sweet_sample_start(void);
-#if defined(ARM64_BOARD_CONFIG_MH2LM)
-void sweet_display_probe_init(void);
-#endif
-#if defined(ARM64_BOARD_CONFIG_GUACAMOLE)
-void sweet_gpu_init(void);
-#endif
 }
 
 extern "C" void
@@ -86,17 +79,12 @@ sweet_board_init(void)
 	if (SweetPmicAdc5::startPlatform() != 0) {
 		SWEET_LOG_ERROR("SWEET BOARD: ADC5 provider unavailable; continuing independent devices\n");
 	}
+	SweetPmicKeys::startPlatform();
 #endif
 
-	sweet_keys_init();
-	sweet_touch_init();
 	sweet_usb_probe();
 	sweet_sample_start();
-#if defined(ARM64_BOARD_CONFIG_GUACAMOLE)
-	sweet_gpu_init();
-#endif
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
-	sweet_display_probe_init();
 	sweetPlatformProbeRun();
 	(void)IOQcomRscSleepTcs::verifyC803b();
 	(void)IOQcomQupClock::probeClocked();

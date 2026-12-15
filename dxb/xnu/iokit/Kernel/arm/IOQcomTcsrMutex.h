@@ -48,6 +48,9 @@ class IOQcomTcsrMutex;
 
 typedef bool (*IOQcomTcsrReadyCallback)(void *ctx, IOQcomTcsrMutex *ctrl);
 
+template <typename T>
+struct IOQcomSingletonSlot;
+
 class IOQcomTcsrMutex : public IOService {
 	OSDeclareDefaultStructors(IOQcomTcsrMutex);
 
@@ -86,6 +89,8 @@ private:
 	void     write32(uint32_t off, uint32_t val) const;
 	void     shutdown(void);
 	void     releaseResources(void);
+
+	static IOQcomSingletonSlot<IOQcomTcsrMutex> sSlot;
 };
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

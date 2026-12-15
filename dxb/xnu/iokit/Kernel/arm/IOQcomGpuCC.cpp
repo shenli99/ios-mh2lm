@@ -26,7 +26,6 @@ namespace {
 #if !defined(SWEET_GPU_HOST_TEST)
 static const char kQmpGpuNocWaMsg[] = "{class: clock, res: gpu_noc_wa}";
 #endif
-static IOQcomSingletonSlot<IOQcomGpuCC> gGpuCcSlot = { NULL, NULL };
 
 static bool
 gpuCcReadU32Prop(IOService *provider, const char *key, uint32_t *out)
@@ -41,18 +40,19 @@ gpuCcReadU32Prop(IOService *provider, const char *key, uint32_t *out)
 } /* namespace */
 
 OSDefineMetaClassAndStructors(IOQcomGpuCC, IOService);
+IOQcomSingletonSlot<IOQcomGpuCC> IOQcomGpuCC::sSlot = { NULL, NULL };
 static_assert(sizeof(IOQcomGpuCC) <= (16u * 1024u), "IOQcomGpuCC exceeds XNU 16 KiB OSObject limit");
 
 IOQcomGpuCC *
 IOQcomGpuCC::copyController(void)
 {
-	return gGpuCcSlot.copy();
+	return sSlot.copy();
 }
 
 IOQcomGpuCC *
 IOQcomGpuCC::waitForController(uint64_t timeoutNs)
 {
-	return ioQcomWaitForService<IOQcomGpuCC>("IOQcomGpuCC", gGpuCcSlot, timeoutNs);
+	return ioQcomWaitForService<IOQcomGpuCC>("IOQcomGpuCC", sSlot, timeoutNs);
 }
 
 bool
@@ -674,7 +674,7 @@ IOQcomGpuCC::start(IOService *provider)
 	}
 
 	fReady = true;
-	if (!gGpuCcSlot.publish(this)) {
+	if (!sSlot.publish(this)) {
 		fReady = false;
 		releaseResources();
 		IOService::stop(provider);
@@ -733,7 +733,7 @@ IOQcomGpuCC::stop(IOService *provider)
 		hwUnmapWindows();
 		IOLockUnlock(fLock);
 	}
-	gGpuCcSlot.unpublish(this);
+	sSlot.unpublish(this);
 	releaseResources();
 	if (fSuperStarted) {
 		IOService::stop(provider);

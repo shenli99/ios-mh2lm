@@ -46,9 +46,8 @@ class IOQcomSMMUDevice : public IOService {
 OSDefineMetaClassAndStructors(IOQcomSMMUDevice, IOService);
 
 OSDefineMetaClassAndStructors(IOQcomSMMU, IOService);
-
-static IOQcomSingletonSlot<IOQcomSMMU> gAppsSmmuSlot;
-static IOQcomSingletonSlot<IOQcomSMMU> gGpuSmmuSlot;
+IOQcomSingletonSlot<IOQcomSMMU> IOQcomSMMU::sAppsSlot;
+IOQcomSingletonSlot<IOQcomSMMU> IOQcomSMMU::sGpuSlot;
 
 static bool
 smmuIsAllowedPa(uint64_t pa)
@@ -62,10 +61,10 @@ smmuNameForPa(vm_offset_t pa)
 	return (pa == (vm_offset_t)kIOQcomGpuSmmuPa) ? "gpu-smmu" : "apps-smmu";
 }
 
-static IOQcomSingletonSlot<IOQcomSMMU> &
-smmuSlotForPa(vm_offset_t pa)
+IOQcomSingletonSlot<IOQcomSMMU> &
+IOQcomSMMU::slotForPa(vm_offset_t pa)
 {
-	return (pa == (vm_offset_t)kIOQcomGpuSmmuPa) ? gGpuSmmuSlot : gAppsSmmuSlot;
+	return (pa == (vm_offset_t)kIOQcomGpuSmmuPa) ? sGpuSlot : sAppsSlot;
 }
 
 static vm_offset_t
@@ -362,21 +361,21 @@ IOQcomSMMU::decodeAddrSizeBits(uint32_t enc)
 IOQcomSMMU *
 IOQcomSMMU::copyControllerByPa(vm_offset_t physBase)
 {
-	if (physBase == (vm_offset_t)kIOQcomSmmuPa)    return gAppsSmmuSlot.copy();
-	if (physBase == (vm_offset_t)kIOQcomGpuSmmuPa) return gGpuSmmuSlot.copy();
+	if (physBase == (vm_offset_t)kIOQcomSmmuPa)    return sAppsSlot.copy();
+	if (physBase == (vm_offset_t)kIOQcomGpuSmmuPa) return sGpuSlot.copy();
 	return NULL;
 }
 
 IOQcomSMMU *
 IOQcomSMMU::copyController(void)
 {
-	return gAppsSmmuSlot.copy();
+	return sAppsSlot.copy();
 }
 
 IOQcomSMMU *
 IOQcomSMMU::copyGpuController(void)
 {
-	return gGpuSmmuSlot.copy();
+	return sGpuSlot.copy();
 }
 
 IONotifier *
@@ -396,21 +395,21 @@ IOQcomSMMU::watchGpuController(bool (*cb)(void *ctx, IOQcomSMMU *ctrl), void *ct
 IOQcomSMMU *
 IOQcomSMMU::waitForController(uint64_t timeoutNs)
 {
-	return ioQcomWaitForService<IOQcomSMMU>("IOQcomSMMU", gAppsSmmuSlot, timeoutNs,
+	return ioQcomWaitForService<IOQcomSMMU>("IOQcomSMMU", sAppsSlot, timeoutNs,
 	    "sweet,smmu-role", "apps-smmu");
 }
 
 IOQcomSMMU *
 IOQcomSMMU::waitForGpuController(uint64_t timeoutNs)
 {
-	return ioQcomWaitForService<IOQcomSMMU>("IOQcomSMMU", gGpuSmmuSlot, timeoutNs,
+	return ioQcomWaitForService<IOQcomSMMU>("IOQcomSMMU", sGpuSlot, timeoutNs,
 	    "sweet,smmu-role", "gpu-smmu");
 }
 
 uint32_t
 IOQcomSMMU::instanceCount(void)
 {
-	return (gAppsSmmuSlot.isOwned() ? 1u : 0u) + (gGpuSmmuSlot.isOwned() ? 1u : 0u);
+	return (sAppsSlot.isOwned() ? 1u : 0u) + (sGpuSlot.isOwned() ? 1u : 0u);
 }
 
 bool
@@ -731,7 +730,7 @@ IOQcomSMMU::start(IOService *provider)
 	fClockGatePa = clkGatePa;
 	fInstanceName = smmuNameForPa(mapPa);
 	bool isGpu = (mapPa == (vm_offset_t)kIOQcomGpuSmmuPa);
-	IOQcomSingletonSlot<IOQcomSMMU> &slot = smmuSlotForPa(mapPa);
+	IOQcomSingletonSlot<IOQcomSMMU> &slot = slotForPa(mapPa);
 
 	/* Fast pre-check before touching MMIO (atomic publish happens ONLY after
 	 * hardware scan + fReady = true, strictly before registerService()). */
@@ -1882,8 +1881,8 @@ IOQcomSMMU::requestPowerPlaneTransition(unsigned long targetState, IOQcomSmmuPow
 void
 IOQcomSMMU::shutdown(void)
 {
-	gAppsSmmuSlot.unpublish(this);
-	gGpuSmmuSlot.unpublish(this);
+	sAppsSlot.unpublish(this);
+	sGpuSlot.unpublish(this);
 	detachPowerPlane();
 
 	if (!fLock) return;

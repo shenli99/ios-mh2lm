@@ -1,10 +1,10 @@
 /* Late board nub -> keys IOService -> registry-discovered PMIC mux.
  * The C backend retains only observer/HID/worker state, never a mux pointer. */
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
+#include "SweetPmicKeys.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <pexpert/pexpert.h>
-#include "../../../bsd/dev/sweet_spmi_mux_client.h"
 #include "../../../bsd/dev/sweet_keys.h"
 #define SWEET_LOG_SINK IOLog
 #include "../../../bsd/dev/sweet_log_level.h"
@@ -13,23 +13,6 @@ class SweetPmicKeysDevice : public IOService {
 	OSDeclareDefaultStructors(SweetPmicKeysDevice);
 };
 OSDefineMetaClassAndStructors(SweetPmicKeysDevice, IOService);
-class SweetPmicKeys : public IOService {
-	OSDeclareDefaultStructors(SweetPmicKeys);
-public:
-	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
-	bool willTerminate(IOService *provider, IOOptionBits options) APPLE_KEXT_OVERRIDE;
-	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
-	void free(void) APPLE_KEXT_OVERRIDE;
-	IOWorkLoop *getWorkLoop(void) const APPLE_KEXT_OVERRIDE { return loop; }
-private:
-	IOWorkLoop *loop = NULL;
-	SweetSpmiMuxClient *connection = NULL;
-	bool backendPrepared = false;
-	static bool prepareBackend(void *);
-	static void muxEvent(void *, unsigned);
-	static IOReturn subscribeAction(OSObject *, void *, void *, void *, void *);
-	void shutdown(void);
-};
 OSDefineMetaClassAndStructors(SweetPmicKeys, IOService);
 
 void
@@ -138,8 +121,8 @@ SweetPmicKeys::free(void)
 	IOService::free();
 }
 
-extern "C" void
-sweet_keys_init(void)
+void
+SweetPmicKeys::startPlatform(void)
 {
 	int enabled = 1;
 	(void)PE_parse_boot_argn("sweetkeys", &enabled, sizeof(enabled));
@@ -165,6 +148,4 @@ sweet_keys_init(void)
 	}
 	nub->release();
 }
-#else
-extern "C" void sweet_keys_init(void) { }
-#endif
+#endif /* ARM64_BOARD_CONFIG_MH2LM */

@@ -109,6 +109,9 @@ struct IOQcomGpuCcSnapshot {
 	uint32_t writes;
 };
 
+template <typename T>
+struct IOQcomSingletonSlot;
+
 class IOQcomGpuCC : public IOService
 {
 	OSDeclareDefaultStructors(IOQcomGpuCC)
@@ -173,6 +176,9 @@ protected:
 	uint32_t fMemnocCbcr;
 	uint32_t fSnocDvmCbcr;
 	uint32_t fWrites;
+
+private:
+	static IOQcomSingletonSlot<IOQcomGpuCC> sSlot;
 };
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

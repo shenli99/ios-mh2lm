@@ -160,6 +160,9 @@ class IOQcomGLINK;
 
 typedef bool (*IOQcomGlinkReadyCallback)(void *ctx, IOQcomGLINK *ctrl);
 
+template <typename T>
+struct IOQcomSingletonSlot;
+
 class IOQcomGLINK : public IOService
 {
 	OSDeclareDefaultStructors(IOQcomGLINK)
@@ -363,6 +366,9 @@ protected:
 	bool          fInitScheduled;
 	bool          fInitLogged;
 	EdgeState     fEdges[kIOQcomGlinkEdgeCount];
+
+private:
+	static IOQcomSingletonSlot<IOQcomGLINK> sSlot;
 };
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

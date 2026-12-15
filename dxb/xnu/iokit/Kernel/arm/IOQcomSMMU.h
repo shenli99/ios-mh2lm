@@ -282,6 +282,8 @@ struct IOQcomSmmuS3S4Report {
 };
 
 class IONotifier;
+template <typename T>
+struct IOQcomSingletonSlot;
 
 class IOQcomSMMU : public IOService {
 	OSDeclareDefaultStructors(IOQcomSMMU);
@@ -430,6 +432,10 @@ private:
 	void     detachPowerPlane(void);
 	bool     probePowerParent(char *nameBuf, unsigned nameSize) const;
 	void     fillPowerPlaneState(IOQcomSmmuPowerPlaneState *out) const;
+
+	static IOQcomSingletonSlot<IOQcomSMMU> &slotForPa(vm_offset_t pa);
+	static IOQcomSingletonSlot<IOQcomSMMU> sAppsSlot;
+	static IOQcomSingletonSlot<IOQcomSMMU> sGpuSlot;
 };
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

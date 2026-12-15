@@ -57,7 +57,6 @@ smp2pReadU32Prop(IOService *provider, const char *key, uint32_t *out)
 	return true;
 }
 
-static IOQcomSingletonSlot<IOQcomSMP2P> gSmp2pSlot = { NULL, NULL };
 
 static bool
 entryNameEquals(const char wireName[kIOQcomSmp2pMaxEntryName], const char *target)
@@ -72,11 +71,12 @@ entryNameEquals(const char wireName[kIOQcomSmp2pMaxEntryName], const char *targe
 } /* namespace */
 
 OSDefineMetaClassAndStructors(IOQcomSMP2P, IOService);
+IOQcomSingletonSlot<IOQcomSMP2P> IOQcomSMP2P::sSlot = { NULL, NULL };
 
 IOQcomSMP2P *
 IOQcomSMP2P::copyController(void)
 {
-	return gSmp2pSlot.copy();
+	return sSlot.copy();
 }
 
 IONotifier *
@@ -88,7 +88,7 @@ IOQcomSMP2P::watchController(IOQcomSmp2pReadyCallback cb, void *ctx)
 IOQcomSMP2P *
 IOQcomSMP2P::waitForController(uint64_t timeoutNs)
 {
-	return ioQcomWaitForService<IOQcomSMP2P>("IOQcomSMP2P", gSmp2pSlot, timeoutNs);
+	return ioQcomWaitForService<IOQcomSMP2P>("IOQcomSMP2P", sSlot, timeoutNs);
 }
 
 const IOQcomSmp2pEdgeConfig *
@@ -522,7 +522,7 @@ IOQcomSMP2P::start(IOService *provider)
 		}
 	}
 
-	if (gSmp2pSlot.isOwned()) {
+	if (sSlot.isOwned()) {
 		SWEET_LOG_WARN("SWEET SMP2P: planID=H3 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
 		releaseResources();
@@ -546,7 +546,7 @@ IOQcomSMP2P::start(IOService *provider)
 	bool needApcs = (fApcs == NULL);
 	IOLockUnlock(fStateLock);
 
-	if (!gSmp2pSlot.publish(this)) {
+	if (!sSlot.publish(this)) {
 		shutdown();
 		SWEET_LOG_WARN("SWEET SMP2P: planID=H3 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
@@ -1100,7 +1100,7 @@ IOQcomSMP2P::copyEdgeSnapshot(uint32_t edgeIdx, IOQcomSmp2pEdgeSnapshot *out)
 void
 IOQcomSMP2P::shutdown(void)
 {
-	gSmp2pSlot.unpublish(this);
+	sSlot.unpublish(this);
 	__atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
 	if (fStateLock) {
 		IOLockLock(fStateLock);

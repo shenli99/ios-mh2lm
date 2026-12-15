@@ -115,7 +115,6 @@ pilReadU32Prop(IOService *provider, const char *key, uint32_t *out)
 	return true;
 }
 
-static IOQcomSingletonSlot<IOQcomPIL> gPilSlot = { NULL, NULL };
 
 struct PilCarveMapHandle {
 	IOMemoryDescriptor *desc;
@@ -831,12 +830,13 @@ ioQcomPilDecodeDmsMacResp(const void *tlvData, uint32_t tlvLen,
 /* ---- IOQcomPIL IOService ---- */
 
 OSDefineMetaClassAndStructors(IOQcomPIL, IOService);
+IOQcomSingletonSlot<IOQcomPIL> IOQcomPIL::sSlot = { NULL, NULL };
 static_assert(sizeof(IOQcomPIL) <= (16u * 1024u), "IOQcomPIL exceeds XNU 16 KiB OSObject limit");
 
 IOQcomPIL *
 IOQcomPIL::copyController(void)
 {
-	return gPilSlot.copy();
+	return sSlot.copy();
 }
 
 const IOQcomPilSubsysConfig *
@@ -2384,7 +2384,7 @@ IOQcomPIL::start(IOService *provider)
 		return false;
 	}
 
-	if (gPilSlot.isOwned()) {
+	if (sSlot.isOwned()) {
 		SWEET_LOG_WARN("SWEET PIL: planID=P0 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
 		releaseResources();
@@ -2400,7 +2400,7 @@ IOQcomPIL::start(IOService *provider)
 	fReady = true;
 	IOLockUnlock(fLock);
 
-	if (!gPilSlot.publish(this)) {
+	if (!sSlot.publish(this)) {
 		shutdown();
 		SWEET_LOG_WARN("SWEET PIL: planID=P0 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
@@ -2423,7 +2423,7 @@ IOQcomPIL::start(IOService *provider)
 void
 IOQcomPIL::shutdown(void)
 {
-	gPilSlot.unpublish(this);
+	sSlot.unpublish(this);
 	__atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
 	if (fUfsCbRegistered) {
 		sweet_ufs_ctrl_unregister_ready_callback(&IOQcomPIL::ufsReadyTrampoline, this);

@@ -79,17 +79,17 @@ glinkReadU32Prop(IOService *provider, const char *key, uint32_t *out)
 	return true;
 }
 
-static IOQcomSingletonSlot<IOQcomGLINK> gGlinkSlot = { NULL, NULL };
 
 } /* namespace */
 
 OSDefineMetaClassAndStructors(IOQcomGLINK, IOService);
+IOQcomSingletonSlot<IOQcomGLINK> IOQcomGLINK::sSlot = { NULL, NULL };
 static_assert(sizeof(IOQcomGLINK) <= (16u * 1024u), "IOQcomGLINK exceeds XNU 16 KiB OSObject limit");
 
 IOQcomGLINK *
 IOQcomGLINK::copyController(void)
 {
-	return gGlinkSlot.copy();
+	return sSlot.copy();
 }
 
 IONotifier *
@@ -101,7 +101,7 @@ IOQcomGLINK::watchController(IOQcomGlinkReadyCallback cb, void *ctx)
 IOQcomGLINK *
 IOQcomGLINK::waitForController(uint64_t timeoutNs)
 {
-	return ioQcomWaitForService<IOQcomGLINK>("IOQcomGLINK", gGlinkSlot, timeoutNs);
+	return ioQcomWaitForService<IOQcomGLINK>("IOQcomGLINK", sSlot, timeoutNs);
 }
 
 const IOQcomGlinkEdgeConfig *
@@ -1758,7 +1758,7 @@ IOQcomGLINK::start(IOService *provider)
 		}
 	}
 
-	if (gGlinkSlot.isOwned()) {
+	if (sSlot.isOwned()) {
 		SWEET_LOG_WARN("SWEET GLINK: planID=H4 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
 		releaseResources();
@@ -1782,7 +1782,7 @@ IOQcomGLINK::start(IOService *provider)
 	bool needApcs = (fApcs == NULL);
 	IOLockUnlock(fStateLock);
 
-	if (!gGlinkSlot.publish(this)) {
+	if (!sSlot.publish(this)) {
 		shutdown();
 		SWEET_LOG_WARN("SWEET GLINK: planID=H4 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
@@ -1851,7 +1851,7 @@ IOQcomGLINK::copyEdgeSnapshot(uint32_t edgeIdx, IOQcomGlinkEdgeSnapshot *out)
 void
 IOQcomGLINK::shutdown(void)
 {
-	gGlinkSlot.unpublish(this);
+	sSlot.unpublish(this);
 	__atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
 	if (fStateLock) {
 		IOLockLock(fStateLock);

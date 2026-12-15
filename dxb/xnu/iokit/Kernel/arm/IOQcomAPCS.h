@@ -54,6 +54,9 @@ class IOQcomAPCS;
 
 typedef bool (*IOQcomApcsReadyCallback)(void *ctx, IOQcomAPCS *ctrl);
 
+template <typename T>
+struct IOQcomSingletonSlot;
+
 class IOQcomAPCS : public IOService
 {
 	OSDeclareDefaultStructors(IOQcomAPCS)
@@ -97,6 +100,9 @@ protected:
 	uint64_t      fTotalRings;
 	uint32_t      fLastMask;
 	uint64_t      fBitRings[kIOQcomApcsMaxBits];
+
+private:
+	static IOQcomSingletonSlot<IOQcomAPCS> sSlot;
 };
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

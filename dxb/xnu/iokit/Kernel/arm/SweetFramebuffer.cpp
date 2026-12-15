@@ -358,9 +358,6 @@ AppleCLCD::stop(IOService *provider)
  * The range is the panel's 12-bit DCS level. Boot-arg sweetbacklight=0
  * leaves the service out.
  */
-extern "C" int sweet_display_brightness_ready(void);
-extern "C" int sweet_display_brightness_set(uint32_t level);
-
 #define SWEET_BL_MAX            0xfffu
 #define SWEET_BL_MIN(a, b)      ((a) < (b) ? (a) : (b))
 #define SWEET_BL_STEP_MS        20
@@ -535,7 +532,7 @@ AppleARMBacklight::step(OSObject *owner, IOTimerEventSource *sender)
    if (result==kIOReturnBusy && backend->panelLifecycleCapabilities()) bl->fAwaitingBackend=true;
 			backend->release();
 			rc=result==kIOReturnSuccess ? 0 : -1;
-		} else rc=sweet_display_brightness_set(level);
+		} else rc=-1;
 		if (rc != 0) return; /* backend logs hardware failures; next request retries */
 		bl->fLevel = level;
 		bl->fLastWriteAbs = now;
@@ -752,7 +749,7 @@ AppleCLCD::start(IOService *provider)
 	PE_parse_boot_argn("sweetbacklight", &backlight, sizeof(backlight));
 	int mdss=0;
 	(void)PE_parse_boot_argn("sweetmdss",&mdss,sizeof(mdss));
-	if (backlight && (mdss || sweet_display_brightness_ready() == 0)) {
+	if (backlight && mdss) {
 		AppleARMBacklight *bl = OSTypeAlloc(AppleARMBacklight);
 		if (bl != NULL && bl->init() && bl->attach(this) && !bl->start(this)) {
 			bl->detach(this);

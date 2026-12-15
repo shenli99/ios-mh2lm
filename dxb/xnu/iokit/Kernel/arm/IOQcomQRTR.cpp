@@ -33,17 +33,17 @@ qrtrReadU32Prop(IOService *provider, const char *key, uint32_t *out)
 	return true;
 }
 
-static IOQcomSingletonSlot<IOQcomQRTR> gQrtrSlot = { NULL, NULL };
 
 } /* namespace */
 
 OSDefineMetaClassAndStructors(IOQcomQRTR, IOService);
+IOQcomSingletonSlot<IOQcomQRTR> IOQcomQRTR::sSlot = { NULL, NULL };
 static_assert(sizeof(IOQcomQRTR) <= (16u * 1024u), "IOQcomQRTR exceeds XNU 16 KiB OSObject limit");
 
 IOQcomQRTR *
 IOQcomQRTR::copyController(void)
 {
-	return gQrtrSlot.copy();
+	return sSlot.copy();
 }
 
 IONotifier *
@@ -55,7 +55,7 @@ IOQcomQRTR::watchController(IOQcomQrtrReadyCallback cb, void *ctx)
 IOQcomQRTR *
 IOQcomQRTR::waitForController(uint64_t timeoutNs)
 {
-	return ioQcomWaitForService<IOQcomQRTR>("IOQcomQRTR", gQrtrSlot, timeoutNs);
+	return ioQcomWaitForService<IOQcomQRTR>("IOQcomQRTR", sSlot, timeoutNs);
 }
 
 bool
@@ -1194,7 +1194,7 @@ IOQcomQRTR::start(IOService *provider)
 		return false;
 	}
 
-	if (gQrtrSlot.isOwned()) {
+	if (sSlot.isOwned()) {
 		SWEET_LOG_WARN("SWEET QRTR: planID=H5 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
 		releaseResources();
@@ -1212,7 +1212,7 @@ IOQcomQRTR::start(IOService *provider)
 	bool needGlink = (fGlink == NULL);
 	IOLockUnlock(fLock);
 
-	if (!gQrtrSlot.publish(this)) {
+	if (!sSlot.publish(this)) {
 		shutdown();
 		SWEET_LOG_WARN("SWEET QRTR: planID=H5 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
@@ -1274,7 +1274,7 @@ IOQcomQRTR::copySnapshot(IOQcomQrtrSnapshot *out)
 void
 IOQcomQRTR::shutdown(void)
 {
-	gQrtrSlot.unpublish(this);
+	sSlot.unpublish(this);
 	__atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
 	if (fLock) {
 		IOLockLock(fLock);

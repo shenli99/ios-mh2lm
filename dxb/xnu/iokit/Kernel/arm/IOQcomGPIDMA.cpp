@@ -40,8 +40,8 @@ class IOQcomGPIDMADevice : public IOService {
 OSDefineMetaClassAndStructors(IOQcomGPIDMADevice, IOService);
 
 OSDefineMetaClassAndStructors(IOQcomGPIDMA, IOService);
+IOQcomSingletonSlot<IOQcomGPIDMA> IOQcomGPIDMA::sSlot = { NULL, NULL };
 
-static IOQcomSingletonSlot<IOQcomGPIDMA> gGpiDmaSlot;
 
 static vm_offset_t
 gpiMapMMIO(vm_offset_t pa, vm_size_t size)
@@ -99,7 +99,7 @@ IOQcomGPIDMA::isSessionOpen(void)
 IOQcomGPIDMA *
 IOQcomGPIDMA::copyController(void)
 {
-	return gGpiDmaSlot.copy();
+	return sSlot.copy();
 }
 
 IONotifier *
@@ -111,7 +111,7 @@ IOQcomGPIDMA::watchController(bool (*cb)(void *ctx, IOQcomGPIDMA *ctrl), void *c
 IOQcomGPIDMA *
 IOQcomGPIDMA::waitForController(uint64_t timeoutNs)
 {
-	return ioQcomWaitForService<IOQcomGPIDMA>("IOQcomGPIDMA", gGpiDmaSlot, timeoutNs);
+	return ioQcomWaitForService<IOQcomGPIDMA>("IOQcomGPIDMA", sSlot, timeoutNs);
 }
 
 uint32_t
@@ -223,7 +223,7 @@ IOQcomGPIDMA::start(IOService *provider)
 		return false;
 	}
 
-	if (gGpiDmaSlot.isOwned()) {
+	if (sSlot.isOwned()) {
 		SWEET_LOG_WARN("SWEET GPI: planID=G2 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
 		releaseResources();
@@ -241,7 +241,7 @@ IOQcomGPIDMA::start(IOService *provider)
 	memset(&pmState, 0, sizeof(pmState));
 	copyPowerPlaneState(&pmState);
 
-	if (!gGpiDmaSlot.publish(this)) {
+	if (!sSlot.publish(this)) {
 		shutdown();
 		SWEET_LOG_WARN("SWEET GPI: planID=G2 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
@@ -1244,7 +1244,7 @@ IOQcomGPIDMA::requestPowerPlaneTransition(unsigned long targetState, IOQcomGpiDm
 void
 IOQcomGPIDMA::shutdown(void)
 {
-	gGpiDmaSlot.unpublish(this);
+	sSlot.unpublish(this);
 	if (fLock) {
 		IOLockLock(fLock);
 		fStopping = true;

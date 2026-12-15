@@ -42,16 +42,16 @@ tcsrReadReg0(IOService *provider, uint64_t *paOut, uint64_t *sizeOut)
 	return (*paOut != 0ULL && *sizeOut != 0ULL);
 }
 
-static IOQcomSingletonSlot<IOQcomTcsrMutex> gTcsrSlot = { NULL, NULL };
 
 } /* namespace */
 
 OSDefineMetaClassAndStructors(IOQcomTcsrMutex, IOService);
+IOQcomSingletonSlot<IOQcomTcsrMutex> IOQcomTcsrMutex::sSlot = { NULL, NULL };
 
 IOQcomTcsrMutex *
 IOQcomTcsrMutex::copyController(void)
 {
-	return gTcsrSlot.copy();
+	return sSlot.copy();
 }
 
 IONotifier *
@@ -63,7 +63,7 @@ IOQcomTcsrMutex::watchController(IOQcomTcsrReadyCallback cb, void *ctx)
 IOQcomTcsrMutex *
 IOQcomTcsrMutex::waitForController(uint64_t timeoutNs)
 {
-	return ioQcomWaitForService<IOQcomTcsrMutex>("IOQcomTcsrMutex", gTcsrSlot, timeoutNs);
+	return ioQcomWaitForService<IOQcomTcsrMutex>("IOQcomTcsrMutex", sSlot, timeoutNs);
 }
 
 uint32_t
@@ -156,7 +156,7 @@ IOQcomTcsrMutex::start(IOService *provider)
 		}
 	}
 
-	if (gTcsrSlot.isOwned()) {
+	if (sSlot.isOwned()) {
 		SWEET_LOG_WARN("SWEET TCSR: planID=H1 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
 		releaseResources();
@@ -184,7 +184,7 @@ IOQcomTcsrMutex::start(IOService *provider)
 	/* Ready-before-publish: mark fReady BEFORE exposing singleton or registerService(). */
 	__atomic_store_n(&fReady, true, __ATOMIC_RELEASE);
 
-	if (!gTcsrSlot.publish(this)) {
+	if (!sSlot.publish(this)) {
 		__atomic_store_n(&fReady, false, __ATOMIC_RELEASE);
 		SWEET_LOG_WARN("SWEET TCSR: planID=H1 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
@@ -298,7 +298,7 @@ IOQcomTcsrMutex::shutdown(void)
 {
 	__atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
 	__atomic_store_n(&fReady, false, __ATOMIC_RELEASE);
-	gTcsrSlot.unpublish(this);
+	sSlot.unpublish(this);
 }
 
 void

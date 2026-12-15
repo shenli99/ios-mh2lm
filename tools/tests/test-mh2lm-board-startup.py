@@ -88,17 +88,17 @@ struct IOQcomGPIDMA {
 };
 struct SweetSpmiInterruptMux { static int startPlatform() { calls.push_back(1); return muxFail ? -1 : 0; } };
 struct SweetPmicAdc5 { static int startPlatform() { calls.push_back(7); return adcFail ? -1 : 0; } };
+struct SweetPmicKeys {
+    static void startPlatform() {
+        calls.push_back(2);
+        if (keysDisabled || keyFail) return;
+    }
+};
 struct IOQcomRscSleepTcs { static int verifyC803b() { calls.push_back(15); return 0; } };
 void sweetPlatformProbeRun() { calls.push_back(8); }
 extern "C" {
-void sweet_keys_init() {
-    calls.push_back(2);
-    if (keysDisabled || keyFail) return;
-}
-void sweet_touch_init() { calls.push_back(3); }
 void sweet_usb_probe() { calls.push_back(4); }
 void sweet_sample_start() { calls.push_back(5); }
-void sweet_display_probe_init() { calls.push_back(6); }
 }
 '''
 checks = r'''
@@ -115,8 +115,8 @@ int main(int argc, char **argv) {
     }
     sweet_board_init();
     std::vector<int> expected = smmuFail
-        ? std::vector<int>{0,9,10,13,1,7,2,3,4,5,6,8,15,11,12}
-        : std::vector<int>{0,9,10,13,1,7,2,3,4,5,6,8,15,11,12,14};
+        ? std::vector<int>{0,9,10,13,1,7,2,4,5,8,15,11,12}
+        : std::vector<int>{0,9,10,13,1,7,2,4,5,8,15,11,12,14};
     assert(calls == expected);
     sweet_board_init(); // root mount retries must not duplicate drivers
     assert(calls.size() == expected.size());

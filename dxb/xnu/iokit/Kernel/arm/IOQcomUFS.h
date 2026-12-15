@@ -279,6 +279,9 @@ typedef void (*IOQcomUFSCompletion)(void *context, IOReturn status, uint64_t act
 
 class IONotifier;
 
+template <typename T>
+struct IOQcomSingletonSlot;
+
 class IOQcomUFS : public IOService {
 	OSDeclareDefaultStructors(IOQcomUFS);
 
@@ -296,6 +299,8 @@ public:
 	static IOQcomUFS  *copyController(void);
 	static IONotifier *watchController(bool (*cb)(void *ctx, IOQcomUFS *ctrl), void *ctx);
 	static IOQcomUFS  *waitForController(uint64_t timeoutNs = 10000000000ULL);
+	static int         registerReadyCallback(void (*cb)(void *ctx), void *ctx);
+	static void        unregisterReadyCallback(void (*cb)(void *ctx), void *ctx);
 	static uint32_t encodeAhitMs(uint32_t idleMs);
 	static bool     isHardReadOnlyPartitionName(const char *name);
 	static bool     csvListContainsName(const char *csv, const char *name);
@@ -463,6 +468,15 @@ private:
 	bool     probePowerParent(char *nameBuf, unsigned nameSize) const;
 	void     fillPowerPlaneState(IOQcomUfsPowerPlaneState *out) const;
 	static void notifyStorageReadyCallbacks(void);
+
+	struct ReadySlot {
+		void (*cb)(void *);
+		void *ctx;
+	};
+	static constexpr uint32_t kMaxReadyCbs = 4u;
+	static IOQcomSingletonSlot<IOQcomUFS> sSlot;
+	static ReadySlot sReadySlots[kMaxReadyCbs];
+	static bool sStorageReadyNotified;
 };
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

@@ -216,10 +216,17 @@ class SweetWLANInterface : public IONetworkInterface {
 	OSDeclareDefaultStructors(SweetWLANInterface);
 
 public:
+	static void publish(const char *ifname, const uint8_t mac[6]);
 	virtual IOReturn newUserClient(task_t owningTask, void *securityID,
 	    UInt32 type, OSDictionary *properties, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
+
+private:
+	static uint32_t sPublished;
+	static IO80211Controller *sController;
 };
 OSDefineMetaClassAndStructors(SweetWLANInterface, IONetworkInterface);
+uint32_t SweetWLANInterface::sPublished = 0u;
+IO80211Controller *SweetWLANInterface::sController = NULL;
 
 IOReturn
 SweetWLANInterface::newUserClient(task_t owningTask, void *securityID,
@@ -256,16 +263,13 @@ sweetWlanPublishChild(IOService *service, IOService *provider, const char *name)
 	return service;
 }
 
-static uint32_t gSweetWlanPublished = 0u;
-static IO80211Controller *gSweetWlanController = NULL;
-
-extern "C" void
-sweet_wlan_iokit_publish(const char *ifname, const uint8_t mac[6])
+void
+SweetWLANInterface::publish(const char *ifname, const uint8_t mac[6])
 {
 	if (!ifname || !mac) return;
 	sweetPublishDeviceTreeWlanMac(mac);
-	if (__atomic_exchange_n(&gSweetWlanPublished, 1u, __ATOMIC_ACQ_REL) != 0u) {
-		IO80211Controller *existing = __atomic_load_n(&gSweetWlanController, __ATOMIC_ACQUIRE);
+	if (__atomic_exchange_n(&sPublished, 1u, __ATOMIC_ACQ_REL) != 0u) {
+		IO80211Controller *existing = __atomic_load_n(&sController, __ATOMIC_ACQUIRE);
 		if (existing) {
 			OSData *macData = OSData::withBytes(mac, 6u);
 			if (macData) {
@@ -282,7 +286,7 @@ sweet_wlan_iokit_publish(const char *ifname, const uint8_t mac[6])
 	if (!platform || !controller || !wlan || !controller->init() || !wlan->init()) {
 		OSSafeReleaseNULL(controller);
 		OSSafeReleaseNULL(wlan);
-		__atomic_store_n(&gSweetWlanPublished, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&sPublished, 0u, __ATOMIC_RELEASE);
 		SWEET_LOG_ERROR("SWEET WIFI: planID=W4b phase=iokit-publish result=%d\n", kIOReturnNoMemory);
 		return;
 	}
@@ -297,7 +301,7 @@ sweet_wlan_iokit_publish(const char *ifname, const uint8_t mac[6])
 	controller = (IO80211Controller *)sweetWlanPublishChild(controller, platform, "SweetWLANController");
 	if (!controller) {
 		wlan->release();
-		__atomic_store_n(&gSweetWlanPublished, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&sPublished, 0u, __ATOMIC_RELEASE);
 		SWEET_LOG_ERROR("SWEET WIFI: planID=W4b phase=iokit-publish result=%d\n", kIOReturnError);
 		return;
 	}
@@ -328,12 +332,18 @@ sweet_wlan_iokit_publish(const char *ifname, const uint8_t mac[6])
 	} else {
 		wlan->release();
 		controller->retain();
-		__atomic_store_n(&gSweetWlanController, controller, __ATOMIC_RELEASE);
+		__atomic_store_n(&sController, controller, __ATOMIC_RELEASE);
 		SWEET_LOG_INFO(
 		    "SWEET WIFI: planID=W4b phase=iokit-publish result=0 if=%s role=Infrastructure mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
 		    ifname, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 	}
 	controller->release();
+}
+
+extern "C" void
+sweet_wlan_iokit_publish(const char *ifname, const uint8_t mac[6])
+{
+	SweetWLANInterface::publish(ifname, mac);
 }
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

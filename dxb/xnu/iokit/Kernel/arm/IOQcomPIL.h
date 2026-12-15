@@ -201,6 +201,9 @@ IOReturn ioQcomPilParseAndValidateMdt(const void *mdtData, uint32_t mdtLen,
 bool ioQcomPilDecodeDmsMacResp(const void *tlvData, uint32_t tlvLen,
     uint8_t macOut[6], uint16_t *qmiErrOut = NULL);
 
+template <typename T>
+struct IOQcomSingletonSlot;
+
 class IOQcomPIL : public IOService
 {
 	OSDeclareDefaultStructors(IOQcomPIL)
@@ -288,6 +291,9 @@ protected:
 	bool                  fWlanMacValid;
 	uint8_t               fWlanMac[6];
 	IOQcomPilSubsysState  fStates[kIOQcomPilSubsysCount];
+
+private:
+	static IOQcomSingletonSlot<IOQcomPIL> sSlot;
 };
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

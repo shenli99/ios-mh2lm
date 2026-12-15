@@ -116,6 +116,9 @@ class IOQcomSMP2P;
 
 typedef bool (*IOQcomSmp2pReadyCallback)(void *ctx, IOQcomSMP2P *ctrl);
 
+template <typename T>
+struct IOQcomSingletonSlot;
+
 class IOQcomSMP2P : public IOService
 {
 	OSDeclareDefaultStructors(IOQcomSMP2P)
@@ -256,6 +259,9 @@ protected:
 	bool          fInitScheduled;
 	bool          fInitLogged;
 	EdgeState     fEdges[kIOQcomSmp2pEdgeCount];
+
+private:
+	static IOQcomSingletonSlot<IOQcomSMP2P> sSlot;
 };
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

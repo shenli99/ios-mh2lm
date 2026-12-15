@@ -37,16 +37,16 @@ apcsReadReg0(IOService *provider, uint64_t *paOut, uint64_t *sizeOut)
 	return (*paOut != 0ULL && *sizeOut != 0ULL);
 }
 
-static IOQcomSingletonSlot<IOQcomAPCS> gApcsSlot = { NULL, NULL };
 
 } /* namespace */
 
 OSDefineMetaClassAndStructors(IOQcomAPCS, IOService);
+IOQcomSingletonSlot<IOQcomAPCS> IOQcomAPCS::sSlot = { NULL, NULL };
 
 IOQcomAPCS *
 IOQcomAPCS::copyController(void)
 {
-	return gApcsSlot.copy();
+	return sSlot.copy();
 }
 
 IONotifier *
@@ -58,7 +58,7 @@ IOQcomAPCS::watchController(IOQcomApcsReadyCallback cb, void *ctx)
 IOQcomAPCS *
 IOQcomAPCS::waitForController(uint64_t timeoutNs)
 {
-	return ioQcomWaitForService<IOQcomAPCS>("IOQcomAPCS", gApcsSlot, timeoutNs);
+	return ioQcomWaitForService<IOQcomAPCS>("IOQcomAPCS", sSlot, timeoutNs);
 }
 
 void
@@ -146,7 +146,7 @@ IOQcomAPCS::start(IOService *provider)
 		return false;
 	}
 
-	if (gApcsSlot.isOwned()) {
+	if (sSlot.isOwned()) {
 		SWEET_LOG_WARN("SWEET APCS: planID=H2 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
 		releaseResources();
@@ -178,7 +178,7 @@ IOQcomAPCS::start(IOService *provider)
 	fReady = true;
 	IOSimpleLockUnlockEnableInterrupt(fLock, saved);
 
-	if (!gApcsSlot.publish(this)) {
+	if (!sSlot.publish(this)) {
 		saved = IOSimpleLockLockDisableInterrupt(fLock);
 		fReady = false;
 		IOSimpleLockUnlockEnableInterrupt(fLock, saved);
@@ -254,7 +254,7 @@ IOQcomAPCS::copySnapshot(IOQcomApcsSnapshot *out)
 void
 IOQcomAPCS::shutdown(void)
 {
-	gApcsSlot.unpublish(this);
+	sSlot.unpublish(this);
 	if (fLock) {
 		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fLock);
 		fStopping = true;

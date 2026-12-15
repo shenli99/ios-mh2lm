@@ -96,6 +96,9 @@ class IOQcomQMP;
 
 typedef bool (*IOQcomQmpReadyCallback)(void *ctx, IOQcomQMP *ctrl);
 
+template <typename T>
+struct IOQcomSingletonSlot;
+
 class IOQcomQMP : public IOService
 {
 	OSDeclareDefaultStructors(IOQcomQMP)
@@ -185,6 +188,9 @@ protected:
 	uint64_t        fTxMsgs;
 	uint64_t        fTxTimeouts;
 	uint64_t        fTxBusyErrors;
+
+private:
+	static IOQcomSingletonSlot<IOQcomQMP> sSlot;
 };
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

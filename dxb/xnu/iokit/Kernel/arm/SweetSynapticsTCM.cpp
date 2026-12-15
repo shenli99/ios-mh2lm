@@ -54,25 +54,8 @@ static const uint8_t kSweetTcmReportFormat[] = {
 
 static const uint64_t kSweetTcmPanelLimit = (~0ULL >> 4);
 
-static bool gSynapticsTcmActive = false;
-static SweetSynapticsTCM *gSynapticsTcmInstance = NULL;
-
 OSDefineMetaClassAndStructors(SweetSynapticsTCM, IOService);
-
-extern "C" bool
-sweet_synaptics_tcm_is_active(void)
-{
-	return __atomic_load_n(&gSynapticsTcmActive, __ATOMIC_ACQUIRE);
-}
-
-extern "C" void
-sweet_synaptics_tcm_kick_startup(void)
-{
-	SweetSynapticsTCM *inst = __atomic_load_n(&gSynapticsTcmInstance, __ATOMIC_ACQUIRE);
-	if (inst) {
-		(void)inst->launchWorker();
-	}
-}
+bool SweetSynapticsTCM::sActive = false;
 
 static inline uint16_t
 tcmLe16(const uint8_t *p)
@@ -316,7 +299,7 @@ SweetSynapticsTCM::start(IOService *provider)
 	}
 
 	bool expectedActive = false;
-	if (!__atomic_compare_exchange_n(&gSynapticsTcmActive, &expectedActive, true,
+	if (!__atomic_compare_exchange_n(&sActive, &expectedActive, true,
 	    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 		SWEET_LOG_WARN("SWEET TCM: planID=Q5 phase=start result=%d detail=already-active\n",
 		    kIOReturnBusy);
@@ -349,7 +332,6 @@ SweetSynapticsTCM::start(IOService *provider)
 
 	setProperty("SweetTcmABI", (unsigned long long)kSweetTcmAbiVersion, 32);
 	setProperty("I2CAddress", (unsigned long long)fSlaveAddr, 32);
-	__atomic_store_n(&gSynapticsTcmInstance, this, __ATOMIC_RELEASE);
 	registerService();
 
 	/* Strictly 0 MMIO/GPIO/I2C writes at start(). Launch the touch worker
@@ -1823,10 +1805,7 @@ SweetSynapticsTCM::shutdown(void)
 		fBackendBound = false;
 	}
 	if (fActiveClaimed) {
-		SweetSynapticsTCM *expectedInst = this;
-		(void)__atomic_compare_exchange_n(&gSynapticsTcmInstance, &expectedInst,
-		    (SweetSynapticsTCM *)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-		__atomic_store_n(&gSynapticsTcmActive, false, __ATOMIC_RELEASE);
+		__atomic_store_n(&sActive, false, __ATOMIC_RELEASE);
 		fActiveClaimed = false;
 	}
 	if (fLock) {
@@ -1872,15 +1851,4 @@ SweetSynapticsTCM::free(void)
 	IOService::free();
 }
 
-#else /* !ARM64_BOARD_CONFIG_MH2LM */
-#include "SweetSynapticsTCM.h"
-extern "C" bool
-sweet_synaptics_tcm_is_active(void)
-{
-	return false;
-}
-extern "C" void
-sweet_synaptics_tcm_kick_startup(void)
-{
-}
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

@@ -90,6 +90,9 @@ class IOQcomSMEM;
 
 typedef bool (*IOQcomSmemReadyCallback)(void *ctx, IOQcomSMEM *ctrl);
 
+template <typename T>
+struct IOQcomSingletonSlot;
+
 class IOQcomSMEM : public IOService {
 	OSDeclareDefaultStructors(IOQcomSMEM);
 
@@ -152,6 +155,8 @@ private:
 	void     releaseHwLock(IOQcomTcsrMutex *held);
 	void     shutdown(void);
 	void     releaseResources(void);
+
+	static IOQcomSingletonSlot<IOQcomSMEM> sSlot;
 };
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

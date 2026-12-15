@@ -170,6 +170,9 @@ struct IOQcomGpiDmaPowerPlaneState {
 
 class IONotifier;
 
+template <typename T>
+struct IOQcomSingletonSlot;
+
 class IOQcomGPIDMA : public IOService {
 	OSDeclareDefaultStructors(IOQcomGPIDMA);
 
@@ -284,6 +287,8 @@ private:
 	void     detachPowerPlane(void);
 	bool     probePowerParent(char *nameBuf, unsigned nameSize) const;
 	void     fillPowerPlaneState(IOQcomGpiDmaPowerPlaneState *out) const;
+
+	static IOQcomSingletonSlot<IOQcomGPIDMA> sSlot;
 };
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

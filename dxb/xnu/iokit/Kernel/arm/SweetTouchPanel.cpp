@@ -10,27 +10,25 @@
 /* Worker entry points and the mask hooks come from sweet_touch_panel.h; the
  * local externs here only used to duplicate them. */
 
-static SweetTouchPanel *gTouchPanel;
-/* The singleton binding lock lives for the kernel's lifetime: a stable hook
- * can still be entered after the service has detached. It must never follow
- * a freed lock or regain permission to access raw registers. */
-static IOSimpleLock *gTouchHookLock;
-static unsigned gTouchHookReaders;
-static bool gTouchHooksClosing;
-static const SweetTouchBackendOps *gNativeBackendOps;
-static void *gNativeBackendCtx;
-static unsigned gNativeBackendReaders;
-static bool gNativeBackendClosing;
+SweetTouchPanel *SweetTouchPanel::sInstance;
+IOSimpleLock *SweetTouchPanel::sHookLock;
+unsigned SweetTouchPanel::sHookReaders;
+bool SweetTouchPanel::sHooksClosing;
+const SweetTouchBackendOps *SweetTouchPanel::sNativeOps;
+void *SweetTouchPanel::sNativeCtx;
+unsigned SweetTouchPanel::sNativeReaders;
+bool SweetTouchPanel::sNativeClosing;
+uint64_t SweetTouchPanel::sNextSession;
 
-static IOSimpleLock *
-sweet_touch_hook_lock(void)
+IOSimpleLock *
+SweetTouchPanel::hookLock(void)
 {
-	IOSimpleLock *lock = __atomic_load_n(&gTouchHookLock, __ATOMIC_ACQUIRE);
+	IOSimpleLock *lock = __atomic_load_n(&sHookLock, __ATOMIC_ACQUIRE);
 	if (!lock) {
 		IOSimpleLock *fresh = IOSimpleLockAlloc();
 		if (!fresh) return NULL;
 		IOSimpleLock *expected = NULL;
-		if (__atomic_compare_exchange_n(&gTouchHookLock, &expected, fresh,
+		if (__atomic_compare_exchange_n(&sHookLock, &expected, fresh,
 		    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 			lock = fresh;
 		} else {
@@ -41,29 +39,29 @@ sweet_touch_hook_lock(void)
 	return lock;
 }
 
-static bool
-sweet_touch_native_enter(const SweetTouchBackendOps **opsOut, void **ctxOut)
+bool
+SweetTouchPanel::nativeEnter(const SweetTouchBackendOps **opsOut, void **ctxOut)
 {
-	IOSimpleLock *lock = __atomic_load_n(&gTouchHookLock, __ATOMIC_ACQUIRE);
+	IOSimpleLock *lock = __atomic_load_n(&sHookLock, __ATOMIC_ACQUIRE);
 	if (!lock) return false;
 	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(lock);
-	bool ok = !gNativeBackendClosing && gNativeBackendOps != NULL;
+	bool ok = !sNativeClosing && sNativeOps != NULL;
 	if (ok) {
-		++gNativeBackendReaders;
-		*opsOut = gNativeBackendOps;
-		*ctxOut = gNativeBackendCtx;
+		++sNativeReaders;
+		*opsOut = sNativeOps;
+		*ctxOut = sNativeCtx;
 	}
 	IOSimpleLockUnlockEnableInterrupt(lock, saved);
 	return ok;
 }
 
-static void
-sweet_touch_native_leave(void)
+void
+SweetTouchPanel::nativeLeave(void)
 {
-	IOSimpleLock *lock = __atomic_load_n(&gTouchHookLock, __ATOMIC_ACQUIRE);
+	IOSimpleLock *lock = __atomic_load_n(&sHookLock, __ATOMIC_ACQUIRE);
 	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(lock);
-	if (--gNativeBackendReaders == 0 && gNativeBackendClosing) {
-		thread_wakeup((event_t)&gNativeBackendReaders);
+	if (--sNativeReaders == 0 && sNativeClosing) {
+		thread_wakeup((event_t)&sNativeReaders);
 	}
 	IOSimpleLockUnlockEnableInterrupt(lock, saved);
 }
@@ -72,13 +70,13 @@ bool
 SweetTouchPanel::bindNativeBackend(const SweetTouchBackendOps *ops, void *ctx)
 {
 	if (!ops || !ctx) return false;
-	IOSimpleLock *lock = sweet_touch_hook_lock();
+	IOSimpleLock *lock = hookLock();
 	if (!lock) return false;
 	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(lock);
-	bool available = !gNativeBackendOps && !gNativeBackendClosing;
+	bool available = !sNativeOps && !sNativeClosing;
 	if (available) {
-		gNativeBackendOps = ops;
-		gNativeBackendCtx = ctx;
+		sNativeOps = ops;
+		sNativeCtx = ctx;
 	}
 	IOSimpleLockUnlockEnableInterrupt(lock, saved);
 	return available;
@@ -87,159 +85,94 @@ SweetTouchPanel::bindNativeBackend(const SweetTouchBackendOps *ops, void *ctx)
 void
 SweetTouchPanel::unbindNativeBackend(void *ctx)
 {
-	IOSimpleLock *lock = __atomic_load_n(&gTouchHookLock, __ATOMIC_ACQUIRE);
+	IOSimpleLock *lock = __atomic_load_n(&sHookLock, __ATOMIC_ACQUIRE);
 	if (!lock) return;
 	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(lock);
-	if (gNativeBackendCtx != ctx) {
+	if (sNativeCtx != ctx) {
 		IOSimpleLockUnlockEnableInterrupt(lock, saved);
 		return;
 	}
-	gNativeBackendClosing = true;
-	while (gNativeBackendReaders != 0) {
-		(void)assert_wait((event_t)&gNativeBackendReaders, THREAD_UNINT);
+	sNativeClosing = true;
+	while (sNativeReaders != 0) {
+		(void)assert_wait((event_t)&sNativeReaders, THREAD_UNINT);
 		IOSimpleLockUnlockEnableInterrupt(lock, saved);
 		thread_block(THREAD_CONTINUE_NULL);
 		saved = IOSimpleLockLockDisableInterrupt(lock);
 	}
-	gNativeBackendOps = NULL;
-	gNativeBackendCtx = NULL;
-	gNativeBackendClosing = false;
+	sNativeOps = NULL;
+	sNativeCtx = NULL;
+	sNativeClosing = false;
 	IOSimpleLockUnlockEnableInterrupt(lock, saved);
 }
 
-static SweetTouchPanel *
-sweet_touch_hook_enter(void)
+SweetTouchPanel *
+SweetTouchPanel::hookEnter(void)
 {
-	IOSimpleLock *lock = __atomic_load_n(&gTouchHookLock, __ATOMIC_ACQUIRE);
+	IOSimpleLock *lock = __atomic_load_n(&sHookLock, __ATOMIC_ACQUIRE);
 	if (!lock) return NULL;
 	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(lock);
-	SweetTouchPanel *panel = gTouchHooksClosing ? NULL : gTouchPanel;
-	if (panel) ++gTouchHookReaders;
+	SweetTouchPanel *panel = sHooksClosing ? NULL : sInstance;
+	if (panel) ++sHookReaders;
 	IOSimpleLockUnlockEnableInterrupt(lock, saved);
 	return panel;
 }
 
-static void
-sweet_touch_hook_leave(void)
+void
+SweetTouchPanel::hookLeave(void)
 {
-	IOSimpleLock *lock = __atomic_load_n(&gTouchHookLock, __ATOMIC_ACQUIRE);
+	IOSimpleLock *lock = __atomic_load_n(&sHookLock, __ATOMIC_ACQUIRE);
 	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(lock);
-	if (--gTouchHookReaders == 0 && gTouchHooksClosing) {
-		thread_wakeup((event_t)&gTouchHookReaders);
+	if (--sHookReaders == 0 && sHooksClosing) {
+		thread_wakeup((event_t)&sHookReaders);
 	}
 	IOSimpleLockUnlockEnableInterrupt(lock, saved);
 }
 
-static bool
-sweet_touch_hook_bind(SweetTouchPanel *panel)
+bool
+SweetTouchPanel::hookBind(SweetTouchPanel *panel)
 {
-	/* Only the service holding sweet_touch_panel_open's exclusive session
-	 * can reach binding; publish its permanent lock before any hook pointer. */
-	IOSimpleLock *lock = sweet_touch_hook_lock();
+	IOSimpleLock *lock = hookLock();
 	if (!lock) return false;
 	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(lock);
-	bool available = !gTouchPanel && !gTouchHooksClosing;
-	if (available) gTouchPanel = panel;
+	bool available = !sInstance && !sHooksClosing;
+	if (available) sInstance = panel;
 	IOSimpleLockUnlockEnableInterrupt(lock, saved);
 	return available;
 }
 
-static void
-sweet_touch_hook_detach(SweetTouchPanel *panel)
+void
+SweetTouchPanel::hookDetach(SweetTouchPanel *panel)
 {
-	IOSimpleLock *lock = __atomic_load_n(&gTouchHookLock, __ATOMIC_ACQUIRE);
+	IOSimpleLock *lock = __atomic_load_n(&sHookLock, __ATOMIC_ACQUIRE);
 	if (!lock) return;
 	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(lock);
-	if (gTouchPanel != panel) {
+	if (sInstance != panel) {
 		IOSimpleLockUnlockEnableInterrupt(lock, saved);
 		return;
 	}
-	gTouchHooksClosing = true;
-	while (gTouchHookReaders != 0) {
-		(void)assert_wait((event_t)&gTouchHookReaders, THREAD_UNINT);
+	sHooksClosing = true;
+	while (sHookReaders != 0) {
+		(void)assert_wait((event_t)&sHookReaders, THREAD_UNINT);
 		IOSimpleLockUnlockEnableInterrupt(lock, saved);
 		thread_block(THREAD_CONTINUE_NULL);
 		saved = IOSimpleLockLockDisableInterrupt(lock);
 	}
-	gTouchPanel = NULL;
-	gTouchHooksClosing = false;
+	sInstance = NULL;
+	sHooksClosing = false;
 	IOSimpleLockUnlockEnableInterrupt(lock, saved);
 }
 
-/*
- * Pad-interrupt entry: the controller already masked the summary line and
- * leaves a deferred pad's latch to its worker, so the top half runs unchanged.
- */
-extern "C" void
-sweet_touch_tlmm_irq(unsigned int pin, void *refcon)
+void
+SweetTouchPanel::tlmmIrqHandler(unsigned int pin, void *refcon)
 {
 	(void)pin;
 	(void)refcon;
 	const SweetTouchBackendOps *ops = NULL;
 	void *ctx = NULL;
-	if (sweet_touch_native_enter(&ops, &ctx)) {
+	if (nativeEnter(&ops, &ctx)) {
 		if (ops->onIrq) ops->onIrq(ctx);
-		sweet_touch_native_leave();
-		return;
+		nativeLeave();
 	}
-	sweet_touch_irq_action(NULL, NULL, NULL, 0);
-}
-
-static void
-sweet_touch_panel_mask(void)
-{
-	SweetTouchPanel *panel = sweet_touch_hook_enter();
-	if (!panel) return;
-	panel->irqMask();
-	sweet_touch_hook_leave();
-}
-
-static void
-sweet_touch_panel_unmask(void)
-{
-	SweetTouchPanel *panel = sweet_touch_hook_enter();
-	if (!panel) return;
-	panel->irqUnmask();
-	sweet_touch_hook_leave();
-}
-
-static bool
-sweet_touch_panel_prepare(void)
-{
-	SweetTouchPanel *panel = sweet_touch_hook_enter();
-	if (!panel) return false;
-	bool result = panel->irqPrepare();
-	sweet_touch_hook_leave();
-	return result;
-}
-
-static bool
-sweet_touch_panel_probe_pending(bool pending)
-{
-	SweetTouchPanel *panel = sweet_touch_hook_enter();
-	if (!panel) return false;
-	bool result = panel->irqProbePending(pending);
-	sweet_touch_hook_leave();
-	return result;
-}
-
-static uint32_t
-sweet_touch_panel_configuration(void)
-{
-	SweetTouchPanel *panel = sweet_touch_hook_enter();
-	if (!panel) return ~0u;
-	uint32_t result = panel->irqConfiguration();
-	sweet_touch_hook_leave();
-	return result;
-}
-
-static void
-sweet_touch_panel_ack(void)
-{
-	SweetTouchPanel *panel = sweet_touch_hook_enter();
-	if (!panel) return;
-	panel->irqAck();
-	sweet_touch_hook_leave();
 }
 
 /*
@@ -325,70 +258,87 @@ SweetTouchPanel::irqStatusPending(void) const
 bool
 SweetTouchPanel::panelIrqViaTlmm(void)
 {
-	SweetTouchPanel *panel = sweet_touch_hook_enter();
+	SweetTouchPanel *panel = hookEnter();
 	if (!panel) return false;
 	bool result = panel->irqViaTlmm();
-	sweet_touch_hook_leave();
+	hookLeave();
 	return result;
 }
 
 bool
 SweetTouchPanel::panelIrqConfigureInput(void)
 {
-	SweetTouchPanel *panel = sweet_touch_hook_enter();
+	SweetTouchPanel *panel = hookEnter();
 	if (!panel) return false;
 	bool result = panel->irqConfigureInput();
-	sweet_touch_hook_leave();
+	hookLeave();
 	return result;
 }
 
 bool
 SweetTouchPanel::panelIrqPrepare(void)
 {
-	return sweet_touch_panel_prepare();
+	SweetTouchPanel *panel = hookEnter();
+	if (!panel) return false;
+	bool result = panel->irqPrepare();
+	hookLeave();
+	return result;
 }
 
 void
 SweetTouchPanel::panelIrqMask(void)
 {
-	sweet_touch_panel_mask();
+	SweetTouchPanel *panel = hookEnter();
+	if (!panel) return;
+	panel->irqMask();
+	hookLeave();
 }
 
 void
 SweetTouchPanel::panelIrqUnmask(void)
 {
-	sweet_touch_panel_unmask();
+	SweetTouchPanel *panel = hookEnter();
+	if (!panel) return;
+	panel->irqUnmask();
+	hookLeave();
 }
 
 void
 SweetTouchPanel::panelIrqAck(void)
 {
-	sweet_touch_panel_ack();
+	SweetTouchPanel *panel = hookEnter();
+	if (!panel) return;
+	panel->irqAck();
+	hookLeave();
 }
 
 uint32_t
 SweetTouchPanel::panelIrqConfiguration(void)
 {
-	return sweet_touch_panel_configuration();
+	SweetTouchPanel *panel = hookEnter();
+	if (!panel) return ~0u;
+	uint32_t result = panel->irqConfiguration();
+	hookLeave();
+	return result;
 }
 
 bool
 SweetTouchPanel::panelIrqLevel(void)
 {
-	SweetTouchPanel *panel = sweet_touch_hook_enter();
+	SweetTouchPanel *panel = hookEnter();
 	if (!panel) return true;
 	bool result = panel->irqLevel();
-	sweet_touch_hook_leave();
+	hookLeave();
 	return result;
 }
 
 bool
 SweetTouchPanel::panelIrqStatusPending(void)
 {
-	SweetTouchPanel *panel = sweet_touch_hook_enter();
+	SweetTouchPanel *panel = hookEnter();
 	if (!panel) return false;
 	bool result = panel->irqStatusPending();
-	sweet_touch_hook_leave();
+	hookLeave();
 	return result;
 }
 
@@ -428,37 +378,40 @@ static IOReturn touchPanelReturn(int rc)
  default:return kIOReturnIOError;
  }
 }
-static int panelBackendRequest(uint64_t session, unsigned resume, uint64_t *token)
+int SweetTouchPanel::backendRequest(uint64_t session, unsigned resume, uint64_t *token)
 {
+ (void)session;
  const SweetTouchBackendOps *ops = NULL;
  void *ctx = NULL;
- if (sweet_touch_native_enter(&ops, &ctx)) {
+ if (nativeEnter(&ops, &ctx)) {
   int rc = ops->request ? ops->request(ctx, resume, token) : EIO;
-  sweet_touch_native_leave();
+  nativeLeave();
   return rc;
  }
- return sweet_touch_panel_request(session, resume, token);
+ return EAGAIN;
 }
-static int panelBackendSnapshot(uint64_t session, uint64_t token, struct sweet_touch_panel_status *out)
+int SweetTouchPanel::backendSnapshot(uint64_t session, uint64_t token, struct sweet_touch_panel_status *out)
 {
+ (void)session;
  const SweetTouchBackendOps *ops = NULL;
  void *ctx = NULL;
- if (sweet_touch_native_enter(&ops, &ctx)) {
+ if (nativeEnter(&ops, &ctx)) {
   int rc = ops->snapshot ? ops->snapshot(ctx, token, out) : EIO;
-  sweet_touch_native_leave();
+  nativeLeave();
   return rc;
  }
- return sweet_touch_panel_snapshot(session, token, out);
+ return EAGAIN;
 }
-static int panelBackendClose(uint64_t session)
+int SweetTouchPanel::backendClose(uint64_t session)
 {
+ (void)session;
  const SweetTouchBackendOps *ops = NULL;
  void *ctx = NULL;
- if (sweet_touch_native_enter(&ops, &ctx)) {
+ if (nativeEnter(&ops, &ctx)) {
   if (ops->close) ops->close(ctx);
-  sweet_touch_native_leave();
+  nativeLeave();
  }
- return sweet_touch_panel_close(session);
+ return 0;
 }
 uint64_t SweetTouchPanel::nowNS(void)
 { uint64_t n=0; absolutetime_to_nanoseconds(mach_absolute_time(),&n); return n; }
@@ -467,32 +420,15 @@ bool SweetTouchPanel::attachTlmmIrq(TLMMGPIOController *pinController)
  if (!pinController) return false;
  AGPIO *pin = pinController->acquirePin(SWEET_TOUCH_IRQ_PIN, "sweet-touch-attention");
  if (!pin) return false;
- if (pin->setInterrupt(TLMM_IRQ_LEVEL_LOW, sweet_touch_tlmm_irq, this) != kIOReturnSuccess) {
+ if (pin->setInterrupt(TLMM_IRQ_LEVEL_LOW, &SweetTouchPanel::tlmmIrqHandler, this) != kIOReturnSuccess) {
   pin->put();
   return false;
  }
  fIRQPin = pin;
  __atomic_store_n(&fIRQViaTLMM, true, __ATOMIC_RELEASE);
  fIRQRegistered = true;
- /* The summary SPI belongs to the pin controller; this facade owns the pad. */
- sweet_touch_irq_delegate_line(1);
- SWEET_LOG_INFO("SWEET TOUCH PANEL: ATTENTION pad gpio%u claimed through its AGPIO handle and delegated to the TLMM summary line; no GIC source on the nub\n",SWEET_TOUCH_IRQ_PIN);
+ SWEET_LOG_INFO("SWEET TOUCH PANEL: ATTENTION pad gpio%u claimed through its AGPIO handle and delegated to the TLMM summary line\n",SWEET_TOUCH_IRQ_PIN);
  return true;
-}
-
-void SweetTouchPanel::installIrqHooks(void)
-{
- if (!fIRQRegistered) return;
- /* Function pointers are stable after installation. Detach gates the binding
-  * and drains readers instead of racing the worker with pointer removal. */
- __atomic_store_n(&ts_irq_mask_fn,sweet_touch_panel_mask,__ATOMIC_RELEASE);
- __atomic_store_n(&ts_irq_unmask_fn,sweet_touch_panel_unmask,__ATOMIC_RELEASE);
- if (__atomic_load_n(&fIRQViaTLMM, __ATOMIC_ACQUIRE)) {
-  __atomic_store_n(&ts_irq_ack_fn,sweet_touch_panel_ack,__ATOMIC_RELEASE);
-  __atomic_store_n(&ts_irq_prepare_fn,sweet_touch_panel_prepare,__ATOMIC_RELEASE);
-  __atomic_store_n(&ts_irq_probe_pending_fn,sweet_touch_panel_probe_pending,__ATOMIC_RELEASE);
-  __atomic_store_n(&ts_irq_cfg_fn,sweet_touch_panel_configuration,__ATOMIC_RELEASE);
- }
 }
 
 void SweetTouchPanel::finishRegistration(void)
@@ -502,8 +438,7 @@ void SweetTouchPanel::finishRegistration(void)
      false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
   return;
  }
- installIrqHooks();
- SWEET_LOG_INFO("SWEET TOUCH PANEL: native binding mode=%u; sole legacy worker retained, no automatic pause/resume\n",fMode);
+ SWEET_LOG_INFO("SWEET TOUCH PANEL: native binding mode=%u; facade ready for SweetSynapticsTCM\n",fMode);
  registerService();
 }
 
@@ -534,7 +469,7 @@ bool SweetTouchPanel::start(IOService *p)
  if ((mode!=1 && !sweetTouchPanelNative(mode)) || !IOService::start(p)) return false;
  OSData *abi=OSDynamicCast(OSData,p->getProperty("sweet,touch-panel-abi"));
  if (!abi || abi->getLength()!=4 || memcmp(abi->getBytesNoCopy(),"\1\0\0\0",4)) return false;
- if (sweet_touch_panel_open(&fSession)!=0) return false;
+ fSession = __atomic_add_fetch(&sNextSession, 1ULL, __ATOMIC_RELAXED);
  fMode=(unsigned)mode;
  fLoop=IOWorkLoop::workLoop();fGate=IOCommandGate::commandGate(this);
  fTimer=IOTimerEventSource::timerEventSource(this,timerAction);
@@ -543,68 +478,19 @@ bool SweetTouchPanel::start(IOService *p)
  fGateAdded=true;
  if (fLoop->addEventSource(fTimer)!=kIOReturnSuccess) return false;
  fTimerAdded=true;fAccepting=true;
- if (!sweet_touch_hook_bind(this)) return false;
+ if (!hookBind(this)) return false;
 
  setProperty("SweetTouchPanelABI",1ULL,32);
  setProperty("SweetTouchPanelWritesEnabled",sweetTouchPanelNative(mode));
  (void)attachPowerPlane(p);
 
  /*
-  * When native SweetSynapticsTCM is active (default: sweettouch!=0 &&
-  * sweettouchlegacy==0), SweetSynapticsTCM owns ATTENTION pad gpio122 directly
-  * via TLMMGPIOController. SweetTouchPanel serves purely as the panel lifecycle
-  * facade (SweetMDSS <-> SweetSynapticsTCM) with zero GPIO/GIC claim.
-  * Only explicit legacy C worker fallback (sweettouchlegacy=1) delegates gpio122
-  * through SweetTouchPanel via TLMMGPIOController::watchController().
+  * Native SweetSynapticsTCM owns ATTENTION pad gpio122 directly via
+  * TLMMGPIOController; SweetTouchPanel serves as the panel lifecycle facade
+  * (SweetMDSS <-> SweetSynapticsTCM) with zero GPIO/GIC claim.
   */
- if (fMode==3) {
-  int touchEnabled=1, touchLegacy=0;
-  (void)PE_parse_boot_argn("sweettouch",&touchEnabled,sizeof(touchEnabled));
-  (void)PE_parse_boot_argn("sweettouchlegacy",&touchLegacy,sizeof(touchLegacy));
-  if (touchEnabled!=0 && touchLegacy==0) {
-   SWEET_LOG_INFO("SWEET TOUCH PANEL: native SweetSynapticsTCM owns ATTENTION pad gpio%u directly; lifecycle facade only (no GPIO/GIC claim)\n",
-       SWEET_TOUCH_IRQ_PIN);
-   finishRegistration();
-   return true;
-  }
-  TLMMGPIOController *gpio=TLMMGPIOController::copyController();
-  if (gpio) {
-   bool ok=attachTlmmIrq(gpio);
-   gpio->release();
-   if (ok) {
-    finishRegistration();
-    return true;
-   }
-  } else {
-   fTlmmNotifier=TLMMGPIOController::watchController(&SweetTouchPanel::tlmmReady,this);
-   if (fTlmmNotifier) {
-    if (!__atomic_load_n(&fServiceRegistered, __ATOMIC_ACQUIRE)) {
-     SWEET_LOG_INFO("SWEET TOUCH PANEL: TLMMGPIOController not ready yet; deferring ATTENTION pad gpio%u claim and registerService (async match, no GIC steal)\n",
-         SWEET_TOUCH_IRQ_PIN);
-    }
-    return true;
-   }
-   SWEET_LOG_WARN("SWEET TOUCH PANEL: failed to watch TLMMGPIOController; falling back to ADT nub\n");
-  }
- }
-
- /*
-  * Legacy / non-delegated nub path: the ADT node carries <INTID TYPE FLAGS>
-  * plus interrupt-parent; the provider owns the resolved source.
-  */
- if (p->propertyExists("IOInterruptSpecifiers")) {
-  if (p->registerInterrupt(0, NULL, (IOInterruptAction)sweet_touch_irq_action, NULL)==kIOReturnSuccess) {
-   fIRQProvider=p;fIRQRegistered=true;
-   /* INTID 240 is this nub's own source: the worker keeps its distributor
-    * bit, because masking through the shared controller re-enters its lock. */
-   sweet_touch_irq_own_line();
-   SWEET_LOG_INFO("SWEET TOUCH PANEL: GIC source registered on the ADT nub\n");
-  } else {
-   SWEET_LOG_ERROR("SWEET TOUCH PANEL: GIC registration failed; touch IRQ unavailable\n");
-  }
- } else {
-  SWEET_LOG_ERROR("SWEET TOUCH PANEL: ADT node has no interrupt specifier; touch IRQ unavailable\n");
- }
+ SWEET_LOG_INFO("SWEET TOUCH PANEL: native SweetSynapticsTCM owns ATTENTION pad gpio%u directly; lifecycle facade only\n",
+     SWEET_TOUCH_IRQ_PIN);
  finishRegistration();
  return true;
 }
@@ -612,7 +498,7 @@ void SweetTouchPanel::refresh(void)
 {
  if (!fSession || !fStatus.token) return;
  sweet_touch_panel_status p={};
- int rc=panelBackendSnapshot(fSession,fStatus.token,&p);
+ int rc=backendSnapshot(fSession,fStatus.token,&p);
  if (rc) { fStatus.state=SWEET_TOUCH_FAILED;fStatus.result=touchPanelReturn(rc); }
  else {
   fStatus.state=p.available ? p.state : (unsigned)SWEET_TOUCH_FAILED;
@@ -638,7 +524,7 @@ IOReturn SweetTouchPanel::action(OSObject *owner,void *arg,void *,void *,void *)
  if (r.op==OpStop) {
   s->fAccepting=false;
   if (s->fTimer) s->fTimer->cancelTimeout();
-  if (s->fSession) { (void)panelBackendClose(s->fSession);s->fSession=0; }
+  if (s->fSession) { (void)backendClose(s->fSession);s->fSession=0; }
   if (s->fStatus.token) {
    s->fStatus.state=SWEET_TOUCH_STOPPED;s->fStatus.result=kIOReturnAborted;
    s->fStatus.quiesced=s->fStatus.ready=s->fStatus.deepSleep=false;s->fStatus.uncertain=s->fTouched;
@@ -653,7 +539,7 @@ IOReturn SweetTouchPanel::action(OSObject *owner,void *arg,void *,void *,void *)
  if (r.op==OpCancel) {
   if (!r.client || r.client!=s->fClient || !r.token || r.token!=s->fStatus.token) return kIOReturnNotFound;
   if (s->fTimer) s->fTimer->cancelTimeout();
-  if (s->fSession) { (void)panelBackendClose(s->fSession);s->fSession=0; }
+  if (s->fSession) { (void)backendClose(s->fSession);s->fSession=0; }
   s->fBusy=false;s->fPoisoned=true;
   s->fStatus.state=SWEET_TOUCH_STOPPED;s->fStatus.result=kIOReturnAborted;
   s->fStatus.quiesced=s->fStatus.ready=s->fStatus.deepSleep=false;s->fStatus.uncertain=s->fTouched;
@@ -663,13 +549,13 @@ IOReturn SweetTouchPanel::action(OSObject *owner,void *arg,void *,void *,void *)
  if (r.op==OpFailed) {
   if (!s->fSession) return kIOReturnNotReady;
   sweet_touch_panel_status p={};
-  IOReturn rc=touchPanelReturn(panelBackendSnapshot(s->fSession,0,&p));
+  IOReturn rc=touchPanelReturn(backendSnapshot(s->fSession,0,&p));
   *r.available=rc==kIOReturnSuccess && !p.available && p.state==(unsigned)SWEET_TOUCH_FAILED;
   return rc;
  }
  if (r.op==OpInfo) {
   sweet_touch_panel_status p={};
-  IOReturn rc=touchPanelReturn(panelBackendSnapshot(s->fSession,0,&p));
+  IOReturn rc=touchPanelReturn(backendSnapshot(s->fSession,0,&p));
   *r.available=!s->fPoisoned && rc==kIOReturnSuccess && p.available && p.state!=SWEET_TOUCH_FAILED && p.state!=SWEET_TOUCH_STOPPED;
   return rc;
  }
@@ -692,7 +578,7 @@ IOReturn SweetTouchPanel::action(OSObject *owner,void *arg,void *,void *,void *)
  if (s->fPoisoned) return kIOReturnNotReady;
  if (s->fBusy) return kIOReturnBusy;
  uint64_t token=0;
- IOReturn rc=touchPanelReturn(panelBackendRequest(s->fSession,r.op==OpResume,&token));
+ IOReturn rc=touchPanelReturn(backendRequest(s->fSession,r.op==OpResume,&token));
  if (rc!=kIOReturnSuccess) return rc;
  s->fStatus={};s->fStatus.token=token;
  s->fStatus.state=r.op==OpResume ? SWEET_TOUCH_RESUME_REQUESTED : SWEET_TOUCH_PAUSE_REQUESTED;
@@ -707,7 +593,7 @@ void SweetTouchPanel::timerAction(OSObject *owner,IOTimerEventSource *)
  s->refresh();
  if (!s->fBusy) return;
  if (nowNS()>=s->fDeadline) {
-  (void)panelBackendClose(s->fSession);s->fSession=0;
+  (void)backendClose(s->fSession);s->fSession=0;
   s->fBusy=false;s->fPoisoned=true;
   s->fStatus.state=SWEET_TOUCH_FAILED;s->fStatus.result=kIOReturnTimeout;
   s->fStatus.ready=s->fStatus.quiesced=s->fStatus.deepSleep=false;s->fStatus.uncertain=true;
@@ -737,7 +623,7 @@ IOReturn SweetTouchPanel::cancelRequest(uint64_t id,uint64_t token)
 void SweetTouchPanel::shutdown(void)
 {
  if (fGateAdded) { TouchPanelRequest r={};r.op=OpStop;(void)fGate->runAction(action,&r); }
- else if (fSession) { (void)panelBackendClose(fSession);fSession=0; }
+ else if (fSession) { (void)backendClose(fSession);fSession=0; }
  if (fTimerAdded) { fLoop->removeEventSource(fTimer);fTimerAdded=false; }
 }
 bool SweetTouchPanel::attachPowerPlane(IOService *provider)
@@ -940,12 +826,9 @@ void SweetTouchPanel::stop(IOService *p)
  if (fTlmmNotifier) { fTlmmNotifier->remove(); fTlmmNotifier=NULL; }
  detachPowerPlane();
  shutdown();
- sweet_touch_hook_detach(this);
+ hookDetach(this);
  if (fIRQRegistered) {
-  sweet_touch_irq_release_line();
   if (fIRQViaTLMM) {
-   /* The cancelled worker must never regain raw register ownership after
-    * its handle is returned; keep delegated mode latched until reboot. */
    if (fIRQPin) { (void)fIRQPin->disableInterrupt(); fIRQPin->put(); fIRQPin=NULL; }
   }
   else if (fIRQProvider) {
@@ -964,12 +847,9 @@ void SweetTouchPanel::free(void)
  detachPowerPlane();
  if (fPmLock) { IOLockFree(fPmLock); fPmLock=NULL; }
  shutdown();
- sweet_touch_hook_detach(this);
+ hookDetach(this);
  if (fIRQRegistered) {
-  sweet_touch_irq_release_line();
   if (fIRQViaTLMM) {
-   /* The cancelled worker must never regain raw register ownership after
-    * its handle is returned; keep delegated mode latched until reboot. */
    if (fIRQPin) { (void)fIRQPin->disableInterrupt(); fIRQPin->put(); fIRQPin=NULL; }
   }
   else if (fIRQProvider) {

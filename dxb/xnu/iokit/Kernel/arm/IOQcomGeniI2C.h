@@ -18,29 +18,6 @@
 #include <stddef.h>
 
 #ifdef __cplusplus
-extern "C" {
-#endif
-
-/*
- * Non-invasive Q3+G3 real-silicon verification hook called from
- * sweet_touch_tcm.c right after S3618 power-on (before bit-bang tcm_start):
- * switches gpio55/56 to qup17, runs real hardware GPI DMA I2C Write + Read
- * IDENTIFY against S3618 (0x20) at 400 kHz, then cleanly tears down GPI/clocks
- * and restores gpio55/56 so bit-bang touch continues unchanged.
- */
-int sweet_geni_i2c_probe_s3618(void);
-
-/* Q4+G4 C facade for BSD consumers (e.g. sweet_touch_tcm.c -> wrap=2, se=0). */
-bool sweet_geni_i2c_available(uint32_t wrap, uint32_t se);
-int  sweet_geni_i2c_open(uint32_t wrap, uint32_t se);
-void sweet_geni_i2c_close(uint32_t wrap, uint32_t se, bool *clocks_restored, bool *pins_restored);
-int  sweet_geni_i2c_write(uint32_t wrap, uint32_t se, uint8_t addr7, const uint8_t *tx, uint32_t len);
-int  sweet_geni_i2c_read(uint32_t wrap, uint32_t se, uint8_t addr7, uint8_t *rx, uint32_t len);
-int  sweet_geni_i2c_recover(uint32_t wrap, uint32_t se);
-
-#ifdef __cplusplus
-}
-
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 #include <IOKit/IOService.h>
 #include <IOKit/IOLocks.h>

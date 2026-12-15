@@ -67,16 +67,16 @@ scmReadU32Prop(IOService *provider, const char *key, uint32_t *out)
 	return true;
 }
 
-static IOQcomSingletonSlot<IOQcomSCM> gScmSlot = { NULL, NULL };
 
 } /* namespace */
 
 OSDefineMetaClassAndStructors(IOQcomSCM, IOService);
+IOQcomSingletonSlot<IOQcomSCM> IOQcomSCM::sSlot = { NULL, NULL };
 
 IOQcomSCM *
 IOQcomSCM::copyController(void)
 {
-	return gScmSlot.copy();
+	return sSlot.copy();
 }
 
 IONotifier *
@@ -88,7 +88,7 @@ IOQcomSCM::watchController(IOQcomScmReadyCallback cb, void *ctx)
 IOQcomSCM *
 IOQcomSCM::waitForController(uint64_t timeoutNs)
 {
-	return ioQcomWaitForService<IOQcomSCM>("IOQcomSCM", gScmSlot, timeoutNs);
+	return ioQcomWaitForService<IOQcomSCM>("IOQcomSCM", sSlot, timeoutNs);
 }
 
 void
@@ -221,7 +221,7 @@ IOQcomSCM::start(IOService *provider)
 		return false;
 	}
 
-	if (gScmSlot.isOwned()) {
+	if (sSlot.isOwned()) {
 		SWEET_LOG_WARN("SWEET SCM: planID=H0 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
 		releaseResources();
@@ -271,7 +271,7 @@ IOQcomSCM::start(IOService *provider)
 	/* Purely read-only TZ capability probe (zero state mutation). */
 	runReadOnlyBootProbe();
 
-	if (!gScmSlot.publish(this)) {
+	if (!sSlot.publish(this)) {
 		IOLockLock(fLock);
 		fReady = false;
 		IOLockUnlock(fLock);
@@ -616,7 +616,7 @@ IOQcomSCM::copySnapshot(IOQcomScmSnapshot *out)
 void
 IOQcomSCM::shutdown(void)
 {
-	gScmSlot.unpublish(this);
+	sSlot.unpublish(this);
 	if (fLock) {
 		IOLockLock(fLock);
 		fStopping = true;

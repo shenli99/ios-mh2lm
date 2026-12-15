@@ -40,16 +40,16 @@ qmpReadReg0(IOService *provider, uint64_t *paOut, uint64_t *sizeOut)
 	return (*paOut != 0ULL && *sizeOut != 0ULL);
 }
 
-static IOQcomSingletonSlot<IOQcomQMP> gQmpSlot = { NULL, NULL };
 
 } /* namespace */
 
 OSDefineMetaClassAndStructors(IOQcomQMP, IOService);
+IOQcomSingletonSlot<IOQcomQMP> IOQcomQMP::sSlot = { NULL, NULL };
 
 IOQcomQMP *
 IOQcomQMP::copyController(void)
 {
-	return gQmpSlot.copy();
+	return sSlot.copy();
 }
 
 IONotifier *
@@ -61,7 +61,7 @@ IOQcomQMP::watchController(IOQcomQmpReadyCallback cb, void *ctx)
 IOQcomQMP *
 IOQcomQMP::waitForController(uint64_t timeoutNs)
 {
-	return ioQcomWaitForService<IOQcomQMP>("IOQcomQMP", gQmpSlot, timeoutNs);
+	return ioQcomWaitForService<IOQcomQMP>("IOQcomQMP", sSlot, timeoutNs);
 }
 
 uint32_t
@@ -389,7 +389,7 @@ IOQcomQMP::start(IOService *provider)
 		return false;
 	}
 
-	if (gQmpSlot.isOwned()) {
+	if (sSlot.isOwned()) {
 		SWEET_LOG_WARN("SWEET QMP: planID=H2 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
 		releaseResources();
@@ -444,7 +444,7 @@ IOQcomQMP::start(IOService *provider)
 	(void)PE_parse_boot_argn("sweetqmpirq", &irqArg, sizeof(irqArg));
 	setupInterrupts(irqArg != 0u);
 
-	if (!gQmpSlot.publish(this)) {
+	if (!sSlot.publish(this)) {
 		shutdown();
 		SWEET_LOG_WARN("SWEET QMP: planID=H2 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
@@ -742,7 +742,7 @@ IOQcomQMP::copySnapshot(IOQcomQmpSnapshot *out)
 void
 IOQcomQMP::shutdown(void)
 {
-	gQmpSlot.unpublish(this);
+	sSlot.unpublish(this);
 	if (fLock) {
 		IOLockLock(fLock);
 		fStopping = true;

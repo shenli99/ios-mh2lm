@@ -151,8 +151,6 @@ static IOPMPowerState kIOQcomUfsPowerStates[kIOQcomUfsPowerStateCount] = {
 	  kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }
 };
 
-static IOQcomSingletonSlot<IOQcomUFS> gUfsSlot;
-
 static vm_offset_t
 ufsMapMMIO(uint64_t pa, uint64_t size)
 {
@@ -312,10 +310,14 @@ IOQcomUFS::csvListContainsName(const char *csv, const char *name)
 	return false;
 }
 
+IOQcomSingletonSlot<IOQcomUFS> IOQcomUFS::sSlot;
+IOQcomUFS::ReadySlot IOQcomUFS::sReadySlots[IOQcomUFS::kMaxReadyCbs] = {};
+bool IOQcomUFS::sStorageReadyNotified = false;
+
 IOQcomUFS *
 IOQcomUFS::copyController(void)
 {
-	return gUfsSlot.copy();
+	return sSlot.copy();
 }
 
 IONotifier *
@@ -327,7 +329,7 @@ IOQcomUFS::watchController(bool (*cb)(void *ctx, IOQcomUFS *ctrl), void *ctx)
 IOQcomUFS *
 IOQcomUFS::waitForController(uint64_t timeoutNs)
 {
-	return ioQcomWaitForService<IOQcomUFS>("IOQcomUFS", gUfsSlot, timeoutNs);
+	return ioQcomWaitForService<IOQcomUFS>("IOQcomUFS", sSlot, timeoutNs);
 }
 
 bool
@@ -487,7 +489,7 @@ IOQcomUFS::start(IOService *provider)
 		return false;
 	}
 
-	if (gUfsSlot.isOwned()) {
+	if (sSlot.isOwned()) {
 		SWEET_LOG_WARN("SWEET UFS: planID=U1 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
 		releaseResources();
@@ -521,7 +523,7 @@ IOQcomUFS::start(IOService *provider)
 	memset(&pmState, 0, sizeof(pmState));
 	copyPowerPlaneState(&pmState);
 
-	if (!gUfsSlot.publish(this)) {
+	if (!sSlot.publish(this)) {
 		shutdown();
 		SWEET_LOG_WARN("SWEET UFS: planID=U1 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
@@ -2410,7 +2412,7 @@ IOQcomUFS::requestPowerPlaneTransition(unsigned long targetState, IOQcomUfsPower
 void
 IOQcomUFS::shutdown(void)
 {
-	gUfsSlot.unpublish(this);
+	sSlot.unpublish(this);
 	teardownInterrupts();
 	detachPowerPlane();
 
@@ -2642,28 +2644,18 @@ sweet_ufs_ctrl_disable_ah8(const char *reason)
 	ctrl->release();
 }
 
-namespace {
-struct UfsReadySlot {
-	void (*cb)(void *);
-	void *ctx;
-};
-static constexpr uint32_t kUfsMaxReadyCbs = 4u;
-static UfsReadySlot gUfsReadySlots[kUfsMaxReadyCbs] = {};
-static bool gUfsStorageReadyNotified = false;
-} /* namespace */
-
 void
 IOQcomUFS::notifyStorageReadyCallbacks(void)
 {
-	UfsReadySlot copies[kUfsMaxReadyCbs] = {};
+	ReadySlot copies[kMaxReadyCbs] = {};
 	uint32_t count = 0u;
-	IOSimpleLock *glock = gUfsSlot.ensureLock();
+	IOSimpleLock *glock = sSlot.ensureLock();
 	if (glock) {
 		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-		gUfsStorageReadyNotified = true;
-		for (uint32_t i = 0u; i < kUfsMaxReadyCbs; ++i) {
-			if (gUfsReadySlots[i].cb) {
-				copies[count++] = gUfsReadySlots[i];
+		sStorageReadyNotified = true;
+		for (uint32_t i = 0u; i < kMaxReadyCbs; ++i) {
+			if (sReadySlots[i].cb) {
+				copies[count++] = sReadySlots[i];
 			}
 		}
 		IOSimpleLockUnlockEnableInterrupt(glock, saved);
@@ -2673,44 +2665,56 @@ IOQcomUFS::notifyStorageReadyCallbacks(void)
 	}
 }
 
-extern "C" int
-sweet_ufs_ctrl_register_ready_callback(void (*cb)(void *ctx), void *ctx)
+int
+IOQcomUFS::registerReadyCallback(void (*cb)(void *ctx), void *ctx)
 {
 	if (!cb) return EINVAL;
 	bool fireNow = false;
-	IOSimpleLock *glock = gUfsSlot.ensureLock();
+	IOSimpleLock *glock = sSlot.ensureLock();
 	if (!glock) return ENOMEM;
 	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
 	bool placed = false;
-	for (uint32_t i = 0u; i < kUfsMaxReadyCbs; ++i) {
-		if (!gUfsReadySlots[i].cb) {
-			gUfsReadySlots[i].cb = cb;
-			gUfsReadySlots[i].ctx = ctx;
+	for (uint32_t i = 0u; i < kMaxReadyCbs; ++i) {
+		if (!sReadySlots[i].cb) {
+			sReadySlots[i].cb = cb;
+			sReadySlots[i].ctx = ctx;
 			placed = true;
 			break;
 		}
 	}
-	fireNow = gUfsStorageReadyNotified;
+	fireNow = sStorageReadyNotified;
 	IOSimpleLockUnlockEnableInterrupt(glock, saved);
 	if (!placed) return ENOSPC;
 	if (fireNow) cb(ctx);
 	return 0;
 }
 
-extern "C" void
-sweet_ufs_ctrl_unregister_ready_callback(void (*cb)(void *ctx), void *ctx)
+void
+IOQcomUFS::unregisterReadyCallback(void (*cb)(void *ctx), void *ctx)
 {
 	if (!cb) return;
-	IOSimpleLock *glock = gUfsSlot.ensureLock();
+	IOSimpleLock *glock = sSlot.ensureLock();
 	if (!glock) return;
 	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-	for (uint32_t i = 0u; i < kUfsMaxReadyCbs; ++i) {
-		if (gUfsReadySlots[i].cb == cb && gUfsReadySlots[i].ctx == ctx) {
-			gUfsReadySlots[i].cb = NULL;
-			gUfsReadySlots[i].ctx = NULL;
+	for (uint32_t i = 0u; i < kMaxReadyCbs; ++i) {
+		if (sReadySlots[i].cb == cb && sReadySlots[i].ctx == ctx) {
+			sReadySlots[i].cb = NULL;
+			sReadySlots[i].ctx = NULL;
 		}
 	}
 	IOSimpleLockUnlockEnableInterrupt(glock, saved);
+}
+
+extern "C" int
+sweet_ufs_ctrl_register_ready_callback(void (*cb)(void *ctx), void *ctx)
+{
+	return IOQcomUFS::registerReadyCallback(cb, ctx);
+}
+
+extern "C" void
+sweet_ufs_ctrl_unregister_ready_callback(void (*cb)(void *ctx), void *ctx)
+{
+	IOQcomUFS::unregisterReadyCallback(cb, ctx);
 }
 
 #else

@@ -151,6 +151,9 @@ class IOQcomSCM;
 
 typedef bool (*IOQcomScmReadyCallback)(void *ctx, IOQcomSCM *ctrl);
 
+template <typename T>
+struct IOQcomSingletonSlot;
+
 class IOQcomSCM : public IOService {
 	OSDeclareDefaultStructors(IOQcomSCM);
 
@@ -206,6 +209,8 @@ private:
 	void     runReadOnlyBootProbe(void);
 	void     shutdown(void);
 	void     releaseResources(void);
+
+	static IOQcomSingletonSlot<IOQcomSCM> sSlot;
 };
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

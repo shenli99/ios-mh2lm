@@ -39,27 +39,27 @@ static IOPMPowerState kIOQcomDwc3PowerStates[kIOQcomDwc3PowerStateCount] = {
 
 OSDefineMetaClassAndStructors(IOQcomDWC3, IOService);
 
-static IOQcomDWC3 *gDwc3Controller;
-static IOSimpleLock *gDwc3GlobalLock;
-static IOLock *gDwc3SinkLock;
-static sweet_dwc3_current_cb_t gDwc3CurrentCb;
-static void *gDwc3CurrentCtx;
-static sweet_dwc3_vbus_hook_t gDwc3VbusHook;
-static uint32_t gDwc3UsbState;
-static uint32_t gDwc3UsbMaxMa;
-static bool gDwc3UsbConfigured;
-static uint32_t gDwc3UsbConfiguredMa = 500u;
-static uint32_t gDwc3UsbUnconfMa = 100u;
+IOQcomDWC3             *IOQcomDWC3::sController;
+IOSimpleLock           *IOQcomDWC3::sGlobalLock;
+IOLock                 *IOQcomDWC3::sSinkLock;
+sweet_dwc3_current_cb_t IOQcomDWC3::sCurrentCb;
+void                   *IOQcomDWC3::sCurrentCtx;
+sweet_dwc3_vbus_hook_t  IOQcomDWC3::sVbusHook;
+uint32_t                IOQcomDWC3::sUsbState;
+uint32_t                IOQcomDWC3::sUsbMaxMa;
+bool                    IOQcomDWC3::sUsbConfigured;
+uint32_t                IOQcomDWC3::sUsbConfiguredMa = 500u;
+uint32_t                IOQcomDWC3::sUsbUnconfMa = 100u;
 
-static IOLock *
-dwc3SinkLock(void)
+IOLock *
+IOQcomDWC3::sinkLock(void)
 {
-	IOLock *lock = __atomic_load_n(&gDwc3SinkLock, __ATOMIC_ACQUIRE);
+	IOLock *lock = __atomic_load_n(&sSinkLock, __ATOMIC_ACQUIRE);
 	if (!lock) {
 		IOLock *fresh = IOLockAlloc();
 		if (!fresh) return NULL;
 		IOLock *expected = NULL;
-		if (__atomic_compare_exchange_n(&gDwc3SinkLock, &expected, fresh,
+		if (__atomic_compare_exchange_n(&sSinkLock, &expected, fresh,
 		    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 			lock = fresh;
 		} else {
@@ -70,33 +70,33 @@ dwc3SinkLock(void)
 	return lock;
 }
 
-static void
-dwc3PublishUsbCurrent(uint32_t state, uint32_t maxMa)
+void
+IOQcomDWC3::publishUsbCurrent(uint32_t state, uint32_t maxMa)
 {
-	IOLock *lock = dwc3SinkLock();
+	IOLock *lock = sinkLock();
 	if (!lock) {
-		__atomic_store_n(&gDwc3UsbState, state, __ATOMIC_RELEASE);
-		__atomic_store_n(&gDwc3UsbMaxMa, maxMa, __ATOMIC_RELEASE);
+		__atomic_store_n(&sUsbState, state, __ATOMIC_RELEASE);
+		__atomic_store_n(&sUsbMaxMa, maxMa, __ATOMIC_RELEASE);
 		return;
 	}
 	IOLockLock(lock);
-	gDwc3UsbState = state;
-	gDwc3UsbMaxMa = maxMa;
-	if (gDwc3CurrentCb) {
-		gDwc3CurrentCb(gDwc3CurrentCtx, state, maxMa);
+	sUsbState = state;
+	sUsbMaxMa = maxMa;
+	if (sCurrentCb) {
+		sCurrentCb(sCurrentCtx, state, maxMa);
 	}
 	IOLockUnlock(lock);
 }
 
-static IOSimpleLock *
-dwc3GlobalLock(void)
+IOSimpleLock *
+IOQcomDWC3::globalLock(void)
 {
-	IOSimpleLock *lock = __atomic_load_n(&gDwc3GlobalLock, __ATOMIC_ACQUIRE);
+	IOSimpleLock *lock = __atomic_load_n(&sGlobalLock, __ATOMIC_ACQUIRE);
 	if (!lock) {
 		IOSimpleLock *fresh = IOSimpleLockAlloc();
 		if (!fresh) return NULL;
 		IOSimpleLock *expected = NULL;
-		if (__atomic_compare_exchange_n(&gDwc3GlobalLock, &expected, fresh,
+		if (__atomic_compare_exchange_n(&sGlobalLock, &expected, fresh,
 		    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 			lock = fresh;
 		} else {
@@ -164,10 +164,10 @@ dwc3ReadRegEntry(IOService *provider, unsigned idx, uint64_t *paOut, uint64_t *s
 IOQcomDWC3 *
 IOQcomDWC3::copyController(void)
 {
-	IOSimpleLock *lock = __atomic_load_n(&gDwc3GlobalLock, __ATOMIC_ACQUIRE);
+	IOSimpleLock *lock = __atomic_load_n(&sGlobalLock, __ATOMIC_ACQUIRE);
 	if (!lock) return NULL;
 	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(lock);
-	IOQcomDWC3 *ctrl = gDwc3Controller;
+	IOQcomDWC3 *ctrl = sController;
 	if (ctrl) ctrl->retain();
 	IOSimpleLockUnlockEnableInterrupt(lock, saved);
 	return ctrl;
@@ -366,7 +366,7 @@ IOQcomDWC3::start(IOService *provider)
 		return false;
 	}
 
-	IOSimpleLock *glock = dwc3GlobalLock();
+	IOSimpleLock *glock = globalLock();
 	if (!glock) {
 		releaseResources();
 		IOService::stop(provider);
@@ -375,7 +375,7 @@ IOQcomDWC3::start(IOService *provider)
 	}
 
 	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-	bool taken = (gDwc3Controller != NULL);
+	bool taken = (sController != NULL);
 	IOSimpleLockUnlockEnableInterrupt(glock, saved);
 	if (taken) {
 		SWEET_LOG_WARN("SWEET DWC3: planID=L2-3a phase=start result=%d detail=already-owned\n",
@@ -419,8 +419,8 @@ IOQcomDWC3::start(IOService *provider)
 
 	/* Ready-before-publish: expose singleton ONLY after MMIO map, fReady, and power plane. */
 	saved = IOSimpleLockLockDisableInterrupt(glock);
-	taken = (gDwc3Controller != NULL);
-	if (!taken) gDwc3Controller = this;
+	taken = (sController != NULL);
+	if (!taken) sController = this;
 	IOSimpleLockUnlockEnableInterrupt(glock, saved);
 	if (taken) {
 		IOLockLock(fLock);
@@ -711,7 +711,7 @@ IOQcomDWC3::recordLinkEvent(uint32_t linkState, uint32_t dsts)
 		IOLockUnlock(fLock);
 	}
 	if (notifyCurrent) {
-		dwc3PublishUsbCurrent(curState, curMa);
+		publishUsbCurrent(curState, curMa);
 	}
 	SWEET_LOG_INFO("SWEET DWC3: planID=L2-3b phase=link state=%s dsts=%#x susphy=%u disc=%u susp=%u wake=%u\n",
 	    stateName, dsts, susphy ? 1u : 0u, disc, susp, wake);
@@ -743,7 +743,7 @@ IOQcomDWC3::recordUsbConfig(bool configured, uint32_t maxMa, uint32_t dsts)
 	curMa = fUsbMaxMa;
 	IOLockUnlock(fLock);
 
-	dwc3PublishUsbCurrent(curState, curMa);
+	publishUsbCurrent(curState, curMa);
 	SWEET_LOG_INFO("SWEET DWC3: planID=L2-3c phase=usb-current configured=%u state=%u max-ma=%u dsts=%#x\n",
 	    configured ? 1u : 0u, curState, curMa, dsts);
 }
@@ -772,14 +772,14 @@ IOQcomDWC3::handleVbusEvent(bool present)
 	IOLockUnlock(fLock);
 
 	if (!present) {
-		dwc3PublishUsbCurrent((uint32_t)kIOQcomDwc3UsbCurrentNone, 0u);
+		publishUsbCurrent((uint32_t)kIOQcomDwc3UsbCurrentNone, 0u);
 	}
 	if (gadgetRunning) {
 		sweet_dwc3_vbus_hook_t hook = NULL;
-		IOLock *slock = dwc3SinkLock();
+		IOLock *slock = sinkLock();
 		if (slock) {
 			IOLockLock(slock);
-			hook = gDwc3VbusHook;
+			hook = sVbusHook;
 			if (hook) hook(present ? 1 : 0);
 			IOLockUnlock(slock);
 		}
@@ -1000,10 +1000,10 @@ IOQcomDWC3::shutdown(void)
 {
 	detachPowerPlane();
 
-	IOSimpleLock *glock = __atomic_load_n(&gDwc3GlobalLock, __ATOMIC_ACQUIRE);
+	IOSimpleLock *glock = __atomic_load_n(&sGlobalLock, __ATOMIC_ACQUIRE);
 	if (glock) {
 		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-		if (gDwc3Controller == this) gDwc3Controller = NULL;
+		if (sController == this) sController = NULL;
 		IOSimpleLockUnlockEnableInterrupt(glock, saved);
 	}
 
@@ -1115,8 +1115,8 @@ sweet_dwc3_notify_gadget(int running, uint32_t dsts)
 	ctrl->release();
 }
 
-extern "C" void
-sweet_dwc3_notify_link(uint32_t link_state, uint32_t dsts)
+void
+IOQcomDWC3::notifyLinkStatic(uint32_t link_state, uint32_t dsts)
 {
 	IOQcomDWC3 *ctrl = IOQcomDWC3::copyController();
 	if (ctrl) {
@@ -1125,91 +1125,127 @@ sweet_dwc3_notify_link(uint32_t link_state, uint32_t dsts)
 		return;
 	}
 	if (link_state == kIOQcomDwc3LinkDisconnected) {
-		gDwc3UsbConfigured = false;
-		dwc3PublishUsbCurrent((uint32_t)kIOQcomDwc3UsbCurrentNone, 0u);
+		sUsbConfigured = false;
+		publishUsbCurrent((uint32_t)kIOQcomDwc3UsbCurrentNone, 0u);
 	} else if (link_state == kIOQcomDwc3LinkSuspended) {
-		dwc3PublishUsbCurrent((uint32_t)kIOQcomDwc3UsbCurrentSuspended, 100u);
+		publishUsbCurrent((uint32_t)kIOQcomDwc3UsbCurrentSuspended, 100u);
 	} else if (link_state == kIOQcomDwc3LinkActive &&
-	    __atomic_load_n(&gDwc3UsbState, __ATOMIC_ACQUIRE) == (uint32_t)kIOQcomDwc3UsbCurrentSuspended) {
-		dwc3PublishUsbCurrent(
-		    gDwc3UsbConfigured ? (uint32_t)kIOQcomDwc3UsbCurrentConfigured
-		                       : (uint32_t)kIOQcomDwc3UsbCurrentUnconfigured,
-		    gDwc3UsbConfigured ? gDwc3UsbConfiguredMa : gDwc3UsbUnconfMa);
+	    __atomic_load_n(&sUsbState, __ATOMIC_ACQUIRE) == (uint32_t)kIOQcomDwc3UsbCurrentSuspended) {
+		publishUsbCurrent(
+		    sUsbConfigured ? (uint32_t)kIOQcomDwc3UsbCurrentConfigured
+		                   : (uint32_t)kIOQcomDwc3UsbCurrentUnconfigured,
+		    sUsbConfigured ? sUsbConfiguredMa : sUsbUnconfMa);
 	}
 }
 
-extern "C" void
-sweet_dwc3_notify_config(int configured, uint32_t max_ma, uint32_t dsts)
+void
+IOQcomDWC3::notifyConfigStatic(bool configured, uint32_t max_ma, uint32_t dsts)
 {
 	IOQcomDWC3 *ctrl = IOQcomDWC3::copyController();
 	if (ctrl) {
-		ctrl->recordUsbConfig(configured != 0, max_ma, dsts);
+		ctrl->recordUsbConfig(configured, max_ma, dsts);
 		ctrl->release();
 		return;
 	}
-	gDwc3UsbConfigured = (configured != 0);
+	sUsbConfigured = configured;
 	if (configured) {
-		gDwc3UsbConfiguredMa = (max_ma >= 100u && max_ma <= 900u) ? max_ma : 500u;
-		dwc3PublishUsbCurrent((uint32_t)kIOQcomDwc3UsbCurrentConfigured, gDwc3UsbConfiguredMa);
+		sUsbConfiguredMa = (max_ma >= 100u && max_ma <= 900u) ? max_ma : 500u;
+		publishUsbCurrent((uint32_t)kIOQcomDwc3UsbCurrentConfigured, sUsbConfiguredMa);
 	} else {
-		gDwc3UsbUnconfMa = (max_ma == 150u) ? 150u : 100u;
-		dwc3PublishUsbCurrent((uint32_t)kIOQcomDwc3UsbCurrentUnconfigured, gDwc3UsbUnconfMa);
+		sUsbUnconfMa = (max_ma == 150u) ? 150u : 100u;
+		publishUsbCurrent((uint32_t)kIOQcomDwc3UsbCurrentUnconfigured, sUsbUnconfMa);
 	}
 }
 
-extern "C" int
-sweet_dwc3_get_usb_current(uint32_t *state_out, uint32_t *max_ma_out)
+int
+IOQcomDWC3::getUsbCurrentStatic(uint32_t *state_out, uint32_t *max_ma_out)
 {
-	IOLock *lock = dwc3SinkLock();
+	IOLock *lock = sinkLock();
 	if (lock) IOLockLock(lock);
-	uint32_t st = gDwc3UsbState;
-	uint32_t ma = gDwc3UsbMaxMa;
+	uint32_t st = sUsbState;
+	uint32_t ma = sUsbMaxMa;
 	if (lock) IOLockUnlock(lock);
 	if (state_out)  *state_out  = st;
 	if (max_ma_out) *max_ma_out = ma;
 	return 0;
 }
 
+void
+IOQcomDWC3::setCurrentSinkStatic(sweet_dwc3_current_cb_t cb, void *context)
+{
+	IOLock *lock = sinkLock();
+	if (!lock) return;
+	IOLockLock(lock);
+	sCurrentCb = cb;
+	sCurrentCtx = context;
+	IOLockUnlock(lock);
+}
+
+void
+IOQcomDWC3::setVbusHookStatic(sweet_dwc3_vbus_hook_t hook)
+{
+	IOLock *lock = sinkLock();
+	if (!lock) return;
+	IOLockLock(lock);
+	sVbusHook = hook;
+	IOLockUnlock(lock);
+}
+
+void
+IOQcomDWC3::notifyVbusStatic(bool present)
+{
+	IOQcomDWC3 *ctrl = IOQcomDWC3::copyController();
+	if (ctrl) {
+		ctrl->handleVbusEvent(present);
+		ctrl->release();
+		return;
+	}
+	if (!present) {
+		sUsbConfigured = false;
+		publishUsbCurrent((uint32_t)kIOQcomDwc3UsbCurrentNone, 0u);
+	}
+	IOLock *lock = sinkLock();
+	if (lock) {
+		IOLockLock(lock);
+		if (sVbusHook) sVbusHook(present ? 1 : 0);
+		IOLockUnlock(lock);
+	}
+}
+
+extern "C" void
+sweet_dwc3_notify_link(uint32_t link_state, uint32_t dsts)
+{
+	IOQcomDWC3::notifyLinkStatic(link_state, dsts);
+}
+
+extern "C" void
+sweet_dwc3_notify_config(int configured, uint32_t max_ma, uint32_t dsts)
+{
+	IOQcomDWC3::notifyConfigStatic(configured != 0, max_ma, dsts);
+}
+
+extern "C" int
+sweet_dwc3_get_usb_current(uint32_t *state_out, uint32_t *max_ma_out)
+{
+	return IOQcomDWC3::getUsbCurrentStatic(state_out, max_ma_out);
+}
+
 extern "C" void
 sweet_dwc3_set_current_sink(sweet_dwc3_current_cb_t cb, void *context)
 {
-	IOLock *lock = dwc3SinkLock();
-	if (!lock) return;
-	IOLockLock(lock);
-	gDwc3CurrentCb = cb;
-	gDwc3CurrentCtx = context;
-	IOLockUnlock(lock);
+	IOQcomDWC3::setCurrentSinkStatic(cb, context);
 }
 
 extern "C" void
 sweet_dwc3_set_vbus_hook(sweet_dwc3_vbus_hook_t hook)
 {
-	IOLock *lock = dwc3SinkLock();
-	if (!lock) return;
-	IOLockLock(lock);
-	gDwc3VbusHook = hook;
-	IOLockUnlock(lock);
+	IOQcomDWC3::setVbusHookStatic(hook);
 }
 
 extern "C" void
 sweet_dwc3_notify_vbus(int present)
 {
-	IOQcomDWC3 *ctrl = IOQcomDWC3::copyController();
-	if (ctrl) {
-		ctrl->handleVbusEvent(present != 0);
-		ctrl->release();
-		return;
-	}
-	if (!present) {
-		gDwc3UsbConfigured = false;
-		dwc3PublishUsbCurrent((uint32_t)kIOQcomDwc3UsbCurrentNone, 0u);
-	}
-	IOLock *lock = dwc3SinkLock();
-	if (lock) {
-		IOLockLock(lock);
-		if (gDwc3VbusHook) gDwc3VbusHook(present ? 1 : 0);
-		IOLockUnlock(lock);
-	}
+	IOQcomDWC3::notifyVbusStatic(present != 0);
 }
 
 extern "C" int

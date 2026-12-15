@@ -41,8 +41,8 @@ class IOQcomQupClockDevice : public IOService {
 OSDefineMetaClassAndStructors(IOQcomQupClockDevice, IOService);
 
 OSDefineMetaClassAndStructors(IOQcomQupClock, IOService);
+IOQcomSingletonSlot<IOQcomQupClock> IOQcomQupClock::sSlot = { NULL, NULL };
 
-static IOQcomSingletonSlot<IOQcomQupClock> gQupClockSlot;
 
 static vm_offset_t
 qupMapMMIO(vm_offset_t pa, vm_size_t size)
@@ -102,7 +102,7 @@ IOQcomQupClock::writeVote(uint32_t off, uint32_t val)
 IOQcomQupClock *
 IOQcomQupClock::copyController(void)
 {
-	return gQupClockSlot.copy();
+	return sSlot.copy();
 }
 
 IONotifier *
@@ -114,7 +114,7 @@ IOQcomQupClock::watchController(bool (*cb)(void *ctx, IOQcomQupClock *ctrl), voi
 IOQcomQupClock *
 IOQcomQupClock::waitForController(uint64_t timeoutNs)
 {
-	return ioQcomWaitForService<IOQcomQupClock>("IOQcomQupClock", gQupClockSlot, timeoutNs);
+	return ioQcomWaitForService<IOQcomQupClock>("IOQcomQupClock", sSlot, timeoutNs);
 }
 
 bool
@@ -159,7 +159,7 @@ IOQcomQupClock::start(IOService *provider)
 		return false;
 	}
 
-	if (gQupClockSlot.isOwned()) {
+	if (sSlot.isOwned()) {
 		SWEET_LOG_WARN("SWEET QUPV3 CLK: planID=Q1 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
 		releaseResources();
@@ -211,7 +211,7 @@ IOQcomQupClock::start(IOService *provider)
 	memset(&pmState, 0, sizeof(pmState));
 	copyPowerPlaneState(&pmState);
 
-	if (!gQupClockSlot.publish(this)) {
+	if (!sSlot.publish(this)) {
 		shutdown();
 		SWEET_LOG_WARN("SWEET QUPV3 CLK: planID=Q1 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
@@ -733,7 +733,7 @@ IOQcomQupClock::requestPowerPlaneTransition(unsigned long targetState,
 void
 IOQcomQupClock::shutdown(void)
 {
-	gQupClockSlot.unpublish(this);
+	sSlot.unpublish(this);
 	detachPowerPlane();
 
 	if (!fLock) return;

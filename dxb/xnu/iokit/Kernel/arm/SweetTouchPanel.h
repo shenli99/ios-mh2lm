@@ -94,7 +94,6 @@ class SweetTouchPanel : public IOService {
  static bool tlmmReady(void *,TLMMGPIOController *);
  static uint64_t nowNS(void);
  bool attachTlmmIrq(TLMMGPIOController *);
- void installIrqHooks(void);
  void finishRegistration(void);
  void refresh(void);
  void shutdown(void);
@@ -104,6 +103,28 @@ class SweetTouchPanel : public IOService {
  bool probePowerParent(char *, unsigned) const;
  void fillPowerPlaneState(SweetTouchPowerPlaneState *) const;
  IOReturn request(unsigned,uint64_t,uint64_t *);
+
+ static IOSimpleLock *hookLock(void);
+ static bool nativeEnter(const SweetTouchBackendOps **opsOut, void **ctxOut);
+ static void nativeLeave(void);
+ static int backendRequest(uint64_t session, unsigned resume, uint64_t *token);
+ static int backendSnapshot(uint64_t session, uint64_t token, struct sweet_touch_panel_status *out);
+ static int backendClose(uint64_t session);
+ static SweetTouchPanel *hookEnter(void);
+ static void hookLeave(void);
+ static bool hookBind(SweetTouchPanel *panel);
+ static void hookDetach(SweetTouchPanel *panel);
+ static void tlmmIrqHandler(unsigned int pin, void *refcon);
+
+ static SweetTouchPanel *sInstance;
+ static IOSimpleLock *sHookLock;
+ static unsigned sHookReaders;
+ static bool sHooksClosing;
+ static const SweetTouchBackendOps *sNativeOps;
+ static void *sNativeCtx;
+ static unsigned sNativeReaders;
+ static bool sNativeClosing;
+ static uint64_t sNextSession;
 public:
  bool start(IOService *) APPLE_KEXT_OVERRIDE;
  bool willTerminate(IOService *,IOOptionBits) APPLE_KEXT_OVERRIDE;

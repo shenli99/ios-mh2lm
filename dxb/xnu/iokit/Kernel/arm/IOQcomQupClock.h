@@ -125,6 +125,9 @@ struct IOQcomQupClkPowerPlaneState {
 
 class IONotifier;
 
+template <typename T>
+struct IOQcomSingletonSlot;
+
 class IOQcomQupClock : public IOService {
 	OSDeclareDefaultStructors(IOQcomQupClock);
 
@@ -194,6 +197,8 @@ private:
 	void     detachPowerPlane(void);
 	bool     probePowerParent(char *nameBuf, unsigned nameSize) const;
 	void     fillPowerPlaneState(IOQcomQupClkPowerPlaneState *out) const;
+
+	static IOQcomSingletonSlot<IOQcomQupClock> sSlot;
 };
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

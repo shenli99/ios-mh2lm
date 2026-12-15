@@ -97,14 +97,10 @@ class SweetSpmiMuxClient;
  * move what IOKit (and therefore the screen) already shows. */
 #define SWEET_BATT_SOC_JUMP	5u
 
-/* Opt-in tracing for the lock-screen plug/unplug investigation. It is read
- * from SweetBattery::start() before the service is published; the user client
- * later uses it only to increase logging, never to alter its ABI. */
-static bool gSweetBattUiDiag;
-
 class SweetBattery : public IOPMPowerSource {
 	OSDeclareDefaultStructors(SweetBattery);
 public:
+	static bool uiDiagEnabled(void) { return sUiDiag; }
 	bool init(OSDictionary *dictionary = NULL) APPLE_KEXT_OVERRIDE;
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	bool willTerminate(IOService *provider, IOOptionBits options) APPLE_KEXT_OVERRIDE;
@@ -213,8 +209,10 @@ private:
 	static void logChargePolicy(void);
 	static void logChargeDiagnostics(unsigned state);
 	static unsigned estimatePercent(unsigned mv);
+	static bool sUiDiag;
 };
 OSDefineMetaClassAndStructors(SweetBattery, IOPMPowerSource);
+bool SweetBattery::sUiDiag;
 
 /*
  * powerd accepts the generic source but also uses this exact iPhone-class
@@ -291,7 +289,7 @@ AppleSmartBatteryManagerUserClient::externalMethod(uint32_t selector,
 	if (selector < 64) {
 		logged |= 1ULL << selector;
 	}
-	if (gSweetBattUiDiag || first) {
+	if (SweetBattery::uiDiagEnabled() || first) {
 		char name[32];
 		proc_selfname(name, sizeof(name));
 		uint32_t structIn = args->structureInputDescriptor != NULL ?
@@ -2216,7 +2214,7 @@ SweetBattery::start(IOService *provider)
 	int uiDiag = 0;
 	(void)PE_parse_boot_argn("sweetbattuidiag", &uiDiag, sizeof(uiDiag));
 	fUiDiag = fSid2 && uiDiag == 1;
-	gSweetBattUiDiag = fUiDiag;
+	sUiDiag = fUiDiag;
 	int irqDiag = 0;
 	(void)PE_parse_boot_argn("sweetbattirqdiag", &irqDiag, sizeof(irqDiag));
 	if (fSid2) {
