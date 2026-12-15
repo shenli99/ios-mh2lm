@@ -124,7 +124,7 @@
 
 #define MAX_L2_CLINE                   6
 #define MAX_CPUS                       8
-#define MAX_CPU_CLUSTERS               1
+#define MAX_CPU_CLUSTERS               2
 
 #define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */
 

@@ -13,16 +13,18 @@
 #define _PEXPERT_ARM64_MH2LM_H
 
 #define NO_MONITOR                1
-#define NO_ECORE                  1
 
 #define SWEET                     1
 
 /*
- * All eight cores (four A55 + four A76, Kryo 485) as one homogeneous SMP
- * cluster: cpus=N is clamped here. PSCI CPU_ON, 64-byte lines; the
- * scheduler does not know the A76s are faster (no AMP/P-E clusters yet).
+ * Kryo 485 AMP Big.LITTLE topology (8 cores across 2 clusters):
+ *   - Cluster 0 (E-cores): cpu0..3 = 4x Cortex-A55 Silver (MPIDR 0x000..0x300)
+ *   - Cluster 1 (P-cores): cpu4..7 = 3x Cortex-A76 Gold + 1x Prime (0x400..0x700)
+ * Native iOS sched_amp places foreground UI/WebKit/backboardd on P-cores while
+ * keeping kernel/background/utility threads and GIC SPIs on E-cores.
  */
-#define SWEET_SMP_MAX_CPUS         8
+#define __ARM_AMP__               1
+#define SWEET_SMP_MAX_CPUS        8
 
 #define ARM_ARCH_TIMER
 #define __ARM_ARCH__              8

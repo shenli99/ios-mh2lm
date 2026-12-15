@@ -1110,8 +1110,11 @@ SweetCPU::startAll(void *arg __unused, wait_result_t result __unused)
 	__atomic_load_n(&sweet_cpus[topology->boot_cpu->cpu_id], __ATOMIC_ACQUIRE)->cpusRunning();
 	IOService::publishResource(gIOAllCPUInitializedKey, kOSBooleanTrue);
 	ml_set_max_cpus(topology->max_cpu_id + 1);
-	IOLog("SWEET CPU: %u/%u CPUs initialized, SGI1 verified\n",
-	    topology->num_cpus, topology->num_cpus);
+	IOLog("SWEET CPU: %u/%u CPUs initialized, SGI1 verified; clusters=%u E=%u P=%u\n",
+	    topology->num_cpus, topology->num_cpus,
+	    topology->num_clusters,
+	    topology->cluster_type_num_cpus[CLUSTER_TYPE_E],
+	    topology->cluster_type_num_cpus[CLUSTER_TYPE_P]);
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 	gic_enable_ecore_spread();
 	sweet_psci_probe_capabilities();
