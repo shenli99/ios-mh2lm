@@ -253,6 +253,7 @@ IOQcomAdreno640::init(OSDictionary *dictionary)
 	if (!IOService::init(dictionary)) return false;
 	fLock              = NULL;
 	fRuntimeLock       = NULL;
+	fMapLock           = NULL;
 	fIrqLock           = NULL;
 	fProvider          = NULL;
 	fHakiosGpuSvc      = NULL;
@@ -278,6 +279,7 @@ IOQcomAdreno640::init(OSDictionary *dictionary)
 	fZapLoaded         = false;
 	fRuntimeUsers      = 0u;
 	fRuntimeOnline     = false;
+	fMapDomainReady    = false;
 	fRtCxOn            = false;
 	fRtSmmuOn          = false;
 	fRtUserSmmuOn      = false;
@@ -2748,11 +2750,13 @@ IOQcomAdreno640::bringUpRuntimeHardwareLocked(bool isRecovery, bool isSlumberWak
 		return rc;
 	}
 
+	if (fMapLock) IOLockLock(fMapLock);
 	if (isRecovery) {
 		rc = hwReprogramUserSmmu();
 	} else {
 		rc = hwSetupUserSmmu(&fRtSqeVa, &fRtRingVa, &fRtScratchVa, &blitVa);
 	}
+	if (fMapLock) IOLockUnlock(fMapLock);
 	if (rc != kIOReturnSuccess || !fRtSqeVa || !fRtRingVa || !fRtScratchVa) {
 		if (rc == kIOReturnSuccess) rc = kIOReturnNoMemory;
 		tearDownRuntimeHardwareLocked(isRecovery, false);
@@ -2845,6 +2849,9 @@ IOQcomAdreno640::bringUpRuntimeHardwareLocked(bool isRecovery, bool isSlumberWak
 
 	__atomic_store_n(&fRtCompletedFloor, initFence, __ATOMIC_RELEASE);
 	fRuntimeOnline = true;
+	if (fMapLock) IOLockLock(fMapLock);
+	fMapDomainReady = true;
+	if (fMapLock) IOLockUnlock(fMapLock);
 	ioQcomAdrenoDvfsInit(&fDvfs, fSpeedBin, nowMs());
 	armDvfsTimerLocked(kGmuDvfsTickMs);
 	return kIOReturnSuccess;
@@ -2896,15 +2903,22 @@ IOQcomAdreno640::tearDownRuntimeHardwareLocked(bool preserveUserDomain, bool cle
 		fRtMmioOn = false;
 	}
 	if (fRtUserSmmuOn) {
+		if (fMapLock) IOLockLock(fMapLock);
 		if (preserveUserDomain) {
 			hwUnprogramUserSmmuKeepDomain(NULL);
 		} else {
+			fMapDomainReady = false;
 			hwTeardownUserSmmu(NULL);
 			fRtSqeVa     = NULL;
 			fRtRingVa    = NULL;
 			fRtScratchVa = NULL;
 		}
+		if (fMapLock) IOLockUnlock(fMapLock);
 		fRtUserSmmuOn = false;
+	} else if (!preserveUserDomain) {
+		if (fMapLock) IOLockLock(fMapLock);
+		fMapDomainReady = false;
+		if (fMapLock) IOLockUnlock(fMapLock);
 	}
 	if (fRtSmmuOn) {
 		hwTeardownGmuSmmu(NULL, NULL);
@@ -3229,7 +3243,9 @@ IOQcomAdreno640::acquireRuntime(void)
 		return kIOReturnSuccess;
 	}
 	if (fVaAlloc) {
+		if (fMapLock) IOLockLock(fMapLock);
 		fVaAlloc->reset(kQcomGpuUserVaBase, kQcomGpuUserVaSize);
+		if (fMapLock) IOLockUnlock(fMapLock);
 	}
 	IOReturn rc = bringUpRuntimeHardwareLocked(false, false);
 	if (rc == kIOReturnSuccess) {
@@ -3270,14 +3286,19 @@ IOQcomAdreno640::releaseRuntime(void)
 				hwUnregisterGpuIrq();
 				fRtGpuIrqOn = false;
 			}
+			if (fMapLock) IOLockLock(fMapLock);
+			fMapDomainReady = false;
 			hwTeardownUserSmmu(NULL);
+			if (fMapLock) IOLockUnlock(fMapLock);
 			fRtSqeVa     = NULL;
 			fRtRingVa    = NULL;
 			fRtScratchVa = NULL;
 			fRtSlumber   = false;
 		}
 		if (fVaAlloc) {
+			if (fMapLock) IOLockLock(fMapLock);
 			fVaAlloc->reset(kQcomGpuUserVaBase, kQcomGpuUserVaSize);
+			if (fMapLock) IOLockUnlock(fMapLock);
 		}
 	}
 	IOLockUnlock(fRuntimeLock);
@@ -3293,23 +3314,23 @@ IOQcomAdreno640::mapUserMemory(IOMemoryDescriptor *desc, uint64_t descOffset,
 		return kIOReturnBadArgument;
 	}
 	*iovaOut = 0ULL;
-	if (!fRuntimeLock || !fVaAlloc) return kIOReturnNotReady;
+	if (!fMapLock || !fVaAlloc) return kIOReturnNotReady;
 
-	IOLockLock(fRuntimeLock);
-	if (!fRuntimeOnline && !fRtSlumber) {
-		IOLockUnlock(fRuntimeLock);
+	IOLockLock(fMapLock);
+	if (!fMapDomainReady) {
+		IOLockUnlock(fMapLock);
 		return kIOReturnNotReady;
 	}
 	uint64_t iova = 0ULL;
 	if (!fVaAlloc->alloc(mapSize, &iova)) {
-		IOLockUnlock(fRuntimeLock);
+		IOLockUnlock(fMapLock);
 		return kIOReturnNoSpace;
 	}
 
 #if !defined(SWEET_GPU_HOST_TEST)
 	if (!desc || !fGpuSmmu || !fUserDomain.isInitialized()) {
 		(void)fVaAlloc->free(iova, mapSize);
-		IOLockUnlock(fRuntimeLock);
+		IOLockUnlock(fMapLock);
 		return kIOReturnBadArgument;
 	}
 
@@ -3352,7 +3373,7 @@ IOQcomAdreno640::mapUserMemory(IOMemoryDescriptor *desc, uint64_t descOffset,
 			(void)fUserDomain.unmap(iova, mapped);
 		}
 		(void)fVaAlloc->free(iova, mapSize);
-		IOLockUnlock(fRuntimeLock);
+		IOLockUnlock(fMapLock);
 		return rc;
 	}
 	if (fUserSmmuActive && fUserCbToken != 0ULL) {
@@ -3363,15 +3384,15 @@ IOQcomAdreno640::mapUserMemory(IOMemoryDescriptor *desc, uint64_t descOffset,
 #endif
 
 	*iovaOut = iova;
-	IOLockUnlock(fRuntimeLock);
+	IOLockUnlock(fMapLock);
 	return kIOReturnSuccess;
 }
 
 void
 IOQcomAdreno640::unmapUserMemory(uint64_t iova, uint64_t mapSize)
 {
-	if (!fRuntimeLock || !fVaAlloc || iova == 0ULL || mapSize == 0ULL) return;
-	IOLockLock(fRuntimeLock);
+	if (!fMapLock || !fVaAlloc || iova == 0ULL || mapSize == 0ULL) return;
+	IOLockLock(fMapLock);
 #if !defined(SWEET_GPU_HOST_TEST)
 	if (fUserDomain.isInitialized()) {
 		(void)fUserDomain.unmap(iova, mapSize);
@@ -3381,7 +3402,7 @@ IOQcomAdreno640::unmapUserMemory(uint64_t iova, uint64_t mapSize)
 	}
 #endif
 	(void)fVaAlloc->free(iova, mapSize);
-	IOLockUnlock(fRuntimeLock);
+	IOLockUnlock(fMapLock);
 }
 
 IOReturn
@@ -3743,7 +3764,9 @@ IOQcomAdreno640::runG3SelfTestAndPublish(void)
 	if (ibIova  != 0ULL) unmapUserMemory(ibIova,  ibSize);
 	if (dstDesc) dstDesc->release();
 	if (ibDesc)  ibDesc->release();
+	if (fMapLock) IOLockLock(fMapLock);
 	vaUsedAfter = fVaAlloc ? fVaAlloc->usedBytes() : 0ULL;
+	if (fMapLock) IOLockUnlock(fMapLock);
 #else
 	ib1Ok = true;
 	okPx  = kG2BlitWidth * kG2BlitHeight;
@@ -3793,9 +3816,10 @@ IOQcomAdreno640::start(IOService *provider)
 
 	fLock        = IOLockAlloc();
 	fRuntimeLock = IOLockAlloc();
+	fMapLock     = IOLockAlloc();
 	fIrqLock     = IOSimpleLockAlloc();
 	fVaAlloc     = (IOQcomGpuVaAllocator *)IOMallocData(sizeof(IOQcomGpuVaAllocator));
-	if (!fLock || !fRuntimeLock || !fIrqLock || !fVaAlloc) {
+	if (!fLock || !fRuntimeLock || !fMapLock || !fIrqLock || !fVaAlloc) {
 		releaseResources();
 		IOService::stop(provider);
 		fSuperStarted = false;
@@ -3991,7 +4015,10 @@ IOQcomAdreno640::releaseResources(void)
 				hwUnregisterGpuIrq();
 				fRtGpuIrqOn = false;
 			}
+			if (fMapLock) IOLockLock(fMapLock);
+			fMapDomainReady = false;
 			hwTeardownUserSmmu(NULL);
+			if (fMapLock) IOLockUnlock(fMapLock);
 			fRtSqeVa     = NULL;
 			fRtRingVa    = NULL;
 			fRtScratchVa = NULL;
@@ -4036,6 +4063,10 @@ IOQcomAdreno640::releaseResources(void)
 	if (fIrqLock) {
 		IOSimpleLockFree(fIrqLock);
 		fIrqLock = NULL;
+	}
+	if (fMapLock) {
+		IOLockFree(fMapLock);
+		fMapLock = NULL;
 	}
 	if (fRuntimeLock) {
 		IOLockFree(fRuntimeLock);

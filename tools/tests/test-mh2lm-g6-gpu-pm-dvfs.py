@@ -782,8 +782,8 @@ with tempfile.TemporaryDirectory(prefix="g6-gpu-pm-dvfs-") as td:
         }),
         ("M3_break_map_while_slumber", {
             "IOQcomAdreno640.cpp": (
-                "if (!fRuntimeOnline && !fRtSlumber) {",
-                "if (!fRuntimeOnline) {",
+                "if (!fMapDomainReady) {",
+                "if (!fMapDomainReady || !fRuntimeOnline) {",
             ),
         }),
         ("M4_skip_dvfs_downclock_on_idle", {

@@ -402,6 +402,9 @@ protected:
 
 	IOLock       *fLock;
 	IOLock       *fRuntimeLock;
+	/* Protects fMapDomainReady, fVaAlloc, fUserDomain, fUserSmmuActive, fUserCbToken.
+	 * Strict lock order whenever both are held: fRuntimeLock -> fMapLock. */
+	IOLock       *fMapLock;
 	IOSimpleLock *fIrqLock;
 	IOService    *fProvider;
 	IOService    *fHakiosGpuSvc;
@@ -429,6 +432,7 @@ protected:
 	/* G3 Refcounted Persistent Runtime State (protected by fRuntimeLock). */
 	uint32_t              fRuntimeUsers;
 	bool                  fRuntimeOnline;
+	bool                  fMapDomainReady;
 	bool                  fRtCxOn;
 	bool                  fRtSmmuOn;
 	bool                  fRtUserSmmuOn;
