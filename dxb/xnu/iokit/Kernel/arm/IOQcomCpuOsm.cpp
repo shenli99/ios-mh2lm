@@ -183,6 +183,8 @@ IOQcomCpuOsm::init(OSDictionary *dictionary)
 	fMode = kIOQcomOsmModeDvfs;
 	fLastTickNs = 0ULL;
 	fTransitions = 0ULL;
+	fLastLogTx = 0ULL;
+	fDvfsLogCount = 0u;
 	fSleepCycles = 0ULL;
 	memset(fDom, 0, sizeof(fDom));
 
@@ -312,19 +314,23 @@ IOQcomCpuOsm::hwParseModeBootArg(void) const
 }
 
 bool
-IOQcomCpuOsm::probeDomain(uint32_t dom)
+IOQcomCpuOsm::probeDomain(uint32_t dom, bool quietRetry)
 {
 	DomainState &d = fDom[dom];
-	if (!hwMapDomain(dom, d.physBase, kIOQcomOsmRegSize)) {
-		SWEET_LOG_WARN("SWEET CPUOSM: planID=P1 dom=%s phase=map result=-1 base=%#llx\n",
-		    d.name, (unsigned long long)d.physBase);
+	if (!d.mapped && !hwMapDomain(dom, d.physBase, kIOQcomOsmRegSize)) {
+		if (!quietRetry) {
+			SWEET_LOG_WARN("SWEET CPUOSM: planID=P1 dom=%s phase=map result=-1 base=%#llx\n",
+			    d.name, (unsigned long long)d.physBase);
+		}
 		return false;
 	}
 
 	uint32_t en = hwRead32(dom, kIOQcomOsmRegEnable);
 	if ((en & 1u) == 0u) {
-		SWEET_LOG_WARN("SWEET CPUOSM: planID=P1 dom=%s phase=probe result=-1 en=%#x disabled-by-fw\n",
-		    d.name, en);
+		if (!quietRetry) {
+			SWEET_LOG_WARN("SWEET CPUOSM: planID=P1 dom=%s phase=probe result=-1 en=%#x disabled-by-fw\n",
+			    d.name, en);
+		}
 		return false;
 	}
 
@@ -455,9 +461,22 @@ IOQcomCpuOsm::handleTickLocked(void)
 	fLastTickNs = nowNs;
 
 	IOQcomOsmTier maxClusterTier = kIOQcomOsmTierIdle;
+	uint32_t utilPct[kIOQcomOsmDomainCount] = {};
 	for (uint32_t dom = kIOQcomOsmDomainSilver; dom <= kIOQcomOsmDomainPrime; ++dom) {
-		if (!fDom[dom].enabled) continue;
+		if (!fDom[dom].enabled) {
+			/* Prime (CPU 7) OSM may read en=0x2 before PSCI CPU_ON finishes during SMP boot.
+			 * Retry probe cleanly for up to 5 s (25 ticks) so late-online clusters join DVFS. */
+			if (fDom[dom].mapped && fDom[dom].probeRetries < 25u) {
+				fDom[dom].probeRetries++;
+				if (probeDomain(dom, true)) {
+					writeDomainIdx(dom, ioQcomCpuOsmIndexForTier(&fDom[dom].lut, kIOQcomOsmTierMax));
+					maxClusterTier = kIOQcomOsmTierMax;
+				}
+			}
+			continue;
+		}
 		uint32_t util = sampleDomainUtilPct(dom, deltaNs);
+		utilPct[dom] = util;
 		IOQcomOsmTier nextTier = ioQcomCpuOsmStepTier(
 		    fDom[dom].tier, util, &fDom[dom].quietTicks, false, fDom[dom].idleValid, fMode);
 		fDom[dom].tier = nextTier;
@@ -469,6 +488,17 @@ IOQcomCpuOsm::handleTickLocked(void)
 		fDom[kIOQcomOsmDomainL3].tier = maxClusterTier;
 		uint32_t l3Idx = ioQcomCpuOsmIndexForTier(&fDom[kIOQcomOsmDomainL3].lut, maxClusterTier);
 		writeDomainIdx(kIOQcomOsmDomainL3, l3Idx);
+	}
+	if (fTransitions != fLastLogTx &&
+	    (fDvfsLogCount < 8u || (fTransitions - fLastLogTx) >= 12u)) {
+		fLastLogTx = fTransitions;
+		fDvfsLogCount++;
+		SWEET_LOG_INFO("SWEET CPUOSM: planID=P1 phase=dvfs l3=%uMHz s=%uMHz(%u%%) g=%uMHz(%u%%) p=%uMHz(%u%%) tx=%llu\n",
+		    domainCurrentKhz(kIOQcomOsmDomainL3) / 1000u,
+		    domainCurrentKhz(kIOQcomOsmDomainSilver) / 1000u, utilPct[kIOQcomOsmDomainSilver],
+		    domainCurrentKhz(kIOQcomOsmDomainGold) / 1000u, utilPct[kIOQcomOsmDomainGold],
+		    domainCurrentKhz(kIOQcomOsmDomainPrime) / 1000u, utilPct[kIOQcomOsmDomainPrime],
+		    (unsigned long long)fTransitions);
 	}
 
 	if (fTimer && fMode == kIOQcomOsmModeDvfs) {

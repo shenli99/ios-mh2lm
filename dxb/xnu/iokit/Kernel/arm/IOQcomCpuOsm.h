@@ -144,6 +144,7 @@ protected:
 		bool                idleValid;
 		bool                idlePrimed;
 		uint32_t            idleZeroTicks;
+		uint32_t            probeRetries;
 		uint32_t            bootIdx;
 		uint32_t            curIdx;
 		uint32_t            quietTicks;
@@ -159,7 +160,7 @@ protected:
 	static IOReturn sleepAction(OSObject *owner, void *arg0, void *, void *, void *);
 	static IOReturn stopAction(OSObject *owner, void *, void *, void *, void *);
 
-	bool     probeDomain(uint32_t dom);
+	bool     probeDomain(uint32_t dom, bool quietRetry = false);
 	void     writeDomainIdx(uint32_t dom, uint32_t idx);
 	uint32_t sampleDomainUtilPct(uint32_t dom, uint64_t deltaNs);
 	void     applyAllTierLocked(IOQcomOsmTier tier, const char *reason);
@@ -179,6 +180,8 @@ protected:
 	uint32_t            fMode;
 	uint64_t            fLastTickNs;
 	uint64_t            fTransitions;
+	uint64_t            fLastLogTx;
+	uint32_t            fDvfsLogCount;
 	uint64_t            fSleepCycles;
 	DomainState         fDom[kIOQcomOsmDomainCount];
 };

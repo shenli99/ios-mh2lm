@@ -265,6 +265,15 @@ int main() {
         assert(osm->domainTargetIdx(kIOQcomOsmDomainSilver) == 3u);
         assert(osm->domainTargetIdx(kIOQcomOsmDomainGold) == 3u);
 
+        // Late-online Prime (CPU 7 PSCI CPU_ON finishes after OSM start): stays disabled with 0 writes
+        // until en bit 0 asserts, then deferred probe enables Prime and boosts it to max row (3)!
+        assert(!osm->domainEnabled(kIOQcomOsmDomainPrime));
+        assert(osm->writeCount[kIOQcomOsmDomainPrime] == 0u);
+        osm->regs[kIOQcomOsmDomainPrime][kIOQcomOsmRegEnable / 4] = 1u;
+        osm->tick(200);
+        assert(osm->domainEnabled(kIOQcomOsmDomainPrime));
+        assert(osm->domainTargetIdx(kIOQcomOsmDomainPrime) == 3u);
+
         osm->stop(&provider);
         osm->release();
     }
@@ -331,6 +340,9 @@ mutations = [
     ("M7_check_only_core0_busy",
      "for (uint32_t c = 0u; c < d.cores && c < 4u; ++c) {",
      "for (uint32_t c = 0u; c < 1u; ++c) {"),
+    ("M8_skip_deferred_prime_probe",
+     "if (fDom[dom].mapped && fDom[dom].probeRetries < 25u) {",
+     "if (false && fDom[dom].mapped && fDom[dom].probeRetries < 25u) {"),
 ]
 
 with tempfile.TemporaryDirectory(prefix="p1-cpu-osm-") as td:
