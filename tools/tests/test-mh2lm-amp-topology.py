@@ -16,12 +16,15 @@ import adt  # noqa: E402
 
 mh2lm_h = (xnu / "pexpert/pexpert/arm64/MH2LM.h").read_text()
 board_cfg = (xnu / "pexpert/pexpert/arm64/board_config.h").read_text()
+proc_reg = (xnu / "osfmk/arm64/proc_reg.h").read_text()
 sweet_cpu = (xnu / "iokit/Kernel/arm/SweetCPU.cpp").read_text()
 
 # 1. Board & macro invariants
 assert "#define __ARM_AMP__" in mh2lm_h
 assert "NO_ECORE" not in mh2lm_h
 assert "HAS_CLUSTER" not in mh2lm_h, "SM8150 uses linear phys_cluster_id without Apple HAS_CLUSTER"
+assert "#if XNU_TARGET_OS_OSX && !defined(ARM64_BOARD_CONFIG_MH2LM)" in proc_reg, \
+    "MH2LM must select native iOS sched_amp (not macOS sched_edge which requires CLPC edge matrix)"
 
 mh_blk_start = board_cfg.index("#ifdef ARM64_BOARD_CONFIG_MH2LM")
 mh_blk_end = board_cfg.index("#endif  /* ARM64_BOARD_CONFIG_MH2LM */", mh_blk_start)

@@ -86,11 +86,11 @@
 
 #if __ARM_AMP__
 
-/* Enable the Edge scheduler for all AS Mac platforms */
-#if XNU_TARGET_OS_OSX
+/* Enable the Edge scheduler for AS Mac platforms only (iOS MH2LM uses native sched_amp). */
+#if XNU_TARGET_OS_OSX && !defined(ARM64_BOARD_CONFIG_MH2LM)
 #define CONFIG_SCHED_CLUTCH 1
 #define CONFIG_SCHED_EDGE   1
-#endif /* XNU_TARGET_OS_OSX */
+#endif /* XNU_TARGET_OS_OSX && !ARM64_BOARD_CONFIG_MH2LM */
 
 #else /* __ARM_AMP__ */
 #define CONFIG_SCHED_CLUTCH 1
