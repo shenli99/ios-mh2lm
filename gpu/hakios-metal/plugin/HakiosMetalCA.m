@@ -2282,6 +2282,8 @@ hm_proc_allowed(const char *name)
 	chmod(HM_CACHE_DIR, 01777);
 	if (access(HM_CACHE_DIR, W_OK | X_OK) == 0) {
 		setenv("HAKIOS_METAL_CACHE", HM_CACHE_DIR, 0);
+	} else if (access(HM_CACHE_DIR, R_OK | X_OK) == 0) {
+		setenv("HAKIOS_METAL_CACHE_SEED", HM_CACHE_DIR, 0);
 	}
 	{
 		struct stat st;

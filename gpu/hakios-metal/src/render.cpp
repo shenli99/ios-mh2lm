@@ -252,12 +252,27 @@ bool pushedRanges(const Stage& s, const Bindings& b, std::vector<PushedRange>* o
         if (r.sizeDwords == 0 || r.sizeDwords % 4 != 0) {
             return refuse(why, name() + ": a constant range of " + n(r.sizeDwords) + " dwords, not a whole number of vec4");
         }
-        if (uint64_t(r.startDword) * 4 + uint64_t(r.sizeDwords) * 4 > mapped) {
-            return refuse(why, name() + " reads " + n(r.sizeDwords * 4) + " bytes at " + n(r.startDword * 4) + " of constant buffer " + n(r.block) + "; " +
-                                   n(bytes) + " are bound and " + n(mapped) + " mapped behind the offset");
-        }
         if (r.offsetVec4 + r.sizeDwords / 4 > k.constlen) {
             return refuse(why, name() + ": constant buffer " + n(r.block) + "'s range at vec4 " + n(r.offsetVec4) + " runs past its constlen of " + n(k.constlen));
+        }
+        const uint64_t startBytes = uint64_t(r.startDword) * 4;
+        const uint64_t needBytes = uint64_t(r.sizeDwords) * 4;
+        if (startBytes + needBytes > mapped) {
+            /*
+             * ir3 pads pushed UBO ranges to 64-byte (4-vec4) multiples even for 16/48-byte
+             * uniforms at the tail of CoreAnimation's ring buffer. Copy the valid tail bytes
+             * into a zero-padded direct load so the GPU never reads past the BO page and
+             * draws (such as downsample_blur for Safari's backdrop) are never dropped.
+             */
+            if (startBytes < mapped && x.buffer->contents() != nullptr) {
+                PushedRange p{r.offsetVec4, r.sizeDwords / 4, 0, std::vector<uint32_t>(r.sizeDwords, 0u)};
+                const uint64_t avail = std::min(needBytes, mapped - startBytes);
+                memcpy(p.words.data(), static_cast<const uint8_t*>(x.buffer->contents()) + x.offset + startBytes, size_t(avail));
+                out->push_back(std::move(p));
+                continue;
+            }
+            return refuse(why, name() + " reads " + n(needBytes) + " bytes at " + n(startBytes) + " of constant buffer " + n(r.block) + "; " +
+                                   n(bytes) + " are bound and " + n(mapped) + " mapped behind the offset");
         }
         PushedRange p{r.offsetVec4, r.sizeDwords / 4, x.buffer->gpuAddress() + x.offset + 4ull * r.startDword, {}};
         if (p.from % 16 != 0) {

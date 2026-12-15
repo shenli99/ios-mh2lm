@@ -2066,11 +2066,18 @@ TEST(a_draw_refuses_a_constant_range_it_cannot_serve_by_name) {
     Bindings odd;
     odd.buffers = {Binding{colour.get(), 2}};
     refusedWith(p, odd, "tri_cflat_fs_air: buffer 0: offset 2 is not a multiple of 4 inside it");
-    // the padded 64-byte range running off the object's pages: a buffer as long as its pages, bound 16 bytes before the end
+    // a padded 64-byte range at the tail of a page (16 bytes left, CPU-accessible) succeeds via zero-padded direct load;
+    // a binding at the very end (0 bytes left) is still refused by name
     auto page = newBuffer(*r.gpu, colour->bo().size(), &why);
+    {
+        Bindings tailOk;
+        tailOk.buffers = {Binding{page.get(), page->bo().size() - 16}};
+        Encoded e(r, p, pass, wholeDraw(), render::Options{}, Bindings{}, tailOk);
+        CHECK(e.ok);
+    }
     Bindings tail;
-    tail.buffers = {Binding{page.get(), page->bo().size() - 16}};
-    refusedWith(p, tail, "tri_cflat_fs_air reads 64 bytes at 0 of constant buffer 0; 16 are bound and 16 mapped behind the offset");
+    tail.buffers = {Binding{page.get(), page->bo().size()}};
+    refusedWith(p, tail, "tri_cflat_fs_air reads 64 bytes at 0 of constant buffer 0; 0 are bound and 0 mapped behind the offset");
     // a range past the stage's constlen (the twin of the constlen the fixture carries)
     Program short_ = p;
     short_.fs.k.constlen = 0;

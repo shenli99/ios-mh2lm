@@ -1108,7 +1108,28 @@ uint32_t cacheCrc32(const uint8_t* data, size_t len) {
 bool ensureDir(const std::string& path, mode_t mode) {
     struct stat st{};
     if (stat(path.c_str(), &st) == 0) return S_ISDIR(st.st_mode);
-    return mkdir(path.c_str(), mode) == 0 || (stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
+    if (mkdir(path.c_str(), mode) == 0) {
+        (void)chmod(path.c_str(), mode);
+        return true;
+    }
+    return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+std::string resolveSeedDir(const std::string& primaryDir) {
+    const char* env = getenv("HAKIOS_METAL_CACHE_SEED");
+    if (env != nullptr && env[0] != '\0' && strcmp(env, "0") != 0 && strcmp(env, "off") != 0) {
+        if (primaryDir != env) return std::string(env);
+    }
+#ifdef __APPLE__
+    static const char* kSharedCache = "/private/var/db/hakios-metal-cache";
+    if (primaryDir != kSharedCache) {
+        struct stat st{};
+        if (stat(kSharedCache, &st) == 0 && S_ISDIR(st.st_mode) && access(kSharedCache, R_OK | X_OK) == 0) {
+            return std::string(kSharedCache);
+        }
+    }
+#endif
+    return {};
 }
 
 std::string resolveCacheDir() {
@@ -1241,12 +1262,14 @@ struct CacheLocation {
     std::string root;
     std::string bucket;
     std::string file;
+    std::string seedFile;
 };
 
 CacheLocation buildCacheLocation(uint32_t kindTag, const char* ext, const void* bitcode, size_t size,
                                  const FunctionConstants& constants, uint32_t iboBase, const KnownBuffer* known) {
     const std::string dir = resolveCacheDir();
-    if (dir.empty()) return {};
+    const std::string seedDir = resolveSeedDir(dir);
+    if (dir.empty() && seedDir.empty()) return {};
     uint64_t h[2] = {0xcbf29ce484222325ull, 0x84222325cbf29ce4ull};
     auto mix = [&](const void* p, size_t n) {
         for (size_t i = 0; i < n; i++) {
@@ -1282,14 +1305,19 @@ CacheLocation buildCacheLocation(uint32_t kindTag, const char* ext, const void* 
     char name[64];
     snprintf(name, sizeof(name), "%016llx%016llx.%s", (unsigned long long)h[0], (unsigned long long)h[1], ext);
     CacheLocation loc;
-    loc.root = dir;
-    loc.bucket = dir + "/" + sub;
-    loc.file = loc.bucket + "/" + name;
+    if (!dir.empty()) {
+        loc.root = dir;
+        loc.bucket = dir + "/" + sub;
+        loc.file = loc.bucket + "/" + name;
+    }
+    if (!seedDir.empty()) {
+        loc.seedFile = seedDir + "/" + sub + "/" + name;
+    }
     return loc;
 }
 
 bool cacheWriteAtomically(const CacheLocation& loc, uint32_t magic, const std::string& payload) {
-    if (loc.file.empty() || !ensureDir(loc.root, 0777) || !ensureDir(loc.bucket, 0777)) return false;
+    if (loc.file.empty() || !ensureDir(loc.root, 01777) || !ensureDir(loc.bucket, 01777)) return false;
     const uint32_t header[4] = {
         magic,
         kCacheSchemaVersion,
@@ -1307,6 +1335,7 @@ bool cacheWriteAtomically(const CacheLocation& loc, uint32_t magic, const std::s
                     fwrite(payload.data(), 1, payload.size(), f) == payload.size() &&
                     fflush(f) == 0;
     const bool closed = fclose(f) == 0;
+    if (ok && closed) (void)chmod(tmp.c_str(), 0644);
     if (!ok || !closed || rename(tmp.c_str(), loc.file.c_str()) != 0) {
         unlink(tmp.c_str());
         return false;
@@ -1506,6 +1535,9 @@ std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std
     if (!cached.file.empty()) {
         if (std::unique_ptr<CompiledKernel> ck = kernelCacheLoad(cached.file)) return ck;
     }
+    if (!cached.seedFile.empty()) {
+        if (std::unique_ptr<CompiledKernel> ck = kernelCacheLoad(cached.seedFile)) return ck;
+    }
     Translation t;
     if (!translate(bitcode, size, t, why, constants)) return nullptr;
     if (t.nir->info.stage != MESA_SHADER_COMPUTE) {
@@ -1544,6 +1576,9 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
     const CacheLocation cached = buildCacheLocation(kStageCacheMagic, "stage", bitcode, size, constants, iboBase, known);
     if (!cached.file.empty()) {
         if (std::unique_ptr<CompiledStage> s = stageCacheLoad(cached.file)) return s;
+    }
+    if (!cached.seedFile.empty()) {
+        if (std::unique_ptr<CompiledStage> s = stageCacheLoad(cached.seedFile)) return s;
     }
     std::unique_ptr<CompiledStage> with = compileStageOnce(bitcode, size, why, constants, iboBase, known);
     std::unique_ptr<CompiledStage> chosen;

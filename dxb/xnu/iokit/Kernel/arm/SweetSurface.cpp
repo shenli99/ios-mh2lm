@@ -437,6 +437,8 @@ sweet_surface_alloc(void)
 	s->scanoutPoolSlot = -1;
 	s->drawn = 0u;
 	s->gpuDirty = 0u;
+	s->cpuDirty = 0u;
+	s->cleanSeed = 0u;
 	s->origPixelFormat = 0u;
 	s->purgeable = 0u;
 	s->state = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
@@ -1176,7 +1178,7 @@ sweet_surface_held(IOLock *lock, OSArray *refs, uint32_t id)
 }
 
 IOReturn
-IOSurfaceRootUserClient::trapLock(void *id, __unused void *options, void *seedOut,
+IOSurfaceRootUserClient::trapLock(void *id, void *options, void *seedOut,
     void *, void *, void *)
 {
 	SweetSurface *s = sweet_surface_held(fLock, fRefs, (uint32_t)(uintptr_t)id);
@@ -1193,6 +1195,10 @@ IOSurfaceRootUserClient::trapLock(void *id, __unused void *options, void *seedOu
 		}
 		__atomic_store_n(&s->gpuDirty, 0u, __ATOMIC_RELEASE);
 	}
+	const bool writable = !((uintptr_t)options & kIOSurfaceLockReadOnly);
+	if (writable) {
+		__atomic_store_n(&s->cpuDirty, 1u, __ATOMIC_RELEASE);
+	}
 	IOReturn ret = sweet_surface_seed_out(s, seedOut, false);
 	s->release();
 	return ret;
@@ -1207,9 +1213,13 @@ IOSurfaceRootUserClient::trapUnlock(void *id, void *options, void *seedOut,
 		return kIOReturnNotFound;
 	}
 	const bool writable = !((uintptr_t)options & kIOSurfaceLockReadOnly);
-	/* Note: bumping seed triggers a single dc civac in IOQcomAdrenoUserClient::handleGemSubmit
-	 * right before GPU reads, avoiding redundant double cache flushes on WebKit tiles. */
+	/* Note: bumping seed + setting cpuDirty triggers a single dc civac in
+	 * IOQcomAdrenoUserClient::handleGemSubmit right before GPU reads,
+	 * avoiding redundant double or per-frame cache flushes on WebKit tiles. */
 	IOReturn ret = sweet_surface_seed_out(s, seedOut, writable);
+	if (writable && ret == kIOReturnSuccess) {
+		__atomic_store_n(&s->cpuDirty, 1u, __ATOMIC_RELEASE);
+	}
 	s->release();
 	return ret;
 }

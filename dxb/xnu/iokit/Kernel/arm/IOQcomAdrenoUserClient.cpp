@@ -394,6 +394,39 @@ IOQcomAdrenoUserClient::hwSurfaceSeed(void *surfaceOpaque)
 #endif
 }
 
+bool
+IOQcomAdrenoUserClient::hwSurfaceTakeCpuDirty(void *surfaceOpaque, uint32_t *seedOut)
+{
+#if !defined(SWEET_GPU_HOST_TEST)
+	if (!surfaceOpaque) {
+		if (seedOut) *seedOut = 0u;
+		return false;
+	}
+	SweetSurface *s = (SweetSurface *)surfaceOpaque;
+	uint32_t dirty = __atomic_exchange_n(&s->cpuDirty, 0u, __ATOMIC_ACQ_REL);
+	uint32_t curSeed = s->seedValue();
+	if (seedOut) *seedOut = curSeed;
+	uint32_t cleaned = __atomic_load_n(&s->cleanSeed, __ATOMIC_ACQUIRE);
+	return (dirty != 0u) || (curSeed != cleaned);
+#else
+	if (seedOut) *seedOut = hwSurfaceSeed(surfaceOpaque);
+	return false;
+#endif
+}
+
+void
+IOQcomAdrenoUserClient::hwSurfaceMarkCpuClean(void *surfaceOpaque, uint32_t seed)
+{
+#if !defined(SWEET_GPU_HOST_TEST)
+	if (surfaceOpaque) {
+		SweetSurface *s = (SweetSurface *)surfaceOpaque;
+		__atomic_store_n(&s->cleanSeed, seed, __ATOMIC_RELEASE);
+	}
+#else
+	(void)surfaceOpaque; (void)seed;
+#endif
+}
+
 void
 IOQcomAdrenoUserClient::hwReleaseSurface(void *surfaceOpaque)
 {
@@ -794,13 +827,22 @@ IOQcomAdrenoUserClient::handleGemSubmit(QcomGpuGemSubmit *req)
 			continue; /* nx789j: track fence/surface only, skip cache clean */
 		}
 		if (b->surfaceOpaque != NULL) {
-			uint32_t curSeed = hwSurfaceSeed(b->surfaceOpaque);
-			bool stale = (curSeed != b->seed) || b->seen ||
-			    (nowNs >= b->pushedNs && (nowNs - b->pushedNs) >= (uint64_t)kQcomGpuSurfacePushMs * 1000000ULL);
-			if (stale && b->cpuVa && b->flushSize > 0ULL) {
+			uint32_t curSeed = 0u;
+			bool surfDirty = hwSurfaceTakeCpuDirty(b->surfaceOpaque, &curSeed);
+#if defined(SWEET_GPU_HOST_TEST)
+			(void)surfDirty;
+			bool needClean = (curSeed != b->seed) || b->seen;
+#else
+			bool needClean = surfDirty || b->seen;
+#endif
+			if (needClean && b->cpuVa && b->flushSize > 0ULL) {
 				hwCleanCpuCache(b->cpuVa, (size_t)b->flushSize);
+				hwSurfaceMarkCpuClean(b->surfaceOpaque, curSeed);
 				b->seed     = curSeed;
 				b->seen     = false;
+				b->pushedNs = nowNs;
+			} else if (curSeed != b->seed) {
+				b->seed     = curSeed;
 				b->pushedNs = nowNs;
 			}
 		} else if ((b->flags & kQcomBoFlagHost) != 0u) {
@@ -849,7 +891,7 @@ IOQcomAdrenoUserClient::handleGemSubmit(QcomGpuGemSubmit *req)
 			QcomGpuBoSlot *b = lookupBufferLocked(bos[i].handle);
 			if (b) {
 				b->fence = fence;
-				if (b->surfaceOpaque != NULL) {
+				if (b->surfaceOpaque != NULL && (bos[i].flags & kMsmSubmitBoWrite) != 0u) {
 					hwAttachSurfaceDrawn(b->surfaceOpaque, fence);
 				}
 			}

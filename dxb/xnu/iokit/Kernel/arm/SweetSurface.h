@@ -44,6 +44,8 @@ public:
 	int8_t                    scanoutPoolSlot; /* D2b: pre-reserved ZC pool slot, or -1 */
 	volatile uint32_t         drawn;           /* G3: latest GPU fence writing this surface (0 = idle) */
 	volatile uint32_t         gpuDirty;        /* G6: GPU wrote DRAM since last CPU D-cache invalidate */
+	volatile uint32_t         cpuDirty;        /* G6: CPU locked/wrote surface since last GPU D-cache clean */
+	volatile uint32_t         cleanSeed;       /* G6: latest seed already flushed to DRAM for GPU */
 	uint32_t                  origPixelFormat; /* diagnostic: requested format before downgrade */
 	uint32_t                  purgeable;       /* IOSurfaceSetPurgeable state */
 

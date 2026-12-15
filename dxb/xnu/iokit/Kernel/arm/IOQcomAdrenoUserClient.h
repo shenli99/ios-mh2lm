@@ -118,6 +118,8 @@ public:
 	virtual IOReturn hwLookupSurface(uint32_t surfaceId, QcomGpuSurfaceMeta *metaOut);
 	virtual void     hwAttachSurfaceDrawn(void *surfaceOpaque, uint32_t fence);
 	virtual uint32_t hwSurfaceSeed(void *surfaceOpaque);
+	virtual bool     hwSurfaceTakeCpuDirty(void *surfaceOpaque, uint32_t *seedOut);
+	virtual void     hwSurfaceMarkCpuClean(void *surfaceOpaque, uint32_t seed);
 	virtual void     hwReleaseSurface(void *surfaceOpaque);
 	virtual void     hwCleanCpuCache(const void *va, size_t len);
 	virtual uint64_t hwNowContinuousNs(void);
