@@ -1204,6 +1204,8 @@ SweetMDSS::readyAction(OSObject *owner,void *,void *,void *,void *)
  if (self->lifecycleBlocked()) return kIOReturnBusy;
  if (!self->fAccepting || self->isInactive()) return kIOReturnNotReady;
  if (self->dsiBusy()) return kIOReturnBusy;
+ if (self->fLifecycleLineage && !self->dsiClockContextReady())
+  return self->fDisplayClientState==ClientsBoot ? kIOReturnBusy : kIOReturnNotReady;
  return self->managedAccessReady() && !self->fDsiPoisoned && self->dp_failed<3 && self->dp_clocks_on() &&
      (!self->fClockEnabled || self->localClocksReady()) ? kIOReturnSuccess : kIOReturnNotReady;
 }
@@ -1242,6 +1244,8 @@ SweetMDSS::writeAction(OSObject *owner,void *words,void *n,void *typedBrightness
  if (self->dsiBusy()) return kIOReturnBusy;
  if (!self->managedAccessReady()) return kIOReturnNotReady;
  if (self->fScanoutState==SweetScanoutQuiescing || self->fScanoutState==SweetScanoutSubmitted) return kIOReturnBusy;
+ if (self->fLifecycleLineage && !self->dsiClockContextReady())
+  return self->fDisplayClientState==ClientsBoot ? kIOReturnBusy : kIOReturnNotReady;
  if (!self->dp_clocks_on() || (self->fClockEnabled && !self->localClocksReady())) {
   SWEET_LOG_WARN("SWEET MDSS: dcs skipped: MDSS clock gate not met\n");
   return kIOReturnNotReady;
@@ -1505,7 +1509,7 @@ SweetMDSS::dp_poll(vm_offset_t base, uint32_t off, uint32_t mask, uint32_t want,
 int
 SweetMDSS::dp_dcs_write(vm_offset_t intf, vm_offset_t dsi, const uint32_t *words, unsigned count, bool idleOnly, bool hs)
 {
-	if ((fLifecycleLineage && (!fDsiPrepared || !fDsiBuffer || fDsiTransferEngine || fDsiPoisoned)) ||
+	if ((fLifecycleLineage && (!fDsiPrepared || !fDsiBuffer || fDsiTransferEngine || fDsiPoisoned || !dsiClockContextReady())) ||
 	    ((dp_rd(dsi, 0x004) & (fLifecycleLineage ? 3u : 7u)) != (fLifecycleLineage ? 1u : 5u)) || dp_rd(dsi, 0x15c) != 0 || (dp_rd(dsi, 0x110) & (1u << 24))) {
 		SWEET_LOG_ERROR("SWEET MDSS: dcs: DSI not in the expected state (ctrl %#x fifo %#x irq %#x)\n",
 		    dp_rd(dsi, 0x004), dp_rd(dsi, 0x15c), dp_rd(dsi, 0x110));
@@ -1515,6 +1519,7 @@ SweetMDSS::dp_dcs_write(vm_offset_t intf, vm_offset_t dsi, const uint32_t *words
 	dp_wr(intf, 0x288, sync & ~(1u << 20));         /* no new TE kickoff */
 	dp_wr(intf, 0x2b4, 0);                          /* autorefresh off */
 	int rc = 0;
+	bool acquired = false;
 	uint32_t dma=0,length=0,trigger=0,irq=0,status=0,ack=0;
 	const uint32_t statuses=0x51115501u;
 	/* F2 commands cannot depend on TE/line progress from a panel that may
@@ -1536,6 +1541,7 @@ SweetMDSS::dp_dcs_write(vm_offset_t intf, vm_offset_t dsi, const uint32_t *words
 		goto restore;
 	}
 	if (!acquireDSITransfer()) { rc=-1;goto restore; }
+	acquired = true;
 	dma = dp_rd(dsi, 0x03c); length = dp_rd(dsi, 0x04c); trigger = dp_rd(dsi, 0x084);
 	/* W1C only the DMA/BTA status bits. */
 	dp_wr(dsi, 0x110, (dp_rd(dsi, 0x110) & ~statuses) | 1u | (1u << 20));
@@ -1587,8 +1593,12 @@ SweetMDSS::dp_dcs_write(vm_offset_t intf, vm_offset_t dsi, const uint32_t *words
         }
 	}
 restore:
-	if (!releaseDSITransfer() || (fLifecycleLineage &&
-	    (fDsiPoisoned || !dsiClockContextReady()))) return rc ? rc : -4;
+	if (acquired) {
+		if (!releaseDSITransfer() || (fLifecycleLineage &&
+		    (fDsiPoisoned || !dsiClockContextReady()))) return rc ? rc : -4;
+	} else if (fLifecycleLineage && (fDsiPoisoned || !dp_clocks_on())) {
+		return rc ? rc : -4;
+	}
 	dp_wr(intf, 0x288, sync);
 	dp_wr(intf, 0x2b4, refresh);
 	return rc;

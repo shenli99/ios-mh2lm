@@ -1168,6 +1168,36 @@ int main(){
  puts("PASS: stage2 actual provider, 20 quiesce/busy/stale-done/fresh-done/flush/IRQ/readback/fault/stop/free cases; submitted pools remain pinned through service free until simulated reboot");
  ownMode=0;
  assert(!rawBlocks&&!liveMaps);irqMode=0;irqMMIO=false;
+ // Early ClientsBoot CoreBrightness (before 35s takeover) must return kIOReturnBusy
+ // with ZERO intf1 TE/autorefresh mutations so ABL display scanout never freezes.
+ {
+  auto *eb = make(nub);
+  resetRegs();
+  regs[bases[4]+0x288] = 0x180088u;
+  regs[bases[4]+0x2b4] = 0x80000001u;
+  eb->fLifecycleLineage = true;
+  eb->fDisplayClientState = SweetMDSS::ClientsBoot;
+  eb->fPanelDSIClock = 0; eb->fMdpClock = 0;
+  eb->fDsiPrepared = true;
+  eb->fDsiBuffer = reinterpret_cast<IOBufferMemoryDescriptor*>(1);
+  eb->fDsiPoisoned = false; eb->dp_failed = 0;
+  trace.clear();
+  assert(eb->brightnessReady() == kIOReturnBusy);
+  assert(eb->setBrightness(2374) == kIOReturnBusy);
+  assert(regs[bases[4]+0x288] == 0x180088u && regs[bases[4]+0x2b4] == 0x80000001u);
+  assert(eb->dp_failed == 0 && !eb->fDsiPoisoned);
+  for (auto &op : trace) assert(!op.write);
+  const uint32_t bw[2] = {0xc0390003u, 0xff460951u};
+  assert(eb->dp_dcs_write(bases[4], bases[6], bw, 2, false, true) == -1);
+  assert(regs[bases[4]+0x288] == 0x180088u && regs[bases[4]+0x2b4] == 0x80000001u);
+  assert(!eb->fDsiPoisoned);
+  eb->fDisplayClientState = SweetMDSS::ClientsOff;
+  assert(eb->brightnessReady() == kIOReturnNotReady);
+  assert(eb->setBrightness(2374) == kIOReturnNotReady);
+  eb->fDsiPrepared = false; eb->fDsiBuffer = nullptr; eb->fLifecycleLineage = false;
+  eb->stop(nub); eb->release();
+  assert(!rawBlocks&&!liveMaps);
+ }
  nub->release();assert(live==0);
  puts("PASS: actual service/client; legacy DCS traces, F2 short packets/LP, idempotence, frozen TE, recovery/unknown state, independent fault budgets, gates/stop, F3 IRQ/probe/ACK/mailbox/storm/watchdog/OFF/termination, F3 read-only snapshots/decoding/bounds/clock admission/default compatibility, F4 typed read-only scanout/security/SMMU inspection, unknown/ambiguous layout rejection and zero live objects");
 }

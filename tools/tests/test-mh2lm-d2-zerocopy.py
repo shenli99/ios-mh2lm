@@ -111,6 +111,7 @@ extern "C" {
 int sweet_console_muted=0;
 int sweet_rsc_enter_display_sleep(void){return 0;}
 int sweet_rsc_exit_display_sleep(void){return 0;}
+void sweet_icnss_on_display_sleep(bool){}
 void CleanPoC_DcacheRegion(vm_offset_t va,size_t len){++cleanCalls;lastCleanVA=va;lastCleanLen=len;}
 }
 struct OSObject {
@@ -201,9 +202,11 @@ struct IOUserClient : IOService {
 };
 struct SweetSurface : OSObject {
  uint32_t id=1,width=1125,height=2436,bytesPerRow=4608,pixelFormat=0x42475241,bytesPerElement=4,elementWidth=1,elementHeight=1,planeCount=0;
+ uint32_t drawn=0;
  uint64_t offset=0,allocSize=4608u*2436u,scanoutPhysAddr=0;
  IOMemoryDescriptor*memory=nullptr;
  std::vector<uint8_t> pixels;
+ bool waitDrawn(uint32_t){return true;}
  SweetSurface(uint32_t sid=1,uint64_t pa=0){
   id=sid; scanoutPhysAddr=pa; memory=new IOMemoryDescriptor; memory->length=allocSize; pixels.resize(allocSize,0x42);
  }
