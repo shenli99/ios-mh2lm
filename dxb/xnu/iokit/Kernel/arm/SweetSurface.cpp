@@ -84,8 +84,8 @@ static uint32_t      sweet_surface_creates_logged;
 static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
 static volatile SInt32 sweet_surface_zc_count;  /* D2: live contiguous scanout surfaces */
 #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
-#define SWEET_SURFACE_ZC_MAX            4
-#define SWEET_SURFACE_ZC_POOL_SLOTS     2
+#define SWEET_SURFACE_ZC_MAX            3
+#define SWEET_SURFACE_ZC_POOL_SLOTS     3
 #define SWEET_SURFACE_ZC_POOL_BYTES     11239424u /* 686 x 16 KiB: exact 1125x2436 BGRA bpr=4608 */
 #define SWEET_SURFACE_ZC_FORMAT_BGRA    0x42475241u
 #define SWEET_SURFACE_ZC_MIN_BYTES      (4608u * 2436u)
@@ -179,9 +179,9 @@ sweet_surface_init_zc_pool(void)
 			++allocated;
 		}
 	}
-	SWEET_LOG_INFO("SWEET SURF ZC: planID=D2b phase=pool-init slots=%u/%u slot0=%#llx slot1=%#llx bytes=%u\n",
+	SWEET_LOG_INFO("SWEET SURF ZC: planID=D2b phase=pool-init slots=%u/%u slot0=%#llx slot1=%#llx slot2=%#llx bytes=%u\n",
 	    allocated, SWEET_SURFACE_ZC_POOL_SLOTS,
-	    sweet_zc_pool[0].phys, sweet_zc_pool[1].phys, SWEET_SURFACE_ZC_POOL_BYTES);
+	    sweet_zc_pool[0].phys, sweet_zc_pool[1].phys, sweet_zc_pool[2].phys, SWEET_SURFACE_ZC_POOL_BYTES);
 }
 
 static IOBufferMemoryDescriptor *
@@ -218,18 +218,11 @@ sweet_surface_alloc_zc(SweetSurface *s)
 			return pooled;
 		}
 	}
-	/* Fallback: dynamic <4 GiB contiguous allocation for extra fullscreen surfaces. */
-	uint64_t pa = 0;
-	IOBufferMemoryDescriptor *mem = sweet_surface_alloc_contig32(s->allocSize, &pa);
-	if (mem == NULL) {
-		OSDecrementAtomic(&sweet_surface_zc_count);
-		return NULL;
-	}
-	s->scanoutPhysAddr = pa;
-	s->scanoutPrepared = true;
-	s->scanoutPoolSlot = -1;
-	s->drawn = 0u;
-	return mem;
+	/* Never invoke dynamic vm_page_find_contiguous(686) at runtime: once all pre-reserved
+	 * early-boot ZC scanout slots are occupied, offscreen fullscreen surfaces must immediately
+	 * fall back to fast non-contiguous pages instead of triggering 60ms+ zone_gc stalls! */
+	OSDecrementAtomic(&sweet_surface_zc_count);
+	return NULL;
 }
 
 OSDefineMetaClassAndStructors(SweetSurface, OSObject);
