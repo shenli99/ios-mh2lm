@@ -1,0 +1,168 @@
+// tri_flat_fs_air: hakios::metal::Stage fixture, generated for Adreno 640 (chip id 0x06040001, a6xx_gen2).
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include "hakios-metal/render.hpp"
+
+namespace hakios::metal::kernels {
+
+constexpr uint32_t tri_flat_fs_air_words[] = {
+    0x3e008081, 0x204cc000, 0x3e808081, 0x204cc001,
+    0x3f008081, 0x204cc002, 0x3f800000, 0x204cc003,
+    0x00000000, 0x03000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000,
+    0x00000000, 0x00000000, 0x00000000, 0x00000000,
+};
+
+constexpr Stage tri_flat_fs_air = {
+    /* .k = */ {
+        /* .words = */ tri_flat_fs_air_words,
+        /* .numWords = */ 32,
+        /* .instrlen = */ 1,
+        /* .constlen = */ 0,
+        /* .maxReg = */ 0,
+        /* .maxHalfReg = */ -1,
+        /* .doubleThreadsize = */ true,
+        /* .mergedRegs = */ true,
+        /* .earlyPreamble = */ false,
+        /* .branchstackHw = */ 0,
+        /* .sharedSize = */ 0,
+        /* .pvtmemSize = */ 0,
+        /* .pvtmemPerWave = */ false,
+        /* .localSize = */ {0, 0, 0},
+        /* .localSizeVariable = */ false,
+        /* .localIdRegid = */ 0xfc,
+        /* .workGroupIdRegid = */ 0xfc,
+        /* .immediates = */ nullptr,
+        /* .numImmediates = */ 0,
+        /* .immediatesOffsetVec4 = */ 0,
+        /* .driverParamsOffsetVec4 = */ -1,
+        /* .numUbos = */ 0,
+        /* .numSsbos = */ 0,
+        /* .numIbos = */ 0,
+        /* .numSamp = */ 0,
+        /* .uboRanges = */ {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}},
+        /* .numUboRanges = */ 0,
+        /* .numBufs = */ 0,
+        /* .bufs = */ {{0, 0xff}, {0, 0xff}, {0, 0xff}, {0, 0xff}},
+        /* .numwgConstRegid = */ 0xff,
+        /* .constantDataOffset = */ 0,
+        /* .constantDataSize = */ 0,
+        /* .name = */ "tri_flat_fs_air",
+        /* .source = */ R"ir3(; tri_flat_fs, the AIR side of the first draw's fragment function: the LLVM IR
+; a Metal compiler would emit for
+;
+;     fragment float4 tri_flat_fs()
+;     {
+;       return float4(32.0 / 255.0, 64.0 / 255.0, 128.0 / 255.0, 1.0);   // [[color(0)]]
+;     }
+;
+; Hand-written, ours, MIT: nothing in it comes from Apple. Only the SHAPE of
+; the metadata is Apple's convention -- the air.fragment node and the
+; air.render_target output node (target 0, dual-source index 0) as QuartzCore's
+; path_blit_frag_lpf spells them; the input list is empty, as a function with
+; no parameters has it.
+;
+; The colour is a literal and not a `constant float4&`: the first draw binds no
+; buffer in either stage (the contract's first decision, hakios-metal 4c8c901),
+; so this FS has constlen 0 and pushes nothing. The four values are exactly the
+; RGBA8Unorm bytes 0x20, 0x40, 0x80, 0xff after the hardware's round-to-nearest
+; (n/255 for integral n is reproduced by UNORM conversion without ambiguity), so
+; the probe compares pixels for equality and not within a tolerance. The
+; literals are written in LLVM's hex form because 32/255 has no exact decimal
+; spelling as a float: 0x3FC0101020000000 is the float nearest 0.12549019607843137
+; (bits 0x3e008081), 0x3FD0101020000000 the one nearest 0.25098039215686274
+; (0x3e808081), 0x3FE0101020000000 the one nearest 0.5019607843137255 (0x3f008081).
+;
+;   llvm-as tri_flat_fs.ll -o tri_flat_fs.bc
+;   air2nir tri_flat_fs.bc
+;   air2nir --interface tri_flat_fs.bc
+;   ir3_compiler --chip-id 0x06030500 tri_flat_fs.bc
+
+source_filename = "tri_flat_fs"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64-apple-ios16.5.0"
+
+define <4 x float> @tri_flat_fs() local_unnamed_addr {
+  ret <4 x float> <float 0x3FC0101020000000, float 0x3FD0101020000000, float 0x3FE0101020000000, float 1.000000e+00>
+}
+
+!air.version = !{!0}
+!air.language_version = !{!1}
+!air.fragment = !{!2}
+
+!0 = !{i32 2, i32 5, i32 0}
+!1 = !{!"Metal", i32 3, i32 0, i32 0}
+!2 = !{ptr @tri_flat_fs, !3, !5}
+!3 = !{!4}
+!4 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!5 = !{}
+)ir3",
+        /* .textures = */ {
+            {0, 0, 0, 0, 0, 0, 0, 0, 0},
+            {0, 0, 0, 0, 0, 0, 0, 0, 0},
+            {0, 0, 0, 0, 0, 0, 0, 0, 0},
+            {0, 0, 0, 0, 0, 0, 0, 0, 0},
+            {0, 0, 0, 0, 0, 0, 0, 0, 0},
+            {0, 0, 0, 0, 0, 0, 0, 0, 0},
+            {0, 0, 0, 0, 0, 0, 0, 0, 0},
+            {0, 0, 0, 0, 0, 0, 0, 0, 0},
+            {0, 0, 0, 0, 0, 0, 0, 0, 0},
+            {0, 0, 0, 0, 0, 0, 0, 0, 0},
+            {0, 0, 0, 0, 0, 0, 0, 0, 0},
+            {0, 0, 0, 0, 0, 0, 0, 0, 0},
+            {0, 0, 0, 0, 0, 0, 0, 0, 0},
+            {0, 0, 0, 0, 0, 0, 0, 0, 0},
+            {0, 0, 0, 0, 0, 0, 0, 0, 0},
+            {0, 0, 0, 0, 0, 0, 0, 0, 0},
+        },
+        /* .numTextureSlots = */ 0,
+        /* .samplerMask = */ 0x0,
+        /* .constantDataUbo = */ 0,
+    },
+    /* .kind = */ 1,
+    /* .pad0 = */ {0, 0, 0},
+    /* .inputs = */ {
+        {56, 0xfc, 0x3, 0, 1, 0, 0, 0},
+    },
+    /* .numInputs = */ 1,
+    /* .outputs = */ {
+        {4, 0x00, 0, 0},
+    },
+    /* .numOutputs = */ 1,
+    /* .numAttributes = */ 0,
+    /* .vertexIdRegid = */ 0xfc,
+    /* .instanceIdRegid = */ 0xfc,
+    /* .positionRegid = */ 0xfc,
+    /* .pointSizeRegid = */ 0xfc,
+    /* .clipMask = */ 0x0, /* .cullMask = */ 0x0, /* .writesLayer = */ 0, /* .writesViewport = */ 0,
+    /* .totalIn = */ 0,
+    /* .fragCoordRegid = */ 0xfc,
+    /* .fragcoordCompmask = */ 0x0,
+    /* .pad1 = */ {0, 0, 0},
+    /* .ijRegid = */ {0xfc, 0xfc, 0xfc, 0xfc, 0xfc, 0xfc, 0xfc},
+    /* .faceRegid = */ 0xfc,
+    /* .sampleIdRegid = */ 0xfc, /* .sampleMaskInRegid = */ 0xfc,
+    /* .colorRegid = */ {0x00, 0xfc, 0xfc, 0xfc, 0xfc, 0xfc, 0xfc, 0xfc},
+    /* .colorHalf = */ {0, 0, 0, 0, 0, 0, 0, 0},
+    /* .numColorOutputs = */ 1,
+    /* .depthRegid = */ 0xfc, /* .sampleMaskRegid = */ 0xfc, /* .stencilRefRegid = */ 0xfc,
+    /* .writesPos = */ 0, /* .writesSmask = */ 0, /* .writesStencilref = */ 0, /* .dualSrcBlend = */ 0,
+    /* .hasKill = */ 0, /* .perSamp = */ 0, /* .readsPrimid = */ 0, /* .fbRead = */ 0,
+    /* .needPixlod = */ 0, /* .needFullQuad = */ 0,
+    /* .pad2 = */ {0, 0},
+    /* .numSamplerPrefetch = */ 0,
+    /* .prefetch = */ {
+        {0x00, 0, 0, 0x00, 0x0, 0, 0, 0},
+        {0x00, 0, 0, 0x00, 0x0, 0, 0, 0},
+        {0x00, 0, 0, 0x00, 0x0, 0, 0, 0},
+        {0x00, 0, 0, 0x00, 0x0, 0, 0, 0},
+    },
+    /* .prefetchEndOfQuad = */ 0,
+    /* .pad3 = */ {0, 0, 0},
+};
+
+} // namespace hakios::metal::kernels
