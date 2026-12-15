@@ -508,18 +508,44 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
 	s->pixelFormat = sweet_dict_u32(props, "IOSurfacePixelFormat", 0);
 	s->cacheMode = sweet_dict_u32(props, "IOSurfaceCacheMode", 0);
 	s->offset = sweet_dict_u32(props, "IOSurfaceOffset", 0);
+	/*
+	 * Downgrade wide-gamut 10-bit formats ('w30r', 'l10r', 'w30R', 'b3a8') to
+	 * single-plane 8-bit 'BGRA'. Neither our panel scanout nor HakiosMetal serves
+	 * 10-bit XR formats (MTLPixelFormat 550/554); CoreAnimation reads the created
+	 * pixelFormat/planeCount back from the surface and renders BGRA8Unorm (80).
+	 */
+	bool onePlane = false;
+	if (s->pixelFormat == 0x77333072u /* 'w30r' */ ||
+	    s->pixelFormat == 0x6c313072u /* 'l10r' */ ||
+	    s->pixelFormat == 0x77333052u /* 'w30R' */) {
+		s->pixelFormat = SWEET_SURFACE_ZC_FORMAT_BGRA;
+		s->bytesPerElement = 4;
+	} else if (s->pixelFormat == 0x62336138u /* 'b3a8' */) {
+		s->pixelFormat = SWEET_SURFACE_ZC_FORMAT_BGRA;
+		s->bytesPerElement = 4;
+		onePlane = true;
+	}
 	if (s->width > SWEET_SURFACE_MAX_DIM || s->height > SWEET_SURFACE_MAX_DIM ||
 	    s->bytesPerElement > 64 || s->elementWidth == 0 || s->elementHeight == 0) {
 		return kIOReturnBadArgument;
 	}
-	s->bytesPerRow = sweet_dict_u32(props, "IOSurfaceBytesPerRow",
-	    sweet_row_bytes(s->width, s->elementWidth, s->bytesPerElement));
+	s->bytesPerRow = onePlane ? sweet_row_bytes(s->width, s->elementWidth, s->bytesPerElement) :
+	    sweet_dict_u32(props, "IOSurfaceBytesPerRow",
+	        sweet_row_bytes(s->width, s->elementWidth, s->bytesPerElement));
+	/* Match MDSS D2 zero-copy scanout stride (4608 B, 64-byte aligned) for fullscreen
+	 * 1125x2436 single-plane BGRA surfaces (CoreAnimation Metal requests 4544 B). */
+	if (s->width == 1125u && s->height == 2436u &&
+	    s->pixelFormat == SWEET_SURFACE_ZC_FORMAT_BGRA &&
+	    s->bytesPerElement == 4u && s->elementWidth == 1u && s->elementHeight == 1u &&
+	    s->offset == 0u && s->bytesPerRow >= 4500u && s->bytesPerRow < 4608u) {
+		s->bytesPerRow = 4608u;
+	}
 	if (s->bytesPerRow < (uint64_t)sweet_div_up(s->width, s->elementWidth) * s->bytesPerElement) {
 		return kIOReturnBadArgument;
 	}
 	end = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * sweet_div_up(s->height, s->elementHeight);
 
-	OSArray *planes = OSDynamicCast(OSArray, props->getObject("IOSurfacePlaneInfo"));
+	OSArray *planes = onePlane ? NULL : OSDynamicCast(OSArray, props->getObject("IOSurfacePlaneInfo"));
 	s->planeCount = 0;
 	if (planes != NULL) {
 		uint64_t next = s->offset;
@@ -563,7 +589,7 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
 		}
 	}
 
-	uint64_t alloc = sweet_dict_u32(props, "IOSurfaceAllocSize", 0);
+	uint64_t alloc = onePlane ? 0 : sweet_dict_u32(props, "IOSurfaceAllocSize", 0);
 	if (alloc < end) {
 		alloc = end;
 	}
