@@ -5711,10 +5711,7 @@ hm_fps_draws(void)
 	static int on = -1;
 
 	if (on < 0) {
-		char args[1024] = {0};
-		size_t size = sizeof(args) - 1;
-
-		on = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_fps=draws") != NULL;
+		on = hm_opt_has("metal_fps=draws") ? 1 : 0;
 	}
 	return on != 0;
 }
@@ -5758,6 +5755,8 @@ hm_gmem_draws(void)
 		draws = 56;
 		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (at = strstr(args, "metal_gmem_draws=")) != NULL) {
 			draws = atoi(at + strlen("metal_gmem_draws="));
+		} else if (hm_opt_has("metal_gmem_draws=0")) {
+			draws = 0;
 		}
 	}
 	return (unsigned)draws;
@@ -5818,9 +5817,7 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 				static int passesOn = -1;
 				static unsigned seen;
 				if (passesOn < 0) {
-					char args[1024] = "";
-					size_t size = sizeof(args) - 1;
-					passesOn = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_fps=passes") != NULL;
+					passesOn = hm_opt_has("metal_fps=passes") ? 1 : 0;
 				}
 				int n = passesOn ? hakios_metal_cb_pass_time(cb, 0, NULL, NULL, NULL, NULL, NULL) : 0;
 				double total = 0, us;
@@ -5860,11 +5857,9 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 				static int mainOn = -1;
 				static unsigned mainShown;
 				if (mainOn < 0) {
-					char args[1024] = "";
-					size_t size = sizeof(args) - 1;
-					mainOn = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_fps=mainpass") != NULL;
+					mainOn = hm_opt_has("metal_fps=mainpass") ? 1 : 0;
 				}
-				const BOOL main = mainOn && slowUs > 4000 && slowDraws >= 40 && mainShown < 6;
+				const BOOL main = mainOn && slowUs > 1500 && slowDraws >= 15 && mainShown < 8;
 				mainShown += main ? 1 : 0;
 				if ((slowUs > 20000 && !hm_fps.heavyShown) || few || main) {
 					hm_fps.heavyShown = YES;
