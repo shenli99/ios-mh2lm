@@ -526,6 +526,7 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
 		if (planes->getCount() > SWEET_SURFACE_MAX_PLANES) {
 			return kIOReturnBadArgument;
 		}
+		end = 0;
 		for (unsigned int i = 0; i < planes->getCount(); i++) {
 			OSDictionary *pd = OSDynamicCast(OSDictionary, planes->getObject(i));
 			struct sweet_surface_plane *p = &s->planes[i];
@@ -552,6 +553,14 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
 			}
 		}
 		s->planeCount = planes->getCount();
+		if (s->planeCount > 0) {
+			if (sweet_dict_u32(props, "IOSurfaceBytesPerElement", 0) == 0) {
+				s->bytesPerElement = s->planes[0].bytesPerElement;
+			}
+			if (sweet_dict_u32(props, "IOSurfaceBytesPerRow", 0) == 0) {
+				s->bytesPerRow = s->planes[0].bytesPerRow;
+			}
+		}
 	}
 
 	uint64_t alloc = sweet_dict_u32(props, "IOSurfaceAllocSize", 0);
