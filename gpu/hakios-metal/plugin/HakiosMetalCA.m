@@ -1670,71 +1670,60 @@ hm_ca_nearest(NSString *frag)
 		}
 	}
 	if (best == nil) {
-		/* Pass 3A/3B (G6): fast precompiled pipeline stand-in so QuartzCore never falls back to its
-		 * ~10,000-insn unspecialized uber-shader (which caused 103-114 ms GPU frame spikes on Safari).
-		 * Always keep D, A (varyings), S, L and input count identical:
-		 *   - Pass 3A: keep B identical, relax T — strongly prefer same 2-char T family (e.g. Tvdk -> Tvcm
-		 *     VibrantColorMatrix over Tcim ColorMul).
-		 *   - Pass 3B: keep T identical, relax B (e.g. TbimBdin -> TbimBcpy). */
-		for (int relaxPass = 0; relaxPass < 2 && best == nil; relaxPass++) {
-			for (NSString *candidate in hm_ca_frag_vert) {
-				if (![candidate hasPrefix:prefix] || hm_ca_variants[candidate] == nil) {
+		/* Pass 3A (G6): keep B, D, A (varyings), S, L and input count identical, relax T only
+		 * within compatible sampler families (e.g. Tvdk -> Tvcm VibrantColorMatrix in backboardd)
+		 * so backboardd avoids ~100 ms unspecialized uber-shaders. NEVER relax blend B (swapping
+		 * Bdin DestinationIn -> Bcpy Copy in WebKit.GPU punches alpha=0 holes through clipped layers!). */
+		for (NSString *candidate in hm_ca_frag_vert) {
+			if (![candidate hasPrefix:prefix] || hm_ca_variants[candidate] == nil) {
+				continue;
+			}
+			NSString *have = [candidate substringFromIndex:[prefix length]];
+			NSTextCheckingResult *h = [form firstMatchInString:have options:0 range:NSMakeRange(0, [have length])];
+			if (h == nil) continue;
+			BOOL same = YES;
+			for (NSUInteger i = 2; same && i <= 6; i++) {
+				same = [part(w, i, want) isEqualToString:part(h, i, have)];
+			}
+			if (!same) continue;
+			NSString *wantT = part(w, 1, want), *haveT = part(h, 1, have);
+			if ([wantT length] == 0 || [haveT length] == 0) continue;
+			NSInteger cost = 0;
+			if ([wantT isEqualToString:haveT]) {
+				cost += 0;
+			} else if ([wantT length] >= 2 && [haveT length] >= 2 &&
+			           [[wantT substringToIndex:2] isEqualToString:[haveT substringToIndex:2]]) {
+				cost += 100; /* same T family: e.g. Tvdk -> Tvcm */
+			} else {
+				cost += 300;
+			}
+			NSString *wantFlags = part(w, 7, want), *haveFlags = part(h, 7, have);
+			NSArray *wantIn = [part(w, 8, want) componentsSeparatedByString:@"_"], *haveIn = [part(h, 8, have) componentsSeparatedByString:@"_"];
+			if ([wantIn count] != [haveIn count]) continue;
+			for (NSUInteger i = 0; i < [wantIn count]; i++) {
+				NSString *wi = wantIn[i], *hi = haveIn[i];
+				if ([wi isEqualToString:hi]) {
 					continue;
 				}
-				NSString *have = [candidate substringFromIndex:[prefix length]];
-				NSTextCheckingResult *h = [form firstMatchInString:have options:0 range:NSMakeRange(0, [have length])];
-				if (h == nil) continue;
-				BOOL same = YES;
-				for (NSUInteger i = 3; same && i <= 6; i++) {
-					same = [part(w, i, want) isEqualToString:part(h, i, have)];
-				}
-				if (!same) continue;
-				NSString *wantT = part(w, 1, want), *haveT = part(h, 1, have);
-				NSString *wantB = part(w, 2, want), *haveB = part(h, 2, have);
-				NSInteger cost = 0;
-				if (relaxPass == 0) {
-					if (![wantB isEqualToString:haveB]) continue;
-					if ([wantT length] == 0 || [haveT length] == 0) continue;
-					if ([wantT isEqualToString:haveT]) {
-						cost += 0;
-					} else if ([wantT length] >= 2 && [haveT length] >= 2 &&
-					           [[wantT substringToIndex:2] isEqualToString:[haveT substringToIndex:2]]) {
-						cost += 100; /* same T family: e.g. Tvdk -> Tvcm */
-					} else {
-						cost += 300;
-					}
+				long lenDiff = labs((long)[hi length] - (long)[wi length]);
+				if ([wi length] >= 4 && [hi length] >= 4 &&
+				    [[wi substringToIndex:4] isEqualToString:[hi substringToIndex:4]]) {
+					cost += 15 + lenDiff;
+				} else if ([wi hasPrefix:@"Isrg"] && [hi hasPrefix:@"Isrc"]) {
+					cost += 40 + lenDiff;
 				} else {
-					if (![wantT isEqualToString:haveT]) continue;
-					cost += ([haveB length] == 0) ? 500 : 1000;
+					cost += 100 + lenDiff;
 				}
-				NSString *wantFlags = part(w, 7, want), *haveFlags = part(h, 7, have);
-				NSArray *wantIn = [part(w, 8, want) componentsSeparatedByString:@"_"], *haveIn = [part(h, 8, have) componentsSeparatedByString:@"_"];
-				if ([wantIn count] != [haveIn count]) continue;
-				for (NSUInteger i = 0; i < [wantIn count]; i++) {
-					NSString *wi = wantIn[i], *hi = haveIn[i];
-					if ([wi isEqualToString:hi]) {
-						continue;
-					}
-					long lenDiff = labs((long)[hi length] - (long)[wi length]);
-					if ([wi length] >= 4 && [hi length] >= 4 &&
-					    [[wi substringToIndex:4] isEqualToString:[hi substringToIndex:4]]) {
-						cost += 15 + lenDiff;
-					} else if ([wi hasPrefix:@"Isrg"] && [hi hasPrefix:@"Isrc"]) {
-						cost += 40 + lenDiff;
-					} else {
-						cost += 100 + lenDiff;
-					}
-				}
-				for (NSUInteger i = 0; i < [wantFlags length]; i++) {
-					cost += [haveFlags rangeOfString:[wantFlags substringWithRange:NSMakeRange(i, 1)]].location == NSNotFound ? 3 : 0;
-				}
-				for (NSUInteger i = 0; i < [haveFlags length]; i++) {
-					cost += [wantFlags rangeOfString:[haveFlags substringWithRange:NSMakeRange(i, 1)]].location == NSNotFound ? 10 : 0;
-				}
-				if (cost < bestCost || (cost == bestCost && [candidate compare:best] == NSOrderedAscending)) {
-					best = candidate;
-					bestCost = cost;
-				}
+			}
+			for (NSUInteger i = 0; i < [wantFlags length]; i++) {
+				cost += [haveFlags rangeOfString:[wantFlags substringWithRange:NSMakeRange(i, 1)]].location == NSNotFound ? 3 : 0;
+			}
+			for (NSUInteger i = 0; i < [haveFlags length]; i++) {
+				cost += [wantFlags rangeOfString:[haveFlags substringWithRange:NSMakeRange(i, 1)]].location == NSNotFound ? 10 : 0;
+			}
+			if (cost < bestCost || (cost == bestCost && [candidate compare:best] == NSOrderedAscending)) {
+				best = candidate;
+				bestCost = cost;
 			}
 		}
 	}
@@ -5859,7 +5848,7 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 				if (mainOn < 0) {
 					mainOn = hm_opt_has("metal_fps=mainpass") ? 1 : 0;
 				}
-				const BOOL main = mainOn && slowUs > 1500 && slowDraws >= 15 && mainShown < 8;
+				const BOOL main = mainOn && slowUs > 400 && slowDraws >= 5 && mainShown < 10;
 				mainShown += main ? 1 : 0;
 				if ((slowUs > 20000 && !hm_fps.heavyShown) || few || main) {
 					hm_fps.heavyShown = YES;
