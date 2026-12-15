@@ -215,8 +215,8 @@ int main() {
         assert(ioQcomCpuOsmTierForPerfClass(kIOQcomOsmPerfIdle) == kIOQcomOsmTierSleep);
         assert(ioQcomCpuOsmTierForPerfClass(kIOQcomOsmPerfBackground) == kIOQcomOsmTierIdle);
         assert(ioQcomCpuOsmTierForPerfClass(kIOQcomOsmPerfUtility) == kIOQcomOsmTierIdle);
-        assert(ioQcomCpuOsmTierForPerfClass(kIOQcomOsmPerfKernel) == kIOQcomOsmTierIdle);
         assert(ioQcomCpuOsmTierForPerfClass(kIOQcomOsmPerfNonUi) == kIOQcomOsmTierMid);
+        assert(ioQcomCpuOsmTierForPerfClass(kIOQcomOsmPerfKernel) == kIOQcomOsmTierMax);
         assert(ioQcomCpuOsmTierForPerfClass(kIOQcomOsmPerfUi) == kIOQcomOsmTierMax);
         assert(ioQcomCpuOsmTierForPerfClass(kIOQcomOsmPerfAboveUi) == kIOQcomOsmTierMax);
         assert(ioQcomCpuOsmTierForPerfClass(kIOQcomOsmPerfRealtime) == kIOQcomOsmTierMax);

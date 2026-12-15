@@ -124,12 +124,20 @@ ioQcomCpuOsmTierForPerfClass(uint32_t perfClass)
 	case 0u:
 	case kIOQcomOsmPerfIdle:
 		return kIOQcomOsmTierSleep;
-	case kIOQcomOsmPerfKernel:
 	case kIOQcomOsmPerfBackground:
 	case kIOQcomOsmPerfUtility:
 		return kIOQcomOsmTierIdle;
 	case kIOQcomOsmPerfNonUi:
 		return kIOQcomOsmTierMid;
+	/*
+	 * In XNU (sched_prim.c::thread_get_perfcontrol_class), PERFCONTROL_CLASS_KERNEL
+	 * specifically denotes > BASEPRI_FOREGROUND high-priority kernel threads
+	 * (IOWorkLoop IRQ handlers, RPMh, UFS, Touch, Display, GPU). Under AMP all
+	 * kernel_task threads run on Silver E-cores, so throttling them to 35% can
+	 * starve RPMh completion deadlines during boot; run them at Max while L3
+	 * stays decoupled at Mid.
+	 */
+	case kIOQcomOsmPerfKernel:
 	case kIOQcomOsmPerfRealtime:
 	case kIOQcomOsmPerfUi:
 	case kIOQcomOsmPerfAboveUi:
