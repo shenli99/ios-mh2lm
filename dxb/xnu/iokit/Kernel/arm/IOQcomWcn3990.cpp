@@ -1391,8 +1391,10 @@ IOQcomWcn3990::joinNetwork(const WcnJoinConfig &cfg)
 		}
 	}
 
+	/* Wi-Fi Alliance WPA3 Transition Mode spec §3.3: prefer WPA3-SAE (AKM 8) + PMF
+	 * whenever an AP advertises WPA2/3 and we have the raw passphrase. */
 	bool useSae = (target.security == kWcnSecWpa3Sae) ||
-	    (target.security == kWcnSecWpa23 && cfg.security == kWcnSecWpa3Sae && cfg.passphraseLen > 0u);
+	    (target.security == kWcnSecWpa23 && cfg.passphraseLen > 0u);
 	bool secured = (target.security == kWcnSecWpa2 || target.security == kWcnSecWpa23 ||
 	    target.security == kWcnSecWpa3Sae || cfg.hasPmk || cfg.passphraseLen > 0u);
 	bool usePmf = secured && (useSae || target.hasPmfRequired || target.hasPmfCapable);

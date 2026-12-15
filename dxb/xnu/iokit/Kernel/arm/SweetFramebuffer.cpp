@@ -513,16 +513,6 @@ AppleARMBacklight::step(OSObject *owner, IOTimerEventSource *sender)
 		done = false;
 	}
 	if (level != bl->fLevel) {
-		/* Coalesce rapid fade=0 slider drags to at most 1 write per 16 ms frame. */
-		if (done && bl->fLastWriteAbs != 0 && now >= bl->fLastWriteAbs &&
-		    (now - bl->fLastWriteAbs) < bl->fMinStepAbs) {
-			uint64_t remNs = 0;
-			absolutetime_to_nanoseconds(bl->fMinStepAbs - (now - bl->fLastWriteAbs), &remNs);
-			uint32_t remUs = (uint32_t)((remNs + 999ULL) / 1000ULL);
-			if (remUs < 1000u) remUs = 1000u;
-			sender->setTimeoutUS(remUs);
-			return;
-		}
 		int rc;
 		if (bl->fMDSS) {
 			SweetDisplayBackend *backend=bl->fBackendClient->copyBackend();

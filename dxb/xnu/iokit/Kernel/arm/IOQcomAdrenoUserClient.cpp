@@ -727,9 +727,9 @@ IOQcomAdrenoUserClient::handleGemCpuPrep(QcomGpuGemCpuPrep *req)
 	IOReturn rc = kIOReturnSuccess;
 	if (fence != 0u && (req->op & kMsmPrepNoSync) == 0u) {
 		rc = fGpu->waitFenceDeadlineNs(fence, gpuTimespecToNs(req->timeout));
-	}
-	if (rc == kIOReturnSuccess && cpuVa && flushSz > 0u) {
-		hwCleanCpuCache(cpuVa, flushSz);
+		if (rc == kIOReturnSuccess && cpuVa && flushSz > 0u) {
+			hwCleanCpuCache(cpuVa, flushSz);
+		}
 	}
 	return rc;
 }

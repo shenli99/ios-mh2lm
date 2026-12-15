@@ -1207,14 +1207,8 @@ IOSurfaceRootUserClient::trapUnlock(void *id, void *options, void *seedOut,
 		return kIOReturnNotFound;
 	}
 	const bool writable = !((uintptr_t)options & kIOSurfaceLockReadOnly);
-	if (writable) {
-		/* Flush CPU writes (e.g. WebKit CoreText glyphs) to DRAM & evict CPU lines
-		 * before bumping seed so non-coherent GPU immediately sees fresh pixels. */
-		uintptr_t kva = s->kernelAddress();
-		if (kva != 0u && s->allocSize > 0u) {
-			sweet_surface_dc_civac((const void *)kva, s->allocSize);
-		}
-	}
+	/* Note: bumping seed triggers a single dc civac in IOQcomAdrenoUserClient::handleGemSubmit
+	 * right before GPU reads, avoiding redundant double cache flushes on WebKit tiles. */
 	IOReturn ret = sweet_surface_seed_out(s, seedOut, writable);
 	s->release();
 	return ret;
