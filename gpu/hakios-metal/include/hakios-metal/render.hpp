@@ -578,7 +578,6 @@ bool encodeInPass(pm4::Stream& stream, const Program& program, const RenderPass&
                   uint64_t table, uint8_t* tableCpu, std::string* why, const Options& options = Options{}, const GmemPlan* gmem = nullptr,
                   bool afterFetch = false);
 void encodeEnd(pm4::Stream& stream, const RenderPass& pass, uint64_t table, const Options& options = Options{});
-void encodeFlush(pm4::Stream& stream, uint64_t flushTable, uint32_t seq, bool color, bool depth, bool lrz, bool cacheFlush, bool invalidateUche);
 
 // A pass with no draw: the batch start, the pass begin, the Clear's fill, the tail. What -[MTLRenderCommandEncoder
 // endEncoding] needs for an encoder that recorded nothing; any load action but kClear is refused (nothing to write).
