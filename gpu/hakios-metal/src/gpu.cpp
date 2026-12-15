@@ -1,5 +1,6 @@
 #include "hakios-metal/gpu.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 
@@ -7,6 +8,22 @@ namespace hakios::metal {
 
 namespace {
 constexpr uint64_t kPage = 0x4000;  // Darwin's page; the driver rounds to its own (4 KB) inside it
+constexpr uint64_t kMaxPooledEntryBytes = 16ull << 20;
+
+// Size-class bucketing for pooled GPU BOs: keep <=64 KB exact (16 KB pages), and above 64 KB use 4 sub-buckets
+// per power-of-two (max +25% step) so variable-height WebKit textures reuse the same BO instead of churning SMMU.
+uint64_t poolBucketSize(uint64_t aligned) {
+    if (aligned <= 64ull * 1024) {
+        return aligned;
+    }
+    uint64_t pow2 = 64ull * 1024;
+    while (pow2 * 2 <= aligned && pow2 < kMaxPooledEntryBytes) {
+        pow2 *= 2;
+    }
+    const uint64_t step = pow2 / 4;
+    const uint64_t rounded = (aligned + step - 1) & ~(step - 1);
+    return rounded <= kMaxPooledEntryBytes ? rounded : kMaxPooledEntryBytes;
+}
 
 MsmTimespec deadline(Transport& t, int64_t ns) {
     // the driver takes a deadline, not a length: a time of the clock that goes on while the machine sleeps
@@ -40,23 +57,27 @@ uint64_t Gpu::faults() {
     return param(kParamFaults, &v) == 0 ? v : 0;
 }
 
+void Gpu::closePooled(const std::vector<PooledEntry>& entries) {
+    for (const PooledEntry& e : entries) {
+        if (e.cpu != nullptr) {
+            t_->unmap(e.handle, e.cpu);
+        }
+        DrmGemClose c{e.handle, 0};
+        t_->call(kGemClose, &c, sizeof(c));
+    }
+}
+
 Gpu::~Gpu() {
-    std::map<uint64_t, std::vector<PooledEntry>> drain;
+    std::vector<PooledEntry> drain;
     {
         std::lock_guard<std::mutex> g(poolLock_);
         destroying_ = true;
-        drain.swap(pool_);
+        drain.assign(lru_.begin(), lru_.end());
+        lru_.clear();
+        pool_.clear();
         poolBytes_ = 0;
     }
-    for (auto& kv : drain) {
-        for (const PooledEntry& e : kv.second) {
-            if (e.cpu != nullptr) {
-                t_->unmap(e.handle, e.cpu);
-            }
-            DrmGemClose c{e.handle, 0};
-            t_->call(kGemClose, &c, sizeof(c));
-        }
-    }
+    closePooled(drain);
 }
 
 std::unique_ptr<Bo> Gpu::newBo(uint64_t size, uint32_t flags, int* error) {
@@ -93,8 +114,26 @@ std::unique_ptr<Bo> Gpu::newBo(uint64_t size, uint32_t flags, int* error) {
 }
 
 void Gpu::setBoPoolBytes(uint64_t maxBytes) {
-    std::lock_guard<std::mutex> g(poolLock_);
-    poolCapBytes_ = maxBytes;
+    std::vector<PooledEntry> evicted;
+    {
+        std::lock_guard<std::mutex> g(poolLock_);
+        poolCapBytes_ = maxBytes;
+        while (poolBytes_ > poolCapBytes_ && !lru_.empty()) {
+            auto oldIt = std::prev(lru_.end());
+            PooledEntry e = *oldIt;
+            auto pit = pool_.find(e.size);
+            if (pit != pool_.end()) {
+                auto& vec = pit->second;
+                auto vit = std::find(vec.begin(), vec.end(), oldIt);
+                if (vit != vec.end()) vec.erase(vit);
+                if (vec.empty()) pool_.erase(pit);
+            }
+            lru_.erase(oldIt);
+            poolBytes_ -= e.size;
+            evicted.push_back(e);
+        }
+    }
+    closePooled(evicted);
 }
 
 std::unique_ptr<Bo> Gpu::newPooledBo(uint64_t size, uint32_t flags, bool zeroOnReuse, bool* reused, int* error) {
@@ -105,27 +144,37 @@ std::unique_ptr<Bo> Gpu::newPooledBo(uint64_t size, uint32_t flags, bool zeroOnR
         return nullptr;
     }
     const uint64_t aligned = (size + kPage - 1) & ~(kPage - 1);
-    constexpr uint64_t kMaxPooledEntryBytes = 16ull << 20;
     bool allowPool = false;
+    uint64_t allocSize = size;
     if (flags == kBoWriteCombined && aligned <= kMaxPooledEntryBytes) {
+        const uint64_t bucket = poolBucketSize(aligned);
+        const uint64_t maxReuse = std::min(kMaxPooledEntryBytes,
+                                           std::max(bucket, aligned + aligned / 2));
         PooledEntry hit{};
         bool found = false;
         {
             std::lock_guard<std::mutex> g(poolLock_);
             allowPool = (poolCapBytes_ > 0);
             if (allowPool) {
-                auto it = pool_.find(aligned);
-                if (it != pool_.end() && !it->second.empty()) {
-                    hit = it->second.back();
-                    it->second.pop_back();
-                    poolBytes_ -= hit.size;
-                    found = true;
+                auto it = pool_.lower_bound(aligned);
+                while (it != pool_.end() && it->first <= maxReuse) {
+                    if (!it->second.empty()) {
+                        auto lruIt = it->second.back();
+                        it->second.pop_back();
+                        hit = *lruIt;
+                        lru_.erase(lruIt);
+                        if (it->second.empty()) pool_.erase(it);
+                        poolBytes_ -= hit.size;
+                        found = true;
+                        break;
+                    }
+                    it = pool_.erase(it);
                 }
             }
         }
         if (found) {
             if (zeroOnReuse && hit.cpu != nullptr) {
-                memset(hit.cpu, 0, hit.size);
+                memset(hit.cpu, 0, aligned);
             }
             std::unique_ptr<Bo> bo(new Bo(*this, hit.handle, hit.size, hit.iova, hit.cpu));
             bo->counted_ = true;
@@ -134,8 +183,11 @@ std::unique_ptr<Bo> Gpu::newPooledBo(uint64_t size, uint32_t flags, bool zeroOnR
             if (reused != nullptr) *reused = true;
             return bo;
         }
+        if (allowPool) {
+            allocSize = bucket;
+        }
     }
-    std::unique_ptr<Bo> bo = newBo(size, flags, error);
+    std::unique_ptr<Bo> bo = newBo(allocSize, flags, error);
     if (bo != nullptr && allowPool && bo->size_ <= kMaxPooledEntryBytes) {
         bo->pooled_ = true;
     }
@@ -184,11 +236,34 @@ void Gpu::release(Bo& bo) {
         bo.counted_ = false;
     }
     if (bo.pooled_ && bo.cpu_ != nullptr) {
-        std::lock_guard<std::mutex> g(poolLock_);
-        if (!destroying_ && poolCapBytes_ > 0 && poolBytes_ + bo.size_ <= poolCapBytes_) {
-            pool_[bo.size_].push_back(PooledEntry{bo.handle_, bo.size_, bo.iova_, bo.cpu_});
-            poolBytes_ += bo.size_;
-            bo.owned_ = false;
+        std::vector<PooledEntry> evicted;
+        bool kept = false;
+        {
+            std::lock_guard<std::mutex> g(poolLock_);
+            if (!destroying_ && poolCapBytes_ > 0 && bo.size_ <= poolCapBytes_) {
+                while (poolBytes_ + bo.size_ > poolCapBytes_ && !lru_.empty()) {
+                    auto oldIt = std::prev(lru_.end());
+                    PooledEntry e = *oldIt;
+                    auto pit = pool_.find(e.size);
+                    if (pit != pool_.end()) {
+                        auto& vec = pit->second;
+                        auto vit = std::find(vec.begin(), vec.end(), oldIt);
+                        if (vit != vec.end()) vec.erase(vit);
+                        if (vec.empty()) pool_.erase(pit);
+                    }
+                    lru_.erase(oldIt);
+                    poolBytes_ -= e.size;
+                    evicted.push_back(e);
+                }
+                lru_.push_front(PooledEntry{bo.handle_, bo.size_, bo.iova_, bo.cpu_});
+                pool_[bo.size_].push_back(lru_.begin());
+                poolBytes_ += bo.size_;
+                bo.owned_ = false;
+                kept = true;
+            }
+        }
+        closePooled(evicted);
+        if (kept) {
             return;
         }
     }

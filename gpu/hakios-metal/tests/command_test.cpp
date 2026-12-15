@@ -225,24 +225,48 @@ TEST(pooled_buffers_are_reused_and_drained) {
     FakeGpu* f = fake.get();
     {
         Gpu gpu(std::move(fake));
-        gpu.setBoPoolBytes(16ull << 20);
+        gpu.setBoPoolBytes(2ull << 20);
         std::string why;
         uint64_t addr1 = 0;
         {
-            auto a = newBuffer(gpu, 1 << 20, &why, true);
+            // 591 KB -> rounds into 640 KB bucket; subsequent 622 KB and 646 KB requests must reuse it.
+            auto a = newBuffer(gpu, 979 * 151 * 4, &why, true);
             CHECK(a != nullptr);
+            CHECK_EQ(a->length(), 979ull * 151 * 4);
             addr1 = a->gpuAddress();
             static_cast<uint8_t*>(a->contents())[0] = 0xAB;
-            CHECK_EQ(gpu.allocatedBytes(), 1ull << 20);
+            CHECK_EQ(gpu.allocatedBytes(), 640ull * 1024);
         }
         CHECK_EQ(gpu.allocatedBytes(), 0ull);
         CHECK_EQ(f->liveBuffers(), 1u);
         {
-            auto b = newBuffer(gpu, 1 << 20, &why, true);
+            auto b = newBuffer(gpu, 979 * 159 * 4, &why, true);
             CHECK(b != nullptr);
             CHECK_EQ(b->gpuAddress(), addr1);
             CHECK_EQ(static_cast<uint8_t*>(b->contents())[0], 0u);
             CHECK_EQ(f->liveBuffers(), 1u);
+        }
+        {
+            auto c = newBuffer(gpu, 979 * 165 * 4, &why, false);
+            CHECK(c != nullptr);
+            CHECK_EQ(c->gpuAddress(), addr1);
+            CHECK_EQ(f->liveBuffers(), 1u);
+        }
+        // Pool cap is 2 MiB: insert a 1 MiB BO (total 1664 KiB), then a second 1 MiB BO -> must evict oldest 640 KiB BO.
+        uint64_t addrBig1 = 0, addrBig2 = 0;
+        {
+            auto m1 = newBuffer(gpu, 1ull << 20, &why, false);
+            auto m2 = newBuffer(gpu, 1ull << 20, &why, false);
+            CHECK(m1 != nullptr && m2 != nullptr);
+            addrBig1 = m1->gpuAddress();
+            addrBig2 = m2->gpuAddress();
+        }
+        CHECK_EQ(f->liveBuffers(), 2u);
+        {
+            auto m3 = newBuffer(gpu, 1ull << 20, &why, false);
+            CHECK(m3 != nullptr);
+            CHECK(m3->gpuAddress() == addrBig1 || m3->gpuAddress() == addrBig2);
+            CHECK_EQ(f->liveBuffers(), 2u);
         }
     }
 }

@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -210,12 +211,15 @@ private:
         uint64_t iova;
         void* cpu;
     };
+    using PoolLru = std::list<PooledEntry>;
     std::atomic<uint64_t> allocated_{0};
     std::mutex poolLock_;
-    std::map<uint64_t, std::vector<PooledEntry>> pool_;
+    PoolLru lru_;
+    std::map<uint64_t, std::vector<PoolLru::iterator>> pool_;
     uint64_t poolBytes_ = 0;
     uint64_t poolCapBytes_ = 0;
     bool destroying_ = false;
+    void closePooled(const std::vector<PooledEntry>& entries);
     void release(Bo& bo);
     std::unique_ptr<Transport> t_;
 };
