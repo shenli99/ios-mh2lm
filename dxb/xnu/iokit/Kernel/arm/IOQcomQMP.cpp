@@ -484,6 +484,22 @@ IOQcomQMP::openChannel(uint32_t timeoutMs)
 	if (!fLock) return kIOReturnNotReady;
 	if (timeoutMs == 0u) timeoutMs = kIOQcomQmpDefaultTimeoutMs;
 
+	/*
+	 * IOQcomQMP can publish a couple milliseconds before IOQcomAPCS::start()
+	 * registers its singleton during parallel IOKit boot matching. Wait
+	 * outside fLock so early consumers (such as IOQcomGpuCC) do not fail
+	 * with apcs-ring-failed and disable GPU bring-up.
+	 */
+	if (!fApcs) {
+		IOQcomAPCS *apcs = IOQcomAPCS::copyController();
+		if (!apcs) {
+			apcs = IOQcomAPCS::waitForController((uint64_t)timeoutMs * 1000000ULL);
+		}
+		if (apcs) {
+			apcs->release();
+		}
+	}
+
 	IOLockLock(fLock);
 	if (!fReady || fStopping || !fBase) {
 		IOLockUnlock(fLock);

@@ -250,6 +250,7 @@ class SweetMDSS : public SweetDisplayBackend {
  bool fFlipEnabled, fFlipInFlight, fFlipLatched, fFlipFallback;
  bool fDeferredBrightnessPending;
  uint32_t fDeferredBrightnessLevel;
+ uint64_t fBrightnessSentFrame;
  bool fKickoffEnabled, fKickoffActive, fKickoffFallback;
  uint64_t fActiveScanoutPA, fFlipPendingPA, fFlipNextSeq, fFlipPendingSeq, fFlipCompletedSeq;
  uint64_t fFlipSubmitFrame, fFlipLatchFrame, fFlipDeadlineNs;
@@ -674,6 +675,7 @@ class SweetMDSS : public SweetDisplayBackend {
  static uint32_t dp_rd(vm_offset_t,uint32_t);
  static void dp_wr(vm_offset_t,uint32_t,uint32_t);
  static int dp_poll(vm_offset_t,uint32_t,uint32_t,uint32_t,unsigned);
+ static int dp_poll_us(vm_offset_t,uint32_t,uint32_t,uint32_t,unsigned,unsigned);
  static void dp_dump(const char *,vm_offset_t,uint32_t,uint32_t);
  void dp_smmu_context(uint32_t,uint32_t,uint32_t);
  void dp_probe(unsigned,vm_offset_t,vm_offset_t,vm_offset_t,vm_offset_t,
@@ -1215,17 +1217,21 @@ SweetMDSS::readyAction(OSObject *owner,void *,void *,void *,void *)
  * full vendor OFF (51=0) and DDIC reset can restore it after the first frame.
  * Generic DCS remains LP; only this typed entry selects ordinary HS in the
  * pinned Lineage modes. Admission and completion still use writeAction. */
-IOReturn SweetMDSS::brightnessAction(OSObject *owner,void *arg,void *,void *,void *)
+IOReturn SweetMDSS::brightnessAction(OSObject *owner,void *arg,void *flushNow,void *,void *)
 {
  SweetMDSS *s=(SweetMDSS *)owner;
  if (!s->fAccepting || s->isInactive() || s->fDsiPoisoned) return kIOReturnNotReady;
  uint32_t level=*(uint32_t *)arg;
  /*
-  * When a 60 Hz hardware page flip is actively transferring pixels to the panel,
-  * defer DCS 0x51 until PP0_TX_DONE (completeFlipLocked) instead of pausing TE
-  * and busy-waiting up to 16 ms inside dp_dcs_write() while holding fGate.
+  * Coalesce brightness writes to at most one per 60 Hz frame and never send
+  * while a hardware page flip is actively transferring pixels. Deferred
+  * updates flush at the end of irqAction() AFTER GIC re-enable and vsync
+  * wake so AppleCLCD/backboardd are never delayed.
   */
- if (s->fFlipEnabled && s->fFlipInFlight && !s->lifecycleBlocked() && !s->dsiBusy()) {
+ if (!flushNow && s->fFlipEnabled && s->fScanoutState==SweetScanoutActive &&
+     s->fIrqMode>=2 && __atomic_load_n(&s->fIrqState,__ATOMIC_ACQUIRE)==IrqArmed &&
+     !s->lifecycleBlocked() && !s->dsiBusy() &&
+     (s->fFlipInFlight || (s->fFrameCount!=0 && s->fBrightnessSentFrame==s->fFrameCount))) {
   s->fDeferredBrightnessLevel=level;
   s->fDeferredBrightnessPending=true;
   s->fPanelBrightnessTarget=level;
@@ -1236,7 +1242,10 @@ IOReturn SweetMDSS::brightnessAction(OSObject *owner,void *arg,void *,void *,voi
      0xff000051u | ((level >> 8) << 8) | ((level & 0xffu) << 16)};
  IOReturn rc=writeAction(s,(void *)words,(void *)(uintptr_t)2,(void *)(uintptr_t)1,NULL);
  if (rc==kIOReturnSuccess || (rc==kIOReturnBusy && s->fPanelBrightnessKnown)) s->fPanelBrightnessTarget=level;
- if (rc==kIOReturnSuccess) s->fPanelBrightnessKnown=true;
+ if (rc==kIOReturnSuccess) {
+  s->fPanelBrightnessKnown=true;
+  s->fBrightnessSentFrame=s->fFrameCount;
+ }
  return rc;
 }
 IOReturn SweetMDSS::setBrightness(uint32_t level)
@@ -1512,11 +1521,18 @@ SweetMDSS::dp_wr(vm_offset_t base, uint32_t off, uint32_t v)
 int
 SweetMDSS::dp_poll(vm_offset_t base, uint32_t off, uint32_t mask, uint32_t want, unsigned ms)
 {
-	for (unsigned us = 0; us < ms * 1000u; us += 50) {
+	return dp_poll_us(base, off, mask, want, ms * 1000u, 50u);
+}
+
+int
+SweetMDSS::dp_poll_us(vm_offset_t base, uint32_t off, uint32_t mask, uint32_t want, unsigned totalUs, unsigned stepUs)
+{
+	if (!stepUs) stepUs = 1u;
+	for (unsigned us = 0; us < totalUs; us += stepUs) {
 		if ((dp_rd(base, off) & mask) == want) {
 			return 0;
 		}
-		delay(50);
+		delay(stepUs);
 	}
 	return -1;
 }
@@ -1530,33 +1546,61 @@ SweetMDSS::dp_dcs_write(vm_offset_t intf, vm_offset_t dsi, const uint32_t *words
 		    dp_rd(dsi, 0x004), dp_rd(dsi, 0x15c), dp_rd(dsi, 0x110));
 		return -1;
 	}
-	uint32_t sync = dp_rd(intf, 0x288), refresh = dp_rd(intf, 0x2b4);
-	dp_wr(intf, 0x288, sync & ~(1u << 20));         /* no new TE kickoff */
-	dp_wr(intf, 0x2b4, 0);                          /* autorefresh off */
+	/*
+	 * Fast synchronous HS brightness path when D3 per-frame CTL_START kickoff
+	 * is active and no flip is in flight (autorefresh is already 0, MDP cannot
+	 * kick pixels while fGate is held, DSI CMD_MODE_EN and DSI0 clocks are
+	 * already retained by fDsiDisplayEngine + fClockBootToken):
+	 *   - Do NOT pause TEAR_CHECK_EN (0x288) or touch AUTOREFRESH (0x2b4)
+	 *   - Do NOT busy-wait on intf line counter (0x2b0)
+	 *   - Do NOT churn cross-driver clock lease acquire/release per step
+	 *   - Poll with 2 us granularity (~10 us total instead of multi-ms stall)
+	 */
+	const bool fastHs = hs && !idleOnly &&
+	    fPanelState == PanelOn && fScanoutState == SweetScanoutActive &&
+	    fKickoffActive && !fFlipInFlight &&
+	    ((dp_rd(dsi, 0x004) & 7u) == 5u) &&
+	    (!fLifecycleLineage || (fDsiDisplayEngine && dsiClockContextReady()));
+	uint32_t sync = 0, refresh = 0;
+	if (!fastHs) {
+		sync = dp_rd(intf, 0x288);
+		refresh = dp_rd(intf, 0x2b4);
+		dp_wr(intf, 0x288, sync & ~(1u << 20));         /* no new TE kickoff */
+		dp_wr(intf, 0x2b4, 0);                          /* autorefresh off */
+	}
 	int rc = 0;
 	bool acquired = false;
 	uint32_t dma=0,length=0,trigger=0,irq=0,status=0,ack=0;
 	const uint32_t statuses=0x51115501u;
-	/* F2 commands cannot depend on TE/line progress from a panel that may
-	 * be off. After stopping new kickoff/autorefresh above, DSI busy bits
-	 * are the admission condition. LG likewise polls DSI_STATUS for cmd
-	 * mode MDP idle. Legacy brightness retains its exact line-wait trace. */
-	unsigned us=0;
-	for (; !idleOnly && us < 100000u; us += 50) {
-		uint32_t line = dp_rd(intf, 0x2b0) & 0xffffu;
-		if (!line || line >= SWEET_DEV_FB_H) {
-			break;
+	if (fastHs) {
+		if (dp_poll_us(dsi, 0x008, (1u << 2) | (1u << 1), 0, 2000u, 2u)) {
+			SWEET_LOG_ERROR("SWEET MDSS: dcs: fast-hs DSI busy (status %#x line %#x)\n",
+			    dp_rd(dsi, 0x008), dp_rd(intf, 0x2b0));
+			rc = -2;
+			goto restore;
 		}
-		delay(50);
+	} else {
+		/* F2 commands cannot depend on TE/line progress from a panel that may
+		 * be off. After stopping new kickoff/autorefresh above, DSI busy bits
+		 * are the admission condition. LG likewise polls DSI_STATUS for cmd
+		 * mode MDP idle. Legacy brightness retains its exact line-wait trace. */
+		unsigned us=0;
+		for (; !idleOnly && us < 100000u; us += 50) {
+			uint32_t line = dp_rd(intf, 0x2b0) & 0xffffu;
+			if (!line || line >= SWEET_DEV_FB_H) {
+				break;
+			}
+			delay(50);
+		}
+		if (us >= 100000u || dp_poll(dsi, 0x008, (1u << 2) | (1u << 1), 0, 200)) {
+			SWEET_LOG_ERROR("SWEET MDSS: dcs: DSI did not go idle (status %#x line %#x)\n",
+			    dp_rd(dsi, 0x008), dp_rd(intf, 0x2b0));
+			rc = -2;
+			goto restore;
+		}
+		if (!acquireDSITransfer()) { rc=-1;goto restore; }
+		acquired = true;
 	}
-	if (us >= 100000u || dp_poll(dsi, 0x008, (1u << 2) | (1u << 1), 0, 200)) {
-		SWEET_LOG_ERROR("SWEET MDSS: dcs: DSI did not go idle (status %#x line %#x)\n",
-		    dp_rd(dsi, 0x008), dp_rd(intf, 0x2b0));
-		rc = -2;
-		goto restore;
-	}
-	if (!acquireDSITransfer()) { rc=-1;goto restore; }
-	acquired = true;
 	dma = dp_rd(dsi, 0x03c); length = dp_rd(dsi, 0x04c); trigger = dp_rd(dsi, 0x084);
 	/* W1C only the DMA/BTA status bits. */
 	dp_wr(dsi, 0x110, (dp_rd(dsi, 0x110) & ~statuses) | 1u | (1u << 20));
@@ -1575,14 +1619,15 @@ SweetMDSS::dp_dcs_write(vm_offset_t intf, vm_offset_t dsi, const uint32_t *words
 	dp_wr(dsi, 0x03c, (dma & ~((1u << 31) | (1u << 30) | (1u << 26))) | (1u << 28) | (hs ? 0u : (1u << 26)));
 	dp_wr(dsi, 0x04c, count * 4u);
 	dp_wr(dsi, 0x090, 1);                           /* CMD_DMA trigger */
-	if (dp_poll(dsi, 0x110, 1u, 1u, 200)) {
+	if (fastHs ? dp_poll_us(dsi, 0x110, 1u, 1u, 20000u, 2u) : dp_poll(dsi, 0x110, 1u, 1u, 200)) {
 		rc = -3;
 	} else if (dp_rd(dsi, 0x110) & (1u << 24)) {
 		rc = -4;
 	}
-	if (fLifecycleLineage && !rc && dp_poll(dsi,0x008,6u,0,200)) rc=-3;
+	if (fLifecycleLineage && !rc &&
+	    (fastHs ? dp_poll_us(dsi, 0x008, 6u, 0, 20000u, 2u) : dp_poll(dsi, 0x008, 6u, 0, 200))) rc=-3;
 	irq = dp_rd(dsi, 0x110); status = dp_rd(dsi, 0x008); ack = dp_rd(dsi, 0x068);
-	if (fLifecycleLineage && !dsiTransferClockReady()) {
+	if (fLifecycleLineage && (fastHs ? !dsiClockContextReady() : !dsiTransferClockReady())) {
 		fDsiPoisoned=true;return -4; /* lost lease/clock: no cleanup writes */
 	}
 	if (fLifecycleLineage && (rc || !(irq&1u) || (irq&(1u<<24)) || ack || (status&6u))) {
@@ -1614,8 +1659,10 @@ restore:
 	} else if (fLifecycleLineage && (fDsiPoisoned || !dp_clocks_on())) {
 		return rc ? rc : -4;
 	}
-	dp_wr(intf, 0x288, sync);
-	dp_wr(intf, 0x2b4, refresh);
+	if (!fastHs) {
+		dp_wr(intf, 0x288, sync);
+		dp_wr(intf, 0x2b4, refresh);
+	}
 	return rc;
 }
 

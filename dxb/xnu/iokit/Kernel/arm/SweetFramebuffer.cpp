@@ -374,7 +374,9 @@ class AppleARMBacklight : public IOService {
 	uint32_t            fReqLevel, fReqMs;
 	uint32_t            fLevel;         /* last level written; > max until the first write */
 	uint32_t            fFrom, fTo;
-	uint64_t            fStart, fPeriod, fLastWriteAbs, fMinStepAbs;
+	uint64_t            fStart, fPeriod, fLastWriteAbs;
+	uint64_t            fLastPublishAbs, fPublishIntervalAbs;
+	bool                fPublishPending;
 	unsigned            fLogged;
 
 	static void step(OSObject *owner, IOTimerEventSource *sender);
@@ -426,7 +428,9 @@ AppleARMBacklight::start(IOService *provider)
 	}
 	fLevel = SWEET_BL_MAX + 1;
 	fLastWriteAbs = 0;
-	clock_interval_to_absolutetime_interval(16, kMillisecondScale, &fMinStepAbs);
+	fLastPublishAbs = 0;
+	fPublishPending = false;
+	nanoseconds_to_absolutetime(150ULL * NSEC_PER_MSEC, &fPublishIntervalAbs);
 	fTimerAdded=true;
 	int mdss=0;
 	(void)PE_parse_boot_argn("sweetmdss",&mdss,sizeof(mdss));
@@ -531,10 +535,23 @@ AppleARMBacklight::step(OSObject *owner, IOTimerEventSource *sender)
 		if (rc != 0) return; /* backend logs hardware failures; next request retries */
 		bl->fLevel = level;
 		bl->fLastWriteAbs = now;
+		if (bl->fLastPublishAbs == 0 || (now - bl->fLastPublishAbs) >= bl->fPublishIntervalAbs) {
+			bl->publish();
+			bl->fLastPublishAbs = now;
+			bl->fPublishPending = false;
+		} else {
+			bl->fPublishPending = true;
+		}
+	} else if (bl->fPublishPending &&
+	    (bl->fLastPublishAbs == 0 || (now - bl->fLastPublishAbs) >= bl->fPublishIntervalAbs)) {
 		bl->publish();
+		bl->fLastPublishAbs = now;
+		bl->fPublishPending = false;
 	}
 	if (!done) {
 		sender->setTimeoutMS(SWEET_BL_STEP_MS);
+	} else if (bl->fPublishPending) {
+		sender->setTimeoutMS(150);
 	}
 }
 
