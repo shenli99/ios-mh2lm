@@ -407,7 +407,11 @@ void AppleCLCD::servicePanelLifecycle(void)
  if (fPanelLifecyclePipeline) fPanelPipelineGeneration=v.pipelineGeneration;
  OSSafeReleaseNULL(fPanelLifecycleBackend);fPanelLifecycleToken=0;
  fPowerOff=fPanelLifecycleDisplayOff;fDirty=true;
- if (fPowerOff) resetFlipInFlight();
+ if (fPowerOff) {
+  resetFlipInFlight();
+  OSSafeReleaseNULL(fZcFrontSurface);
+  fFlipFrontIdx=0;
+ }
  setProperty("SweetPanelPowerLastResult",(unsigned long long)(uint32_t)kIOReturnSuccess,32);
  if (fPanelLifecycleDisplayOff) {
   (void)sweet_rsc_enter_display_sleep();

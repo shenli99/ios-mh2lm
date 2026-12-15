@@ -91,6 +91,9 @@ IOReturn SweetMDSS::advancePipeline(void)
  for (unsigned n=0;n<3;++n) {
   dp_wr(p,0x100+n*0x10,0);dp_wr(p,0x104+n*0x10,0);dp_wr(p,0x108+n*0x10,size);
  }
+ fActiveScanoutPA=fHardwarePool ? fHardwarePool->physical(0) : 0ULL;
+ fFlipInFlight=false;
+ fFlipPendingPA=0ULL;
  dp_wr(p,0x14,(uint32_t)activeScanoutPhys());
  dp_wr(p,0x18,0);dp_wr(p,0x1c,0);dp_wr(p,0x20,0);
  /* One base layer, no split mixer, alpha blend, dim layers or DSC. */

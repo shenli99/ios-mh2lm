@@ -2063,6 +2063,27 @@ ca_prof_start(void)
 }
 
 static bool
+hm_opt_has(const char *token)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, token) != NULL) {
+		return true;
+	}
+	FILE *fp = fopen("/private/var/db/hakios-metal-opts", "r");
+	if (fp != NULL) {
+		char buf[512] = "";
+		size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+		fclose(fp);
+		buf[n] = 0;
+		if (strstr(buf, token) != NULL) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
 hm_proc_allowed(const char *name)
 {
 	char args[1024] = "";
@@ -4789,15 +4810,11 @@ HM_REFUSES_OUT_LOUD
 		return nil;
 	}
 	{
-		/* boot-arg metal_defer=1: this queue's command buffers recorded by a thread of hakios-metal's own (deferred
-		 * recording), so that the window server's render thread does not wait for each draw's encoding (some 40 us a
-		 * draw on the phone, 2 November) */
-		char args[1024] = "";
-		size_t size = sizeof(args) - 1;
-
-		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_defer=1") != NULL) {
+		/* mh2lm G5: deferred recording ON by default (overridable via metal_defer=0) so draw encoding
+		 * runs on a worker thread off backboardd's render thread. */
+		if (!hm_opt_has("metal_defer=0")) {
 			hakios_metal_queue_set_deferred(_queue, 1);
-			HM_ONCE("command buffers recorded deferred, by a thread of hakios-metal's (metal_defer=1)\n");
+			HM_ONCE("command buffers recorded deferred, by a thread of hakios-metal's (default on; metal_defer=0 disables)\n");
 		}
 	}
 	_device = [device retain];
@@ -5483,10 +5500,10 @@ hm_gmem_on(void)
 	static int on = -1;
 
 	if (on < 0) {
-		char args[1024] = {0};
-		size_t size = sizeof(args) - 1;
-
-		on = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_gmem=1") != NULL;
+		on = hm_opt_has("metal_gmem=1") ? 1 : 0;
+		if (on) {
+			HM_ONCE("GMEM tiled rendering enabled (auto-tuned per pass)\n");
+		}
 	}
 	return on != 0;
 }
@@ -5556,10 +5573,7 @@ hm_fps_on(void)
 	static int on = -1;
 
 	if (on < 0) {
-		char args[1024] = {0};
-		size_t size = sizeof(args) - 1;
-
-		on = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_fps") != NULL;
+		on = hm_opt_has("metal_fps") ? 1 : 0;
 	}
 	return on != 0;
 }

@@ -1001,8 +1001,12 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 			if (!sweet_surface_publish(s)) {
 				ret = kIOReturnNoResources;
 			} else if (s->scanoutPhysAddr != 0) {
-				SWEET_LOG_INFO("SWEET SURF ZC: planID=D2 id=%u pa=%#llx bytes=%u 1125x2436 BGRA bpr=4608 contiguous32=1\n",
-				    s->id, s->scanoutPhysAddr, s->allocSize);
+				static uint32_t sweet_surf_zc_logged;
+				if (sweet_surf_zc_logged < 16u) {
+					sweet_surf_zc_logged++;
+					SWEET_LOG_INFO("SWEET SURF ZC: planID=D2 id=%u pa=%#llx bytes=%u 1125x2436 BGRA bpr=4608 contiguous32=1\n",
+					    s->id, s->scanoutPhysAddr, s->allocSize);
+				}
 			}
 		}
 	}
