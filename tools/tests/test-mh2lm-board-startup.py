@@ -95,9 +95,9 @@ struct SweetPmicKeys {
     }
 };
 struct IOQcomRscSleepTcs { static int verifyC803b() { calls.push_back(15); return 0; } };
+struct IOQcomDWC3 { static void startGadgetPlatform() { calls.push_back(4); } };
 void sweetPlatformProbeRun() { calls.push_back(8); }
 extern "C" {
-void sweet_usb_probe() { calls.push_back(4); }
 void sweet_sample_start() { calls.push_back(5); }
 }
 '''

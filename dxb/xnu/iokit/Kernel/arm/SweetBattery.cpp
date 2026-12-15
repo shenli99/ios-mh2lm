@@ -1317,7 +1317,7 @@ SweetBattery::sampleRuntime(bool refreshInput)
     __atomic_store_n(&fUsbState, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&fUsbMaxMa, 0u, __ATOMIC_RELEASE);
    }
-   sweet_dwc3_notify_vbus(vbusNow ? 1 : 0);
+   IOQcomDWC3::notifyVbusStatic(vbusNow);
   }
  }
  if (fAdcClient) {
@@ -2274,10 +2274,10 @@ SweetBattery::start(IOService *provider)
 					if (fUsbEvent && fLoop->addEventSource(fUsbEvent) == kIOReturnSuccess) {
 						fUsbEventAdded = true;
 						uint32_t initUsbSt = 0u, initUsbMa = 0u;
-						(void)sweet_dwc3_get_usb_current(&initUsbSt, &initUsbMa);
+						(void)IOQcomDWC3::getUsbCurrentStatic(&initUsbSt, &initUsbMa);
 						__atomic_store_n(&fUsbState, initUsbSt, __ATOMIC_RELEASE);
 						__atomic_store_n(&fUsbMaxMa, initUsbMa, __ATOMIC_RELEASE);
-						sweet_dwc3_set_current_sink(&SweetBattery::usbCurrentNotify, this);
+						IOQcomDWC3::setCurrentSinkStatic(&SweetBattery::usbCurrentNotify, this);
 						fUsbSinkRegistered = true;
 					} else {
 						OSSafeReleaseNULL(fUsbEvent);
@@ -2327,7 +2327,7 @@ SweetBattery::willTerminate(IOService *provider, IOOptionBits options)
 {
 	removeRuntimeNotifier();
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
-	if (fUsbSinkRegistered) { sweet_dwc3_set_current_sink(NULL, NULL); fUsbSinkRegistered = false; }
+	if (fUsbSinkRegistered) { IOQcomDWC3::setCurrentSinkStatic(NULL, NULL); fUsbSinkRegistered = false; }
  if (fAdcClient) { fAdcClient->stop(); }
 #endif
 	if (fLoop && fTimerAdded) {
@@ -2346,7 +2346,7 @@ SweetBattery::stop(IOService *provider)
 {
 	removeRuntimeNotifier();
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
-	if (fUsbSinkRegistered) { sweet_dwc3_set_current_sink(NULL, NULL); fUsbSinkRegistered = false; }
+	if (fUsbSinkRegistered) { IOQcomDWC3::setCurrentSinkStatic(NULL, NULL); fUsbSinkRegistered = false; }
  if (fAdcClient) { fAdcClient->stop(); }
 #endif
 	if (fLoop && fTimerAdded) {
@@ -2415,7 +2415,7 @@ SweetBattery::free(void)
 {
 	removeRuntimeNotifier();
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
-	if (fUsbSinkRegistered) { sweet_dwc3_set_current_sink(NULL, NULL); fUsbSinkRegistered = false; }
+	if (fUsbSinkRegistered) { IOQcomDWC3::setCurrentSinkStatic(NULL, NULL); fUsbSinkRegistered = false; }
  if (fAdcClient) { fAdcClient->stop(); }
 #endif
 	/* Defensive unwind also covers a start() failure before stop(). */

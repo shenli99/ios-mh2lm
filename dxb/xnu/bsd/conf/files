@@ -107,8 +107,6 @@ bsd/dev/memdev.c			standard
 bsd/dev/sweet_ufs.c			standard
 bsd/dev/sweet_sample.c			standard
 bsd/dev/sweet_spmi.c			standard
-bsd/dev/sweet_charger.c			standard
-bsd/dev/sweet_usb.c			standard
 bsd/dev/sweet_wifi_net.c		standard
 bsd/dev/sweet_apple80211.c		standard
 bsd/dev/mem.c				standard

@@ -19,6 +19,7 @@
 #include "IOQcomQupClock.h"
 #include "IOQcomGPIDMA.h"
 #include "IOQcomRscSleepTcs.h"
+#include "IOQcomDWC3.h"
 #include "SweetPlatformProbe.h"
 #include "SweetPmicKeys.h"
 #include "../../../bsd/dev/sweet_spmi_mux.h"
@@ -30,7 +31,6 @@
 
 extern "C" {
 void sweet_board_init(void);
-void sweet_usb_probe(void);
 void sweet_sample_start(void);
 }
 
@@ -80,9 +80,9 @@ sweet_board_init(void)
 		SWEET_LOG_ERROR("SWEET BOARD: ADC5 provider unavailable; continuing independent devices\n");
 	}
 	SweetPmicKeys::startPlatform();
+	IOQcomDWC3::startGadgetPlatform();
 #endif
 
-	sweet_usb_probe();
 	sweet_sample_start();
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 	sweetPlatformProbeRun();

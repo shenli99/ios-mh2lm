@@ -1095,23 +1095,14 @@ IOQcomDWC3::free(void)
 	IOService::free();
 }
 
-/* ---- C Facades for sweet_usb.c ---- */
+/* ---- Static C++ helpers for IOQcomDWC3Gadget & SweetBattery ---- */
 
-extern "C" int
-sweet_dwc3_is_active(void)
-{
-	IOQcomDWC3 *ctrl = IOQcomDWC3::copyController();
-	if (!ctrl) return 0;
-	ctrl->release();
-	return 1;
-}
-
-extern "C" void
-sweet_dwc3_notify_gadget(int running, uint32_t dsts)
+void
+IOQcomDWC3::notifyGadgetStatic(bool running, uint32_t dsts)
 {
 	IOQcomDWC3 *ctrl = IOQcomDWC3::copyController();
 	if (!ctrl) return;
-	ctrl->recordGadgetState(running != 0, dsts);
+	ctrl->recordGadgetState(running, dsts);
 	ctrl->release();
 }
 
@@ -1212,54 +1203,8 @@ IOQcomDWC3::notifyVbusStatic(bool present)
 	}
 }
 
-extern "C" void
-sweet_dwc3_notify_link(uint32_t link_state, uint32_t dsts)
-{
-	IOQcomDWC3::notifyLinkStatic(link_state, dsts);
-}
-
-extern "C" void
-sweet_dwc3_notify_config(int configured, uint32_t max_ma, uint32_t dsts)
-{
-	IOQcomDWC3::notifyConfigStatic(configured != 0, max_ma, dsts);
-}
-
-extern "C" int
-sweet_dwc3_get_usb_current(uint32_t *state_out, uint32_t *max_ma_out)
-{
-	return IOQcomDWC3::getUsbCurrentStatic(state_out, max_ma_out);
-}
-
-extern "C" void
-sweet_dwc3_set_current_sink(sweet_dwc3_current_cb_t cb, void *context)
-{
-	IOQcomDWC3::setCurrentSinkStatic(cb, context);
-}
-
-extern "C" void
-sweet_dwc3_set_vbus_hook(sweet_dwc3_vbus_hook_t hook)
-{
-	IOQcomDWC3::setVbusHookStatic(hook);
-}
-
-extern "C" void
-sweet_dwc3_notify_vbus(int present)
-{
-	IOQcomDWC3::notifyVbusStatic(present != 0);
-}
-
-extern "C" int
-sweet_dwc3_get_windows(uint64_t *dwc3_pa, uint64_t *qscratch_pa, uint64_t *qusb2_pa)
-{
-	IOQcomDWC3 *ctrl = IOQcomDWC3::copyController();
-	if (!ctrl) return -1;
-	ctrl->getWindows(dwc3_pa, qscratch_pa, qusb2_pa);
-	ctrl->release();
-	return 0;
-}
-
-extern "C" void
-sweet_dwc3_epcmd_phy_begin(void)
+void
+IOQcomDWC3::epcmdPhyBeginStatic(void)
 {
 	IOQcomDWC3 *ctrl = IOQcomDWC3::copyController();
 	if (!ctrl) return;
@@ -1267,44 +1212,13 @@ sweet_dwc3_epcmd_phy_begin(void)
 	ctrl->release();
 }
 
-extern "C" void
-sweet_dwc3_epcmd_phy_end(void)
+void
+IOQcomDWC3::epcmdPhyEndStatic(void)
 {
 	IOQcomDWC3 *ctrl = IOQcomDWC3::copyController();
 	if (!ctrl) return;
 	ctrl->epcmdPhyEnd();
 	ctrl->release();
 }
-
-#else
-
-#include <stdint.h>
-
-extern "C" int  sweet_dwc3_is_active(void) { return 0; }
-extern "C" void sweet_dwc3_notify_gadget(int running, uint32_t dsts) { (void)running; (void)dsts; }
-extern "C" void sweet_dwc3_notify_link(uint32_t link_state, uint32_t dsts) { (void)link_state; (void)dsts; }
-extern "C" void sweet_dwc3_notify_config(int configured, uint32_t max_ma, uint32_t dsts)
-{
-	(void)configured; (void)max_ma; (void)dsts;
-}
-extern "C" int  sweet_dwc3_get_usb_current(uint32_t *state_out, uint32_t *max_ma_out)
-{
-	if (state_out) *state_out = 0u;
-	if (max_ma_out) *max_ma_out = 0u;
-	return 0;
-}
-extern "C" void sweet_dwc3_set_current_sink(void (*cb)(void *, uint32_t, uint32_t), void *context)
-{
-	(void)cb; (void)context;
-}
-extern "C" void sweet_dwc3_set_vbus_hook(void (*hook)(int)) { (void)hook; }
-extern "C" void sweet_dwc3_notify_vbus(int present) { (void)present; }
-extern "C" int  sweet_dwc3_get_windows(uint64_t *a, uint64_t *b, uint64_t *c)
-{
-	(void)a; (void)b; (void)c;
-	return -1;
-}
-extern "C" void sweet_dwc3_epcmd_phy_begin(void) {}
-extern "C" void sweet_dwc3_epcmd_phy_end(void) {}
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

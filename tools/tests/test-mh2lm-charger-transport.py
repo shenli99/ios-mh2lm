@@ -18,7 +18,9 @@ source = (root/'bsd/dev/sweet_spmi.c').read_text()
 header = (root/'bsd/dev/sweet_spmi.h').read_text()
 adc_header = (root/'bsd/dev/sweet_adc5.h').read_text()
 charger_header = (root/'bsd/dev/sweet_charger.h').read_text()
-charger_backend = re.sub(r'^#include[^\n]*\n', '', (root/'bsd/dev/sweet_charger.c').read_text(), flags=re.M)
+pmic_power_cpp = (root/'iokit/Kernel/arm/SweetPmicPower.cpp').read_text()
+charger_marker = '/* =========================================================================\n * PM8150B Charger Protocol Backend'
+charger_backend = pmic_power_cpp[pmic_power_cpp.index(charger_marker):].replace('#endif /* ARM64_BOARD_CONFIG_MH2LM */', '')
 mux = (root/'iokit/Kernel/arm/SweetSpmiInterruptMux.cpp').read_text()
 battery = (root/'iokit/Kernel/arm/SweetBattery.cpp').read_text()
 

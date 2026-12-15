@@ -15,10 +15,13 @@
 #include <stdbool.h>
 
 #ifdef __cplusplus
-extern "C" {
-#endif
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
 
-enum IOQcomDwc3UsbCurrentState {
+#include <IOKit/IOService.h>
+#include <IOKit/IOLocks.h>
+#include <mach/vm_param.h>
+
+enum IOQcomDwc3UsbCurrentState : uint32_t {
 	kIOQcomDwc3UsbCurrentNone         = 0u,
 	kIOQcomDwc3UsbCurrentUnconfigured = 1u,
 	kIOQcomDwc3UsbCurrentConfigured   = 2u,
@@ -27,29 +30,6 @@ enum IOQcomDwc3UsbCurrentState {
 
 typedef void (*sweet_dwc3_current_cb_t)(void *context, uint32_t state, uint32_t max_ma);
 typedef void (*sweet_dwc3_vbus_hook_t)(int present);
-
-int  sweet_dwc3_is_active(void);
-void sweet_dwc3_notify_gadget(int running, uint32_t dsts);
-void sweet_dwc3_notify_link(uint32_t link_state, uint32_t dsts);
-void sweet_dwc3_notify_config(int configured, uint32_t max_ma, uint32_t dsts);
-void sweet_dwc3_notify_vbus(int present);
-void sweet_dwc3_set_vbus_hook(sweet_dwc3_vbus_hook_t hook);
-int  sweet_dwc3_get_usb_current(uint32_t *state_out, uint32_t *max_ma_out);
-void sweet_dwc3_set_current_sink(sweet_dwc3_current_cb_t cb, void *context);
-int  sweet_dwc3_get_windows(uint64_t *dwc3_pa, uint64_t *qscratch_pa, uint64_t *qusb2_pa);
-void sweet_dwc3_epcmd_phy_begin(void);
-void sweet_dwc3_epcmd_phy_end(void);
-
-#ifdef __cplusplus
-}
-#endif
-
-#ifdef __cplusplus
-#if defined(ARM64_BOARD_CONFIG_MH2LM)
-
-#include <IOKit/IOService.h>
-#include <IOKit/IOLocks.h>
-#include <mach/vm_param.h>
 
 enum : uint32_t {
 	kIOQcomDwc3AbiVersion       = 1u,
@@ -186,12 +166,16 @@ public:
 	IOReturn powerStateDidChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 
 	static IOQcomDWC3 *copyController(void);
+	static void        startGadgetPlatform(void);
+	static void        notifyGadgetStatic(bool running, uint32_t dsts);
 	static void        notifyLinkStatic(uint32_t linkState, uint32_t dsts);
 	static void        notifyConfigStatic(bool configured, uint32_t maxMa, uint32_t dsts);
 	static int         getUsbCurrentStatic(uint32_t *stateOut, uint32_t *maxMaOut);
 	static void        setCurrentSinkStatic(sweet_dwc3_current_cb_t cb, void *context);
 	static void        setVbusHookStatic(sweet_dwc3_vbus_hook_t hook);
 	static void        notifyVbusStatic(bool present);
+	static void        epcmdPhyBeginStatic(void);
+	static void        epcmdPhyEndStatic(void);
 
 	IOReturn copySnapshot(IOQcomDwc3Snapshot *out);
 	void     recordGadgetState(bool running, uint32_t dsts);

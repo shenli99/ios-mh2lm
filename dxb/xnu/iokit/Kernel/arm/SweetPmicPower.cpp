@@ -205,4 +205,240 @@ sweet_pmic_power_read_snapshot(SweetBattSnapshot &next, bool refreshInput,
 		next.learnedMah = learned;
 	}
 }
+
+/* =========================================================================
+ * PM8150B Charger Protocol Backend (folded from bsd/dev/sweet_charger.c).
+ * Keep protocol encoding below battery policy. No MMIO here: all
+ * transactions use the restricted shared SPMI controller API.
+ * ========================================================================= */
+
+static int
+chargerUpdate(unsigned addr, unsigned mask, unsigned value, uint64_t deadline,
+    uint8_t *actual)
+{
+	if (!(addr == 0x1042u && mask == 1u && value == 0u)) {
+		uint64_t now, ns;
+		clock_get_uptime(&now);
+		absolutetime_to_nanoseconds(now, &ns);
+		if (!deadline || ns >= deadline) {
+			return SWEET_CHARGER_EXPIRED;
+		}
+	}
+	return sweet_spmi_charger_update(2, addr, mask, value, actual);
+}
+
+extern "C" int
+sweet_charger_execute(enum sweet_charger_operation operation,
+    unsigned value, uint64_t deadline_ns, unsigned *verified)
+{
+	unsigned addr, mask, code, scale = 1, offset = 0;
+	if (!verified) {
+		return SWEET_SPMI_INVALID;
+	}
+	if (operation >= SWEET_CHARGER_PARALLEL_INHIBIT &&
+	    operation <= SWEET_CHARGER_WATCHDOG_PET) {
+		if (value != 1u) {
+			return SWEET_SPMI_INVALID;
+		}
+		uint8_t enabled;
+		int rc = sweet_spmi_charger_read(2, 0x1042, &enabled);
+		if (rc) {
+			return rc;
+		}
+		if (enabled & 1u) {
+			return SWEET_SPMI_NOT_READY;
+		}
+	}
+	switch (operation) {
+	case SWEET_CHARGER_ENABLE:
+	case SWEET_CHARGER_PAUSE:
+	case SWEET_CHARGER_INPUT_SUSPEND:
+		if (value > 1u) {
+			return SWEET_SPMI_INVALID;
+		}
+		addr = operation == SWEET_CHARGER_ENABLE ? 0x1042u :
+		    operation == SWEET_CHARGER_PAUSE ? 0x1043u : 0x1340u;
+		mask = 1u;
+		code = value;
+		break;
+	case SWEET_CHARGER_INPUT_LIMIT_MA:
+	case SWEET_CHARGER_FAST_CURRENT_MA:
+		if (!value || value > 500u || value % 50u) {
+			return SWEET_SPMI_INVALID;
+		}
+		addr = operation == SWEET_CHARGER_INPUT_LIMIT_MA ? 0x1370u : 0x1061u;
+		mask = 255u;
+		scale = 50u;
+		code = value / scale;
+		break;
+	case SWEET_CHARGER_FLOAT_VOLTAGE_MV:
+		if (value < 3600u || value > 4200u || value % 10u) {
+			return SWEET_SPMI_INVALID;
+		}
+		addr = 0x1070u;
+		mask = 255u;
+		scale = 10u;
+		offset = 3600u;
+		code = (value - offset) / scale;
+		break;
+	case SWEET_CHARGER_BOARD_FAST_CURRENT_MA:
+		if (!value || value > 2800u || value % 50u) {
+			return SWEET_SPMI_INVALID;
+		}
+		addr = 0x1061u;
+		mask = 255u;
+		scale = 50u;
+		code = value / scale;
+		break;
+	case SWEET_CHARGER_BOARD_FLOAT_VOLTAGE_MV:
+		if (value < 3600u || value > 4430u || value % 10u) {
+			return SWEET_SPMI_INVALID;
+		}
+		addr = 0x1070u;
+		mask = 255u;
+		scale = 10u;
+		offset = 3600u;
+		code = (value - offset) / scale;
+		break;
+	case SWEET_CHARGER_CHARGING_PET: {
+		if (value != 1u) {
+			return SWEET_SPMI_INVALID;
+		}
+		uint64_t ticks, ns;
+		clock_get_uptime(&ticks);
+		absolutetime_to_nanoseconds(ticks, &ns);
+		if (!deadline_ns || ns >= deadline_ns) {
+			return SWEET_CHARGER_EXPIRED;
+		}
+		int rc = sweet_spmi_charger_pet_watchdog();
+		if (!rc) {
+			*verified = 1u;
+		}
+		return rc;
+	}
+	case SWEET_CHARGER_PARALLEL_INHIBIT:
+		if (value != 1u) {
+			return SWEET_SPMI_INVALID;
+		}
+		addr = 0x1648u;
+		mask = 0x18u;
+		code = 8u;
+		break;
+	case SWEET_CHARGER_WATCHDOG_PREPARE: {
+		if (value != 1u) {
+			return SWEET_SPMI_INVALID;
+		}
+		uint8_t actual;
+		int rc = chargerUpdate(0x1653u, 255u, 0xf3u, deadline_ns, &actual);
+		if (rc) {
+			return rc;
+		}
+		if (actual != 0xf3u) {
+			return SWEET_SPMI_VERIFY;
+		}
+		rc = chargerUpdate(0x1651u, 0xc2u, 0x42u, deadline_ns, &actual);
+		if (rc) {
+			return rc;
+		}
+		if ((actual & 0xc2u) != 0x42u) {
+			return SWEET_SPMI_VERIFY;
+		}
+		*verified = 1u;
+		return SWEET_SPMI_OK;
+	}
+	case SWEET_CHARGER_WATCHDOG_PET: {
+		if (value != 1u) {
+			return SWEET_SPMI_INVALID;
+		}
+		uint64_t ticks, ns;
+		clock_get_uptime(&ticks);
+		absolutetime_to_nanoseconds(ticks, &ns);
+		if (!deadline_ns || ns >= deadline_ns) {
+			return SWEET_CHARGER_EXPIRED;
+		}
+		int rc = sweet_spmi_charger_pet_watchdog();
+		if (!rc) {
+			*verified = 1u;
+		}
+		return rc;
+	}
+	case SWEET_CHARGER_SOFTWARE_INPUT_LIMIT: {
+		if (value != 1u) {
+			return SWEET_SPMI_INVALID;
+		}
+		const unsigned registers[] = {0x1366u, 0x1342u, 0x1365u};
+		const unsigned masks[] = {7u, 1u, 16u}, codes[] = {1u, 0u, 16u};
+		for (unsigned i = 0; i < 3u; ++i) {
+			uint8_t actual;
+			int rc = chargerUpdate(registers[i], masks[i], codes[i], deadline_ns, &actual);
+			if (rc) {
+				return rc;
+			}
+			if ((actual & masks[i]) != codes[i]) {
+				return SWEET_SPMI_VERIFY;
+			}
+		}
+		*verified = 1u;
+		return SWEET_SPMI_OK;
+	}
+	case SWEET_CHARGER_SDP_USB51_MA: {
+		unsigned opts;
+		switch (value) {
+		case 100u: opts = 0x00u; break;
+		case 150u: opts = 0x04u; break;
+		case 500u: opts = 0x02u; break;
+		case 900u: opts = 0x06u; break;
+		default: return SWEET_SPMI_INVALID;
+		}
+		const unsigned registers[] = {0x1366u, 0x1342u, 0x1365u};
+		const unsigned masks[]     = {0x07u,   0x01u,   0x10u};
+		const unsigned codes[]     = {opts,    0x01u,   0x00u};
+		for (unsigned i = 0; i < 3u; ++i) {
+			uint8_t actual;
+			int rc = chargerUpdate(registers[i], masks[i], codes[i], deadline_ns, &actual);
+			if (rc) {
+				return rc;
+			}
+			if ((actual & masks[i]) != codes[i]) {
+				return SWEET_SPMI_VERIFY;
+			}
+		}
+		*verified = value;
+		return SWEET_SPMI_OK;
+	}
+	case SWEET_CHARGER_ICL_HW_AUTO: {
+		if (value != 1u) {
+			return SWEET_SPMI_INVALID;
+		}
+		const unsigned registers[] = {0x1366u, 0x1342u, 0x1365u};
+		const unsigned masks[]     = {0x01u,   0x01u,   0x10u};
+		const unsigned codes[]     = {0x01u,   0x00u,   0x00u};
+		for (unsigned i = 0; i < 3u; ++i) {
+			uint8_t actual;
+			int rc = chargerUpdate(registers[i], masks[i], codes[i], deadline_ns, &actual);
+			if (rc) {
+				return rc;
+			}
+			if ((actual & masks[i]) != codes[i]) {
+				return SWEET_SPMI_VERIFY;
+			}
+		}
+		*verified = 1u;
+		return SWEET_SPMI_OK;
+	}
+	default:
+		return SWEET_SPMI_INVALID;
+	}
+	uint8_t actual;
+	int rc = chargerUpdate(addr, mask, code, deadline_ns, &actual);
+	if (rc) {
+		return rc;
+	}
+	if ((actual & mask) != code) {
+		return SWEET_SPMI_VERIFY;
+	}
+	*verified = operation == SWEET_CHARGER_PARALLEL_INHIBIT
+	    ? 1u : (actual & mask) * scale + offset;
+	return SWEET_SPMI_OK;
+}
 #endif /* ARM64_BOARD_CONFIG_MH2LM */
