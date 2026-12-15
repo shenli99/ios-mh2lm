@@ -13,6 +13,7 @@
 class SweetPmicAdc5 : public IOService {
  OSDeclareDefaultStructors(SweetPmicAdc5);
 public:
+ static int startPlatform(void);
  bool start(IOService *) APPLE_KEXT_OVERRIDE;
  bool willTerminate(IOService *, IOOptionBits) APPLE_KEXT_OVERRIDE;
  void stop(IOService *) APPLE_KEXT_OVERRIDE;

@@ -1967,10 +1967,10 @@ IOQcomSMMU::free(void)
 	IOService::free();
 }
 
-/* ---- C board startup & verification / fault facades ---- */
+/* ---- Board startup & verification / C fault facade ---- */
 
-extern "C" int
-sweet_smmu_start(void)
+int
+IOQcomSMMU::startPlatform(void)
 {
 	IOQcomSMMU *existing = IOQcomSMMU::copyController();
 	if (existing) {
@@ -1995,8 +1995,8 @@ sweet_smmu_start(void)
 	return 0;
 }
 
-extern "C" int
-sweet_smmu_verify_s3_s4(void)
+int
+IOQcomSMMU::verifyS3S4(void)
 {
 	IOQcomSMMU *ctrl = IOQcomSMMU::copyController();
 	if (!ctrl) return -1;
@@ -2034,8 +2034,6 @@ sweet_smmu_query_fault(uint32_t *scr0_out, uint32_t *gfsr_out,
 
 #else
 #include <stdint.h>
-extern "C" int sweet_smmu_start(void) { return -1; }
-extern "C" int sweet_smmu_verify_s3_s4(void) { return -1; }
 extern "C" int sweet_smmu_query_fault(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d)
 {
 	(void)a; (void)b; (void)c; (void)d;

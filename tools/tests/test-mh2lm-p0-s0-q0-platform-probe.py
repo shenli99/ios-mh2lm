@@ -29,12 +29,12 @@ xnu = Path(sys.argv[1]).resolve()
 arm = xnu / 'iokit/Kernel/arm'
 probe_h = (arm / 'SweetPlatformProbe.h').read_text()
 probe_cpp = (arm / 'SweetPlatformProbe.cpp').read_text()
-board_c = (xnu / 'bsd/dev/sweet_board.c').read_text()
+board_cpp = (arm / 'SweetBoard.cpp').read_text()
 files_arm64 = (xnu / 'iokit/conf/files.arm64').read_text()
 
 # ---- Static zero-write & wiring checks ----
 assert 'iokit/Kernel/arm/SweetPlatformProbe.cpp' in files_arm64
-assert 'sweet_platform_probe_run();' in board_c
+assert 'sweetPlatformProbeRun();' in board_cpp
 assert '*(const volatile uint32_t *)' in probe_cpp
 # Must have ZERO non-const volatile casts (no MMIO write path!)
 assert '*(volatile' not in probe_cpp, 'non-const volatile cast forbidden in read-only probe'

@@ -97,7 +97,6 @@ void sweet_wifi_log_net_stats(const char *reason, bool rearmWakeTrace);
 
 /* ---- Implemented by iokit/Kernel/arm/IOQcomICNSS.cpp ---- */
 bool sweet_icnss_read_factory_mac(uint8_t macOut[6]);
-void sweet_icnss_on_display_sleep(bool sleeping);
 
 /* ---- Implemented by bsd/dev/sweet_apple80211.c ---- */
 void sweet_apple80211_init(void);

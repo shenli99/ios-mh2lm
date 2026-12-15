@@ -130,6 +130,7 @@ class IOQcomCpuOsm : public IOService
 
 public:
 	static IOQcomCpuOsm *copyController(void);
+	static void notifyDisplaySleep(bool sleeping);
 	static IOQcomCpuOsm *perfControlInstance(void) {
 		return __atomic_load_n(&sPerfCtrl, __ATOMIC_ACQUIRE);
 	}
@@ -244,8 +245,6 @@ private:
 #endif
 	static IOQcomCpuOsm *sPerfCtrl;
 };
-
-extern "C" void sweet_cpufreq_on_display_sleep(bool sleeping);
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM || SWEET_CPU_OSM_HOST_TEST */
 #endif /* __cplusplus */

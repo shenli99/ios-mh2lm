@@ -915,10 +915,10 @@ IOQcomPDC::free(void)
 	IOService::free();
 }
 
-/* ---- C Board Publication & Diagnostic Facade ---- */
+/* ---- Board Publication & C Diagnostic Facade ---- */
 
-extern "C" int
-sweet_pdc_start(void)
+int
+IOQcomPDC::startPlatform(void)
 {
 	if (IOQcomPDC *existing = IOQcomPDC::copyController()) {
 		existing->release();
@@ -988,7 +988,6 @@ sweet_pdc_query_gpio(uint32_t gpio, uint32_t *pin_out, uint32_t *spi_out,
 
 #else
 #include <stdint.h>
-extern "C" int sweet_pdc_start(void) { return -1; }
 extern "C" int sweet_pdc_query_spi(uint32_t, uint32_t *, uint32_t *, uint32_t *, uint32_t *) { return -1; }
 extern "C" int sweet_pdc_query_gpio(uint32_t, uint32_t *, uint32_t *, uint32_t *, uint32_t *) { return -1; }
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

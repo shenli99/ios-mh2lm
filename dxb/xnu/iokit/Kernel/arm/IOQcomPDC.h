@@ -19,9 +19,6 @@
 extern "C" {
 #endif
 
-/* Board publication (late IOService nub attached to IOPlatformExpert). */
-int sweet_pdc_start(void);
-
 /* Read-only C query facades for BSD diagnostics (replaces private 0x0b220000 map). */
 int sweet_pdc_query_spi(uint32_t spi, uint32_t *pin_out, uint32_t *bank_out,
     uint32_t *enabled_out, uint32_t *config_out);
@@ -130,7 +127,8 @@ public:
 	IOReturn powerStateWillChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 	IOReturn powerStateDidChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 
-	/* Retained singleton accessor; caller must release() when non-NULL. */
+	/* Board publication & retained singleton accessor; caller must release() when non-NULL. */
+	static int startPlatform(void);
 	static IOQcomPDC *copyController(void);
 
 	/* Pure SM8150 static map & validation helpers (no MMIO). */

@@ -1,14 +1,6 @@
 /* F1b: shared legacy handlers, standard dispatch validation and one state gate.
  * No new register writes, wait protocol, frame lifetime, or panel power policy. */
 
-#if defined(ARM64_BOARD_CONFIG_MH2LM)
-extern "C" int sweet_rsc_enter_display_sleep(void);
-extern "C" int sweet_rsc_exit_display_sleep(void);
-extern "C" void sweet_icnss_on_display_sleep(bool sleeping);
-extern "C" void sweet_gpu_on_display_sleep(bool sleeping);
-extern "C" void sweet_cpufreq_on_display_sleep(bool sleeping);
-#endif
-
 bool
 AppleCLCD::setupServiceState(void)
 {
@@ -318,10 +310,10 @@ IOReturn AppleCLCD::requestCoordinatedPower(bool off)
   return kIOReturnSuccess;
  }
  if (!off) {
-  (void)sweet_rsc_exit_display_sleep();
-  sweet_icnss_on_display_sleep(false);
-  sweet_gpu_on_display_sleep(false);
-  sweet_cpufreq_on_display_sleep(false);
+  (void)IOQcomRscSleepTcs::exitDisplaySleep();
+  IOQcomICNSS::notifyDisplaySleep(false);
+  IOQcomAdreno640::notifyDisplaySleep(false);
+  IOQcomCpuOsm::notifyDisplaySleep(false);
  }
  SweetDisplayBackend *b=fDisplayClient->copyBackend();
  IOReturn rc=kIOReturnNotReady;uint64_t token=0;
@@ -418,15 +410,15 @@ void AppleCLCD::servicePanelLifecycle(void)
  }
  setProperty("SweetPanelPowerLastResult",(unsigned long long)(uint32_t)kIOReturnSuccess,32);
  if (fPanelLifecycleDisplayOff) {
-  (void)sweet_rsc_enter_display_sleep();
-  sweet_icnss_on_display_sleep(true);
-  sweet_gpu_on_display_sleep(true);
-  sweet_cpufreq_on_display_sleep(true);
+  (void)IOQcomRscSleepTcs::enterDisplaySleep();
+  IOQcomICNSS::notifyDisplaySleep(true);
+  IOQcomAdreno640::notifyDisplaySleep(true);
+  IOQcomCpuOsm::notifyDisplaySleep(true);
  } else {
-  (void)sweet_rsc_exit_display_sleep();
-  sweet_icnss_on_display_sleep(false);
-  sweet_gpu_on_display_sleep(false);
-  sweet_cpufreq_on_display_sleep(false);
+  (void)IOQcomRscSleepTcs::exitDisplaySleep();
+  IOQcomICNSS::notifyDisplaySleep(false);
+  IOQcomAdreno640::notifyDisplaySleep(false);
+  IOQcomCpuOsm::notifyDisplaySleep(false);
  }
  if (fPanelLifecycleDesiredOff!=fPanelLifecycleDisplayOff) {
   (void)requestCoordinatedPower(fPanelLifecycleDesiredOff);return;

@@ -1293,10 +1293,10 @@ IOQcomGPIDMA::free(void)
 	IOService::free();
 }
 
-/* ---- C Board Facades ---- */
+/* ---- Board Startup & G2 Verification ---- */
 
-extern "C" int
-sweet_gpi_dma_start(void)
+int
+IOQcomGPIDMA::startPlatform(void)
 {
 	IOQcomGPIDMA *existing = IOQcomGPIDMA::copyController();
 	if (existing) {
@@ -1326,8 +1326,8 @@ sweet_gpi_dma_start(void)
 	return 0;
 }
 
-extern "C" int
-sweet_gpi_verify_g2(void)
+int
+IOQcomGPIDMA::verifyG2(void)
 {
 	IOQcomGPIDMA *ctrl = IOQcomGPIDMA::copyController();
 	if (!ctrl) return -1;
@@ -1339,22 +1339,6 @@ sweet_gpi_verify_g2(void)
 	IOReturn rc = ctrl->runG2LifecycleVerification(NULL);
 	ctrl->release();
 	return (rc == kIOReturnSuccess) ? 0 : -1;
-}
-
-#else
-
-#include <stdint.h>
-
-extern "C" int
-sweet_gpi_dma_start(void)
-{
-	return -1;
-}
-
-extern "C" int
-sweet_gpi_verify_g2(void)
-{
-	return -1;
 }
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

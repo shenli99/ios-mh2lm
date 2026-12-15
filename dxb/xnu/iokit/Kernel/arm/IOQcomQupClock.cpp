@@ -797,10 +797,10 @@ IOQcomQupClock::free(void)
 	IOService::free();
 }
 
-/* ---- C board startup & Q0b/G0b probe entry points ---- */
+/* ---- Board startup & Q0b/G0b probe entry points ---- */
 
-extern "C" int
-sweet_qup2_clock_start(void)
+int
+IOQcomQupClock::startPlatform(void)
 {
 	IOQcomQupClock *existing = IOQcomQupClock::copyController();
 	if (existing) {
@@ -825,8 +825,8 @@ sweet_qup2_clock_start(void)
 	return 0;
 }
 
-extern "C" int
-sweet_qup2_probe_clocked(void)
+int
+IOQcomQupClock::probeClocked(void)
 {
 	IOQcomQupClock *ctrl = IOQcomQupClock::copyController();
 	if (!ctrl) return -1;
@@ -843,8 +843,4 @@ sweet_qup2_probe_clocked(void)
 	return (rc == kIOReturnSuccess) ? 0 : -1;
 }
 
-#else
-#include <stdint.h>
-extern "C" int sweet_qup2_clock_start(void) { return -1; }
-extern "C" int sweet_qup2_probe_clocked(void) { return -1; }
-#endif
+#endif /* ARM64_BOARD_CONFIG_MH2LM */

@@ -3706,8 +3706,8 @@ sweet_icnss_read_factory_mac(uint8_t macOut[6])
 	return false;
 }
 
-extern "C" void
-sweet_icnss_on_display_sleep(bool sleeping)
+void
+IOQcomICNSS::notifyDisplaySleep(bool sleeping)
 {
 	IOQcomICNSS *ctrl = IOQcomICNSS::copyController();
 	if (!ctrl) return;

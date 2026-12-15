@@ -19,12 +19,6 @@ constexpr uint64_t kAppsDbLocatorLen  = 8ULL;
 constexpr uint32_t kAppsDbMagic       = 0x0c0330dbu;
 constexpr uint32_t kAppsDbHeaderBytes = 144u;
 
-static uint32_t gCachedXoAddr;
-static bool     gSleepTcsArmed;
-static uint32_t gSleepCycles;
-static uint32_t gWakeCycles;
-static uint64_t gSleepArmedTicks;
-
 extern "C" void sweet_cpu_psci_log_stats(const char *reason);
 
 static uint64_t
@@ -426,8 +420,14 @@ IOQcomRscSleepTcs::decodeApssProfile(const uint32_t *words, uint32_t wordCount,
 	return true;
 }
 
-extern "C" int
-sweet_rsc_invalidate_sleep_wake(void)
+uint32_t IOQcomRscSleepTcs::sCachedXoAddr;
+bool     IOQcomRscSleepTcs::sSleepTcsArmed;
+uint32_t IOQcomRscSleepTcs::sSleepCycles;
+uint32_t IOQcomRscSleepTcs::sWakeCycles;
+uint64_t IOQcomRscSleepTcs::sSleepArmedTicks;
+
+int
+IOQcomRscSleepTcs::invalidateSleepWake(void)
 {
 	const SweetAppsDoor *door = sweet_apps_door();
 	uint32_t writes = 0u;
@@ -435,56 +435,56 @@ sweet_rsc_invalidate_sleep_wake(void)
 	return kr == kIOReturnSuccess ? 0 : -1;
 }
 
-extern "C" int
-sweet_rsc_enter_display_sleep(void)
+int
+IOQcomRscSleepTcs::enterDisplaySleep(void)
 {
 	uint32_t enable = 1u;
 	(void)PE_parse_boot_argn("sweetrsctcs", &enable, sizeof(enable));
 	if (enable == 0u) {
 		return 0;
 	}
-	if (gSleepTcsArmed) {
+	if (sSleepTcsArmed) {
 		return 0;
 	}
 	const SweetAppsDoor *door = sweet_apps_door();
 	if (!door) {
 		return -1;
 	}
-	if (gCachedXoAddr == 0u) {
+	if (sCachedXoAddr == 0u) {
 		uint32_t levels = 0u;
-		if (!lookupXoLvlAddress(&gCachedXoAddr, &levels)) {
+		if (!lookupXoLvlAddress(&sCachedXoAddr, &levels)) {
 			return -1;
 		}
 	}
-	const IOQcomRscTcsCmd sleepCmd = { gCachedXoAddr, 0x0u, false };
-	const IOQcomRscTcsCmd wakeCmd  = { gCachedXoAddr, 0x3u, false };
+	const IOQcomRscTcsCmd sleepCmd = { sCachedXoAddr, 0x0u, false };
+	const IOQcomRscTcsCmd wakeCmd  = { sCachedXoAddr, 0x3u, false };
 	IOQcomRscSleepTcsStatus st = {};
 	IOReturn kr = IOQcomRscSleepTcs::programSleepWake(
 	    door, &sleepCmd, 1u, &wakeCmd, 1u, &st);
 	if (kr != kIOReturnSuccess) {
 		SWEET_LOG_WARN("SWEET RSC SLEEP TCS: planID=C8-05 phase=arm-sleep result=%d addr=%#x\n",
-		    kr, gCachedXoAddr);
+		    kr, sCachedXoAddr);
 		return -1;
 	}
-	gSleepTcsArmed = true;
-	gSleepCycles++;
-	gSleepArmedTicks = readArchTicks();
+	sSleepTcsArmed = true;
+	sSleepCycles++;
+	sSleepArmedTicks = readArchTicks();
 	SWEET_LOG_INFO("SWEET RSC SLEEP TCS: planID=C8-05 phase=arm-sleep result=0 cycle=%u s-slot=%u w-slot=%u addr=%#x s-en=%#x w-en=%#x writes=%u\n",
-	    gSleepCycles, st.sleepSlot, st.wakeSlot, gCachedXoAddr,
+	    sSleepCycles, st.sleepSlot, st.wakeSlot, sCachedXoAddr,
 	    st.sleepEnable, st.wakeEnable, st.writes);
 	sweet_cpu_psci_log_stats("display-sleep");
 	return 0;
 }
 
-extern "C" int
-sweet_rsc_exit_display_sleep(void)
+int
+IOQcomRscSleepTcs::exitDisplaySleep(void)
 {
-	if (!gSleepTcsArmed) {
+	if (!sSleepTcsArmed) {
 		return 0;
 	}
 	uint64_t nowTicks = readArchTicks();
-	uint64_t armedMs = (nowTicks >= gSleepArmedTicks)
-	    ? ticksToMs(nowTicks - gSleepArmedTicks) : 0ULL;
+	uint64_t armedMs = (nowTicks >= sSleepArmedTicks)
+	    ? ticksToMs(nowTicks - sSleepArmedTicks) : 0ULL;
 	const SweetAppsDoor *door = sweet_apps_door();
 	uint32_t writes = 0u;
 	IOReturn kr = IOQcomRscSleepTcs::invalidateAll(door, &writes);
@@ -496,16 +496,16 @@ sweet_rsc_exit_display_sleep(void)
 		    IOQcomRscSleepTcs::kWakeSlotFirst * IOQcomRscSleepTcs::kTcsStride + IOQcomRscSleepTcs::kCmdEnable);
 	}
 	bool cleanOk = (kr == kIOReturnSuccess && sEn == 0u && wEn == 0u);
-	gSleepTcsArmed = false;
-	gWakeCycles++;
+	sSleepTcsArmed = false;
+	sWakeCycles++;
 	SWEET_LOG_INFO("SWEET RSC SLEEP TCS: planID=C8-06 phase=disarm-wake result=%d cycle=%u clean=%u armed-ms=%llu s-en=%#x w-en=%#x writes=%u\n",
-	    kr, gWakeCycles, cleanOk ? 1u : 0u, (unsigned long long)armedMs, sEn, wEn, writes);
+	    kr, sWakeCycles, cleanOk ? 1u : 0u, (unsigned long long)armedMs, sEn, wEn, writes);
 	sweet_cpu_psci_log_stats("display-wake");
 	return cleanOk ? 0 : -1;
 }
 
-extern "C" int
-sweet_rsc_verify_c8_03b(void)
+int
+IOQcomRscSleepTcs::verifyC803b(void)
 {
 	uint32_t enable = 1u;
 	(void)PE_parse_boot_argn("sweetrsctcs", &enable, sizeof(enable));
@@ -523,7 +523,7 @@ sweet_rsc_verify_c8_03b(void)
 		SWEET_LOG_WARN("SWEET RSC SLEEP TCS: planID=C8-03b phase=skip reason=xo-lookup-failed writes=0\n");
 		return -1;
 	}
-	gCachedXoAddr = xoAddr;
+	sCachedXoAddr = xoAddr;
 	const IOQcomRscTcsCmd sleepCmd = { xoAddr, 0x0u, false };
 	const IOQcomRscTcsCmd wakeCmd  = { xoAddr, 0x3u, false };
 	IOQcomRscSleepTcsStatus st = {};
@@ -550,32 +550,6 @@ sweet_rsc_verify_c8_03b(void)
 	SWEET_LOG_DEBUG("SWEET RSC SLEEP TCS: planID=C8-03b phase=cleanup result=%d clean=%u s-en=%#x w-en=%#x total-writes=%u\n",
 	    ckr, cleanOk ? 1u : 0u, sEnAfter, wEnAfter, st.writes + cleanWrites);
 	return cleanOk ? 0 : -1;
-}
-
-#else /* !ARM64_BOARD_CONFIG_MH2LM */
-
-extern "C" int
-sweet_rsc_verify_c8_03b(void)
-{
-	return 0;
-}
-
-extern "C" int
-sweet_rsc_invalidate_sleep_wake(void)
-{
-	return 0;
-}
-
-extern "C" int
-sweet_rsc_enter_display_sleep(void)
-{
-	return 0;
-}
-
-extern "C" int
-sweet_rsc_exit_display_sleep(void)
-{
-	return 0;
 }
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

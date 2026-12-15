@@ -39,6 +39,10 @@
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 #include "SweetDisplayBackend.h"
 #include "SweetScanoutPool.h"
+#include "IOQcomRscSleepTcs.h"
+#include "IOQcomICNSS.h"
+#include "IOQcomAdreno640.h"
+#include "IOQcomCpuOsm.h"
 #endif
 #include "SweetFBPerf.h"
 

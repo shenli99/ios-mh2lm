@@ -332,6 +332,7 @@ class IOQcomICNSS : public IOService
 
 public:
 	static IOQcomICNSS *copyController(void);
+	static void notifyDisplaySleep(bool sleeping);
 	static const IOQcomIcnssVrmRailSpec *vrmRailTable(uint32_t *countOut = NULL);
 
 	bool init(OSDictionary *dictionary = NULL) override;
@@ -621,7 +622,6 @@ extern "C" {
 #endif
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 bool sweet_icnss_read_factory_mac(uint8_t macOut[6]);
-void sweet_icnss_on_display_sleep(bool sleeping);
 void sweet_icnss_shutdown(void);
 #endif
 #ifdef __cplusplus

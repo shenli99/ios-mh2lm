@@ -1068,8 +1068,8 @@ IOQcomCpuOsm::free(void)
 	IOService::free();
 }
 
-extern "C" void
-sweet_cpufreq_on_display_sleep(bool sleeping)
+void
+IOQcomCpuOsm::notifyDisplaySleep(bool sleeping)
 {
 	IOQcomCpuOsm *ctrl = IOQcomCpuOsm::copyController();
 	if (ctrl) {

@@ -20,8 +20,8 @@ fb_svc = (arm_dir / "SweetFBService.inc").read_text()
 # 1. Static invariants
 assert "iokit/Kernel/arm/IOQcomCpuOsm.cpp" in files_arm64
 assert "'IOClass'         = IOQcomCpuOsm;" in kct
-assert "sweet_cpufreq_on_display_sleep(true)" in fb_svc
-assert "sweet_cpufreq_on_display_sleep(false)" in fb_svc
+assert "IOQcomCpuOsm::notifyDisplaySleep(true)" in fb_svc
+assert "IOQcomCpuOsm::notifyDisplaySleep(false)" in fb_svc
 assert "sched_perfcontrol_register_callbacks" in osm_cpp
 assert "sched_perfcontrol_update_callback_deadline" in osm_cpp
 for forbidden in ("IOSleep(", "IODelay(", "ml_io_map("):
@@ -333,7 +333,7 @@ int main() {
         /* Display sleep -> ALL 4 domains drop to min OPP, deadline cleared, csw during sleep causes 0 MMIO writes */
         osm->onPerfCsw(4u, osm->nowTicks, kIOQcomOsmPerfUi);
         assert(osm->domainTargetIdx(kIOQcomOsmDomainGold) == 3u);
-        sweet_cpufreq_on_display_sleep(true);
+        IOQcomCpuOsm::notifyDisplaySleep(true);
         assert(osm->domainTargetIdx(kIOQcomOsmDomainL3) == 0u);
         assert(osm->domainTargetIdx(kIOQcomOsmDomainSilver) == 0u);
         assert(osm->domainTargetIdx(kIOQcomOsmDomainGold) == 0u);
@@ -345,7 +345,7 @@ int main() {
         assert(osm->writeCount[kIOQcomOsmDomainGold] == writesBeforeSleepCsw);
 
         /* Display wake -> instant boost to Max, arms deadline, still 0 Hz probe timer */
-        sweet_cpufreq_on_display_sleep(false);
+        IOQcomCpuOsm::notifyDisplaySleep(false);
         assert(osm->domainTargetIdx(kIOQcomOsmDomainGold) == 3u);
         assert(osm->armedDeadline() > osm->nowTicks);
         assert(!osm->timerRunning());

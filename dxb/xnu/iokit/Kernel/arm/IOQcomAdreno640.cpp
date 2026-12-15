@@ -3219,8 +3219,8 @@ IOQcomAdreno640::onDisplaySleep(bool sleeping)
 	}
 }
 
-extern "C" void
-sweet_gpu_on_display_sleep(bool sleeping)
+void
+IOQcomAdreno640::notifyDisplaySleep(bool sleeping)
 {
 	IOQcomAdreno640 *ctrl = IOQcomAdreno640::copyController();
 	if (!ctrl) return;

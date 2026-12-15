@@ -48,9 +48,9 @@ gpu_cpp  = (arm_dir / "IOQcomAdreno640.cpp").read_text()
 # ---- 1. Static invariants ----
 assert 'OSData::withBytes("sRGB", 5)' in pe_cpp, "SweetPlatformExpert must set sRGB OSData (5B)"
 assert '"artwork-display-gamut"' in pe_cpp, "SweetPlatformExpert must override artwork-display-gamut"
-assert "sweet_gpu_on_display_sleep(true)" in fb_svc, "SweetFBService must notify GPU on display sleep"
-assert "sweet_gpu_on_display_sleep(false)" in fb_svc, "SweetFBService must notify GPU on display wake"
-assert "sweet_gpu_on_display_sleep" in gpu_h and "sweet_gpu_on_display_sleep" in gpu_cpp
+assert "IOQcomAdreno640::notifyDisplaySleep(true)" in fb_svc, "SweetFBService must notify GPU on display sleep"
+assert "IOQcomAdreno640::notifyDisplaySleep(false)" in fb_svc, "SweetFBService must notify GPU on display wake"
+assert "notifyDisplaySleep" in gpu_h and "IOQcomAdreno640::notifyDisplaySleep" in gpu_cpp
 
 for name, src in (("IOQcomAdrenoGmu.cpp", gmu_cpp), ("IOQcomAdreno640.cpp", gpu_cpp)):
     for forbidden in ("IOSleep(", "IODelay(", "ml_io_map("):

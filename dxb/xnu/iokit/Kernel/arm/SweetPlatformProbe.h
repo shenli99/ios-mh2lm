@@ -50,15 +50,15 @@ struct SweetPlatformProbeSummary {
 	uint32_t totalWrites; /* structurally always 0 */
 };
 
-/* Kernel boot entry point (default hardware read-only ops, runs once). */
-void sweet_platform_probe_run(void);
-
 /* Testable entry point with injectable read-only MMIO ops. */
 void sweet_platform_probe_execute(const struct SweetPlatformProbeOps *ops,
     struct SweetPlatformProbeSummary *summary);
 
 #ifdef __cplusplus
 }
+
+/* Kernel boot entry point (default hardware read-only ops, runs once). */
+void sweetPlatformProbeRun(void);
 #endif
 
 #endif /* SWEET_PLATFORM_PROBE_H */

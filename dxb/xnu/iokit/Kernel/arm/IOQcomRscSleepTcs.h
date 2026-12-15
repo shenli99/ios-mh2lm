@@ -101,21 +101,20 @@ public:
 	    IOQcomRpmStatRecord *recordsOut, uint32_t maxRecords);
 	static bool decodeApssProfile(const uint32_t *words, uint32_t wordCount,
 	    IOQcomApssProfileStats *out);
+
+	static int verifyC803b(void);
+	static int invalidateSleepWake(void);
+	static int enterDisplaySleep(void);
+	static int exitDisplaySleep(void);
+
+private:
+	static uint32_t sCachedXoAddr;
+	static bool     sSleepTcsArmed;
+	static uint32_t sSleepCycles;
+	static uint32_t sWakeCycles;
+	static uint64_t sSleepArmedTicks;
 };
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */
-
-#ifdef __cplusplus
-extern "C" {
-#endif
-
-int sweet_rsc_verify_c8_03b(void);
-int sweet_rsc_invalidate_sleep_wake(void);
-int sweet_rsc_enter_display_sleep(void);
-int sweet_rsc_exit_display_sleep(void);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif /* IOQCOM_RSC_SLEEP_TCS_H */

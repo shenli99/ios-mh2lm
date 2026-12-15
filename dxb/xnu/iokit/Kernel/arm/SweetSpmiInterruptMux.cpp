@@ -1356,8 +1356,8 @@ sweet_spmi_mux_irq(unsigned int intid)
 	return true; /* reserved SPI: stopped/unpublished delivery only needs EOI */
 }
 
-extern "C" int
-sweet_spmi_mux_start(void)
+int
+SweetSpmiInterruptMux::startPlatform(void)
 {
 	/* Board publication only. Consumers discover the service via IOKit;
 	 * this one-shot scalar is not a provider lookup or readiness rendezvous. */
@@ -1389,6 +1389,4 @@ sweet_spmi_mux_start(void)
 	return ready ? 0 : -1;
 }
 
-#else
-extern "C" int sweet_spmi_mux_start(void) { return -1; }
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

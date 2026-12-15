@@ -402,8 +402,8 @@ sweet_platform_probe_execute(const SweetPlatformProbeOps *ops,
 	    sum->totalReads);
 }
 
-extern "C" void
-sweet_platform_probe_run(void)
+void
+sweetPlatformProbeRun(void)
 {
 	static bool ran;
 	if (ran) return;

@@ -6,10 +6,6 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* Board publishes the late nub; IOKit matches/starts the IOService.
- * Synchronous matching reports board startup success through the nub property.
- * Consumers own only their route gates, never the parent lifecycle. */
-int sweet_spmi_mux_start(void);
 #define SWEET_MUX_KEYS 0u
 #define SWEET_KEYS_IRQ_ALL 0x07u
 #define SWEET_MUX_BATTERY 1u
@@ -29,8 +25,7 @@ int sweet_spmi_mux_start(void);
 #define SWEET_MUX_READY     0x40000000u
 #define SWEET_MUX_FAILED    0x80000000u
 typedef void (*SweetMuxNotify)(void *context, unsigned events);
-/* Consumers discover and retain the IOService through matching notifications.
- * Only board publication and the GIC dispatch entry remain C interfaces. */
+/* Consumers discover and retain the IOService through matching notifications. */
 #ifdef __cplusplus
 }
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
@@ -76,6 +71,7 @@ struct BindingRequest {
 class SweetSpmiInterruptMux : public IOService {
 	OSDeclareDefaultStructors(SweetSpmiInterruptMux);
 public:
+	static int startPlatform(void);
 	bool init(OSDictionary *dictionary = NULL) APPLE_KEXT_OVERRIDE;
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	bool willTerminate(IOService *provider, IOOptionBits options) APPLE_KEXT_OVERRIDE;

@@ -291,9 +291,8 @@ SweetPmicAdc5::free(void)
  IOService::free();
 }
 /* Late board publication, never a global service discovery bridge. */
-extern "C" int sweet_adc5_init(void);
-extern "C" int
-sweet_adc5_init(void)
+int
+SweetPmicAdc5::startPlatform(void)
 {
  static bool requested;
  if (requested) { return 0; }

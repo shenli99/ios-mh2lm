@@ -22,18 +22,6 @@
 #include <stddef.h>
 
 #ifdef __cplusplus
-extern "C" {
-#endif
-
-/* Board publication (late IOService nub attached to IOPlatformExpert, 0 writes). */
-int sweet_gpi_dma_start(void);
-
-/* Controlled G2 real-silicon GPII 1 EV + CH0/CH1 lifecycle verification (open -> verify -> close). */
-int sweet_gpi_verify_g2(void);
-
-#ifdef __cplusplus
-}
-
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 #include <IOKit/IOService.h>
 #include <IOKit/IOLocks.h>
@@ -196,6 +184,8 @@ public:
 	IOReturn powerStateWillChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 	IOReturn powerStateDidChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 
+	static int startPlatform(void);
+	static int verifyG2(void);
 	static IOQcomGPIDMA *copyController(void);
 	static IONotifier   *watchController(bool (*cb)(void *ctx, IOQcomGPIDMA *ctrl), void *ctx);
 	static IOQcomGPIDMA *waitForController(uint64_t timeoutNs = 5000000000ULL);

@@ -263,6 +263,7 @@ class IOQcomAdreno640 : public IOService
 
 public:
 	static IOQcomAdreno640 *copyController(void);
+	static void notifyDisplaySleep(bool sleeping);
 
 	bool init(OSDictionary *dictionary = NULL) override;
 	bool start(IOService *provider) override;
@@ -582,13 +583,5 @@ protected:
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */
 #endif /* __cplusplus */
-
-#ifdef __cplusplus
-extern "C" {
-#endif
-void sweet_gpu_on_display_sleep(bool sleeping);
-#ifdef __cplusplus
-}
-#endif
 
 #endif /* IOQCOM_ADRENO640_H */

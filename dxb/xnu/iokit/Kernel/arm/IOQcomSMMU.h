@@ -29,12 +29,6 @@
 extern "C" {
 #endif
 
-/* Board publication (late IOService nub attached to IOPlatformExpert, 0 writes). */
-int sweet_smmu_start(void);
-
-/* Controlled S3+S4 free CB/SMR QUPv3_2 Stage-1 bind -> readback -> unbind verification. */
-int sweet_smmu_verify_s3_s4(void);
-
 /* Read-only C fault diagnostic facade (0 writes). */
 int sweet_smmu_query_fault(uint32_t *scr0_out, uint32_t *gfsr_out,
     uint32_t *gfsynr0_out, uint32_t *gfsynr1_out);
@@ -302,6 +296,10 @@ public:
 	IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 	IOReturn powerStateWillChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 	IOReturn powerStateDidChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
+
+	/* Board publication & controlled S3+S4 verification. */
+	static int startPlatform(void);
+	static int verifyS3S4(void);
 
 	/* Retained instance accessors; caller must release() when non-NULL.
 	 * copyController() returns apps_smmu (0x15000000) for backward compatibility;

@@ -16,15 +16,15 @@ import tempfile
 if len(sys.argv) != 2:
     sys.exit(__doc__)
 r = Path(sys.argv[1]).resolve()
-board = (r/'bsd/dev/sweet_board.c').read_text()
+board = (r/'iokit/Kernel/arm/SweetBoard.cpp').read_text()
 bsd = (r/'bsd/kern/bsd_init.c').read_text()
 ufs = (r/'bsd/dev/sweet_ufs.c').read_text()
 keys = (r/'bsd/dev/sweet_keys.c').read_text()
 mux = (r/'iokit/Kernel/arm/SweetSpmiInterruptMux.cpp').read_text()
-files = (r/'bsd/conf/files').read_text()
+files_arm64 = (r/'iokit/conf/files.arm64').read_text()
 assert bsd.count('sweet_board_init();') == 1
 assert bsd.index('bsd_autoconf();') < bsd.index('inittodr(0);') < bsd.index('sweet_board_init();') < bsd.index('/* Mount the root file system. */')
-assert 'bsd/dev/sweet_board.c' in files
+assert 'iokit/Kernel/arm/SweetBoard.cpp' in files_arm64
 for name in ['sweet_keys_init', 'sweet_touch_init', 'sweet_usb_probe',
              'sweet_sample_start', 'sweet_display_probe_init', 'sweet_gpu_init',
              'sweet_spmi_mux_start', 'sweet_adc5_init', 'sweet_board_init']:
@@ -66,22 +66,31 @@ prelude = r'''
 #define SWEET_LOG_INFO(...) ((void)0)
 #define SWEET_LOG_DEBUG(...) ((void)0)
 #define SWEET_LOG_ERROR(...) ((void)0)
-#define SWEET_LOG_LVL_DEBUG 4
-static bool sweet_log_level_enabled(int) { return false; }
+static bool sweet_log_level_enabled(unsigned) { return false; }
 static std::vector<int> calls;
 static bool pdcFail, smmuFail, qupClkFail, gpiDmaFail, muxFail, keysDisabled, keyFail, adcFail;
-/* GIC controller entry points the board calls before the children. */
-int gic_install() { return 0; }
-void gic_log_enabled(const char *) {}
-int sweet_pdc_start() { calls.push_back(0); return pdcFail ? -1 : 0; }
-int sweet_smmu_start() { calls.push_back(9); return smmuFail ? -1 : 0; }
-int sweet_smmu_verify_s3_s4() { calls.push_back(12); return smmuFail ? -1 : 0; }
-int sweet_qup2_clock_start() { calls.push_back(10); return qupClkFail ? -1 : 0; }
-int sweet_qup2_probe_clocked() { calls.push_back(11); return qupClkFail ? -1 : 0; }
-int sweet_gpi_dma_start() { calls.push_back(13); return gpiDmaFail ? -1 : 0; }
-int sweet_gpi_verify_g2() { calls.push_back(14); return gpiDmaFail ? -1 : 0; }
-int sweet_spmi_mux_start() { calls.push_back(1); return muxFail ? -1 : 0; }
-int sweet_adc5_init() { calls.push_back(7); return adcFail ? -1 : 0; }
+struct GenericInterruptController {
+    static GenericInterruptController *controller() { static GenericInterruptController g; return &g; }
+    void logEnabledSPIs(const char *) {}
+};
+struct IOQcomPDC { static int startPlatform() { calls.push_back(0); return pdcFail ? -1 : 0; } };
+struct IOQcomSMMU {
+    static int startPlatform() { calls.push_back(9); return smmuFail ? -1 : 0; }
+    static int verifyS3S4() { calls.push_back(12); return smmuFail ? -1 : 0; }
+};
+struct IOQcomQupClock {
+    static int startPlatform() { calls.push_back(10); return qupClkFail ? -1 : 0; }
+    static int probeClocked() { calls.push_back(11); return qupClkFail ? -1 : 0; }
+};
+struct IOQcomGPIDMA {
+    static int startPlatform() { calls.push_back(13); return gpiDmaFail ? -1 : 0; }
+    static int verifyG2() { calls.push_back(14); return gpiDmaFail ? -1 : 0; }
+};
+struct SweetSpmiInterruptMux { static int startPlatform() { calls.push_back(1); return muxFail ? -1 : 0; } };
+struct SweetPmicAdc5 { static int startPlatform() { calls.push_back(7); return adcFail ? -1 : 0; } };
+struct IOQcomRscSleepTcs { static int verifyC803b() { calls.push_back(15); return 0; } };
+void sweetPlatformProbeRun() { calls.push_back(8); }
+extern "C" {
 void sweet_keys_init() {
     calls.push_back(2);
     if (keysDisabled || keyFail) return;
@@ -90,8 +99,7 @@ void sweet_touch_init() { calls.push_back(3); }
 void sweet_usb_probe() { calls.push_back(4); }
 void sweet_sample_start() { calls.push_back(5); }
 void sweet_display_probe_init() { calls.push_back(6); }
-void sweet_platform_probe_run() { calls.push_back(8); }
-int sweet_rsc_verify_c8_03b() { calls.push_back(15); return 0; }
+}
 '''
 checks = r'''
 int main(int argc, char **argv) {

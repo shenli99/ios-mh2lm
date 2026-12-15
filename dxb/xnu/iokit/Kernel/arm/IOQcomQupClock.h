@@ -17,18 +17,6 @@
 #include <stdbool.h>
 
 #ifdef __cplusplus
-extern "C" {
-#endif
-
-/* Board publication (late IOService nub attached to IOPlatformExpert, 0 writes). */
-int sweet_qup2_clock_start(void);
-
-/* Controlled Q1 enable -> Q0b/G0b read-only SE17 & HLOS GPII 1 probe -> Q1 disable. */
-int sweet_qup2_probe_clocked(void);
-
-#ifdef __cplusplus
-}
-
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 #include <IOKit/IOService.h>
 #include <IOKit/IOLocks.h>
@@ -151,7 +139,9 @@ public:
 	IOReturn powerStateWillChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 	IOReturn powerStateDidChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 
-	/* Retained singleton accessor & unified event-driven readiness waits. */
+	/* Board publication, Q0b/G0b probe, & unified event-driven readiness waits. */
+	static int startPlatform(void);
+	static int probeClocked(void);
 	static IOQcomQupClock *copyController(void);
 	static IONotifier     *watchController(bool (*cb)(void *ctx, IOQcomQupClock *ctrl), void *ctx);
 	static IOQcomQupClock *waitForController(uint64_t timeoutNs = 5000000000ULL);
