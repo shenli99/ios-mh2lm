@@ -39,7 +39,7 @@ sweet_board_init(void)
 		return;
 	}
 	started = true;
-	SWEET_LOG_INFO("SWEET BOARD: late init before root lookup; independent of UFS\n");
+	SWEET_LOG_DEBUG("SWEET BOARD: late init before root lookup; independent of UFS\n");
 	/*
 	 * Take the distributor before any driver publishes an SPI. Devices that
 	 * have not migrated yet keep dispatching through the legacy chain in
@@ -91,8 +91,10 @@ sweet_board_init(void)
 		(void)sweet_gpi_verify_g2();
 	}
 #endif
-	SWEET_LOG_INFO("SWEET BOARD: device init dispatched; storage remains root-owned\n");
-	/* Live SPI inventory for the staged interrupt migration. */
-	gic_log_enabled("board-init");
+	SWEET_LOG_DEBUG("SWEET BOARD: device init dispatched; storage remains root-owned\n");
+	/* Live SPI inventory only when debug logging is enabled (sweetlog=3). */
+	if (sweet_log_level_enabled(3u)) {
+		gic_log_enabled("board-init");
+	}
 }
 #endif /* ARM64_BOARD_CONFIG_SWEET */

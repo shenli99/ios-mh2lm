@@ -1332,7 +1332,7 @@ sweet_gpi_verify_g2(void)
 	IOQcomGPIDMA *ctrl = IOQcomGPIDMA::copyController();
 	if (!ctrl) return -1;
 	if (ctrl->isSessionOpen()) {
-		SWEET_LOG_INFO("SWEET GPI: planID=G2 phase=skip result=0 detail=live-session-active\n");
+		SWEET_LOG_DEBUG("SWEET GPI: planID=G2 phase=skip result=0 detail=live-session-active\n");
 		ctrl->release();
 		return 0;
 	}

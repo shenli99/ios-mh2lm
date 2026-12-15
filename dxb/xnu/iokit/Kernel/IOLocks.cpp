@@ -33,6 +33,9 @@
 #include <IOKit/assert.h>
 
 #include <IOKit/IOLocksPrivate.h>
+#ifdef SWEET
+#include "../../bsd/dev/sweet_log_level.h"
+#endif
 
 extern "C" {
 #include <kern/locks.h>
@@ -349,9 +352,9 @@ IOSimpleLockAlloc( void )
 	IOSimpleLock *lock = lck_spin_alloc_init( IOLockGroup, LCK_ATTR_NULL);
 
 #ifdef SWEET
-	/* A recursive-acquisition panic prints the lock pointer; logging every
-	 * allocation makes that pointer identifiable after the fact. */
-	printf("SWEET IOLOCK: simple lock %p allocated by %p\n", lock,
+	/* A recursive-acquisition panic prints the lock pointer; enable with
+	 * sweetlog=4 when diagnosing lock contention/recursion. */
+	SWEET_LOG_DEBUG("SWEET IOLOCK: simple lock %p allocated by %p\n", lock,
 	    (void *)__builtin_return_address(0));
 #endif
 

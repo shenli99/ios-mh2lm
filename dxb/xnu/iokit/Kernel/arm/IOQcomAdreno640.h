@@ -42,6 +42,8 @@ class IOMemoryDescriptor;
 class IOMemoryMap;
 class IOQcomGpuCC;
 class IOQcomGpuVaAllocator;
+template <typename T>
+struct IOQcomSingletonSlot;
 
 enum : uint32_t {
 	kIOQcomGpuAbiVersion           = 1u,
@@ -574,6 +576,8 @@ protected:
 	uint32_t fG2RecoverMagic;
 	uint32_t fSmmuUserCbFsr;
 	uint32_t fWrites;
+
+	static IOQcomSingletonSlot<IOQcomAdreno640> sSlot;
 };
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

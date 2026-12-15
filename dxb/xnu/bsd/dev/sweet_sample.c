@@ -66,27 +66,11 @@ static void
 sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
 {
 	static int chan;
-	if (!PE_parse_boot_argn("sweetsample", sweet_sample_names, sizeof(sweet_sample_names))) {
-		strlcpy(sweet_sample_names, "SpringBoard,backboardd", sizeof(sweet_sample_names));
-	}
 	(void)tsleep(&chan, PZERO, "sweetsmp", 90 * hz);
 	/*
-	 * One-shot GIC inventory for the staged interrupt migration: by now the
-	 * deferred drivers (USB waits 15 s, TouchComm 20 s, the PMIC mux arms
-	 * its SPI when consumers attach after the root mount) have enabled
-	 * their sources. Read-only, and independent of whether sampling runs.
+	 * One-shot GIC + TLMM inventory when sweetsample is explicitly enabled.
 	 */
 	gic_log_enabled("sample");
-	/*
-	 * Read-only cross-check of the pad controller. GPIO6/8 belong to
-	 * SweetPanelPins through an exclusive AGPIO handle, so these reads prove
-	 * the write-exclusive/read-shared split: the values come back even though
-	 * a gpio_set_* on the same pads would be refused with EBUSY. GPIO54/122
-	 * come from the touch worker's own register path, so their values prove
-	 * the tile and slot arithmetic against an independent writer: GPIO122
-	 * must read func 0, pull 3, drive 3, output 0
-	 * (ts_gpio(122,0,3,3,false,false)).
-	 */
 	if (tlmm_gpio_available()) {
 		static const unsigned int pads[] = { 6, 8, 54, 122 };
 
@@ -101,7 +85,7 @@ sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
 	} else {
 		printf("SWEET TLMM: no controller started; pads untouched\n");
 	}
-	if (sweet_sample_names[0] == '-') {
+	if (sweet_sample_names[0] == '-' || sweet_sample_names[0] == '\0') {
 		return;
 	}
 	for (int i = 0; i < 40; i++) {
@@ -114,6 +98,13 @@ sweet_sample_thread(__unused void *arg, __unused wait_result_t wr)
 void
 sweet_sample_start(void)
 {
+	/* Opt-in only (boot-arg sweetsample=SpringBoard,backboardd): avoid
+	 * spawning a background sampler thread that periodically suspends UI
+	 * daemons and wakes the SoC during display sleep. */
+	if (!PE_parse_boot_argn("sweetsample", sweet_sample_names, sizeof(sweet_sample_names)) ||
+	    sweet_sample_names[0] == '\0' || sweet_sample_names[0] == '-') {
+		return;
+	}
 	thread_t thread;
 	if (kernel_thread_start(sweet_sample_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);

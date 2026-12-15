@@ -411,7 +411,7 @@ sweet_display_probe_init(void)
 	thread_t thread;
 
 	if (dp_service_enabled()) {
-		SWEET_LOG_INFO("SWEET DISP: legacy probe disabled; SweetMDSS owns hardware\n");
+		SWEET_LOG_DEBUG("SWEET DISP: legacy probe disabled; SweetMDSS owns hardware\n");
 		return;
 	}
 	if (started) {

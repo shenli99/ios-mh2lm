@@ -43,6 +43,8 @@
 class IOMemoryMap;
 class SweetRPMh;
 class IOQcomSMP2P;
+template <typename T>
+struct IOQcomSingletonSlot;
 
 enum : uint32_t {
 	kIOQcomIcnssAbiVersion         = 1u,
@@ -607,6 +609,8 @@ protected:
 
 	uint32_t        fIndCount;
 	uint32_t        fWrites;
+
+	static IOQcomSingletonSlot<IOQcomICNSS> sSlot;
 };
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

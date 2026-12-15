@@ -64,7 +64,10 @@ prelude = r'''
 #define ARM64_BOARD_CONFIG_SWEET 1
 #define ARM64_BOARD_CONFIG_MH2LM 1
 #define SWEET_LOG_INFO(...) ((void)0)
+#define SWEET_LOG_DEBUG(...) ((void)0)
 #define SWEET_LOG_ERROR(...) ((void)0)
+#define SWEET_LOG_LVL_DEBUG 4
+static bool sweet_log_level_enabled(int) { return false; }
 static std::vector<int> calls;
 static bool pdcFail, smmuFail, qupClkFail, gpiDmaFail, muxFail, keysDisabled, keyFail, adcFail;
 /* GIC controller entry points the board calls before the children. */

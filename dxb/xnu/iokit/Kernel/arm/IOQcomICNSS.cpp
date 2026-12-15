@@ -112,8 +112,6 @@ icnssReadU64Prop(IOService *provider, const char *key, uint64_t *out)
 	return true;
 }
 
-static IOQcomSingletonSlot<IOQcomICNSS> gIcnssSlot = { NULL, NULL };
-
 #if !defined(SWEET_ICNSS_HOST_TEST)
 enum : unsigned long {
 	kIOQcomIcnssPowerStateOff   = 0ul,
@@ -129,6 +127,8 @@ static IOPMPowerState kIOQcomIcnssPowerStates[kIOQcomIcnssPowerStateCount] = {
 #endif
 
 } /* namespace */
+
+IOQcomSingletonSlot<IOQcomICNSS> IOQcomICNSS::sSlot = { NULL, NULL };
 
 /* ---- Standalone Pure Codecs & Validators (host-testable, 0 HW access) ---- */
 
@@ -692,7 +692,7 @@ static_assert(sizeof(IOQcomICNSS) <= (16u * 1024u), "IOQcomICNSS exceeds XNU 16 
 IOQcomICNSS *
 IOQcomICNSS::copyController(void)
 {
-	return gIcnssSlot.copy();
+	return sSlot.copy();
 }
 
 const IOQcomIcnssVrmRailSpec *
@@ -3357,7 +3357,7 @@ IOQcomICNSS::start(IOService *provider)
 		return false;
 	}
 
-	if (gIcnssSlot.isOwned()) {
+	if (sSlot.isOwned()) {
 		SWEET_LOG_WARN("SWEET ICNSS: planID=W0 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
 		releaseResources();
@@ -3383,7 +3383,7 @@ IOQcomICNSS::start(IOService *provider)
 	bool needQrtr = (fQrtr == NULL);
 	IOLockUnlock(fLock);
 
-	if (!gIcnssSlot.publish(this)) {
+	if (!sSlot.publish(this)) {
 		shutdown();
 		SWEET_LOG_WARN("SWEET ICNSS: planID=W0 phase=start result=%d detail=already-owned\n",
 		    kIOReturnBusy);
@@ -3643,7 +3643,7 @@ IOQcomICNSS::shutdown(void)
 	(void)smp2p; (void)rpmh; (void)rpmhCid;
 #endif
 
-	gIcnssSlot.unpublish(this);
+	sSlot.unpublish(this);
 }
 
 void

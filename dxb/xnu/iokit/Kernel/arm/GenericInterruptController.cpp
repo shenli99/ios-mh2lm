@@ -73,7 +73,7 @@ OSDefineMetaClassAndStructors(GenericInterruptController, IOInterruptController)
  * specifier carries the INTID in its first cell. */
 #define GIC_VECTOR_COUNT GIC_INTID_SPECIAL_FIRST
 
-static GenericInterruptController *gIC;
+GenericInterruptController *GenericInterruptController::sInstance;
 
 /* ------------------------------------------------- ADT node description */
 
@@ -1427,13 +1427,13 @@ GenericInterruptController::setAdtInfo(uint32_t phandle,
 GenericInterruptController *
 GenericInterruptController::controller(void)
 {
-	return gIC;
+	return sInstance;
 }
 
 void
 GenericInterruptController::setController(GenericInterruptController *controller)
 {
-	gIC = controller;
+	sInstance = controller;
 }
 
 /* ------------------------------------------------------------- C entry */
@@ -1446,7 +1446,7 @@ gic_install(void)
 	 * node (personality 'arm,gic-v3'). This entry only reports whether that
 	 * happened; there is no manual construction path any more.
 	 */
-	if (gIC) {
+	if (GenericInterruptController::controller()) {
 		return 1;
 	}
 
@@ -1459,46 +1459,51 @@ gic_install(void)
 extern "C" int
 gic_installed(void)
 {
-	return gIC ? 1 : 0;
+	return GenericInterruptController::controller() ? 1 : 0;
 }
 
 extern "C" void
 gic_dispatch(uint32_t intid)
 {
-	if (gIC) {
-		(void)gIC->dispatch(intid);
+	GenericInterruptController *ic = GenericInterruptController::controller();
+	if (ic) {
+		(void)ic->dispatch(intid);
 	}
 }
 
 extern "C" void
 gic_set_stray_policy(int mask)
 {
-	if (gIC) {
-		gIC->setMaskStraySPIs(mask != 0);
+	GenericInterruptController *ic = GenericInterruptController::controller();
+	if (ic) {
+		ic->setMaskStraySPIs(mask != 0);
 	}
 }
 
 extern "C" void
 gic_log_enabled(const char *tag)
 {
-	if (gIC) {
-		gIC->logEnabledSPIs(tag);
+	GenericInterruptController *ic = GenericInterruptController::controller();
+	if (ic) {
+		ic->logEnabledSPIs(tag);
 	}
 }
 
 extern "C" void
 gic_enable_ecore_spread(void)
 {
-	if (gIC) {
-		gIC->enableEcoreSpread();
+	GenericInterruptController *ic = GenericInterruptController::controller();
+	if (ic) {
+		ic->enableEcoreSpread();
 	}
 }
 
 extern "C" void
 gic_log_cpu_hits(const char *tag)
 {
-	if (gIC) {
-		gIC->logCpuHits(tag);
+	GenericInterruptController *ic = GenericInterruptController::controller();
+	if (ic) {
+		ic->logCpuHits(tag);
 	}
 }
 

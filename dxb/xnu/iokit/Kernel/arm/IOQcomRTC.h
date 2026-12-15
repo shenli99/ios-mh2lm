@@ -108,6 +108,10 @@ private:
 	bool readRawSecondsLocked(uint32_t *rawOut);
 	int64_t currentFallbackSecsLocked(void) const;
 	void shutdown(void);
+
+	static IOSimpleLock *globalLock(void);
+	static IOQcomRTC    *sInstance;
+	static IOSimpleLock *sGlobalLock;
 };
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

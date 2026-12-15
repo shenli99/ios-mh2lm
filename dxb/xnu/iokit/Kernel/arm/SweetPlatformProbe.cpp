@@ -408,6 +408,12 @@ sweet_platform_probe_run(void)
 	static bool ran;
 	if (ran) return;
 	ran = true;
+#if defined(KERNEL)
+	/* Read-only bring-up baseline dump only when debug logging is enabled (sweetlog=3). */
+	if (!sweet_log_level_enabled(3u)) {
+		return;
+	}
+#endif
 	const SweetPlatformProbeOps hwOps = {
 		nullptr, hwMapRo, hwUnmapRo, hwRead32
 	};

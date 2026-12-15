@@ -17,18 +17,18 @@
 
 OSDefineMetaClassAndStructors(IOQcomRTC, IORTC);
 
-static IOQcomRTC *gQcomRtc;
-static IOSimpleLock *gQcomRtcGlobalLock;
+IOQcomRTC    *IOQcomRTC::sInstance   = NULL;
+IOSimpleLock *IOQcomRTC::sGlobalLock = NULL;
 
-static IOSimpleLock *
-rtcGlobalLock(void)
+IOSimpleLock *
+IOQcomRTC::globalLock(void)
 {
-	IOSimpleLock *lock = __atomic_load_n(&gQcomRtcGlobalLock, __ATOMIC_ACQUIRE);
+	IOSimpleLock *lock = __atomic_load_n(&sGlobalLock, __ATOMIC_ACQUIRE);
 	if (!lock) {
 		IOSimpleLock *fresh = IOSimpleLockAlloc();
 		if (!fresh) return NULL;
 		IOSimpleLock *expected = NULL;
-		if (__atomic_compare_exchange_n(&gQcomRtcGlobalLock, &expected, fresh,
+		if (__atomic_compare_exchange_n(&sGlobalLock, &expected, fresh,
 		    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 			lock = fresh;
 		} else {
@@ -61,10 +61,10 @@ rtcReadU32Prop(const IORegistryEntry *entry, const char *key, uint32_t *out)
 IOQcomRTC *
 IOQcomRTC::copyController(void)
 {
-	IOSimpleLock *lock = __atomic_load_n(&gQcomRtcGlobalLock, __ATOMIC_ACQUIRE);
+	IOSimpleLock *lock = __atomic_load_n(&sGlobalLock, __ATOMIC_ACQUIRE);
 	if (!lock) return NULL;
 	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(lock);
-	IOQcomRTC *ctrl = gQcomRtc;
+	IOQcomRTC *ctrl = sInstance;
 	if (ctrl) ctrl->retain();
 	IOSimpleLockUnlockEnableInterrupt(lock, saved);
 	return ctrl;
@@ -172,7 +172,7 @@ IOQcomRTC::start(IOService *provider)
 		return false;
 	}
 
-	IOSimpleLock *glock = rtcGlobalLock();
+	IOSimpleLock *glock = globalLock();
 	if (!glock) {
 		IOLockFree(fLock);
 		fLock = NULL;
@@ -182,8 +182,8 @@ IOQcomRTC::start(IOService *provider)
 	}
 
 	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-	bool taken = (gQcomRtc != NULL);
-	if (!taken) gQcomRtc = this;
+	bool taken = (sInstance != NULL);
+	if (!taken) sInstance = this;
 	IOSimpleLockUnlockEnableInterrupt(glock, saved);
 	if (taken) {
 		SWEET_LOG_WARN("SWEET RTC: planID=RTC-1 phase=start result=%d detail=already-owned\n",
@@ -346,10 +346,10 @@ IOQcomRTC::copySnapshot(IOQcomRtcSnapshot *out)
 void
 IOQcomRTC::shutdown(void)
 {
-	IOSimpleLock *glock = __atomic_load_n(&gQcomRtcGlobalLock, __ATOMIC_ACQUIRE);
+	IOSimpleLock *glock = __atomic_load_n(&sGlobalLock, __ATOMIC_ACQUIRE);
 	if (glock) {
 		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-		if (gQcomRtc == this) gQcomRtc = NULL;
+		if (sInstance == this) sInstance = NULL;
 		IOSimpleLockUnlockEnableInterrupt(glock, saved);
 	}
 	if (fLock) {

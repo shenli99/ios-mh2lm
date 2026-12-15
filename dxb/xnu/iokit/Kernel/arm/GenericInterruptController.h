@@ -222,6 +222,8 @@ private:
 	uint8_t              *fIntidTarget;
 	uint64_t              fCpuHits[8];
 	Statistics            fStats;
+
+	static GenericInterruptController *sInstance;
 };
 
 #endif /* SWEET */

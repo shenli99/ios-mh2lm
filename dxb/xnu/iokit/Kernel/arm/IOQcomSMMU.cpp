@@ -2004,7 +2004,7 @@ sweet_smmu_verify_s3_s4(void)
 	memset(&lk, 0, sizeof(lk));
 	if (ctrl->lookupStream(kIOQcomSmmuSidQup2Gpi, &lk) == kIOReturnSuccess &&
 	    lk.found && !lk.firmwareOwned) {
-		SWEET_LOG_INFO("SWEET SMMU: planID=S3S4 phase=skip result=0 detail=live-qup2-consumer sid=%#x smr=%u cb=%u\n",
+		SWEET_LOG_DEBUG("SWEET SMMU: planID=S3S4 phase=skip result=0 detail=live-qup2-consumer sid=%#x smr=%u cb=%u\n",
 		    (unsigned)kIOQcomSmmuSidQup2Gpi, lk.smrIndex, lk.cb);
 		ctrl->release();
 		return 0;

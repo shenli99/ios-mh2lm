@@ -190,6 +190,10 @@ private:
 	void     detachPowerPlane(void);
 	bool     probePowerParent(char *nameBuf, unsigned nameSize) const;
 	void     fillPowerPlaneState(IOQcomPdcPowerPlaneState *out) const;
+
+	static IOSimpleLock *globalLock(void);
+	static IOQcomPDC    *sInstance;
+	static IOSimpleLock *sGlobalLock;
 };
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

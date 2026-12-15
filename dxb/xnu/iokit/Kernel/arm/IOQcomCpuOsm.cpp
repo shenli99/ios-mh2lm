@@ -171,14 +171,14 @@ ioQcomCpuOsmDomainForCpu(uint32_t cpu)
 
 /* ---- IOQcomCpuOsm IOKit Driver ---- */
 
-namespace {
 #if !defined(SWEET_CPU_OSM_HOST_TEST)
-static IOQcomSingletonSlot<IOQcomCpuOsm> gCpuOsmSlot = { NULL, NULL };
+IOQcomSingletonSlot<IOQcomCpuOsm> IOQcomCpuOsm::sSlot = { NULL, NULL };
 #else
-static IOQcomCpuOsm *gCpuOsmTestSlot = NULL;
+IOQcomCpuOsm *IOQcomCpuOsm::sTestSlot = NULL;
 #endif
-static IOQcomCpuOsm *gPerfCtrlOsm = NULL;
+IOQcomCpuOsm *IOQcomCpuOsm::sPerfCtrl = NULL;
 
+namespace {
 #if !defined(SWEET_CPU_OSM_HOST_TEST)
 static void
 osmPerfCswCallback(
@@ -191,7 +191,7 @@ osmPerfCswCallback(
     struct perfcontrol_cpu_counters *cpu_counters __unused,
     void *unused __unused)
 {
-	IOQcomCpuOsm *osm = __atomic_load_n(&gPerfCtrlOsm, __ATOMIC_ACQUIRE);
+	IOQcomCpuOsm *osm = IOQcomCpuOsm::perfControlInstance();
 	if (!osm || !oncore) return;
 	osm->onPerfCsw(cpu_id, timestamp, (uint32_t)oncore->perfctl_class);
 }
@@ -205,7 +205,7 @@ osmPerfStateUpdateCallback(
     struct perfcontrol_thread_data *thr_data,
     void *unused __unused)
 {
-	IOQcomCpuOsm *osm = __atomic_load_n(&gPerfCtrlOsm, __ATOMIC_ACQUIRE);
+	IOQcomCpuOsm *osm = IOQcomCpuOsm::perfControlInstance();
 	if (!osm || !thr_data) return;
 	osm->onPerfStateUpdate(cpu_id, timestamp, (uint32_t)thr_data->perfctl_class);
 }
@@ -215,7 +215,7 @@ osmPerfWorkIntervalCallback(
     perfcontrol_state_t thread_state __unused,
     perfcontrol_work_interval_t wi __unused)
 {
-	IOQcomCpuOsm *osm = __atomic_load_n(&gPerfCtrlOsm, __ATOMIC_ACQUIRE);
+	IOQcomCpuOsm *osm = IOQcomCpuOsm::perfControlInstance();
 	if (!osm) return;
 	osm->onPerfWorkInterval(0xFFFFFFFFu, osm->hwNowTicks());
 }
@@ -223,7 +223,7 @@ osmPerfWorkIntervalCallback(
 static void
 osmPerfDeadlinePassedCallback(uint64_t deadline __unused)
 {
-	IOQcomCpuOsm *osm = __atomic_load_n(&gPerfCtrlOsm, __ATOMIC_ACQUIRE);
+	IOQcomCpuOsm *osm = IOQcomCpuOsm::perfControlInstance();
 	if (!osm) return;
 	osm->onPerfDeadlinePassed(osm->hwNowTicks());
 }
@@ -236,10 +236,10 @@ IOQcomCpuOsm *
 IOQcomCpuOsm::copyController(void)
 {
 #if !defined(SWEET_CPU_OSM_HOST_TEST)
-	return gCpuOsmSlot.copy();
+	return sSlot.copy();
 #else
-	if (gCpuOsmTestSlot) gCpuOsmTestSlot->retain();
-	return gCpuOsmTestSlot;
+	if (sTestSlot) sTestSlot->retain();
+	return sTestSlot;
 #endif
 }
 
@@ -413,7 +413,7 @@ IOQcomCpuOsm::hwRegisterPerfControl(bool enable)
 {
 #if !defined(SWEET_CPU_OSM_HOST_TEST)
 	if (enable) {
-		__atomic_store_n(&gPerfCtrlOsm, this, __ATOMIC_RELEASE);
+		__atomic_store_n(&sPerfCtrl, this, __ATOMIC_RELEASE);
 		struct sched_perfcontrol_callbacks cb;
 		memset(&cb, 0, sizeof(cb));
 		cb.version = SCHED_PERFCONTROL_CALLBACKS_VERSION_CURRENT;
@@ -424,15 +424,15 @@ IOQcomCpuOsm::hwRegisterPerfControl(bool enable)
 		sched_perfcontrol_register_callbacks(&cb, 0);
 		return true;
 	}
-	__atomic_store_n(&gPerfCtrlOsm, NULL, __ATOMIC_RELEASE);
+	__atomic_store_n(&sPerfCtrl, NULL, __ATOMIC_RELEASE);
 	sched_perfcontrol_update_callback_deadline(0ULL);
 	sched_perfcontrol_register_callbacks(NULL, 0);
 	return true;
 #else
 	if (enable) {
-		__atomic_store_n(&gPerfCtrlOsm, this, __ATOMIC_RELEASE);
+		__atomic_store_n(&sPerfCtrl, this, __ATOMIC_RELEASE);
 	} else {
-		__atomic_store_n(&gPerfCtrlOsm, NULL, __ATOMIC_RELEASE);
+		__atomic_store_n(&sPerfCtrl, NULL, __ATOMIC_RELEASE);
 	}
 	return true;
 #endif
@@ -986,9 +986,9 @@ IOQcomCpuOsm::start(IOService *provider)
 	}
 
 #if !defined(SWEET_CPU_OSM_HOST_TEST)
-	gCpuOsmSlot.publish(this);
+	sSlot.publish(this);
 #else
-	gCpuOsmTestSlot = this;
+	sTestSlot = this;
 #endif
 	setProperty("SweetCpuOsmMode", (unsigned long long)fMode, 32);
 	setProperty("SweetCpuOsmDomains", (unsigned long long)okCount, 32);
@@ -1016,9 +1016,9 @@ IOQcomCpuOsm::releaseResources(void)
 	hwUpdateCallbackDeadline(0ULL);
 
 #if !defined(SWEET_CPU_OSM_HOST_TEST)
-	gCpuOsmSlot.unpublish(this);
+	sSlot.unpublish(this);
 #else
-	if (gCpuOsmTestSlot == this) gCpuOsmTestSlot = NULL;
+	if (sTestSlot == this) sTestSlot = NULL;
 #endif
 	if (fGate && fGateAdded) {
 		(void)fGate->runAction(&IOQcomCpuOsm::stopAction);

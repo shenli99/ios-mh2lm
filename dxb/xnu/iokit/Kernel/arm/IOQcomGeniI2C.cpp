@@ -169,18 +169,18 @@ IOQcomGeniI2CDevice::recoverBus(void)
 	return fController ? fController->recoverBus() : kIOReturnNotReady;
 }
 
-static IOQcomGeniI2C *gGeniI2cControllers[kIOQcomGeniI2cMaxControllers];
-static IOSimpleLock  *gGeniI2cGlobalLock;
+IOQcomGeniI2C *IOQcomGeniI2C::sControllers[kIOQcomGeniI2cMaxControllers];
+IOSimpleLock  *IOQcomGeniI2C::sGlobalLock;
 
-static IOSimpleLock *
-geniI2cGlobalLock(void)
+IOSimpleLock *
+IOQcomGeniI2C::globalLock(void)
 {
-	IOSimpleLock *lock = __atomic_load_n(&gGeniI2cGlobalLock, __ATOMIC_ACQUIRE);
+	IOSimpleLock *lock = __atomic_load_n(&sGlobalLock, __ATOMIC_ACQUIRE);
 	if (!lock) {
 		IOSimpleLock *fresh = IOSimpleLockAlloc();
 		if (!fresh) return NULL;
 		IOSimpleLock *expected = NULL;
-		if (__atomic_compare_exchange_n(&gGeniI2cGlobalLock, &expected, fresh,
+		if (__atomic_compare_exchange_n(&sGlobalLock, &expected, fresh,
 		    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 			lock = fresh;
 		} else {
@@ -219,12 +219,12 @@ IOQcomGeniI2C::lookupClockTiming(uint32_t freqHz, IOQcomGeniI2cClkTiming *out)
 IOQcomGeniI2C *
 IOQcomGeniI2C::copyController(uint32_t wrapperId, uint32_t seId)
 {
-	IOSimpleLock *lock = __atomic_load_n(&gGeniI2cGlobalLock, __ATOMIC_ACQUIRE);
+	IOSimpleLock *lock = __atomic_load_n(&sGlobalLock, __ATOMIC_ACQUIRE);
 	if (!lock) return NULL;
 	IOQcomGeniI2C *found = NULL;
 	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(lock);
 	for (uint32_t i = 0; i < kIOQcomGeniI2cMaxControllers; ++i) {
-		IOQcomGeniI2C *c = gGeniI2cControllers[i];
+		IOQcomGeniI2C *c = sControllers[i];
 		if (c && c->fWrapperId == wrapperId && c->fSeId == seId) {
 			c->retain();
 			found = c;
@@ -327,7 +327,7 @@ IOQcomGeniI2C::start(IOService *provider)
 		return false;
 	}
 
-	IOSimpleLock *glock = geniI2cGlobalLock();
+	IOSimpleLock *glock = globalLock();
 	if (!glock) {
 		releaseResources();
 		IOService::stop(provider);
@@ -352,16 +352,16 @@ IOQcomGeniI2C::start(IOService *provider)
 	bool duplicate = false;
 	int slot = -1;
 	for (uint32_t i = 0; i < kIOQcomGeniI2cMaxControllers; ++i) {
-		if (gGeniI2cControllers[i] &&
-		    gGeniI2cControllers[i]->fWrapperId == fWrapperId &&
-		    gGeniI2cControllers[i]->fSeId == fSeId) {
+		if (sControllers[i] &&
+		    sControllers[i]->fWrapperId == fWrapperId &&
+		    sControllers[i]->fSeId == fSeId) {
 			duplicate = true;
 			break;
 		}
-		if (!gGeniI2cControllers[i] && slot < 0) slot = (int)i;
+		if (!sControllers[i] && slot < 0) slot = (int)i;
 	}
 	if (!duplicate && slot >= 0) {
-		gGeniI2cControllers[slot] = this;
+		sControllers[slot] = this;
 	}
 	IOSimpleLockUnlockEnableInterrupt(glock, saved);
 
@@ -1232,11 +1232,11 @@ void
 IOQcomGeniI2C::shutdown(void)
 {
 	detachClients();
-	IOSimpleLock *glock = __atomic_load_n(&gGeniI2cGlobalLock, __ATOMIC_ACQUIRE);
+	IOSimpleLock *glock = __atomic_load_n(&sGlobalLock, __ATOMIC_ACQUIRE);
 	if (glock) {
 		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
 		for (uint32_t i = 0; i < kIOQcomGeniI2cMaxControllers; ++i) {
-			if (gGeniI2cControllers[i] == this) gGeniI2cControllers[i] = NULL;
+			if (sControllers[i] == this) sControllers[i] = NULL;
 		}
 		IOSimpleLockUnlockEnableInterrupt(glock, saved);
 	}

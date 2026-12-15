@@ -87,18 +87,18 @@ OSDefineMetaClassAndStructors(IOQcomPDCDevice, IOService);
 
 OSDefineMetaClassAndStructors(IOQcomPDC, IOService);
 
-static IOQcomPDC *gPdcController;
-static IOSimpleLock *gPdcGlobalLock;
+IOQcomPDC    *IOQcomPDC::sInstance   = NULL;
+IOSimpleLock *IOQcomPDC::sGlobalLock = NULL;
 
-static IOSimpleLock *
-pdcGlobalLock(void)
+IOSimpleLock *
+IOQcomPDC::globalLock(void)
 {
-	IOSimpleLock *lock = __atomic_load_n(&gPdcGlobalLock, __ATOMIC_ACQUIRE);
+	IOSimpleLock *lock = __atomic_load_n(&sGlobalLock, __ATOMIC_ACQUIRE);
 	if (!lock) {
 		IOSimpleLock *fresh = IOSimpleLockAlloc();
 		if (!fresh) return NULL;
 		IOSimpleLock *expected = NULL;
-		if (__atomic_compare_exchange_n(&gPdcGlobalLock, &expected, fresh,
+		if (__atomic_compare_exchange_n(&sGlobalLock, &expected, fresh,
 		    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 			lock = fresh;
 		} else {
@@ -239,10 +239,10 @@ IOQcomPDC::isValidTrigger(uint32_t trigger)
 IOQcomPDC *
 IOQcomPDC::copyController(void)
 {
-	IOSimpleLock *lock = __atomic_load_n(&gPdcGlobalLock, __ATOMIC_ACQUIRE);
+	IOSimpleLock *lock = __atomic_load_n(&sGlobalLock, __ATOMIC_ACQUIRE);
 	if (!lock) return NULL;
 	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(lock);
-	IOQcomPDC *ctrl = gPdcController;
+	IOQcomPDC *ctrl = sInstance;
 	if (ctrl) ctrl->retain();
 	IOSimpleLockUnlockEnableInterrupt(lock, saved);
 	return ctrl;
@@ -287,7 +287,7 @@ IOQcomPDC::start(IOService *provider)
 		return false;
 	}
 
-	IOSimpleLock *glock = pdcGlobalLock();
+	IOSimpleLock *glock = globalLock();
 	if (!glock) {
 		releaseResources();
 		IOService::stop(provider);
@@ -297,7 +297,7 @@ IOQcomPDC::start(IOService *provider)
 
 	/* Single hardware owner: refuse a competing instance before mapping MMIO. */
 	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-	bool taken = (gPdcController != NULL);
+	bool taken = (sInstance != NULL);
 	IOSimpleLockUnlockEnableInterrupt(glock, saved);
 	if (taken) {
 		SWEET_LOG_WARN("SWEET PDC: planID=P1P2 phase=start result=%d detail=already-owned\n",
@@ -356,9 +356,9 @@ IOQcomPDC::start(IOService *provider)
 
 	/* Ready-before-publish: expose singleton ONLY after MMIO map and fReady = true. */
 	saved = IOSimpleLockLockDisableInterrupt(glock);
-	taken = (gPdcController != NULL);
+	taken = (sInstance != NULL);
 	if (!taken) {
-		gPdcController = this;
+		sInstance = this;
 	}
 	IOSimpleLockUnlockEnableInterrupt(glock, saved);
 	if (taken) {
@@ -848,10 +848,10 @@ void
 IOQcomPDC::shutdown(void)
 {
 	detachPowerPlane();
-	IOSimpleLock *glock = __atomic_load_n(&gPdcGlobalLock, __ATOMIC_ACQUIRE);
+	IOSimpleLock *glock = __atomic_load_n(&sGlobalLock, __ATOMIC_ACQUIRE);
 	if (glock) {
 		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
-		if (gPdcController == this) gPdcController = NULL;
+		if (sInstance == this) sInstance = NULL;
 		IOSimpleLockUnlockEnableInterrupt(glock, saved);
 	}
 	if (fLock) {

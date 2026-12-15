@@ -280,6 +280,10 @@ private:
 	void     detachPowerPlane(void);
 	bool     probePowerParent(char *nameBuf, unsigned nameSize) const;
 	void     fillPowerPlaneState(IOQcomGeniI2cPowerPlaneState *out) const;
+
+	static IOSimpleLock  *globalLock(void);
+	static IOQcomGeniI2C *sControllers[kIOQcomGeniI2cMaxControllers];
+	static IOSimpleLock  *sGlobalLock;
 };
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

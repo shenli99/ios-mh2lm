@@ -73,9 +73,9 @@ gpuReadU64Prop(IOService *provider, const char *key, uint64_t *out)
 	return true;
 }
 
-static IOQcomSingletonSlot<IOQcomAdreno640> gAdrenoSlot = { NULL, NULL };
-
 } /* namespace */
+
+IOQcomSingletonSlot<IOQcomAdreno640> IOQcomAdreno640::sSlot = { NULL, NULL };
 
 /* ---- Standalone Pure Firmware & Hardware Decoders (0 HW access, host-testable) ---- */
 
@@ -244,7 +244,7 @@ static_assert(sizeof(IOQcomAdreno640) <= (16u * 1024u), "IOQcomAdreno640 exceeds
 IOQcomAdreno640 *
 IOQcomAdreno640::copyController(void)
 {
-	return gAdrenoSlot.copy();
+	return sSlot.copy();
 }
 
 bool
@@ -3840,7 +3840,7 @@ IOQcomAdreno640::start(IOService *provider)
 	}
 
 	fReady = true;
-	if (!gAdrenoSlot.publish(this)) {
+	if (!sSlot.publish(this)) {
 		fReady = false;
 		releaseResources();
 		IOService::stop(provider);
@@ -3961,7 +3961,7 @@ IOQcomAdreno640::stop(IOService *provider)
 		fReady    = false;
 		IOLockUnlock(fLock);
 	}
-	gAdrenoSlot.unpublish(this);
+	sSlot.unpublish(this);
 #if !defined(SWEET_GPU_HOST_TEST)
 	if (fUfsCbRegistered) {
 		sweet_ufs_ctrl_unregister_ready_callback(&IOQcomAdreno640::ufsReadyTrampoline, this);

@@ -597,6 +597,7 @@ def run_build(pdc_src: str, smmu_src: str, label: str, expect_fail: bool = False
         (td / 'bsd/dev/sweet_log_level.h').write_text(
             '#pragma once\n'
             '#define SWEET_LOG_INFO(...)  SWEET_LOG_SINK(__VA_ARGS__)\n'
+            '#define SWEET_LOG_DEBUG(...) SWEET_LOG_SINK(__VA_ARGS__)\n'
             '#define SWEET_LOG_WARN(...)  SWEET_LOG_SINK(__VA_ARGS__)\n'
             '#define SWEET_LOG_ERROR(...) SWEET_LOG_SINK(__VA_ARGS__)\n'
         )

@@ -534,7 +534,7 @@ sweet_rsc_verify_c8_03b(void)
 		    kr, door->name ? door->name : "unknown", xoAddr);
 		return -1;
 	}
-	SWEET_LOG_INFO("SWEET RSC SLEEP TCS: planID=C8-03b phase=program result=0 owner=%s drv=2 s-slot=%u w-slot=%u addr=%#x s-val=0x0 w-val=0x3 s-en=%#x w-en=%#x s-ctrl=%#x w-ctrl=%#x writes=%u\n",
+	SWEET_LOG_DEBUG("SWEET RSC SLEEP TCS: planID=C8-03b phase=program result=0 owner=%s drv=2 s-slot=%u w-slot=%u addr=%#x s-val=0x0 w-val=0x3 s-en=%#x w-en=%#x s-ctrl=%#x w-ctrl=%#x writes=%u\n",
 	    door->name ? door->name : "unknown",
 	    st.sleepSlot, st.wakeSlot, xoAddr,
 	    st.sleepEnable, st.wakeEnable,
@@ -547,7 +547,7 @@ sweet_rsc_verify_c8_03b(void)
 	uint32_t wEnAfter = door->read(door->context,
 	    IOQcomRscSleepTcs::kWakeSlotFirst * IOQcomRscSleepTcs::kTcsStride + IOQcomRscSleepTcs::kCmdEnable);
 	bool cleanOk = (ckr == kIOReturnSuccess && sEnAfter == 0u && wEnAfter == 0u);
-	SWEET_LOG_INFO("SWEET RSC SLEEP TCS: planID=C8-03b phase=cleanup result=%d clean=%u s-en=%#x w-en=%#x total-writes=%u\n",
+	SWEET_LOG_DEBUG("SWEET RSC SLEEP TCS: planID=C8-03b phase=cleanup result=%d clean=%u s-en=%#x w-en=%#x total-writes=%u\n",
 	    ckr, cleanOk ? 1u : 0u, sEnAfter, wEnAfter, st.writes + cleanWrites);
 	return cleanOk ? 0 : -1;
 }

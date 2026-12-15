@@ -833,7 +833,7 @@ sweet_qup2_probe_clocked(void)
 	IOQcomQup2ClkSnapshot snap;
 	if (ctrl->copySnapshot(&snap) == kIOReturnSuccess &&
 	    (snap.refMAhb > 0u || snap.refSAhb > 0u || snap.refS0 > 0u)) {
-		SWEET_LOG_INFO("SWEET QUPV3 CLK: planID=Q1 phase=q0b-skip result=0 detail=live-consumer refs=%u,%u,%u\n",
+		SWEET_LOG_DEBUG("SWEET QUPV3 CLK: planID=Q1 phase=q0b-skip result=0 detail=live-consumer refs=%u,%u,%u\n",
 		    snap.refMAhb, snap.refSAhb, snap.refS0);
 		ctrl->release();
 		return 0;

@@ -35,6 +35,9 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOLocks.h>
+
+template <typename T>
+struct IOQcomSingletonSlot;
 #endif
 
 enum : uint32_t {
@@ -127,6 +130,9 @@ class IOQcomCpuOsm : public IOService
 
 public:
 	static IOQcomCpuOsm *copyController(void);
+	static IOQcomCpuOsm *perfControlInstance(void) {
+		return __atomic_load_n(&sPerfCtrl, __ATOMIC_ACQUIRE);
+	}
 
 	bool init(OSDictionary *dictionary = NULL) override;
 	bool start(IOService *provider) override;
@@ -229,6 +235,14 @@ protected:
 	uint64_t            fDeadlineCalls;
 	uint32_t            fCpuClass[kIOQcomOsmMaxCpus];
 	DomainState         fDom[kIOQcomOsmDomainCount];
+
+private:
+#if !defined(SWEET_CPU_OSM_HOST_TEST)
+	static IOQcomSingletonSlot<IOQcomCpuOsm> sSlot;
+#else
+	static IOQcomCpuOsm *sTestSlot;
+#endif
+	static IOQcomCpuOsm *sPerfCtrl;
 };
 
 extern "C" void sweet_cpufreq_on_display_sleep(bool sleeping);
