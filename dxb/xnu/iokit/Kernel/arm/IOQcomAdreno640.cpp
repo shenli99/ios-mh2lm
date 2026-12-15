@@ -3275,7 +3275,7 @@ IOQcomAdreno640::getParam(uint32_t param, uint64_t *valueOut)
 #endif
 		return kIOReturnSuccess;
 	case kMsmParamGmemBase:
-		*valueOut = 0ULL;
+		*valueOut = (uint64_t)kA640UcheGmemBase;
 		return kIOReturnSuccess;
 	case kMsmParamPriorities:
 		*valueOut = 1ULL;

@@ -796,7 +796,7 @@ static void testT2ToT7UserClientAndRuntime() {
     checkParam(kMsmParamGmemSize,       0x100000ULL);
     checkParam(kMsmParamChipId,         0x06040001ULL); /* bin=0 -> upper 32b == 0 */
     checkParam(kMsmParamMaxFreq,        585000000ULL);
-    checkParam(kMsmParamGmemBase,       0ULL);
+    checkParam(kMsmParamGmemBase,       0x00100000ULL);
     checkParam(kMsmParamPriorities,     1ULL);
     checkParam(kMsmParamPpPgtable,      0ULL);
     checkParam(kMsmParamFaults,         0ULL);

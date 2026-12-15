@@ -28,7 +28,9 @@ namespace hakios::metal::a6xx {
 // 0x06040001) is a6xx_base + a6xx_gen2 with num_ccu = 2, 1 MiB GMEM, fibers_per_sp = 128*4*16, instr_cache_size = 64.
 
 inline constexpr uint32_t kChipId = 0x06040001;             // not-in-headers: SM8150 V2 Adreno 640 (freedreno_devices.py GPUId(640))
+inline constexpr uint32_t kGmemBase = 0x00100000u;           // not-in-headers: SM8150 A640 UCHE_GMEM_RANGE_MIN (0x100000..0x1FFFFF)
 inline constexpr bool kHasLpac = false;                      // not-in-headers: freedreno_devices.py a6xx_gen2 has no LPAC
+inline constexpr bool kHasTexFilterCubic = false;            // not-in-headers: freedreno_devices.py a6xx_gen2 has no hardware cubic filter
 inline constexpr bool kIndirectDrawWfmQuirk = true;          // not-in-headers: freedreno_devices.py a6xx_gen2.indirect_draw_wfm_quirk
 inline constexpr bool kSupportsDoubleThreadsize = true;      // not-in-headers: freedreno_devices.py a6xx_base.supports_double_threadsize
 // CP_LOAD_STATE6_0_NUM_UNIT for a shader (ST6_SHADER) is capped at instr_cache_size instruction groups:
