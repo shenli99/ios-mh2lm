@@ -13,6 +13,7 @@
 #include "IOQcomRTC.h"
 #include "IOQcomPIL.h"
 #include "IOQcomICNSS.h"
+extern "C" void sweet_reboot_prepare_fastboot(void);
 #endif
 
 class SweetPlatformExpert : public IODTPlatformExpert {
@@ -74,6 +75,9 @@ SweetPlatformExpert::haltRestart(unsigned int type)
 		/* Cleanly stop any live DSP/Modem subsystem (SMP2P DSP_STOP -> STOP_ACK
 		 * -> GLINK reset -> SCM pasShutdown -> QMP load_state=off) before PSCI. */
 		sweet_pil_shutdown_all();
+		if (!off) {
+			sweet_reboot_prepare_fastboot();
+		}
 #endif
 		IOLog("SWEET: PSCI SYSTEM_%s\n", off ? "OFF" : "RESET");
 		IODelay(100000);        /* 100 ms for the console line to reach the panel */

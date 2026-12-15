@@ -65,6 +65,8 @@ typedef struct hakios_metal_sampler hakios_metal_sampler;
 const char *hakios_metal_error(void);
 
 hakios_metal_device *hakios_metal_open(void);
+/* whether this driver's tables are for a GPU of that chip ID (hakios_metal_open() refuses any other, with hakios_metal_error()) */
+bool hakios_metal_chip_known(uint32_t chip);
 /* (for the tests: a device on the fake GPU, which runs the packets in this process) */
 hakios_metal_device *hakios_metal_open_fake(void);
 void hakios_metal_close(hakios_metal_device *device);
@@ -434,6 +436,13 @@ int hakios_metal_cb_clear(hakios_metal_cb *cb, const struct hakios_metal_render_
 
 hakios_metal_queue *hakios_metal_queue_new(hakios_metal_device *device);
 void hakios_metal_queue_free(hakios_metal_queue *queue);
+/* Deferred recording, off by default: with ON, what each command buffer of this queue is told to record (draws, clears,
+ * the state the draws read, the commit) is done by a thread of the queue's own, in the order it was told, and the call
+ * returns at once -- a draw's encoding then runs beside the caller's next work. A refused draw or clear is reported
+ * there (stderr) and fails its command buffer, as hakios_metal_cb_refuse would; the call itself returns 0. Copies,
+ * fills, blits, dispatches and anything asked back wait for what was told before them. Set it with no command buffer
+ * of the queue being recorded. */
+void hakios_metal_queue_set_deferred(hakios_metal_queue *queue, int on);
 
 hakios_metal_cb *hakios_metal_cb_new(hakios_metal_queue *queue);
 /* the command buffer is released by its owner; one still in flight is waited for first. It may be freed inside its
@@ -489,6 +498,9 @@ int hakios_metal_cb_pass_attachments(hakios_metal_cb *cb, unsigned i, unsigned *
 int hakios_metal_cb_pass_tiles(hakios_metal_cb *cb, unsigned i);
 /* why CB's last pass refused for GMEM was refused ("" when none was); valid while CB lives */
 const char *hakios_metal_cb_gmem_refusal(hakios_metal_cb *cb);
+/* why profiled pass I (hakios_metal_cb_pass_time's) of draws was drawn in sysmem, "" for a GMEM pass or past the passes;
+ * valid while CB lives */
+const char *hakios_metal_cb_pass_sysmem_why(hakios_metal_cb *cb, unsigned i);
 int hakios_metal_cb_refuse(hakios_metal_cb *cb, const char *why);
 unsigned hakios_metal_cb_skipped(hakios_metal_cb *cb, const char **last);
 /* -generateMipmapsForTexture: */

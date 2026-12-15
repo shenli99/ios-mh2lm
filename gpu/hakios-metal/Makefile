@@ -40,9 +40,11 @@ endif
 # the SDK as hakios lays it out: theos, or on macOS xnu-deps/theos-mac
 SDK       ?= /home/shenli/work1/out/theos-sdks/iPhoneOS16.5.sdk
 ifeq ($(shell uname),Darwin)
+IOS_CC    ?= xcrun clang -arch arm64 -isysroot $(SDK) -miphoneos-version-min=16.0
 IOS_CXX   ?= xcrun clang++ -arch arm64 -isysroot $(SDK) -miphoneos-version-min=16.0
 IOS_AR    ?= ar rcs
 else
+IOS_CC    ?= $(IOS_MESA_ROOT)/ios-bin/ios-clang
 IOS_CXX   ?= $(IOS_MESA_ROOT)/ios-bin/ios-clang++
 IOS_AR    ?= llvm-ar-19 --format=darwin rcs
 endif
@@ -51,7 +53,7 @@ CORE      = src/pm4.cpp src/gpu.cpp src/command.cpp src/compute.cpp src/texture.
 HOST      = $(CORE) src/fake_gpu.cpp
 TESTS     = $(wildcard tests/*_test.cpp) tests/main.cpp
 
-.PHONY: test tsan asan check ios darwin clean sweep
+.PHONY: test tsan asan check ios darwin bundle clean sweep
 
 # (and the front end's archive: a test binary linked before the front end changed passed or failed for the old one)
 $(HOSTOUT)/tests: $(HOST) $(TESTS) $(wildcard include/hakios-metal/*.hpp) $(wildcard tests/fixtures/*.hpp) tests/test.hpp \
@@ -104,6 +106,19 @@ out/ios/hakios-metal-probe: tools/probe.cpp out/ios/libhakios-metal.a $(wildcard
 		$(if $(strip $(MESA)),$(IOS_MESA_BUILD)/src/compiler/air/libair.a)
 	$(IOS_CXX) $(IOS_CXXFLAGS) -Iinclude -o $@ tools/probe.cpp out/ios/libhakios-metal.a $(IOS_LIBS) \
 		-framework IOKit -framework CoreFoundation -framework IOSurface
+
+bundle: out/ios/HakiosMetal.bundle/HakiosMetal out/ios/HakiosMetal.bundle/Info.plist
+
+out/ios/HakiosMetal.bundle/Info.plist: plugin/Info.plist
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+out/ios/HakiosMetal.bundle/HakiosMetal: plugin/HakiosMetalCA.m out/ios/libhakios-metal.a \
+		$(if $(strip $(MESA)),$(IOS_MESA_BUILD)/src/compiler/air/libair.a)
+	@mkdir -p $(dir $@)
+	$(IOS_CC) -O2 -fno-objc-arc -bundle -Iinclude -o $@ plugin/HakiosMetalCA.m \
+		out/ios/libhakios-metal.a $(IOS_LIBS) -lc++ \
+		-framework Foundation -framework IOKit -framework IOSurface -framework Metal -lobjc
 
 
 # a kernel's bitcode as a header, for a probe that compiles it on the phone (our own kernels only: tools/kernels/*.ll)

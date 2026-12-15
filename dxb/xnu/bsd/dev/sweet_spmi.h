@@ -106,6 +106,11 @@ struct sweet_fg_profile {
 	uint64_t started_ns, completed_ns;
 };
 int sweet_spmi_fg_read_profile(struct sweet_fg_profile *out);
+/* Restricted PM8150 PON restart-reason + SM8150 IMEM fastboot reboot helper.
+ * Activated via root-only sysctl debug.sweet_reboot_mode=fastboot; writes
+ * SID 0 0x088F (QPNP_PON_SOFT_RB_SPARE) only if uniquely EE0-owned, plus
+ * IMEM 0x146bf65c = 0x77665500 before PSCI SYSTEM_RESET. */
+void sweet_reboot_prepare_fastboot(void);
 #endif /* ARM64_BOARD_CONFIG_MH2LM */
 /* Logs PMIC-arb v5 routing state for the PM8150B charger/USB peripherals.
  * This is a read-only bring-up probe: it never enables, clears, or claims

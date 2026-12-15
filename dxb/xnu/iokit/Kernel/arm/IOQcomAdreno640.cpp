@@ -3473,7 +3473,7 @@ IOQcomAdreno640::runG3SelfTestAndPublish(void)
 bool
 IOQcomAdreno640::start(IOService *provider)
 {
-	uint32_t mode = 2u; /* Default (G3): G0/G1/G2/G3 self-test + HakiosGPU & IOAcceleratorES */
+	uint32_t mode = 3u; /* Default (G5): G0-G4 + HakiosGPU & IOAcceleratorES MetalPluginName=HakiosMetal */
 	(void)PE_parse_boot_argn("sweetgpu", &mode, sizeof(mode));
 	if (mode == 0u) {
 		SWEET_LOG_INFO("SWEET GPU: planID=G0 phase=disabled sweetgpu=0 writes=0\n");

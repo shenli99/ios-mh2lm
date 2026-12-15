@@ -9,6 +9,7 @@
 #if defined(ARM64_BOARD_CONFIG_SWEET)
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/sysctl.h>
 #include <machine/machine_routines.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOLib.h>
@@ -1425,4 +1426,75 @@ sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
 	sweet_spmi_irq_unlock();
 	return -1;
 }
+
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+/* Restricted MH2LM reboot-to-fastboot hook:
+ * - Root-only sysctl debug.sweet_reboot_mode ("normal" | "fastboot").
+ * - On kPERestartCPU, when armed for fastboot:
+ *   1. Check PMIC-arb v5 unique EE0 write ownership of PM8150 SID 0 0x088F
+ *      (QPNP_PON_SOFT_RB_SPARE, gen2 bits [7:1] = PON_RESTART_REASON_BOOTLOADER 0x02 << 1).
+ *      If uniquely EE0-owned, perform verified RMW through single-writer sp_update_owned().
+ *      If not EE0-owned, fail closed (never touch foreign SPMI channels).
+ *   2. Write SM8150 IMEM restart_reason (0x146bf65c) = 0x77665500. */
+static volatile int g_sweet_reboot_fastboot = 0;
+
+static int
+sysctl_sweet_reboot_mode SYSCTL_HANDLER_ARGS
+{
+	#pragma unused(oidp, arg1, arg2)
+	char buf[32];
+	const char *cur = __atomic_load_n(&g_sweet_reboot_fastboot, __ATOMIC_ACQUIRE) ? "fastboot" : "normal";
+	strlcpy(buf, cur, sizeof(buf));
+	int err = sysctl_handle_string(oidp, buf, sizeof(buf), req);
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	if (strcmp(buf, "fastboot") == 0 || strcmp(buf, "bootloader") == 0) {
+		struct sweet_spmi_charger_route route = { 0, 0, 0 };
+		int rrc = SWEET_SPMI_NOT_READY;
+		if (__atomic_load_n(&sp_ready, __ATOMIC_ACQUIRE)) {
+			sweet_spmi_irq_lock();
+			rrc = sp_charger_route(0u, 0x088Fu, &route);
+			sweet_spmi_irq_unlock();
+		}
+		__atomic_store_n(&g_sweet_reboot_fastboot, 1, __ATOMIC_RELEASE);
+		SWEET_LOG_INFO("SWEET REBOOT: armed mode=fastboot pon_route_rc=%d apid=%u ee=%u\n",
+		    rrc, (unsigned)route.apid, (unsigned)route.write_ee);
+		return 0;
+	}
+	if (strcmp(buf, "normal") == 0 || buf[0] == '\0') {
+		__atomic_store_n(&g_sweet_reboot_fastboot, 0, __ATOMIC_RELEASE);
+		SWEET_LOG_INFO("SWEET REBOOT: armed mode=normal\n");
+		return 0;
+	}
+	return EINVAL;
+}
+
+SYSCTL_PROC(_debug, OID_AUTO, sweet_reboot_mode,
+    CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_sweet_reboot_mode, "A",
+    "MH2LM reboot target mode (normal or fastboot)");
+
+void
+sweet_reboot_prepare_fastboot(void)
+{
+	if (!__atomic_load_n(&g_sweet_reboot_fastboot, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	uint8_t verified = 0;
+	int pon_rc = sp_update_owned(0u, 0x088Fu, 0xFEu, (0x02u << 1), &verified);
+	/* SM8150 IMEM restart_reason @ 0x146bf65c = 0x77665500 (msm-poweroff.c) */
+	vm_offset_t imem = ml_io_map_unmappable(0x146bf000ULL, 0x1000, VM_WIMG_IO);
+	int imem_ok = 0;
+	if (imem != 0) {
+		__asm__ volatile("dmb oshst" ::: "memory");
+		*(volatile uint32_t *)(imem + 0x65cu) = 0x77665500u;
+		__asm__ volatile("dsb sy" ::: "memory");
+		imem_ok = (*(volatile uint32_t *)(imem + 0x65cu) == 0x77665500u) ? 1 : 0;
+		ml_io_unmap(trunc_page(imem), round_page(0x1000 + (imem & PAGE_MASK)));
+	}
+	SWEET_LOG_INFO("SWEET REBOOT: fastboot prepared pon_rc=%d pon_val=%#x imem_ok=%d\n",
+	    pon_rc, (unsigned)verified, imem_ok);
+}
+#endif /* ARM64_BOARD_CONFIG_MH2LM */
 #endif /* ARM64_BOARD_CONFIG_SWEET */
