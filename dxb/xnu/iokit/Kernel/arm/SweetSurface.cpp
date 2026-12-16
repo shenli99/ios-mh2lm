@@ -563,7 +563,13 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
 	if (s->bytesPerRow < (uint64_t)sweet_div_up(s->width, s->elementWidth) * s->bytesPerElement) {
 		return kIOReturnBadArgument;
 	}
-	end = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * sweet_div_up(s->height, s->elementHeight);
+	/* Pad single-plane backing allocation to 4-row granularity so Adreno 640 GMEM
+	 * 16x4 event blit loads/stores never run past buffer length on H % 4 != 0
+	 * 3x-retina IOSurfaces (e.g. WebKit.GPU 1125x1506 / 1125x1674); width/height/
+	 * bytesPerRow stay unchanged and 1125x2436 zero-copy scanout (2436%4==0) is untouched. */
+	uint64_t rows = sweet_div_up(s->height, s->elementHeight);
+	uint64_t gmemRows = (rows + 3ULL) & ~3ULL;
+	end = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * gmemRows;
 
 	OSArray *planes = onePlane ? NULL : OSDynamicCast(OSArray, props->getObject("IOSurfacePlaneInfo"));
 	s->planeCount = 0;

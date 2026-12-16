@@ -3124,6 +3124,9 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         }
     }
     open_->lastFetched = program.fs.fbRead != 0;
+    if (program.fs.fbRead != 0) {
+        open_->fbReadDraws++;
+    }
     if (program.vs.k.numSsbos != 0 || program.fs.k.numSsbos != 0 || d.visibilityMode != 0) {
         open_->wroteUche = true;
     }
@@ -3366,16 +3369,24 @@ void CommandBuffer::closePass() {
     if (open_ == nullptr) {
         return;
     }
-    if (open_->kind != 0) queue_.noteDraws(open_->kind, open_->ordinal, open_->draws);
+    // Weight repeated framebuffer-fetch (fbRead) draws toward gmemMinDraws_: in sysmem every fbRead
+    // draw pays a full PC_CCU_FLUSH_COLOR_TS + CACHE_INVALIDATE + WFI stall (e.g. WebKit.GPU vector
+    // path passes with ~30 fbRead draws), whereas in GMEM fbRead stays on-chip. Require >= 4 fbRead
+    // draws before applying the bonus so 1-3 draw light passes keep the exact draws threshold.
+    const uint32_t fbBonus = open_->fbReadDraws >= 4u ? 4u * open_->fbReadDraws : 0u;
+    const uint32_t score = open_->draws + fbBonus;
+    if (open_->kind != 0) queue_.noteDraws(open_->kind, open_->ordinal, score);
     if (open_->dual) {
-        // recorded both ways: tiles for a pass of enough draws, else the sysmem words, head and all
-        if (open_->draws >= gmemMinDraws_) {
+        // recorded both ways: tiles for a pass of enough draws (or heavy fbRead), else the sysmem words
+        if (score >= gmemMinDraws_) {
             appendStream(stream_, open_->headGmem);
         } else {
             appendStream(stream_, open_->sysStream);
             open_->gmem = false;
             if ((profile_ || tuning_) && !profiled_.empty()) {
-                profiled_.back().sysmemWhy = std::to_string(open_->draws) + " draws, fewer than metal_gmem_draws=" + std::to_string(gmemMinDraws_);
+                profiled_.back().sysmemWhy = std::to_string(open_->draws) + " draws" +
+                    (open_->fbReadDraws ? " (" + std::to_string(open_->fbReadDraws) + " fbRead, score " + std::to_string(score) + ")" : "") +
+                    ", fewer than metal_gmem_draws=" + std::to_string(gmemMinDraws_);
             }
         }
         open_->dual = false;

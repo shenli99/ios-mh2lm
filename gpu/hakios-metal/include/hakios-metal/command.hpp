@@ -286,7 +286,7 @@ private:
         uint32_t clears = 0;        // the attachments a GMEM pass clears in its tiles (render::gmemClearWords), and their words
         uint32_t clearWords[kMaxColorOutputs][4] = {};
         uint64_t kind = 0;          // render::tuneKeyOf the pass and its ordinal in the buffer among passes of that kind
-        uint32_t ordinal = 0, draws = 0;
+        uint32_t ordinal = 0, draws = 0, fbReadDraws = 0;
         bool lastFetched = false;   // the last draw read its attachments (render::encodeInPass's AFTER_FETCH for the next)
         bool wroteUche = false;     // a draw in this pass wrote through UCHE (SSBO/image/visibility)
     };

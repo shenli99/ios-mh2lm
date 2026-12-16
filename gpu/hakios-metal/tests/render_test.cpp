@@ -5872,3 +5872,44 @@ TEST(sysmem_batch_state_and_producer_consumer_ccu_flush) {
         CHECK(cacheInv >= 3u);    // Pass 1 + RAW before blit + blit + Pass 2 batchStart
     }
 }
+
+// Framebuffer-fetch (fbRead) weighted GMEM promotion under gmemMinDraws = 56:
+//  - Plain 16-draw pass stays in sysmem (preserves light-pass speed).
+//  - 16-draw pass with fbRead (score = 16 + 4*16 = 80 >= 56) promotes to GMEM on Frame 1 AND
+//    stays in GMEM on Frame 2 (proving noteDraws() records the weighted score so peakDraws()
+//    does not reject it under peak < gmemMinDraws/2).
+TEST(fbread_heavy_pass_promotes_to_gmem_without_lowering_plain_threshold) {
+    Rig r;
+    auto tPlain = target(r, 256, 256, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+    auto tFb = target(r, 320, 256, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+    RenderPass pPlain, pFb;
+    pPlain.color0 = tPlain.get();
+    pFb.color0 = tFb.get();
+    const Program fbProg{kernels::tri_flat_vs_air, kernels::tri_fb_fs_air, Linkage{}, "tri_fb"};
+
+    // Plain 16 draws under gmemMinDraws=56 -> sysmem on both frames.
+    for (int f = 0; f < 2; f++) {
+        auto cb = r.queue->commandBuffer();
+        cb->setGmem(true);
+        cb->setGmemMinDraws(56);
+        for (int i = 0; i < 16; i++) CHECK(cb->draw(flatProgram(), pPlain, wholeDraw(3, 256, 256), Bindings{}, Bindings{}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        CHECK_EQ(cb->counts().gmemPasses, 0u);
+    }
+
+    // 16 fbRead draws under gmemMinDraws=56 (score=80 >= 56) -> GMEM on Frame 1 AND Frame 2.
+    for (int f = 0; f < 2; f++) {
+        auto cb = r.queue->commandBuffer();
+        cb->setGmem(true);
+        cb->setGmemMinDraws(56);
+        for (int i = 0; i < 16; i++) CHECK(cb->draw(fbProg, pFb, wholeDraw(6, 320, 256), Bindings{}, Bindings{}));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        CHECK_EQ(cb->counts().gmemPasses, 1u);
+    }
+}
