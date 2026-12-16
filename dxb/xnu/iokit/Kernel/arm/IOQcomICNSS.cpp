@@ -830,6 +830,7 @@ IOQcomICNSS::init(OSDictionary *dictionary)
 	fCe1Ctrl1        = 0u;
 	fSmmuCbFsr       = 0u;
 	fW3aReady        = false;
+	__atomic_store_n(&fLifecycle, kLifecycleBooting, __ATOMIC_RELEASE);
 	fIndCount        = 0u;
 	fWrites          = 0u;
 	return true;
@@ -1889,6 +1890,13 @@ IOQcomICNSS::isW3aReady(void)
 	return ready;
 }
 
+uint32_t
+IOQcomICNSS::getLifecycleState(void)
+{
+	if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return kLifecycleUnavailable;
+	return __atomic_load_n(&fLifecycle, __ATOMIC_ACQUIRE);
+}
+
 IOReturn
 IOQcomICNSS::enableWlanForResume(uint16_t *qmiErrOut)
 {
@@ -2121,6 +2129,10 @@ IOQcomICNSS::handleSmp2pInbound(uint32_t edgeIdx, const char *entryName,
 {
 	if (edgeIdx != 0u /* kIOQcomSmp2pEdgeMpss */ || !entryName) return;
 	if (strcmp(entryName, "slave-kernel") != 0 && strcmp(entryName, "wlan") != 0) return;
+	if (newVal != oldVal) {
+		SWEET_LOG_INFO("SWEET ICNSS: planID=W6 phase=smp2p-ev entry=%s old=%#x new=%#x\n",
+		    entryName, oldVal, newVal);
+	}
 	/* Bit 0 = kIOQcomSmp2pInFatal (rising edge signals MPSS/WLAN fatal crash). */
 	if ((newVal & 0x1u) != 0u && (oldVal & 0x1u) == 0u) {
 		bool wlanLive = false;
@@ -2696,6 +2708,7 @@ IOQcomICNSS::runPdrRecoverWork(void)
 	fWlanModeMission = false;
 	fDmaSelfTestOk   = false;
 	fW3aReady        = false;
+	__atomic_store_n(&fLifecycle, kLifecycleBooting, __ATOMIC_RELEASE);
 	IOLockUnlock(fLock);
 
 	/* 3. Re-run WLFW QMI + WCN3990 bring-up on the new restarted wlfw-svc port. */
@@ -2961,10 +2974,14 @@ IOQcomICNSS::runWlfwProbeWork(bool isRecovery)
 	auto rollbackW2 = [&]() {
 		IOLockLock(fLock);
 		fW1Ready = false;
+		__atomic_store_n(&fLifecycle, kLifecycleUnavailable, __ATOMIC_RELEASE);
 		IOLockUnlock(fLock);
 		(void)powerRailsAndQdss(false);
 		revokeMsaRegions();
 		teardownSmmuStage1();
+#if !defined(SWEET_ICNSS_HOST_TEST)
+		sweet_apple80211_on_radio_failed();
+#endif
 	};
 
 	/* Step 8 (W2): Wait event-driven for WLFW_MSA_READY_IND (0x002b) before BDF download. */
@@ -3141,7 +3158,11 @@ IOQcomICNSS::runWlfwProbeWork(bool isRecovery)
 		unmapSnocMmio();
 		IOLockLock(fLock);
 		fW3aReady = false;
+		__atomic_store_n(&fLifecycle, kLifecycleUnavailable, __ATOMIC_RELEASE);
 		IOLockUnlock(fLock);
+#if !defined(SWEET_ICNSS_HOST_TEST)
+		sweet_apple80211_on_radio_failed();
+#endif
 	};
 
 	/* Step 14 (W3a): Register all 12 GICv3 level-high CE IRQs (INTID 446..457, kept masked). */
@@ -3269,7 +3290,8 @@ IOQcomICNSS::runWlfwProbeWork(bool isRecovery)
 	}
 
 	IOLockLock(fLock);
-	fW3aReady = true;
+	fW3aReady  = true;
+	__atomic_store_n(&fLifecycle, kLifecycleReady, __ATOMIC_RELEASE);
 	IOLockUnlock(fLock);
 
 #if !defined(SWEET_ICNSS_HOST_TEST)
@@ -3621,6 +3643,7 @@ IOQcomICNSS::shutdown(void)
 		fW1Ready     = false;
 		fW2Ready     = false;
 		fW3aReady    = false;
+		__atomic_store_n(&fLifecycle, kLifecycleUnavailable, __ATOMIC_RELEASE);
 		qrtr         = fQrtr;
 		fQrtr        = NULL;
 		smp2p        = fSmp2p;

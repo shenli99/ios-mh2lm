@@ -105,10 +105,12 @@ void sweet_apple80211_shutdown(void);
 int  sweet_apple80211_ioctl(unsigned long command, void *data);
 void sweet_apple80211_on_driver_event(uint8_t evType, int32_t statusOrReason);
 void sweet_apple80211_on_radio_ready(void);
+void sweet_apple80211_on_radio_failed(void);
 
 /* ---- Implemented by iokit/Kernel/arm/IOQcomWcn3990.cpp ---- */
 bool     sweet_wcn3990_is_ready(void);
 bool     sweet_wcn3990_can_power_on(void);
+int      sweet_wcn3990_power_state(void); /* 0=booting, 1=ready, 2=unavailable */
 uint8_t  sweet_wcn3990_get_state(void); /* 0=INIT, 1=SCAN, 2=AUTH, 3=ASSOC, 4=HANDSHAKE, 5=RUN */
 uint32_t sweet_wcn3990_get_channels(SweetWifiChan *out, uint32_t maxCount);
 bool     sweet_wcn3990_copy_bss(uint32_t index, SweetWifiBss *out);

@@ -363,9 +363,16 @@ public:
 	void     freeDma(IOQcomIcnssDmaBuf *buf);
 	IOReturn sendWlanConfigDefault(uint16_t *qmiErrOut = NULL);
 	IOReturn setWlanMode(uint32_t mode, uint16_t *qmiErrOut = NULL);
+	enum : uint32_t {
+		kLifecycleBooting      = 0u,
+		kLifecycleReady        = 1u,
+		kLifecycleUnavailable  = 2u,
+	};
+
 	IOReturn disableWlanForTeardown(uint16_t *qmiErrOut = NULL);
 	IOReturn enableWlanForResume(uint16_t *qmiErrOut = NULL);
 	bool     isW3aReady(void);
+	uint32_t getLifecycleState(void);
 
 	/* Virtual platform hooks for host ASan/UBSan & mutation tests. */
 	virtual bool     checkSmmuReadOnly(uint32_t sid, uint32_t sidMask,
@@ -608,6 +615,7 @@ protected:
 	uint32_t        fCe1Ctrl1;
 	uint32_t        fSmmuCbFsr;
 	bool            fW3aReady;
+	uint32_t        fLifecycle;
 
 	uint32_t        fIndCount;
 	uint32_t        fWrites;

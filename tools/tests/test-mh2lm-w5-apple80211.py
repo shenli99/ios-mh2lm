@@ -214,15 +214,17 @@ int main(void) {
     assert(sweet_a80211_map_sta_state(0) == 0u && sweet_a80211_map_sta_state(1) == 1u);
     assert(sweet_a80211_map_sta_state(2) == 2u && sweet_a80211_map_sta_state(4) == 3u && sweet_a80211_map_sta_state(5) == 4u);
 
-    /* 7. Power GET/SET readiness gating */
-    assert(sweet_a80211_eval_power_get(false, false, true, true) == 0u);
-    assert(sweet_a80211_eval_power_get(true, false, false, false) == 0u);
-    assert(sweet_a80211_eval_power_get(true, false, true, false) == 1u);
-    assert(sweet_a80211_eval_power_get(true, false, false, true) == 1u);
-    assert(sweet_a80211_eval_power_get(true, true, false, false) == 1u);
-    assert(sweet_a80211_eval_power_set(false, false) == 0);
-    assert(sweet_a80211_eval_power_set(true, false) == 16);
-    assert(sweet_a80211_eval_power_set(true, true) == 0);
+    /* 7. Power GET/SET readiness gating (0=booting, 1=ready, 2=unavailable) */
+    assert(sweet_a80211_eval_power_get(false, false, true, 1) == 0u);
+    assert(sweet_a80211_eval_power_get(true, false, false, 0) == 0u);
+    assert(sweet_a80211_eval_power_get(true, false, false, 2) == 0u);
+    assert(sweet_a80211_eval_power_get(true, false, true, 0) == 1u);
+    assert(sweet_a80211_eval_power_get(true, false, false, 1) == 1u);
+    assert(sweet_a80211_eval_power_get(true, true, false, 0) == 1u);
+    assert(sweet_a80211_eval_power_set(false, 2) == 0);
+    assert(sweet_a80211_eval_power_set(true, 0) == 0);
+    assert(sweet_a80211_eval_power_set(true, 1) == 0);
+    assert(sweet_a80211_eval_power_set(true, 2) == 16);
     assert(sweet_a80211_eval_radio_ready(false));
     assert(!sweet_a80211_eval_radio_ready(true));
 
@@ -249,9 +251,10 @@ MUTATIONS = [
     ("M13_leak_hidden_on_bcast", "if (!filter->hasBssid && (bss->flags & kSweetWifiBssFlagHiddenBeacon) != 0u) {", "if (false) {"),
     ("M14_skip_wpa3_sae_sec", "out->security      = isSae ? kSweetWifiSecWpa3Sae : kSweetWifiSecWpa2;",
                               "out->security      = kSweetWifiSecWpa2;"),
-    ("M15_fake_power_on_unready", "return (drvReady || powerChanging || canPowerOn) ? 1u : 0u;", "return 1u;"),
-    ("M16_allow_power_set_unready", "if (want && !canPowerOn) return 16 /* EBUSY */;", "if (false) return 16;"),
-    ("M17_ignore_user_off_on_ready", "return !userOff;", "return true;"),
+    ("M15_fake_power_on_unready", "return (drvReady || powerChanging || radioState == 1) ? 1u : 0u;", "return 1u;"),
+    ("M16_allow_power_set_unready", "if (want && radioState == 2) return 16 /* EBUSY */;", "if (false) return 16;"),
+    ("M17_reject_booting_power_set", "if (want && radioState == 2) return 16 /* EBUSY */;", "if (want && radioState != 1) return 16;"),
+    ("M18_ignore_user_off_on_ready", "return !userOff;", "return true;"),
 ]
 
 def run_test(c_src_text, td, sanitize=True):

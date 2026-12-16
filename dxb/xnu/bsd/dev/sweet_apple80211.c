@@ -504,18 +504,19 @@ sweet_a80211_map_sta_state(uint8_t driverState)
 	}
 }
 
-/* Pure-logic host-testable power GET/SET readiness evaluation. */
+/* Pure-logic host-testable power GET/SET readiness evaluation.
+ * radioState: 0=booting, 1=ready, 2=unavailable. */
 A80211_TESTABLE uint32_t
-sweet_a80211_eval_power_get(bool staPowered, bool powerChanging, bool drvReady, bool canPowerOn)
+sweet_a80211_eval_power_get(bool staPowered, bool powerChanging, bool drvReady, int radioState)
 {
 	if (!staPowered) return 0u;
-	return (drvReady || powerChanging || canPowerOn) ? 1u : 0u;
+	return (drvReady || powerChanging || radioState == 1) ? 1u : 0u;
 }
 
 A80211_TESTABLE int
-sweet_a80211_eval_power_set(bool want, bool canPowerOn)
+sweet_a80211_eval_power_set(bool want, int radioState)
 {
-	if (want && !canPowerOn) return 16 /* EBUSY */;
+	if (want && radioState == 2) return 16 /* EBUSY */;
 	return 0;
 }
 
@@ -561,6 +562,7 @@ static bool     g_sta_power_changing = false;
 static bool     g_sta_started        = false;
 static uint32_t g_sta_work_mask      = 0u;
 static uint32_t g_sta_work_chan      = 0u;
+static uint32_t g_sta_ready_chan     = 0u;
 static uint16_t g_sta_scan_freqs[64];
 static uint32_t g_sta_scan_count     = 0u;
 static bool     g_sta_scan_passive   = false;
@@ -660,12 +662,21 @@ sweet_apple80211_on_radio_ready(void)
 		g_sta_powered    = true;
 		g_sta_want_power = true;
 	}
+	thread_wakeup(&g_sta_ready_chan);
 	lck_mtx_unlock(&g_a80211_lock);
 	if (restore) {
 		struct sweet_a80211_power_changed pc = { 1u, 1u };
 		a80211_post_event(kSweetA80211EvPowerChanged, &pc, (uint32_t)sizeof(pc));
 	}
 	SWEET_LOG_INFO("SWEET WIFI: planID=W7b phase=radio-ready restore=%u\n", restore ? 1u : 0u);
+}
+
+void
+sweet_apple80211_on_radio_failed(void)
+{
+	lck_mtx_lock(&g_a80211_lock);
+	thread_wakeup(&g_sta_ready_chan);
+	lck_mtx_unlock(&g_a80211_lock);
 }
 
 void
@@ -777,6 +788,17 @@ sweet_wifi_sta_worker(void *arg, __unused wait_result_t wr)
 				memset(&g_a80211_read_filter, 0, sizeof(g_a80211_read_filter));
 			}
 			g_sta_powered = want;
+			if (want && sweet_wcn3990_power_state() == 0) {
+				/* Event-driven condvar wait (zero polling) until ICNSS finishes boot or fails. */
+				uint64_t dl = 0ULL;
+				clock_interval_to_deadline(8000u, NSEC_PER_MSEC, &dl);
+				while (sweet_wcn3990_power_state() == 0 && (g_sta_work_mask & kStaWorkStop) == 0u && g_sta_want_power) {
+					wait_result_t wr = lck_mtx_sleep_deadline(&g_a80211_lock, LCK_SLEEP_DEFAULT,
+					    &g_sta_ready_chan, THREAD_UNINT, dl);
+					if (wr == THREAD_TIMED_OUT) break;
+				}
+				want = g_sta_want_power;
+			}
 			lck_mtx_unlock(&g_a80211_lock);
 			int prc = sweet_wcn3990_set_radio_power(want);
 			lck_mtx_lock(&g_a80211_lock);
@@ -975,7 +997,7 @@ a80211_handle_get(struct sweet_a80211_req *req)
 		bool stChg = g_sta_power_changing;
 		lck_mtx_unlock(&g_a80211_lock);
 		ans.state[0] = sweet_a80211_eval_power_get(stPwr, stChg,
-		    sweet_wcn3990_is_ready(), sweet_wcn3990_can_power_on());
+		    sweet_wcn3990_is_ready(), sweet_wcn3990_power_state());
 		return a80211_give(req, &ans, sizeof(ans));
 	}
 	case 14: /* PHY_MODE */
@@ -1303,7 +1325,7 @@ a80211_handle_set(const struct sweet_a80211_req *req)
 		int err = copyin(req->req_data, &asked, sizeof(asked));
 		if (err != 0) return err;
 		bool want = (asked.state[0] != 0u);
-		int gateErr = sweet_a80211_eval_power_set(want, sweet_wcn3990_can_power_on());
+		int gateErr = sweet_a80211_eval_power_set(want, sweet_wcn3990_power_state());
 		if (gateErr != 0) {
 			return gateErr;
 		}

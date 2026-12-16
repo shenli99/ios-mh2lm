@@ -1661,6 +1661,7 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort, const char *
 	};
 
 	/* 1) DMS (2:1) GET_DEVICE_SERIAL_NUMBERS (0x0025) + GET_OPERATING_MODE (0x002d). */
+	IOReturn dmsRc = kIOReturnError;
 	{
 		IOQcomQmiClient dmsCli;
 		IOReturn orc = dmsCli.open(qrtr);
@@ -1671,6 +1672,7 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort, const char *
 		    ? dmsCli.sendRequestSync(dmsNode, dmsPort, kIOQcomDmsGetSerialNumbers,
 		          NULL, 0u, resp, kRespCap, &rlen, 3000u)
 		    : orc;
+		dmsRc = qrc;
 		char tlvTypes[48] = "";
 		if (qrc == kIOReturnSuccess) {
 			(void)ioQcomBbDecodeDmsSerials(resp, rlen, &ser);
@@ -1868,14 +1870,16 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort, const char *
 			if (gotLstInd) (void)ioQcomBbDecodePdcListInd(indBuf, indLen, &pdcLst);
 
 			pdcCli.close();
-			char actHex[20], firstHex[20];
+			char actHex[20], pendHex[20], firstHex[20];
 			ioQcomBbFormatHex(pdcSel.activeId, (pdcSel.activeLen > 8u) ? 8u : pdcSel.activeLen, actHex, sizeof(actHex));
+			ioQcomBbFormatHex(pdcSel.pendingId, (pdcSel.pendingLen > 8u) ? 8u : pdcSel.pendingLen, pendHex, sizeof(pendHex));
 			ioQcomBbFormatHex(pdcLst.firstId, (pdcLst.firstLen > 8u) ? 8u : pdcLst.firstLen, firstHex, sizeof(firstHex));
 			SWEET_LOG_INFO(
-			    "SWEET BB: planID=B0 phase=pdc-sw tag=%s sel=%d/%u ind=%u/%u act=%u(%s) pend=%u list=%d/%u ind=%u cnt=%u first=%s\n",
+			    "SWEET BB: planID=B0 phase=pdc-sw tag=%s sel=%d/%u ind=%u/%u act=%u(%s) pend=%u(%s) list=%d/%u ind=%u cnt=%u first=%s\n",
 			    tag, selRc, (unsigned)selRespErr, gotSelInd ? 1u : 0u, (unsigned)pdcSel.indErr,
 			    pdcSel.hasActive ? 1u : 0u, actHex[0] ? actHex : "-",
-			    pdcSel.hasPending ? 1u : 0u, lstRc, (unsigned)lstRespErr,
+			    pdcSel.hasPending ? 1u : 0u, pendHex[0] ? pendHex : "-",
+			    lstRc, (unsigned)lstRespErr,
 			    gotLstInd ? 1u : 0u, (unsigned)pdcLst.count, firstHex[0] ? firstHex : "-");
 		}
 	}
@@ -1936,7 +1940,10 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort, const char *
 		    tag, r0, r1, r2, r3, r4, r5, (unsigned)vtype, (unsigned)vsub,
 		    (unsigned)ven, (unsigned)vst, vmv);
 	}
-	if (strcmp(tag, "post-mcfg") == 0) {
+	if (strcmp(tag, "post-mcfg") == 0 && dmsRc == kIOReturnTimeout) {
+		dumpCrashReason(kIOQcomPilSubsysModem);
+	}
+	if (strcmp(tag, "post-mcfg") == 0 && dmsRc == kIOReturnSuccess) {
 		/* Test DMS_SET_OPERATING_MODE(1 = LOW_POWER / Airplane Mode: ZERO RF!) + UIM_POWER_UP(slot 1). */
 		{
 			IOQcomQmiClient dmsCli;
