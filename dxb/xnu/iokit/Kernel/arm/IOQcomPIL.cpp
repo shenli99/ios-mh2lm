@@ -20,6 +20,7 @@
 #include "SweetRPMh.h"
 #if !defined(SWEET_PIL_HOST_TEST)
 extern "C" void sweet_log_flush_now(void);
+#include <sys/sysctl.h>
 #include "IOQcomQMI.h"
 #include "IOQcomBasebandProbe.h"
 #include "IOQcomModemServices.h"
@@ -1943,16 +1944,26 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort, const char *
 			IOQcomQmiClient uimCli;
 			if (uimCli.open(qrtr) == kIOReturnSuccess) {
 				uint8_t reqBuf[16];
-				IOQcomQmiTlvWriter uw(reqBuf, sizeof(reqBuf));
-				(void)uw.putU8(0x01u, 1u); /* slot 1 */
 				uint32_t rlen = 0u;
+				/* UIM_POWER_DOWN (0x0030, slot=1) then UIM_POWER_UP (0x0031, slot=1, ignore_hot_swap_switch=1). */
+				IOQcomQmiTlvWriter pdw(reqBuf, sizeof(reqBuf));
+				(void)pdw.putU8(0x01u, 1u);
+				IOReturn drc = uimCli.sendRequestSync(uimNode, uimPort, 0x0030u /* UIM_POWER_DOWN */,
+				    pdw.data(), pdw.length(), resp, kRespCap, &rlen, 3000u);
+				uint16_t dres = 1u, derr = 0u;
+				if (drc == kIOReturnSuccess) (void)IOQcomQmiTlvReader(resp, rlen).readResult(&dres, &derr);
+
+				IOQcomQmiTlvWriter uw(reqBuf, sizeof(reqBuf));
+				(void)uw.putU8(0x01u, 1u);  /* slot 1 */
+				(void)uw.putU8(0x10u, 1u);  /* ignore_hot_swap_switch = 1 */
+				rlen = 0u;
 				IOReturn prc = uimCli.sendRequestSync(uimNode, uimPort, 0x0031u /* UIM_POWER_UP */,
 				    uw.data(), uw.length(), resp, kRespCap, &rlen, 3000u);
 				uint16_t pres = 1u, perr = 0u;
 				if (prc == kIOReturnSuccess) (void)IOQcomQmiTlvReader(resp, rlen).readResult(&pres, &perr);
 				SWEET_LOG_INFO(
-				    "SWEET BB: planID=B0 phase=uim-pwr-up rc=%d res=%u err=%u\n",
-				    prc, (unsigned)pres, (unsigned)perr);
+				    "SWEET BB: planID=B0 phase=uim-pwr-up down=%d/%u/%u up=%d/%u/%u ign-hs=1\n",
+				    drc, (unsigned)dres, (unsigned)derr, prc, (unsigned)pres, (unsigned)perr);
 				uimCli.close();
 			}
 		}
@@ -1961,6 +1972,60 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort, const char *
 			uint64_t dl = 0ULL;
 			clock_interval_to_deadline(2500u, kMillisecondScale, &dl);
 			thread_call_enter_delayed(fBbProbeCall, dl);
+		}
+	}
+	if (strcmp(tag, "post-lpm") == 0 && uimPort != 0u) {
+		IOQcomQmiClient uimCli;
+		if (uimCli.open(qrtr) == kIOReturnSuccess) {
+			uint8_t reqBuf[16];
+			IOQcomQmiTlvWriter aw(reqBuf, sizeof(reqBuf));
+			(void)aw.putU8(0x01u, 1u); /* slot 1 */
+			uint32_t rlen = 0u;
+			uint16_t atrMsg = 0x0041u; /* UIM_GET_ATR */
+			IOReturn arc = uimCli.sendRequestSync(uimNode, uimPort, atrMsg,
+			    aw.data(), aw.length(), resp, kRespCap, &rlen, 3000u);
+			uint16_t ares = 1u, aerr = 0u;
+			if (arc == kIOReturnSuccess) (void)IOQcomQmiTlvReader(resp, rlen).readResult(&ares, &aerr);
+			char atrHex[48] = "-";
+			uint32_t atrLen = 0u;
+			if (arc == kIOReturnSuccess && ares == 0u) {
+				const uint8_t *av = NULL;
+				uint16_t avl = 0u;
+				if (IOQcomQmiTlvReader(resp, rlen).find(0x10u, &av, &avl) && av && avl >= 1u) {
+					atrLen = av[0];
+					uint32_t cp = (atrLen <= (uint32_t)(avl - 1u)) ? atrLen : (uint32_t)(avl - 1u);
+					if (cp > 20u) cp = 20u;
+					ioQcomBbFormatHex(av + 1u, cp, atrHex, sizeof(atrHex));
+				}
+			}
+			/* Also query UIM_GET_CONFIGURATION (0x003a, mask=0x3f). */
+			IOQcomQmiTlvWriter cw(reqBuf, sizeof(reqBuf));
+			(void)cw.putU32(0x10u, 0x3fu);
+			uint32_t clen = 0u;
+			IOReturn crc = uimCli.sendRequestSync(uimNode, uimPort, 0x003au,
+			    cw.data(), cw.length(), resp, kRespCap, &clen, 3000u);
+			uint16_t cres = 1u, cerr = 0u;
+			char cfgTlvs[64] = "-";
+			if (crc == kIOReturnSuccess) {
+				(void)IOQcomQmiTlvReader(resp, clen).readResult(&cres, &cerr);
+				uint32_t off = 0u, pos = 0u;
+				cfgTlvs[0] = '\0';
+				while (off + 3u <= clen && pos + 8u < sizeof(cfgTlvs)) {
+					uint8_t tt = resp[off];
+					uint16_t tl = (uint16_t)((uint16_t)resp[off + 1u] | ((uint16_t)resp[off + 2u] << 8));
+					if (off + 3u + tl > clen) break;
+					int n = snprintf(cfgTlvs + pos, sizeof(cfgTlvs) - pos, "%s%02x:%u",
+					    pos ? "," : "", (unsigned)tt, (unsigned)tl);
+					if (n > 0) pos += (uint32_t)n;
+					off += 3u + tl;
+				}
+				if (!cfgTlvs[0]) strlcpy(cfgTlvs, "-", sizeof(cfgTlvs));
+			}
+			SWEET_LOG_INFO(
+			    "SWEET BB: planID=B0 phase=uim-atr rc=%d/%u/%u len=%u hex=%s cfg=%d/%u/%u tlvs=%s\n",
+			    arc, (unsigned)ares, (unsigned)aerr, atrLen, atrHex,
+			    crc, (unsigned)cres, (unsigned)cerr, cfgTlvs);
+			uimCli.close();
 		}
 	}
 
@@ -2732,6 +2797,84 @@ sweet_pil_shutdown_all(void)
 	pil->shutdownAllBooted(1500u);
 	pil->release();
 }
+
+#if !defined(SWEET_PIL_HOST_TEST)
+static int
+sysctl_sweet_uim_probe SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	char out[240];
+	out[0] = '\0';
+
+	struct tlmm_pin_config c[5], c48;
+	memset(c, 0, sizeof(c));
+	memset(&c48, 0, sizeof(c48));
+	TLMMGPIOController *tlmm = TLMMGPIOController::copyController();
+	if (tlmm) {
+		for (uint32_t i = 0u; i < 5u; ++i) (void)tlmm->getPinConfig(109u + i, &c[i]);
+		(void)tlmm->getPinConfig(48u, &c48);
+		tlmm->release();
+	}
+
+	uint8_t pcard0 = 0xffu, pres = 0u, appType = 0u, appSt = 0u;
+	uint16_t pgw = 0xffffu, atrErr = 0xffffu;
+	uint32_t atrLen = 0u;
+	IOQcomQRTR *qrtr = IOQcomQRTR::copyController();
+	if (qrtr) {
+		uint32_t uimNode = 0u, uimPort = 0u;
+		if (qrtr->findService(kIOQcomBbSvcUim, 0u, 0u, &uimNode, &uimPort, NULL) == kIOReturnSuccess) {
+			uint8_t *resp = (uint8_t *)IOMallocData(512u);
+			IOQcomQmiClient uimCli;
+			if (resp && uimCli.open(qrtr) == kIOReturnSuccess) {
+				uint32_t rlen = 0u;
+				if (uimCli.sendRequestSync(uimNode, uimPort, kIOQcomUimGetSlotStatus, NULL, 0u, resp, 512u, &rlen, 2000u) == kIOReturnSuccess) {
+					IOQcomBbUimSlotStatus sl;
+					if (ioQcomBbDecodeUimSlotStatus(resp, rlen, &sl)) pcard0 = sl.cardState[0];
+				}
+				rlen = 0u;
+				if (uimCli.sendRequestSync(uimNode, uimPort, kIOQcomUimGetCardStatus, NULL, 0u, resp, 512u, &rlen, 2000u) == kIOReturnSuccess) {
+					IOQcomBbUimCardStatus cs;
+					if (ioQcomBbDecodeUimCardStatus(resp, rlen, &cs)) {
+						pres = cs.presentMask;
+						pgw = cs.primaryGw;
+						appType = cs.usimAppType;
+						appSt = cs.usimAppState;
+					}
+				}
+				uint8_t reqBuf[16];
+				IOQcomQmiTlvWriter aw(reqBuf, sizeof(reqBuf));
+				(void)aw.putU8(0x01u, 1u);
+				rlen = 0u;
+				if (uimCli.sendRequestSync(uimNode, uimPort, 0x0041u, aw.data(), aw.length(), resp, 512u, &rlen, 2000u) == kIOReturnSuccess) {
+					uint16_t ares = 1u;
+					(void)IOQcomQmiTlvReader(resp, rlen).readResult(&ares, &atrErr);
+					const uint8_t *av = NULL;
+					uint16_t avl = 0u;
+					if (ares == 0u && IOQcomQmiTlvReader(resp, rlen).find(0x10u, &av, &avl) && av && avl >= 1u) {
+						atrLen = av[0];
+					}
+				}
+				uimCli.close();
+			}
+			if (resp) IOFreeData(resp, 512u);
+		}
+		qrtr->release();
+	}
+
+	snprintf(out, sizeof(out),
+	    "g109=%#x/%x g110=%#x/%x g111=%#x/%x g112=%#x/%x g48=%#x/%x pcard=%u pres=%#x pgw=%#x app=%u/%u atr=%u/%u",
+	    c[0].cfg, c[0].io, c[1].cfg, c[1].io, c[2].cfg, c[2].io,
+	    c[3].cfg, c[3].io, c48.cfg, c48.io,
+	    (unsigned)pcard0, (unsigned)pres, (unsigned)pgw,
+	    (unsigned)appType, (unsigned)appSt, (unsigned)atrErr, atrLen);
+	return SYSCTL_OUT(req, out, strlen(out) + 1u);
+}
+
+SYSCTL_PROC(_debug, OID_AUTO, sweet_uim_probe,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_sweet_uim_probe, "A",
+    "MH2LM on-demand read-only UIM1 TLMM and QMI probe");
+#endif
 
 /* ---- IOService Lifecycle ---- */
 
