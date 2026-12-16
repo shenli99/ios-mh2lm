@@ -32,15 +32,26 @@ class SweetClient:
         if not resp.startswith("OK "):
             raise RuntimeError(f"auth failed: {resp}")
 
-    def close(self):
+    def close(self, send_quit: bool = True):
+        if send_quit:
+            try:
+                self.sock.settimeout(1.0)
+                self._send_line("QUIT")
+                self._read_line()
+            except Exception:
+                pass
         try:
-            self._send_line("QUIT")
-            self._read_line()
+            self.rfile.close()
         except Exception:
             pass
-        self.rfile.close()
-        self.wfile.close()
-        self.sock.close()
+        try:
+            self.wfile.close()
+        except Exception:
+            pass
+        try:
+            self.sock.close()
+        except Exception:
+            pass
 
     def _send_line(self, line: str):
         self.wfile.write((line + "\n").encode("utf-8"))
@@ -226,6 +237,8 @@ def main():
             sys.exit(0 if code == 0 else (code if code > 0 else 1))
         elif a.cmd in ("reboot", "poweroff", "fastboot"):
             sys.stdout.write(c.cmd_blob(a.cmd.upper()).decode())
+            c.close(send_quit=False)
+            return
     finally:
         c.close()
 
