@@ -596,6 +596,8 @@ IOQcomWcn3990::handleWmiEventRx(const uint8_t *payload, uint32_t len)
 						checkBip = true;
 					} else {
 						fStaState = kWcnStaInit;
+						fLastRssiEvDbm = 0;
+						fLastRssiEvMs  = 0ULL;
 						matched = true;
 					}
 				}
@@ -605,6 +607,8 @@ IOQcomWcn3990::handleWmiEventRx(const uint8_t *payload, uint32_t len)
 						IOLockLock(fStateLock);
 						if (fStaState >= kWcnStaAuth && memcmp(meta.frame + 16u, fJoinBssid, 6u) == 0) {
 							fStaState = kWcnStaInit;
+							fLastRssiEvDbm = 0;
+							fLastRssiEvMs  = 0ULL;
 							matched   = true;
 						}
 						IOLockUnlock(fStateLock);

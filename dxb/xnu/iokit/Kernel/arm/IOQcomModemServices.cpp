@@ -1091,6 +1091,14 @@ IOQcomModemServices::startRmtfs(void)
 	    kIOQcomP3RmtfsService, kIOQcomP3RmtfsInstance, fRmtfsServer.localPort(),
 	    (unsigned long long)fRmtfsPhys, fRmtfsDmaSize, kIOQcomRmtfsGuardBytes,
 	    fRmtfsLoadedMask, fRmtfsTotalEfsBytes / 1024u);
+	{
+		uint32_t h0 = (fRmtfsFiles[0].data && fRmtfsFiles[0].size >= 4u) ? p3Le32(fRmtfsFiles[0].data) : 0u;
+		uint32_t h1 = (fRmtfsFiles[1].data && fRmtfsFiles[1].size >= 4u) ? p3Le32(fRmtfsFiles[1].data) : 0u;
+		uint32_t h2 = (fRmtfsFiles[2].data && fRmtfsFiles[2].size >= 4u) ? p3Le32(fRmtfsFiles[2].data) : 0u;
+		SWEET_LOG_INFO(
+		    "SWEET P3: planID=B0 phase=rmtfs-head fs1=%#x(%u) fs2=%#x(%u) fsg=%#x(%u)\n",
+		    h0, fRmtfsFiles[0].size, h1, fRmtfsFiles[1].size, h2, fRmtfsFiles[2].size);
+	}
 	return kIOReturnSuccess;
 }
 
@@ -1211,6 +1219,13 @@ IOQcomModemServices::handleRmtfsRequest(uint32_t srcNode, uint32_t srcPort,
 							} else {
 								memcpy(shared, snap, nBytes);
 								fRmtfsReads += nSectors;
+							}
+							static uint32_t sRmtfsIoLogs = 0u;
+							uint32_t li = __atomic_fetch_add(&sRmtfsIoLogs, 1u, __ATOMIC_RELAXED);
+							if (li < 10u) {
+								SWEET_LOG_INFO(
+								    "SWEET P3: planID=B0 phase=rmtfs-io idx=%u id=%u dir=%u sec=%u cnt=%u\n",
+								    li + 1u, callerId, isWrite ? 1u : 0u, sector, nSectors);
 							}
 						}
 						memoryBarrier();

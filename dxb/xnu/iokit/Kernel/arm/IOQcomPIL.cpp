@@ -23,6 +23,7 @@ extern "C" void sweet_log_flush_now(void);
 #include "IOQcomQMI.h"
 #include "IOQcomBasebandProbe.h"
 #include "IOQcomModemServices.h"
+#include "TLMMGPIOController.h"
 #endif
 #define SWEET_LOG_SINK IOLog
 #include "../../../bsd/dev/sweet_log_level.h"
@@ -1883,10 +1884,88 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort, const char *
 		if (nrc == kIOReturnSuccess) (void)ioQcomBbDecodeNasServingSystem(resp, rlen, &nas);
 		nasCli.close();
 		SWEET_LOG_INFO(
-		    "SWEET BB: planID=B0 phase=nas-serving rc=%d ok=%u err=%u reg=%u cs=%u ps=%u rif=%u\n",
-		    nrc, nas.ok ? 1u : 0u, (unsigned)nas.qmiErr,
+		    "SWEET BB: planID=B0 phase=nas-serving tag=%s rc=%d ok=%u err=%u reg=%u cs=%u ps=%u rif=%u\n",
+		    tag, nrc, nas.ok ? 1u : 0u, (unsigned)nas.qmiErr,
 		    (unsigned)nas.regState, (unsigned)nas.csAttach,
 		    (unsigned)nas.psAttach, (unsigned)nas.radioIf);
+	}
+
+	/* 5) On post-mcfg only: read-only TLMM UIM1/UIM2 pin dump + zero-RF LPM (opmode=1) & UIM_POWER_UP check. */
+	if (strcmp(tag, "post-mcfg") == 0) {
+		TLMMGPIOController *tlmm = TLMMGPIOController::copyController();
+		if (tlmm) {
+			struct tlmm_pin_config c[5];
+			memset(c, 0, sizeof(c));
+			for (uint32_t i = 0u; i < 5u; ++i) {
+				(void)tlmm->getPinConfig(109u + i, &c[i]);
+			}
+			SWEET_LOG_INFO(
+			    "SWEET BB: planID=B0 phase=uim1-pins g109=%#x/%#x g110=%#x/%#x g111=%#x/%#x g112=%#x/%#x g113=%#x/%#x\n",
+			    c[0].cfg, c[0].io, c[1].cfg, c[1].io, c[2].cfg, c[2].io,
+			    c[3].cfg, c[3].io, c[4].cfg, c[4].io);
+			tlmm->release();
+		}
+
+		/* Test DMS_SET_OPERATING_MODE(1 = LOW_POWER / Airplane Mode: ZERO RF!) + UIM_POWER_UP(slot 1). */
+		{
+			IOQcomQmiClient dmsCli;
+			if (dmsCli.open(qrtr) == kIOReturnSuccess) {
+				uint8_t reqBuf[16];
+				IOQcomQmiTlvWriter dw(reqBuf, sizeof(reqBuf));
+				(void)dw.putU8(0x01u, 1u); /* 1 = LOW_POWER (RF OFF) */
+				uint32_t rlen = 0u;
+				IOReturn lrc = dmsCli.sendRequestSync(dmsNode, dmsPort, 0x002eu,
+				    dw.data(), dw.length(), resp, kRespCap, &rlen, 3000u);
+				uint16_t lres = 1u, lerr = 0u;
+				if (lrc == kIOReturnSuccess) (void)IOQcomQmiTlvReader(resp, rlen).readResult(&lres, &lerr);
+				uint8_t newMode = 0xffu;
+				rlen = 0u;
+				if (dmsCli.sendRequestSync(dmsNode, dmsPort, 0x002du, NULL, 0u, resp, kRespCap, &rlen, 3000u) == kIOReturnSuccess) {
+					IOQcomQmiTlvReader rd(resp, rlen);
+					uint16_t r2 = 1u, e2 = 0u;
+					if (rd.readResult(&r2, &e2) && r2 == 0u) (void)rd.readU8(0x01u, &newMode);
+				}
+				dmsCli.close();
+				SWEET_LOG_INFO(
+				    "SWEET BB: planID=B0 phase=dms-lpm rc=%d res=%u err=%u opmode=%u\n",
+				    lrc, (unsigned)lres, (unsigned)lerr, (unsigned)newMode);
+			}
+		}
+
+		if (uimPort != 0u) {
+			IOQcomQmiClient uimCli;
+			if (uimCli.open(qrtr) == kIOReturnSuccess) {
+				uint8_t reqBuf[16];
+				IOQcomQmiTlvWriter uw(reqBuf, sizeof(reqBuf));
+				(void)uw.putU8(0x01u, 1u); /* slot 1 */
+				uint32_t rlen = 0u;
+				IOReturn prc = uimCli.sendRequestSync(uimNode, uimPort, 0x0031u /* UIM_POWER_UP */,
+				    uw.data(), uw.length(), resp, kRespCap, &rlen, 3000u);
+				uint16_t pres = 1u, perr = 0u;
+				if (prc == kIOReturnSuccess) (void)IOQcomQmiTlvReader(resp, rlen).readResult(&pres, &perr);
+
+				IOQcomBbUimSlotStatus sl2;
+				IOQcomBbUimCardStatus cs2;
+				memset(&sl2, 0, sizeof(sl2));
+				memset(&cs2, 0, sizeof(cs2));
+				cs2.primaryGw = 0xffffu;
+				rlen = 0u;
+				if (uimCli.sendRequestSync(uimNode, uimPort, kIOQcomUimGetSlotStatus, NULL, 0u, resp, kRespCap, &rlen, 3000u) == kIOReturnSuccess) {
+					(void)ioQcomBbDecodeUimSlotStatus(resp, rlen, &sl2);
+				}
+				rlen = 0u;
+				if (uimCli.sendRequestSync(uimNode, uimPort, kIOQcomUimGetCardStatus, NULL, 0u, resp, kRespCap, &rlen, 3000u) == kIOReturnSuccess) {
+					(void)ioQcomBbDecodeUimCardStatus(resp, rlen, &cs2);
+				}
+				SWEET_LOG_INFO(
+				    "SWEET BB: planID=B0 phase=uim-lpm-pwr rc=%d res=%u err=%u pcard=%u/%u pres=%#x pgw=%#x app=%u/%u\n",
+				    prc, (unsigned)pres, (unsigned)perr,
+				    (unsigned)sl2.cardState[0], (unsigned)sl2.cardState[1],
+				    (unsigned)cs2.presentMask, (unsigned)cs2.primaryGw,
+				    (unsigned)cs2.usimAppType, (unsigned)cs2.usimAppState);
+				uimCli.close();
+			}
+		}
 	}
 
 	IOFreeData(resp, kRespCap);
