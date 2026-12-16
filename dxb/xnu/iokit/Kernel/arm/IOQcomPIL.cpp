@@ -869,6 +869,10 @@ IOQcomPIL::init(OSDictionary *dictionary)
 	fModemSsrCount = 0u;
 	fModemSsrInFlight = false;
 	fModemSmp2pRegistered = false;
+	fCachedMdtHandle = NULL;
+	fCachedMdtVa = NULL;
+	fCachedMdtPa = 0ULL;
+	fCachedMdtCap = 0u;
 	fMode = 2u;
 	fReady = false;
 	fStopping = false;
@@ -974,6 +978,13 @@ IOQcomPIL::allocMdtDma(uint32_t size, void **vaOut, uint64_t *paOut, void **hand
 {
 	if (size == 0u || !vaOut || !paOut || !handleOut) return kIOReturnBadArgument;
 	uint32_t allocSz = (size + 4095u) & ~4095u;
+	if (fCachedMdtHandle && fCachedMdtVa && fCachedMdtPa != 0ULL && allocSz <= fCachedMdtCap) {
+		memset(fCachedMdtVa, 0, allocSz);
+		*vaOut = fCachedMdtVa;
+		*paOut = fCachedMdtPa;
+		*handleOut = NULL; /* borrowed reusable <4 GiB buffer; do not free per-boot */
+		return kIOReturnSuccess;
+	}
 	IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
 	    kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryMapperNone,
 	    (mach_vm_size_t)allocSz, 0x00000000FFFFF000ULL);
@@ -989,6 +1000,17 @@ IOQcomPIL::allocMdtDma(uint32_t size, void **vaOut, uint64_t *paOut, void **hand
 		buf->complete(kIODirectionInOut);
 		buf->release();
 		return kIOReturnNoMemory;
+	}
+	/* Retain the first <=64 KiB <4 GiB buffer for reuse across MPSS SSR! */
+	if (!fCachedMdtHandle && allocSz <= 65536u) {
+		fCachedMdtHandle = buf;
+		fCachedMdtVa     = va;
+		fCachedMdtPa     = pa;
+		fCachedMdtCap    = allocSz;
+		*vaOut = va;
+		*paOut = pa;
+		*handleOut = NULL;
+		return kIOReturnSuccess;
 	}
 	*vaOut = va;
 	*paOut = pa;
@@ -3059,6 +3081,14 @@ IOQcomPIL::start(IOService *provider)
 		fSuperStarted = false;
 		return false;
 	}
+#if !defined(SWEET_PIL_HOST_TEST)
+	/* Pre-allocate one reusable 32 KiB <4 GiB DMA buffer early while low RAM is free so MPSS SSR never OOMs. */
+	{
+		void *va = NULL, *h = NULL;
+		uint64_t pa = 0ULL;
+		(void)allocMdtDma(32768u, &va, &pa, &h);
+	}
+#endif
 
 	if (sSlot.isOwned()) {
 		SWEET_LOG_WARN("SWEET PIL: planID=P0 phase=start result=%d detail=already-owned\n",
@@ -3151,6 +3181,13 @@ IOQcomPIL::releaseResources(void)
 		thread_call_cancel_wait(fModemSsrCall);
 		thread_call_free(fModemSsrCall);
 		fModemSsrCall = NULL;
+	}
+	if (fCachedMdtHandle) {
+		freeMdtDma(fCachedMdtHandle);
+		fCachedMdtHandle = NULL;
+		fCachedMdtVa     = NULL;
+		fCachedMdtPa     = 0ULL;
+		fCachedMdtCap    = 0u;
 	}
 #if !defined(SWEET_PIL_HOST_TEST)
 	if (fModemServices) {

@@ -296,6 +296,10 @@ protected:
 	uint32_t              fModemSsrCount;
 	bool                  fModemSsrInFlight;
 	bool                  fModemSmp2pRegistered;
+	void                 *fCachedMdtHandle;
+	void                 *fCachedMdtVa;
+	uint64_t              fCachedMdtPa;
+	uint32_t              fCachedMdtCap;
 	IOQcomFatVolume       fFat;
 
 	uint32_t              fMode;          /* 0=disabled, 1=P0 dry-run RO, 2=P1 live ADSP, 3=ADSP+MPSS */
