@@ -1021,7 +1021,8 @@ IOQcomSMP2P::prepareForSsr(uint32_t edgeIdx)
 }
 
 IOReturn
-IOQcomSMP2P::waitForSsrClear(uint32_t edgeIdx, uint32_t prevSsrAcks, uint32_t timeoutMs)
+IOQcomSMP2P::waitForSsrClear(uint32_t edgeIdx, uint32_t prevSsrAcks, uint32_t timeoutMs,
+    uint32_t *inFlagsOut, uint32_t *outFlagsOut, uint32_t *acksOut)
 {
 	if (edgeIdx >= kIOQcomSmp2pEdgeCount) return kIOReturnBadArgument;
 	if (timeoutMs == 0u) timeoutMs = 3000u;
@@ -1041,7 +1042,12 @@ IOQcomSMP2P::waitForSsrClear(uint32_t edgeIdx, uint32_t prevSsrAcks, uint32_t ti
 		processEdgeInbound(edgeIdx);
 		IOLockLock(e.lock);
 		uint32_t acks = e.ssrAcksSent;
+		uint32_t inf  = e.inItem ? *(const volatile uint32_t *)&e.inItem->flags : 0u;
+		uint32_t outf = e.outItem ? *(const volatile uint32_t *)&e.outItem->flags : 0u;
 		IOLockUnlock(e.lock);
+		if (inFlagsOut)  *inFlagsOut  = inf;
+		if (outFlagsOut) *outFlagsOut = outf;
+		if (acksOut)     *acksOut     = acks;
 		uint32_t curVal = 0u;
 		bool gotVal = (readInboundBits(edgeIdx, "slave-kernel", &curVal) == kIOReturnSuccess);
 		if (acks > prevSsrAcks || (gotVal && (curVal & kIOQcomSmp2pInFatal) == 0u)) {

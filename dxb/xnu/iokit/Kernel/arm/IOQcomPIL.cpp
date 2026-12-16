@@ -2173,14 +2173,57 @@ IOQcomPIL::runModemSsrWork(void)
 		thread_call_cancel_wait(fBbProbeCall);
 	}
 
+	/* Notify ADSP (QMI SSCTL 0x2b:0x0023 on node 5) of MPSS SSR transitions so ADSP
+	 * resets its ADSP<->MPSS GLINK/SMP2P edges (matching sysmon-qmi.c!). */
+	auto sendAdspSysmon = [&](uint32_t evVal, const char *evName) {
+#if !defined(SWEET_PIL_HOST_TEST)
+		IOQcomQRTR *qrtr = IOQcomQRTR::copyController();
+		if (!qrtr) return;
+		uint32_t adspNode = 0u, adspPort = 0u;
+		/* ADSP advertises SSCTL service 43 (0x2b) with instance 5122 (0x1402) on node 5. */
+		IOReturn frc = qrtr->findService(43u, 0x1402u, 0xffffu, &adspNode, &adspPort, NULL);
+		if (frc == kIOReturnSuccess && adspNode != 0u) {
+			IOQcomQmiClient cli;
+			if (cli.open(qrtr) == kIOReturnSuccess) {
+				uint8_t reqBuf[40], respBuf[32];
+				IOQcomQmiTlvWriter w(reqBuf, sizeof(reqBuf));
+				uint8_t nameTlv[6] = { 5u, 'm', 'o', 'd', 'e', 'm' };
+				(void)w.putBytes(0x01u, nameTlv, 6u);
+				(void)w.putU32(0x02u, evVal);
+				(void)w.putU32(0x10u, 0u); /* SSCTL_SSR_EVENT_FORCED */
+				uint32_t rlen = 0u;
+				IOReturn qrc = cli.sendRequestSync(adspNode, adspPort, 0x0023u,
+				    w.data(), w.length(), respBuf, sizeof(respBuf), &rlen, 1000u);
+				uint16_t res = 1u, err = 0u;
+				if (qrc == kIOReturnSuccess) (void)IOQcomQmiTlvReader(respBuf, rlen).readResult(&res, &err);
+				cli.close();
+				SWEET_LOG_INFO(
+				    "SWEET PIL: planID=B1 phase=sysmon-adsp ev=%s(%u) node=%u:%u rc=%d/%u/%u\n",
+				    evName, evVal, adspNode, adspPort, qrc, (unsigned)res, (unsigned)err);
+			}
+		}
+		qrtr->release();
+#else
+		(void)evVal; (void)evName;
+#endif
+	};
+
+	sendAdspSysmon(2u /* BEFORE_SHUTDOWN */, "before-shut");
+
 	IOReturn shutRc = shutdownSubsystem(kIOQcomPilSubsysModem, 1500u);
 	IOLockLock(fLock);
 	bool isStillBooted = fStates[kIOQcomPilSubsysModem].booted;
 	IOLockUnlock(fLock);
 
+	sendAdspSysmon(3u /* AFTER_SHUTDOWN */, "after-shut");
+
 	IOReturn bootRc = kIOReturnAborted;
 	if (!isStillBooted && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		sendAdspSysmon(0u /* BEFORE_POWERUP */, "before-up");
 		bootRc = bootSubsystem(kIOQcomPilSubsysModem, kIOQcomPilMpssReadyMs, true);
+		if (bootRc == kIOReturnSuccess) {
+			sendAdspSysmon(1u /* AFTER_POWERUP */, "after-up");
+		}
 	}
 
 	IOLockLock(fLock);
@@ -2618,9 +2661,12 @@ IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs, bool allow
 	/* Step 9: Wait via true GIC SPI for SMP2P READY + HANDOVER (catching FATAL immediately!). */
 	if (rc == kIOReturnSuccess && smp2p && cfg.smp2pEdge != kIOQcomPilNoEdge) {
 		if (allowSsrOverride) {
-			IOReturn clrRc = smp2p->waitForSsrClear(cfg.smp2pEdge, prevSsrAcks, 3000u);
-			SWEET_LOG_INFO("SWEET PIL: planID=B1 phase=smp2p-ssr-clear subsys=%s rc=%d\n",
-			    cfg.name, clrRc);
+			uint32_t inf = 0u, outf = 0u, acks = 0u;
+			IOReturn clrRc = smp2p->waitForSsrClear(cfg.smp2pEdge, prevSsrAcks, 3000u,
+			    &inf, &outf, &acks);
+			SWEET_LOG_INFO(
+			    "SWEET PIL: planID=B1 phase=smp2p-ssr-clear subsys=%s rc=%d inF=%#x outF=%#x acks=%u->%u\n",
+			    cfg.name, clrRc, inf, outf, prevSsrAcks, acks);
 		}
 		uint32_t bits = 0u;
 		rc = smp2p->waitForInboundAnyBits(cfg.smp2pEdge, "slave-kernel",
@@ -2652,6 +2698,16 @@ IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs, bool allow
 		    "SWEET PIL: planID=P1 phase=smp2p subsys=%s ready=%u handover=%u fatal=%u bits=%#x rc=%d\n",
 		    cfg.name, (bits & kIOQcomSmp2pInReady) ? 1u : 0u,
 		    handoverSeen ? 1u : 0u, fatalSeen ? 1u : 0u, bits, rc);
+		if (rc != kIOReturnSuccess && !fatalSeen) {
+			IOQcomSmp2pEdgeSnapshot ssnap = {};
+			(void)smp2p->copyEdgeSnapshot(cfg.smp2pEdge, &ssnap);
+			SWEET_LOG_WARN(
+			    "SWEET PIL: planID=B1 phase=smp2p-timeout subsys=%s open=%u ssrEn=%u ssrSt=%u acks=%llu irqs=%llu\n",
+			    cfg.name, ssnap.open ? 1u : 0u, ssnap.ssrAckEnabled ? 1u : 0u,
+			    ssnap.ssrAckState ? 1u : 0u, (unsigned long long)ssnap.ssrAcksSent,
+			    (unsigned long long)ssnap.rxIrqs);
+			dumpCrashReason(subsysIdx);
+		}
 	}
 
 	/* Step 10: ALWAYS withdraw mss.lvl + cx.lvl proxy votes on HANDOVER or boot failure! */

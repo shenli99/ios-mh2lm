@@ -179,7 +179,8 @@ public:
 	uint32_t prepareForSsr(uint32_t edgeIdx);
 
 	/* Wait via GIC SPI until restarted DSP clears stale FATAL/READY or completes SMP2P SSR_ACK. */
-	IOReturn waitForSsrClear(uint32_t edgeIdx, uint32_t prevSsrAcks, uint32_t timeoutMs);
+	IOReturn waitForSsrClear(uint32_t edgeIdx, uint32_t prevSsrAcks, uint32_t timeoutMs,
+	    uint32_t *inFlagsOut = NULL, uint32_t *outFlagsOut = NULL, uint32_t *acksOut = NULL);
 
 	/* Register/unregister a callback fired in thread context when a named inbound entry changes. */
 	IOReturn registerInboundCallback(uint32_t edgeIdx, const char *entryName,
