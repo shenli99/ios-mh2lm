@@ -25,6 +25,7 @@ extern "C" void sweet_log_flush_now(void);
 #include <kern/sched_prim.h>
 #include "IOQcomAPCS.h"
 #include "IOQcomQMI.h"
+#include "IOQcomICNSS.h"
 #include "IOQcomBasebandProbe.h"
 #include "IOQcomModemServices.h"
 #include "TLMMGPIOController.h"
@@ -834,6 +835,35 @@ ioQcomPilDecodeDmsMacResp(const void *tlvData, uint32_t tlvLen,
 	return true;
 }
 
+bool
+ioQcomPilAllowSsrWindow(uint64_t *timestampsNs, uint32_t capacity,
+    uint64_t nowNs, uint64_t windowNs, uint32_t *recentCountOut)
+{
+	if (!timestampsNs || capacity == 0u || windowNs == 0ULL) {
+		if (recentCountOut) *recentCountOut = 0u;
+		return false;
+	}
+	uint32_t active = 0u;
+	uint32_t replaceIdx = capacity;
+	for (uint32_t i = 0u; i < capacity; ++i) {
+		uint64_t ts = timestampsNs[i];
+		bool inWindow = (ts != 0ULL && nowNs >= ts && (nowNs - ts) < windowNs);
+		if (inWindow) {
+			active++;
+		} else if (replaceIdx == capacity) {
+			replaceIdx = i;
+		}
+	}
+	if (recentCountOut) *recentCountOut = active;
+	if (active >= capacity || replaceIdx >= capacity) {
+		return false;
+	}
+	/* Store a non-zero timestamp (if nowNs == 0 in a synthetic test, clamp to 1). */
+	timestampsNs[replaceIdx] = (nowNs == 0ULL) ? 1ULL : nowNs;
+	if (recentCountOut) *recentCountOut = active + 1u;
+	return true;
+}
+
 /* ---- IOQcomPIL IOService ---- */
 
 OSDefineMetaClassAndStructors(IOQcomPIL, IOService);
@@ -872,6 +902,7 @@ IOQcomPIL::init(OSDictionary *dictionary)
 	fSysmonIndSeq = 0u;
 	fGlinkSsrAckSeq = 0u;
 	fAdspGlinkSsrRegistered = false;
+	memset(fModemSsrWindowNs, 0, sizeof(fModemSsrWindowNs));
 	fBbDmsNode = 0u;
 	fBbDmsPort = 0u;
 	fBbProbeStep = 0u;
@@ -2140,23 +2171,38 @@ IOQcomPIL::handleModemSmp2p(uint32_t edgeIdx, const char *entryName,
 	if ((newVal & kIOQcomSmp2pInFatal) == 0u || (oldVal & kIOQcomSmp2pInFatal) != 0u) return;
 	if (!fLock || !fModemSsrCall || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
 
+	uint64_t nowNs = 1ULL;
+#if !defined(SWEET_PIL_HOST_TEST)
+	absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+	if (nowNs == 0ULL) nowNs = 1ULL;
+#endif
 	bool shouldSsr = false;
+	bool rateLimited = false;
 	uint32_t ssrNum = 0u;
+	uint32_t winCnt = 0u;
 	IOLockLock(fLock);
-	if (!fStopping && fStates[kIOQcomPilSubsysModem].booted &&
-	    !fModemSsrInFlight && fModemSsrCount < 2u) {
-		fModemSsrInFlight = true;
-		fModemSsrCount++;
-		ssrNum = fModemSsrCount;
-		shouldSsr = true;
+	if (!fStopping && fStates[kIOQcomPilSubsysModem].booted && !fModemSsrInFlight) {
+		if (ioQcomPilAllowSsrWindow(fModemSsrWindowNs, kIOQcomPilSsrWindowMax,
+		    nowNs, kIOQcomPilSsrWindowNs, &winCnt)) {
+			fModemSsrInFlight = true;
+			fModemSsrCount++;
+			ssrNum = fModemSsrCount;
+			shouldSsr = true;
+		} else {
+			rateLimited = true;
+		}
 	}
 	IOLockUnlock(fLock);
 
 	if (shouldSsr) {
 		SWEET_LOG_WARN(
-		    "SWEET PIL: planID=B1 phase=modem-ssr-trigger count=%u old=%#x new=%#x\n",
-		    ssrNum, oldVal, newVal);
+		    "SWEET PIL: planID=B1 phase=modem-ssr-trigger count=%u win=%u/%u old=%#x new=%#x\n",
+		    ssrNum, winCnt, kIOQcomPilSsrWindowMax, oldVal, newVal);
 		thread_call_enter(fModemSsrCall);
+	} else if (rateLimited) {
+		SWEET_LOG_ERROR(
+		    "SWEET PIL: planID=B1 phase=modem-ssr-throttled count=%u win=%u/%u old=%#x new=%#x\n",
+		    fModemSsrCount, winCnt, kIOQcomPilSsrWindowMax, oldVal, newVal);
 	}
 }
 
@@ -2230,7 +2276,7 @@ IOQcomPIL::runModemSsrWork(void)
 		uint32_t adspNode = 0u, adspPort = 0u;
 		IOReturn frc = qrtr->findService(43u, 0x1402u, 0xffffu, &adspNode, &adspPort, NULL);
 		if (frc == kIOReturnSuccess && adspNode != 0u) {
-			IOQcomQmiClient *cli = (IOQcomQmiClient *)fAdspSysmonCli;
+			IOQcomQmiClient *cli = fAdspSysmonCli;
 			if (!cli) {
 				cli = IONew(IOQcomQmiClient, 1u);
 				if (cli) {
@@ -2300,12 +2346,33 @@ IOQcomPIL::runModemSsrWork(void)
 #endif
 	};
 
+	/* Synchronize ICNSS BEFORE pasShutdown so WLFW/QDSS/MSA never races PIL shutdown. */
+#if !defined(SWEET_PIL_HOST_TEST)
+	IOQcomICNSS *icnss = IOQcomICNSS::copyController();
+	if (icnss) {
+		icnss->onModemSsrBeforeShutdown();
+	}
+#endif
+
 	sendAdspSysmon(2u /* BEFORE_SHUTDOWN */, "before-shut");
 
-	IOReturn shutRc = shutdownSubsystem(kIOQcomPilSubsysModem, 1500u);
+	/* MPSS already asserted ERR_FATAL: skip SMP2P force_stop (subsys-pil-tz.c:887). */
+	IOReturn shutRc = shutdownSubsystem(kIOQcomPilSubsysModem, 1500u, true);
 	IOLockLock(fLock);
 	bool isStillBooted = fStates[kIOQcomPilSubsysModem].booted;
+#if !defined(SWEET_PIL_HOST_TEST)
+	IOQcomModemServices *ms = fModemServices;
+	if (ms) ms->retain();
+#endif
 	IOLockUnlock(fLock);
+
+#if !defined(SWEET_PIL_HOST_TEST)
+	/* Reclaim orphaned TFTP transfer slots (eliminates slot-busy) while preserving RAM EFS. */
+	if (ms) {
+		(void)ms->onModemSsrReset(0u);
+		ms->release();
+	}
+#endif
 
 	sendAdspSysmon(3u /* AFTER_SHUTDOWN */, "after-shut");
 
@@ -2377,6 +2444,13 @@ IOQcomPIL::runModemSsrWork(void)
 #endif
 
 	IOReturn bootRc = kIOReturnAborted;
+#if !defined(SWEET_PIL_HOST_TEST)
+	if (icnss) {
+		icnss->onModemSsrAfterShutdown();
+		icnss->release();
+		icnss = NULL;
+	}
+#endif
 	if (!isStillBooted && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
 		sendAdspSysmon(0u /* BEFORE_POWERUP */, "before-up");
 		bootRc = bootSubsystem(kIOQcomPilSubsysModem, kIOQcomPilMpssReadyMs, true);
@@ -3009,7 +3083,7 @@ IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs, bool allow
 }
 
 IOReturn
-IOQcomPIL::shutdownSubsystem(uint32_t subsysIdx, uint32_t stopTimeoutMs)
+IOQcomPIL::shutdownSubsystem(uint32_t subsysIdx, uint32_t stopTimeoutMs, bool alreadyCrashed)
 {
 	if (subsysIdx >= kIOQcomPilSubsysCount) return kIOReturnBadArgument;
 	if (!fLock) return kIOReturnNotReady;
@@ -3024,9 +3098,10 @@ IOQcomPIL::shutdownSubsystem(uint32_t subsysIdx, uint32_t stopTimeoutMs)
 	}
 	IOLockUnlock(fLock);
 
-	/* Step 1: Mandatory SMP2P DSP_STOP -> STOP_ACK clean shutdown fence! */
+	/* Step 1: Mandatory SMP2P DSP_STOP -> STOP_ACK fence for clean shutdown; skip when
+	 * remote subsystem already crashed via ERR_FATAL (matches subsys-pil-tz.c:887). */
 	IOReturn stopRc = kIOReturnSuccess;
-	if (cfg.smp2pEdge != kIOQcomPilNoEdge) {
+	if (!alreadyCrashed && cfg.smp2pEdge != kIOQcomPilNoEdge) {
 		IOQcomSMP2P *smp2p = IOQcomSMP2P::copyController();
 		if (smp2p) {
 			bool acked = false;
@@ -3484,7 +3559,7 @@ IOQcomPIL::shutdown(void)
 	}
 #if !defined(SWEET_PIL_HOST_TEST)
 	if (fAdspSysmonCli) {
-		IOQcomQmiClient *cli = (IOQcomQmiClient *)fAdspSysmonCli;
+		IOQcomQmiClient *cli = fAdspSysmonCli;
 		fAdspSysmonCli = NULL;
 		cli->close();
 		cli->~IOQcomQmiClient();
@@ -3517,7 +3592,7 @@ IOQcomPIL::releaseResources(void)
 	}
 #if !defined(SWEET_PIL_HOST_TEST)
 	if (fAdspSysmonCli) {
-		IOQcomQmiClient *cli = (IOQcomQmiClient *)fAdspSysmonCli;
+		IOQcomQmiClient *cli = fAdspSysmonCli;
 		fAdspSysmonCli = NULL;
 		cli->close();
 		cli->~IOQcomQmiClient();

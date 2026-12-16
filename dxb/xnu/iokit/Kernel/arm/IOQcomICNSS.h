@@ -417,6 +417,10 @@ public:
 	    uint32_t oldVal, uint32_t newVal);
 	void handleSleepWakeEvent(uint32_t pmEvent);
 
+	/* Serialized PIL <-> ICNSS MPSS SSR hooks (prevents concurrent QDSS/VRM/MSA races). */
+	void onModemSsrBeforeShutdown(void);
+	void onModemSsrAfterShutdown(void);
+
 	/* Exposed for host tests to drive async callbacks deterministically. */
 	void handleWlfwServiceEvent(bool arrived, uint32_t service, uint32_t instance,
 	    uint32_t node, uint32_t port);
@@ -497,6 +501,7 @@ protected:
 	uint32_t        fMode;
 	bool            fReady;
 	bool            fStopping;
+	bool            fModemSsrQuiescing;
 	bool            fSuperStarted;
 	bool            fBindScheduled;
 	bool            fProbeScheduled;

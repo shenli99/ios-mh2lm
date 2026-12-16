@@ -201,6 +201,17 @@ IOReturn ioQcomPilParseAndValidateMdt(const void *mdtData, uint32_t mdtLen,
 bool ioQcomPilDecodeDmsMacResp(const void *tlvData, uint32_t tlvLen,
     uint8_t macOut[6], uint16_t *qmiErrOut = NULL);
 
+/* Sliding-window SSR rate limiter: allows up to maxInWindow restarts per windowNs (e.g. 4 / 60s). */
+enum : uint32_t {
+	kIOQcomPilSsrWindowMax = 4u,
+};
+static constexpr uint64_t kIOQcomPilSsrWindowNs = 60ULL * 1000000000ULL;
+
+bool ioQcomPilAllowSsrWindow(uint64_t *timestampsNs, uint32_t capacity,
+    uint64_t nowNs, uint64_t windowNs, uint32_t *recentCountOut = NULL);
+
+class IOQcomQmiClient;
+
 template <typename T>
 struct IOQcomSingletonSlot;
 
@@ -226,9 +237,10 @@ public:
 	    uint32_t readyTimeoutMs = kIOQcomPilDefaultReadyMs,
 	    bool allowSsrOverride = false);
 
-	/* Clean PAS shutdown (enforces mandatory SMP2P DSP_STOP -> STOP_ACK fence). */
+	/* Clean PAS shutdown (enforces mandatory SMP2P DSP_STOP -> STOP_ACK fence unless alreadyCrashed). */
 	IOReturn shutdownSubsystem(uint32_t subsysIdx,
-	    uint32_t stopTimeoutMs = kIOQcomPilDefaultStopMs);
+	    uint32_t stopTimeoutMs = kIOQcomPilDefaultStopMs,
+	    bool alreadyCrashed = false);
 
 	IOReturn copySubsysState(uint32_t subsysIdx, IOQcomPilSubsysState *out);
 
@@ -294,12 +306,13 @@ protected:
 	thread_call_t         fDryRunCall;
 	thread_call_t         fBbProbeCall;
 	thread_call_t         fModemSsrCall;
-	void                 *fAdspSysmonCli;
+	IOQcomQmiClient      *fAdspSysmonCli;
 	IOSimpleLock         *fSysmonIndLock;
 	uint32_t              fSysmonIndWaitChan;
 	uint32_t              fSysmonIndSeq;
 	uint32_t              fGlinkSsrAckSeq;
 	bool                  fAdspGlinkSsrRegistered;
+	uint64_t              fModemSsrWindowNs[kIOQcomPilSsrWindowMax];
 	uint32_t              fBbDmsNode;
 	uint32_t              fBbDmsPort;
 	uint32_t              fBbProbeStep;

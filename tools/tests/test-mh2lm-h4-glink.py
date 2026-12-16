@@ -969,13 +969,18 @@ int main() {
             mpss.drainFromApps();
         };
 
-        std::vector<std::vector<uint8_t>> rxGot;
+        struct T4Client {
+            std::vector<std::vector<uint8_t>> rxGot;
+            std::vector<bool> states;
+        } t4Client;
         IOQcomGlinkClientOps ops;
-        ops.ctx = &rxGot;
+        ops.ctx = &t4Client;
         ops.onRx = [](void *ctx, uint32_t, const char *, const void *d, uint32_t n) {
-            ((std::vector<std::vector<uint8_t>> *)ctx)->emplace_back((const uint8_t *)d, (const uint8_t *)d + n);
+            ((T4Client *)ctx)->rxGot.emplace_back((const uint8_t *)d, (const uint8_t *)d + n);
         };
-        ops.onState = nullptr;
+        ops.onState = [](void *ctx, uint32_t, const char *, bool open) {
+            ((T4Client *)ctx)->states.push_back(open);
+        };
         assert(gl->registerChannelClient(kIOQcomGlinkEdgeMpss, "IPCRTR", &ops, 4u, 4096u) == kIOReturnSuccess);
         assert(gl->startEdge(kIOQcomGlinkEdgeMpss) == kIOReturnSuccess);
         const char nm[] = "IPCRTR";
@@ -994,7 +999,7 @@ int main() {
             dh.chunkSize = (uint32_t)pkt.size();
             dh.leftSize = 0u;
             mpss.sendToAppsRaw(&dh, sizeof(dh), pkt.data(), (uint32_t)pkt.size(), true);
-            assert(rxGot.back() == pkt);
+            assert(t4Client.rxGot.back() == pkt);
         }
 
         /* TX FIFO full backpressure: artificially fill TX FIFO (leave 16 B free = reserve only),
@@ -1022,9 +1027,11 @@ int main() {
         assert(mpss.receivedFromApps.back() == bp);
         gOnWaitHook = nullptr;
 
-        /* resetEdge cleans up intents and resets pointers; re-opening after restart MUST re-advertise fresh intents. */
+        /* resetEdge cleans up intents, notifies clients onState(false), and resets pointers. */
         size_t beforeResetIntents = mpss.appsAdvertisedIntents.size();
+        size_t beforeStates = t4Client.states.size();
         assert(gl->resetEdge(kIOQcomGlinkEdgeMpss) == kIOReturnSuccess);
+        assert(t4Client.states.size() == beforeStates + 1u && t4Client.states.back() == false);
         IOQcomGlinkEdgeSnapshot sn;
         assert(gl->copyEdgeSnapshot(kIOQcomGlinkEdgeMpss, &sn) == kIOReturnSuccess);
         assert(sn.inReset && !sn.versionAgreed && !sn.rxBound && sn.openChannels == 0u);
@@ -1174,6 +1181,9 @@ MUTATIONS = [
     ('M11_break_deliver_reentrancy_guard',
      'if (e.deliverRunning || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {',
      'if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {'),
+    ('M12_skip_reset_onstate_false',
+     'closed[i].onState(closed[i].ctx, edgeIdx, closed[i].name, false);',
+     '/* mutated: skip onState(false) on resetEdge */'),
 ]
 
 for name, old, new in MUTATIONS:

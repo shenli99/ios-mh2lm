@@ -727,6 +727,7 @@ IOQcomICNSS::init(OSDictionary *dictionary)
 	fMode            = 4u; /* Default: W3a SNOC platform bridge (0=off, 1=W0, 2=W1, 3=W2, 4=W3a) */
 	fReady           = false;
 	fStopping        = false;
+	fModemSsrQuiescing = false;
 	fSuperStarted    = false;
 	fBindScheduled   = false;
 	fProbeScheduled  = false;
@@ -1333,7 +1334,7 @@ IOQcomICNSS::waitForIndicationFlag(const bool *flag, uint32_t timeoutMs)
 
 		IOLockLock(fLock);
 		bool hit = *flag;
-		bool stopping = fStopping;
+		bool stopping = fStopping || __atomic_load_n(&fModemSsrQuiescing, __ATOMIC_ACQUIRE);
 		IOLockUnlock(fLock);
 		if (hit) return true;
 		if (stopping) return false;
@@ -2151,6 +2152,47 @@ IOQcomICNSS::handleSmp2pInbound(uint32_t edgeIdx, const char *entryName,
 }
 
 void
+IOQcomICNSS::onModemSsrBeforeShutdown(void)
+{
+	if (!fLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+	__atomic_store_n(&fModemSsrQuiescing, true, __ATOMIC_RELEASE);
+	wakeIndicationWaiters();
+
+	bool wlanLive = false;
+	IOLockLock(fLock);
+	wlanLive = !fStopping && (fW3aReady || fWlanModeMission);
+	IOLockUnlock(fLock);
+	if (wlanLive) {
+		triggerFirmwareCrashRecovery("pil-ssr", 0u);
+	}
+	/* Synchronously drain in-flight WLFW/PDR/Recover work before PIL executes pasShutdown(4). */
+	if (fProbeCall)   thread_call_cancel_wait(fProbeCall);
+	if (fPdrCall)     thread_call_cancel_wait(fPdrCall);
+	if (fRecoverCall) thread_call_cancel_wait(fRecoverCall);
+	SWEET_LOG_INFO("SWEET ICNSS: planID=B1 phase=ssr-sync stage=before-shut live=%u\n",
+	    wlanLive ? 1u : 0u);
+}
+
+void
+IOQcomICNSS::onModemSsrAfterShutdown(void)
+{
+	if (!fLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+	bool pdrRec = false;
+	IOLockLock(fLock);
+	if (!fStopping) {
+		fProbeScheduled      = false;
+		fPdrScheduled        = false;
+		fPdrSubscribed       = false;
+		fPdrRecoverScheduled = false;
+		pdrRec = fPdrRecoveryNeeded;
+	}
+	IOLockUnlock(fLock);
+	__atomic_store_n(&fModemSsrQuiescing, false, __ATOMIC_RELEASE);
+	SWEET_LOG_INFO("SWEET ICNSS: planID=B1 phase=ssr-sync stage=after-shut pdr-rec=%u\n",
+	    pdrRec ? 1u : 0u);
+}
+
+void
 IOQcomICNSS::handleSleepWakeEvent(uint32_t pmEvent)
 {
 	if (!fPmLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
@@ -2496,7 +2538,8 @@ IOQcomICNSS::handlePdrServiceEvent(bool arrived, uint32_t service, uint32_t inst
     uint32_t node, uint32_t port)
 {
 	(void)service; (void)instance;
-	if (!fLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+	if (!fLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&fModemSsrQuiescing, __ATOMIC_ACQUIRE)) return;
 
 	bool shouldRun = false;
 	IOLockLock(fLock);
@@ -2523,7 +2566,8 @@ void
 IOQcomICNSS::handlePdrIndication(uint32_t srcNode, uint32_t srcPort,
     uint16_t msgId, const uint8_t *tlvData, uint32_t tlvLen)
 {
-	if (!fLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+	if (!fLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&fModemSsrQuiescing, __ATOMIC_ACQUIRE)) return;
 	if (msgId != kIOQcomPdrMsgStateInd) return;
 
 	uint32_t st = 0u;
@@ -2562,7 +2606,8 @@ IOQcomICNSS::handlePdrIndication(uint32_t srcNode, uint32_t srcPort,
 void
 IOQcomICNSS::runPdrWork(void)
 {
-	if (!fLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+	if (!fLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&fModemSsrQuiescing, __ATOMIC_ACQUIRE)) return;
 
 	bool needSub = false, needAck = false;
 	uint32_t node = 0u, port = 0u;
@@ -2635,7 +2680,8 @@ void
 IOQcomICNSS::handleWlfwServiceEvent(bool arrived, uint32_t service, uint32_t instance,
     uint32_t node, uint32_t port)
 {
-	if (!fLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+	if (!fLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&fModemSsrQuiescing, __ATOMIC_ACQUIRE)) return;
 
 	bool shouldProbe = false;
 	bool shouldRecover = false;
@@ -2677,7 +2723,8 @@ IOQcomICNSS::handleWlfwServiceEvent(bool arrived, uint32_t service, uint32_t ins
 void
 IOQcomICNSS::runPdrRecoverWork(void)
 {
-	if (!fLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+	if (!fLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&fModemSsrQuiescing, __ATOMIC_ACQUIRE)) return;
 
 	uint32_t recNum = 0u;
 	IOLockLock(fLock);
@@ -2735,9 +2782,10 @@ void
 IOQcomICNSS::runWlfwProbeWork(bool isRecovery)
 {
 	(void)isRecovery;
-	if (!fLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+	if (!fLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&fModemSsrQuiescing, __ATOMIC_ACQUIRE)) return;
 
-	uint32_t node = 0u, port = 0u, mode = 1u;
+	uint32_t node = 0u, port = 0u, inst = 0u, mode = 1u;
 	uint64_t msaBase = 0ULL, msaSize = 0ULL;
 	bool active = false, needMac = false;
 	IOLockLock(fLock);
@@ -2745,6 +2793,7 @@ IOQcomICNSS::runWlfwProbeWork(bool isRecovery)
 		active  = true;
 		node    = fWlfwNode;
 		port    = fWlfwPort;
+		inst    = fWlfwInstance;
 		mode    = fMode;
 		msaBase = fMsaBase;
 		msaSize = fMsaSize;
@@ -2752,6 +2801,16 @@ IOQcomICNSS::runWlfwProbeWork(bool isRecovery)
 	}
 	IOLockUnlock(fLock);
 	if (!active) return;
+
+	/* Reset per-attempt W2 progress flags at the start of a probe attempt so
+	 * failed attempts preserve diagnostic breadcrumbs while retries start clean. */
+	IOLockLock(fLock);
+	fBdfLoaded     = false;
+	fBdfDownloaded = false;
+	fCalReportOk   = false;
+	fMsaReadyInd   = false;
+	fFwReadyInd    = false;
+	IOLockUnlock(fLock);
 
 	/* Retry FTM MAC read once now that UFS is guaranteed ready. */
 	if (needMac) {
@@ -2982,14 +3041,11 @@ IOQcomICNSS::runWlfwProbeWork(bool isRecovery)
 		IOLockLock(fLock);
 		fW1Ready        = false;
 		fW2Ready        = false;
-		fBdfLoaded      = false;
-		fBdfDownloaded  = false;
-		fCalReportOk    = false;
-		fMsaReadyInd    = false;
-		fFwReadyInd     = false;
 		fProbeScheduled = false;
 		__atomic_store_n(&fLifecycle, kLifecycleUnavailable, __ATOMIC_RELEASE);
-		bool retryNow = (!fStopping && fWlfwArrived && fProbeCall != NULL);
+		bool retryNow = (!fStopping && !__atomic_load_n(&fModemSsrQuiescing, __ATOMIC_ACQUIRE) &&
+		    fWlfwArrived && fProbeCall != NULL &&
+		    (fWlfwNode != node || fWlfwPort != port || fWlfwInstance != inst));
 		if (retryNow) {
 			fProbeScheduled = true;
 			__atomic_store_n(&fLifecycle, kLifecycleBooting, __ATOMIC_RELEASE);
@@ -3334,7 +3390,8 @@ void
 IOQcomICNSS::handleWlfwIndication(uint32_t srcNode, uint32_t srcPort,
     uint16_t msgId, const uint8_t *tlvData, uint32_t tlvLen)
 {
-	if (!fLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+	if (!fLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&fModemSsrQuiescing, __ATOMIC_ACQUIRE)) return;
 
 	IOQcomWlfwPinConnectInfo pin;
 	bool pinDecoded = (msgId == kIOQcomWlfwIndPinConnect) &&

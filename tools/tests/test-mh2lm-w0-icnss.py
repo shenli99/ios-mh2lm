@@ -436,6 +436,7 @@ static inline wait_result_t assert_wait_deadline_with_leeway(event_t, int, int, 
 static inline void assert_wait_deadline(event_t, int, uint64_t) {}
 static inline wait_result_t thread_block(thread_continue_t) {
     if (gOnWaitHook) gOnWaitHook();
+    gFakeClock += 250ULL * 1000000ULL;
     return THREAD_AWAKENED;
 }
 static inline void thread_wakeup(event_t) {}
@@ -1578,15 +1579,15 @@ int main(void) {
         assert(icnss->setWlanMode(kIOQcomWlfwModeMission) == kIOReturnSuccess);
 
         /* 1. Sleep/Wake async power-save transitions (including display-sleep bridge & dedup!) */
-        sweet_icnss_on_display_sleep(true);
-        sweet_icnss_on_display_sleep(true); /* Duplicate sleep must be deduplicated! */
+        IOQcomICNSS::notifyDisplaySleep(true);
+        IOQcomICNSS::notifyDisplaySleep(true); /* Duplicate sleep must be deduplicated! */
         drainThreadCalls();
         assert(icnss->psEvents.size() == 1u && icnss->psEvents[0] == true);
         assert(icnss->copySnapshot(&snap) == kIOReturnSuccess);
         assert(snap.systemSleeping && snap.sleepCount == 1u && snap.wakeCount == 0u);
 
-        sweet_icnss_on_display_sleep(false);
-        sweet_icnss_on_display_sleep(false); /* Duplicate wake must be deduplicated! */
+        IOQcomICNSS::notifyDisplaySleep(false);
+        IOQcomICNSS::notifyDisplaySleep(false); /* Duplicate wake must be deduplicated! */
         drainThreadCalls();
         assert(icnss->psEvents.size() == 2u && icnss->psEvents[1] == false);
         assert(icnss->copySnapshot(&snap) == kIOReturnSuccess);
@@ -1655,6 +1656,21 @@ int main(void) {
         assert(icnss->crashReasons.size() == 4u && icnss->crashReasons[3] == "pdr-down");
         assert(icnss->copySnapshot(&snap) == kIOReturnSuccess && snap.crashDetectCount == 4u);
 
+        /* 6b. PIL<->ICNSS SSR serialization: onModemSsrBeforeShutdown must trigger pil-ssr
+         * teardown and block new work until onModemSsrAfterShutdown clears quiescing,
+         * after which wlfw-svc arrival cleanly recovers W3a. */
+        resetMockBdf();
+        qrtr->injectNewServer(69u, 4u, 0u, 42u);
+        drainThreadCalls();
+        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess && snap.w3aReady);
+        icnss->onModemSsrBeforeShutdown();
+        assert(icnss->crashReasons.size() == 5u && icnss->crashReasons[4] == "pil-ssr");
+        icnss->onModemSsrAfterShutdown();
+        resetMockBdf();
+        qrtr->injectNewServer(69u, 5u, 0u, 42u);
+        drainThreadCalls();
+        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess && snap.w3aReady);
+
         /* 7. PM shutdown event triggers clean shutdown() */
         icnss->handleSleepWakeEvent(IOQcomICNSS::kIOQcomIcnssPmEvShutdown);
         assert(icnss->copySnapshot(&snap) == kIOReturnSuccess && !snap.w3aReady && !snap.mmioMapped);
@@ -1710,7 +1726,7 @@ def build_and_run(work_dir: Path, h_src: str, cpp_src: str, label: str, ext4_src
     if c.returncode != 0:
         print(f"COMPILE FAILED ({label}):\n{c.stdout}\n{c.stderr}", file=sys.stderr)
         return 99
-    r = subprocess.run([str(bin_path)], capture_output=True, text=True)
+    r = subprocess.run([str(bin_path)], capture_output=True, text=True, timeout=20)
     if label == "baseline":
         print(r.stdout.strip())
         if r.returncode != 0:
@@ -1817,6 +1833,10 @@ with tempfile.TemporaryDirectory(prefix="w1-icnss-") as tmp:
          icnss_h,
          icnss_cpp.replace("IOReturn rc = sendWlanConfigDefault(&qerr);",
                            "IOReturn rc = kIOReturnSuccess;")),
+        ("M24_skip_ssr_quiesce_trigger",
+         icnss_h,
+         icnss_cpp.replace("\tif (wlanLive) {\n\t\ttriggerFirmwareCrashRecovery(\"pil-ssr\", 0u);\n\t}",
+                           "\tif (false && wlanLive) {}")),
     ]
     for entry in mutations:
         name = entry[0]

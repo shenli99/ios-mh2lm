@@ -1044,6 +1044,29 @@ int main() {
         assert(std::find(gTrace.begin(), gTrace.end(), "DMS:0:70") != gTrace.end());
         sweet_pil_shutdown_all();
 
+        /* Verify sliding 60s SSR window limiter (4 allowed per 60s, 5th throttled, recovers after 60s!). */
+        {
+            uint64_t win[kIOQcomPilSsrWindowMax] = {};
+            uint32_t cnt = 0u;
+            const uint64_t sec = 1000000000ULL;
+            assert(ioQcomPilAllowSsrWindow(win, kIOQcomPilSsrWindowMax, 10ULL * sec, 60ULL * sec, &cnt) && cnt == 1u);
+            assert(ioQcomPilAllowSsrWindow(win, kIOQcomPilSsrWindowMax, 20ULL * sec, 60ULL * sec, &cnt) && cnt == 2u);
+            assert(ioQcomPilAllowSsrWindow(win, kIOQcomPilSsrWindowMax, 30ULL * sec, 60ULL * sec, &cnt) && cnt == 3u);
+            assert(ioQcomPilAllowSsrWindow(win, kIOQcomPilSsrWindowMax, 40ULL * sec, 60ULL * sec, &cnt) && cnt == 4u);
+            assert(!ioQcomPilAllowSsrWindow(win, kIOQcomPilSsrWindowMax, 50ULL * sec, 60ULL * sec, &cnt) && cnt == 4u);
+            /* After t=71s, the t=10s entry expired (>60s ago) so a new SSR MUST be allowed! */
+            assert(ioQcomPilAllowSsrWindow(win, kIOQcomPilSsrWindowMax, 71ULL * sec, 60ULL * sec, &cnt) && cnt == 4u);
+        }
+
+        /* Verify shutdownSubsystem(..., alreadyCrashed=true) skips SMP2P:stop while voting cx+mss around pasShutdown. */
+        gSmp2pNextBits = kIOQcomSmp2pInReady | kIOQcomSmp2pInHandover;
+        assert(pil->bootSubsystem(kIOQcomPilSubsysModem) == kIOReturnSuccess);
+        gTrace.clear();
+        assert(pil->shutdownSubsystem(kIOQcomPilSubsysModem, 1500u, true) == kIOReturnSuccess);
+        assert(std::find(gTrace.begin(), gTrace.end(), "SMP2P:stop:0") == gTrace.end());
+        assert(std::find(gTrace.begin(), gTrace.end(), "SCM:shut:4") != gTrace.end());
+        assert(pil->copySubsysState(kIOQcomPilSubsysModem, &st) == kIOReturnSuccess && !st.booted);
+
         pil->stop(prov); pil->free(); delete pil; prov->release();
         smem->stop(nullptr); smem->free(); delete smem;
         qrtr->stop(nullptr); qrtr->free(); delete qrtr;
@@ -1135,6 +1158,9 @@ MUTATIONS = [
     ('M12_skip_fatal_crash_dump',
      'dumpCrashReason(subsysIdx);',
      '/* mutated: skip SMEM 423 crash dump */'),
+    ('M13_skip_ssr_window_expiry',
+     'bool inWindow = (ts != 0ULL && nowNs >= ts && (nowNs - ts) < windowNs);',
+     'bool inWindow = (ts != 0ULL);'),
 ]
 
 for name, old, _ in MUTATIONS:

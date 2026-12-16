@@ -128,6 +128,9 @@ public:
 	void handleTftpSessionPacket(uint32_t slotIdx, uint32_t srcNode, uint32_t srcPort,
 	    const void *data, uint32_t len);
 
+	/* Reclaim orphaned TFTP transfer slots & RMTFS open flags on MPSS SSR (preserves RAM EFS!). */
+	uint32_t onModemSsrReset(uint32_t peerNode = 0u);
+
 	/* Standalone Qualcomm servreg .jsn parser (returns entries added). */
 	uint32_t parseServregJson(const char *json, uint32_t jsonLen);
 

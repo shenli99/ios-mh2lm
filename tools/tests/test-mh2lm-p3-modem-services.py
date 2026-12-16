@@ -953,6 +953,26 @@ static void testJsnAndAllServices(void) {
         /* Finish session cleanly. */
         uint8_t errStop[4] = { 0, 5, 0, 0 };
         qrtr->feedFromMpss(kIOQcomQrtrTypeData, 125, kIOQcomQrtrLocalNode, reXferPort, errStop, 4);
+        qrtr->sent.clear();
+
+        /* B1 SSR regression: an orphaned in-flight WRQ on /readwrite/mcfg.tmp must be
+         * reclaimed by onModemSsrReset(0) so post-SSR WRQ never hits slot-busy! */
+        auto wrqSsr = buildTftpReq(2, "/readwrite/mcfg.tmp", { {"blksize", "512"}, {"wsize", "1"} });
+        qrtr->feedFromMpss(kIOQcomQrtrTypeData, 130, kIOQcomQrtrLocalNode, snap.tftpPort, wrqSsr.data(), (uint32_t)wrqSsr.size());
+        assert(qrtr->sent.size() == 1u && qrtr->sent[0].payload.size() >= 2u && qrtr->sent[0].payload[1] == 6u); /* OACK */
+        qrtr->sent.clear();
+        /* While active, a duplicate WRQ from a different port MUST be rejected with ERROR (slot-busy). */
+        qrtr->feedFromMpss(kIOQcomQrtrTypeData, 131, kIOQcomQrtrLocalNode, snap.tftpPort, wrqSsr.data(), (uint32_t)wrqSsr.size());
+        assert(qrtr->sent.size() == 1u && qrtr->sent[0].payload.size() >= 2u && qrtr->sent[0].payload[1] == 5u); /* ERROR */
+        qrtr->sent.clear();
+        /* Now simulate MPSS SSR reset: must reclaim all orphaned sessions & clear writing flag! */
+        assert(ms->onModemSsrReset(0u) >= 1u);
+        assert(ms->onModemSsrReset(0u) == 0u);
+        qrtr->feedFromMpss(kIOQcomQrtrTypeData, 132, kIOQcomQrtrLocalNode, snap.tftpPort, wrqSsr.data(), (uint32_t)wrqSsr.size());
+        assert(qrtr->sent.size() == 1u && qrtr->sent[0].payload.size() >= 2u && qrtr->sent[0].payload[1] == 6u); /* OACK! */
+        uint32_t ssrPort = qrtr->sent[0].hdr.srcPort;
+        qrtr->sent.clear();
+        qrtr->feedFromMpss(kIOQcomQrtrTypeData, 132, kIOQcomQrtrLocalNode, ssrPort, errStop, 4);
     }
 
     /* Clean stop must revoke SCM assignMem and free all buffers cleanly (LSan verified!). */
@@ -1078,6 +1098,10 @@ with tempfile.TemporaryDirectory(prefix="p3-modem-svc-") as tmp:
          ms_h,
          ms_cpp.replace("\ts.acked = ackNum;\n\tstageTftpWindowLocked(&s, &win);\n\tIOLockUnlock(fLock);\n\n\tsendStagedTftpWindow(&win);",
                         "\ts.acked = ackNum;\n\tstageTftpWindowLocked(&s, &win);\n\tsendStagedTftpWindow(&win);\n\tIOLockUnlock(fLock);")),
+        ("M8_skip_ssr_tftp_reclaim",
+         ms_h,
+         ms_cpp.replace("if (fTftpSessions[i].active && fTftpSessions[i].peerNode == peerNode) {",
+                        "if (false && fTftpSessions[i].active && fTftpSessions[i].peerNode == peerNode) {")),
     ]
     for name, mh, mc in mutations:
         assert mh != ms_h or mc != ms_cpp, f"Mutation {name} did not apply!"
@@ -1085,4 +1109,4 @@ with tempfile.TemporaryDirectory(prefix="p3-modem-svc-") as tmp:
         assert mrc != 0, f"SURVIVED mutation: {name}"
         print(f"KILLED mutation: {name} (rc={mrc})")
 
-print("ALL P3 IOQcomModemServices tests + 7/7 mutations PASSED!")
+print(f"ALL P3 IOQcomModemServices tests + {len(mutations)}/{len(mutations)} mutations PASSED!")

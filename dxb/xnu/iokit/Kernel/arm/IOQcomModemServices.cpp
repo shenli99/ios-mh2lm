@@ -1361,6 +1361,40 @@ IOQcomModemServices::expireTftpSessionsLocked(uint64_t now, TftpDetachedSession 
 	}
 }
 
+uint32_t
+IOQcomModemServices::onModemSsrReset(uint32_t peerNode)
+{
+	if (!fLock) return 0u;
+	TftpDetachedSession detached[kIOQcomTftpMaxSessions];
+	uint32_t detachedCount = 0u;
+
+	IOLockLock(fLock);
+	for (uint32_t i = 0u; i < kIOQcomTftpMaxSessions; ++i) {
+		if (fTftpSessions[i].active && fTftpSessions[i].peerNode == peerNode) {
+			TftpDetachedSession d;
+			detachTftpSessionLocked(i, &d);
+			if (detachedCount < kIOQcomTftpMaxSessions) {
+				detached[detachedCount++] = d;
+			}
+		}
+	}
+	for (uint32_t i = 0u; i < kIOQcomTftpScratchCount; ++i) {
+		fTftpScratch[i].writing = false;
+	}
+	/* Close stale RMTFS open flags while strictly preserving RAM EFS contents across SSR. */
+	for (uint32_t i = 0u; i < kIOQcomRmtfsFileCount; ++i) {
+		fRmtfsFiles[i].open = false;
+	}
+	IOLockUnlock(fLock);
+
+	for (uint32_t i = 0u; i < detachedCount; ++i) {
+		finishDetachedSession(detached[i]);
+	}
+	SWEET_LOG_INFO("SWEET P3: planID=B1 phase=ssr-reset node=%u tftp-reclaimed=%u\n",
+	    peerNode, detachedCount);
+	return detachedCount;
+}
+
 void
 IOQcomModemServices::stageTftpWindowLocked(TftpSession *s, TftpStagedWindow *winOut)
 {
