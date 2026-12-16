@@ -228,6 +228,7 @@ private:
 	bool         fVbusPresent;
 	uint32_t     fEpcmdPhyDepth;
 	uint32_t     fEpcmdPhySaved;
+	uint32_t     fEpcmdPhy3Saved;
 	uint32_t     fPdcWakePin;
 	uint64_t     fPdcWakeToken;
 	bool         fPdcWakeClaimed;

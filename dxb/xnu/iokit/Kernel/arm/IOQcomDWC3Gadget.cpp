@@ -246,7 +246,14 @@ private:
 	bool              fDtr = false;
 	bool              fTxBusy = false;
 	uint32_t          fSpeed = 0u; /* DSTS[2:0]: 0=HS, 1/3=FS, 4=SS */
+	volatile int      fVbusPresent = 1;
+	volatile uint32_t fResetPending = 0u;
+	uint32_t          fSoftResets = 0u;
 	bool              fEpActive[kUdMaxEps] = {};
+
+	static constexpr uint32_t kResetVbusDrop  = (1u << 0);
+	static constexpr uint32_t kResetVbusRise  = (1u << 1);
+	static constexpr uint32_t kResetEpTimeout = (1u << 2);
 	uint8_t           fEpRsc[kUdMaxEps] = {};
 	uint64_t          fLogPos = 0;
 	uint64_t          fLogPosNext = 0;
@@ -340,6 +347,7 @@ private:
 	void endTransfer(unsigned ep, bool force);
 	void stopDataEps(void);
 	void ep0ResetToSetup(const char *reason);
+	void softResetController(const char *reason);
 	void notifySerialState(void);
 	void rxArm(void);
 	void configureDataEps(void);
@@ -637,6 +645,7 @@ SweetUsbGadget::irqWait(unsigned observed)
 {
 	(void)assert_wait((event_t)&fIrqSleepChan, THREAD_UNINT);
 	if (__atomic_load_n(&fIrqHits, __ATOMIC_ACQUIRE) != observed ||
+	    __atomic_load_n(&fResetPending, __ATOMIC_ACQUIRE) != 0u ||
 	    __atomic_load_n(&fIrqState, __ATOMIC_ACQUIRE) == 3u) {
 		clear_wait(current_thread(), THREAD_AWAKENED);
 	}
@@ -718,6 +727,9 @@ SweetUsbGadget::epCmd(unsigned ep, uint32_t cmd, uint32_t p0, uint32_t p1, uint3
 		delay(1);
 	}
 	SWEET_LOG_ERROR("SWEET USB: ep%u cmd 0x%x timeout\n", ep, cmd & 0xfu);
+	if (ep <= 1u || (cmd & 0xfu) == kDepcmdEndXfer) {
+		__atomic_fetch_or(&fResetPending, kResetEpTimeout, __ATOMIC_ACQ_REL);
+	}
 out:
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 	IOQcomDWC3::epcmdPhyEndStatic();
@@ -803,6 +815,15 @@ SweetUsbGadget::stopDataEps(void)
 void
 SweetUsbGadget::ep0ResetToSetup(const char *reason)
 {
+	if (!__atomic_load_n(&fVbusPresent, __ATOMIC_ACQUIRE)) {
+		fEpActive[0] = false;
+		fEpActive[1] = false;
+		fEpRsc[0] = 0u;
+		fEpRsc[1] = 0u;
+		fState = kEp0Setup;
+		__atomic_fetch_or(&fResetPending, kResetVbusDrop, __ATOMIC_ACQ_REL);
+		return;
+	}
 	if (fState != kEp0Setup) {
 		unsigned prevState = (unsigned)fState;
 		unsigned activeEp = (fState == kEp0Data)
@@ -822,6 +843,101 @@ SweetUsbGadget::ep0ResetToSetup(const char *reason)
 			startSetup();
 		}
 	}
+}
+
+void
+SweetUsbGadget::softResetController(const char *reason)
+{
+	if (fDwc == 0) {
+		return;
+	}
+	txLockAcquire();
+	__atomic_store_n(&fConfigured, false, __ATOMIC_RELEASE);
+	fTxBusy = false;
+	for (unsigned ep = 0u; ep < kUdMaxEps; ep++) {
+		fEpActive[ep] = false;
+		fEpRsc[ep] = 0u;
+	}
+	txLockRelease();
+	fDtr = false;
+	fState = kEp0Setup;
+	fDataIn = false;
+	__atomic_store_n(&fSpeed, 0u, __ATOMIC_RELEASE);
+
+	/* Mask device events and keep USB2/USB3 PHYs awake across halt + DCTL.CSFTRST + EP0 setup. */
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	IOQcomDWC3::epcmdPhyBeginStatic();
+#endif
+	dwcWr(kRegGevntsiz, dwcRd(kRegGevntsiz) | kUdIntMask);
+	dwcWr(kRegDctl, dwcRd(kRegDctl) & ~kDctlRunStop);
+	for (int i = 0; i < 500 && !(dwcRd(kRegDsts) & kDstsDevctrlhlt); i++) {
+		delay(100);
+	}
+
+	dwcWr(kRegDctl, kDctlCsftrst);
+	int rwait;
+	for (rwait = 0; rwait < 1000 && (dwcRd(kRegDctl) & kDctlCsftrst); rwait++) {
+		delay(100);
+	}
+	if (dwcRd(kRegDctl) & kDctlCsftrst) {
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+		IOQcomDWC3::epcmdPhyEndStatic();
+#endif
+		SWEET_LOG_ERROR("SWEET USB: soft-reset (%s) stuck\n", reason ? reason : "?");
+		return;
+	}
+
+	/* Re-initialize event ring, DCFG, DEVTEN, and EP0/EP1 (same sequence as gadgetStart). */
+	dwcWr(kRegGevntadrLo, (uint32_t)(fDmaPa + kUdEvt));
+	dwcWr(kRegGevntadrHi, (uint32_t)((fDmaPa + kUdEvt) >> 32));
+	dwcWr(kRegGevntsiz, kUdIntMask | kUdEvtSize);
+	uint32_t stale = dwcRd(kRegGevntcount) & 0xffffu;
+	if (stale) {
+		dwcWr(kRegGevntcount, stale);
+	}
+	fEvtPos = 0u;
+	fIrqEmpty = 0u;
+
+	uint32_t dcfg = dwcRd(kRegDcfg) & ~(7u | (0x7fu << 3));
+	dwcWr(kRegDcfg, dcfg);
+	dwcWr(kRegDevten, 0x57u);
+	dwcWr(kRegGctl, (dwcRd(kRegGctl) & ~(3u << 12)) | (2u << 12));
+
+	if (epCmd(0u, kDepcmdDepStartCfg, 0u, 0u, 0u) ||
+	    epCmd(0u, kDepcmdSetEpConfig, (0u << 1) | (64u << 3), (1u << 8) | (1u << 10) | (0u << 25), 0u) ||
+	    epCmd(0u, kDepcmdSetXferRsc, 1u, 0u, 0u) ||
+	    epCmd(1u, kDepcmdSetEpConfig, (0u << 1) | (64u << 3), (1u << 8) | (1u << 10) | (1u << 25), 0u) ||
+	    epCmd(1u, kDepcmdSetXferRsc, 1u, 0u, 0u)) {
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+		IOQcomDWC3::epcmdPhyEndStatic();
+#endif
+		SWEET_LOG_ERROR("SWEET USB: soft-reset (%s) ep0 setup failed\n", reason ? reason : "?");
+		return;
+	}
+	dwcWr(kRegDalepena, 0x3u);
+	dwcWr(kRegGevntsiz, dwcRd(kRegGevntsiz) & ~kUdIntMask);
+
+	int vbus = __atomic_load_n(&fVbusPresent, __ATOMIC_ACQUIRE);
+	if (vbus) {
+		dwcWr(kRegDctl, dwcRd(kRegDctl) | kDctlRunStop);
+		for (int i = 0; i < 500 && (dwcRd(kRegDsts) & kDstsDevctrlhlt); i++) {
+			delay(100);
+		}
+		startSetup();
+	}
+	uint32_t dsts = dwcRd(kRegDsts);
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	IOQcomDWC3::epcmdPhyEndStatic();
+#endif
+	fSoftResets++;
+	SWEET_LOG_INFO("SWEET USB: soft-reset #%u (%s) vbus=%d dsts=0x%08x\n",
+	    fSoftResets, reason ? reason : "?", vbus, dsts);
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	IOQcomDWC3::notifyLinkStatic(vbus ? 1u : 0u, dsts);
+	if (!vbus) {
+		IOQcomDWC3::notifyConfigStatic(false, 0u, dsts);
+	}
+#endif
 }
 
 uint32_t
@@ -1027,6 +1143,7 @@ SweetUsbGadget::handleVbusSession(int present)
 	if (fQs == 0 || fVbusMode < 1 || !fVbusSyncEn) {
 		return;
 	}
+	__atomic_store_n(&fVbusPresent, present ? 1 : 0, __ATOMIC_RELEASE);
 	uint32_t hs = rd32(fQs, kQscratchHsPhyCtrl);
 	uint32_t next;
 	if (present) {
@@ -1041,6 +1158,8 @@ SweetUsbGadget::handleVbusSession(int present)
 		__asm__ volatile ("dsb sy" ::: "memory");
 		SWEET_LOG_INFO("SWEET USB: VBUS %s -> QSCRATCH HS_PHY_CTRL 0x%08x -> 0x%08x\n",
 		    present ? "rise" : "drop", hs, rd32(fQs, kQscratchHsPhyCtrl));
+		__atomic_fetch_or(&fResetPending, present ? kResetVbusRise : kResetVbusDrop, __ATOMIC_ACQ_REL);
+		thread_wakeup((event_t)&fIrqSleepChan);
 	}
 }
 
@@ -1233,6 +1352,20 @@ SweetUsbGadget::eventWorkerLoop(void)
 		if (irqState == 3u) {
 			break;
 		}
+		uint32_t resetMask = __atomic_exchange_n(&fResetPending, 0u, __ATOMIC_ACQ_REL);
+		if (resetMask != 0u) {
+			const char *why = (resetMask & kResetEpTimeout) ? "ep-timeout"
+			    : (resetMask & kResetVbusRise) ? "vbus-rise" : "vbus-drop";
+			softResetController(why);
+			if (irqState == 2u) {
+				unsigned expected = 2u;
+				if (__atomic_compare_exchange_n(&fIrqState, &expected,
+				    1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+					gicWr(0x100u + 4u * kUdIrqWord, kUdIrqBit);
+				}
+			}
+			continue;
+		}
 		uint32_t count = dwcRd(kRegGevntcount) & 0xffffu;
 		if (count) {
 			syncDma(kUdEvt, kUdEvtSize);
@@ -1243,8 +1376,21 @@ SweetUsbGadget::eventWorkerLoop(void)
 					SWEET_LOG_DEBUG("SWEET USB: event 0x%08x\n", ev);
 				}
 				handleEvent(ev);
+				if (__atomic_load_n(&fResetPending, __ATOMIC_ACQUIRE) != 0u) {
+					break;
+				}
 			}
 			dwcWr(kRegGevntcount, count);
+		}
+		if (__atomic_load_n(&fResetPending, __ATOMIC_ACQUIRE) != 0u) {
+			if (irqState == 2u) {
+				unsigned expected = 2u;
+				if (__atomic_compare_exchange_n(&fIrqState, &expected,
+				    1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+					gicWr(0x100u + 4u * kUdIrqWord, kUdIrqBit);
+				}
+			}
+			continue;
 		}
 		if (__atomic_load_n(&fIrqState, __ATOMIC_ACQUIRE) == 3u) {
 			break;

@@ -207,6 +207,7 @@ IOQcomDWC3::init(OSDictionary *dictionary)
 	fVbusPresent = true;
 	fEpcmdPhyDepth = 0u;
 	fEpcmdPhySaved = 0u;
+	fEpcmdPhy3Saved = 0u;
 	fPdcWakePin = 0u;
 	fPdcWakeToken = 0ULL;
 	fPdcWakeClaimed = false;
@@ -599,6 +600,12 @@ IOQcomDWC3::epcmdPhyBegin(void)
 		if (saved != 0u) {
 			writePhyPmLocked(kIOQcomDwc3OffGusb2phycfg, reg & ~mask);
 		}
+		uint32_t reg3 = dwc3Read32(fDwc3Base, kIOQcomDwc3OffGusb3pipectl);
+		uint32_t saved3 = reg3 & kIOQcomDwc3Gusb3PipeSusphy;
+		fEpcmdPhy3Saved = saved3;
+		if (saved3 != 0u) {
+			writePhyPmLocked(kIOQcomDwc3OffGusb3pipectl, reg3 & ~kIOQcomDwc3Gusb3PipeSusphy);
+		}
 	}
 	fEpcmdPhyDepth++;
 	IOLockUnlock(fLock);
@@ -614,14 +621,24 @@ IOQcomDWC3::epcmdPhyEnd(void)
 		return;
 	}
 	fEpcmdPhyDepth--;
-	if (fEpcmdPhyDepth == 0u && fEpcmdPhySaved != 0u &&
+	if (fEpcmdPhyDepth == 0u &&
 	    fReady && !fStopping && clocksOnLocked() && fDwc3Base) {
-		uint32_t reg  = dwc3Read32(fDwc3Base, kIOQcomDwc3OffGusb2phycfg);
-		uint32_t want = reg | fEpcmdPhySaved;
-		if (want != reg) {
-			writePhyPmLocked(kIOQcomDwc3OffGusb2phycfg, want);
+		if (fEpcmdPhySaved != 0u) {
+			uint32_t reg  = dwc3Read32(fDwc3Base, kIOQcomDwc3OffGusb2phycfg);
+			uint32_t want = reg | fEpcmdPhySaved;
+			if (want != reg) {
+				writePhyPmLocked(kIOQcomDwc3OffGusb2phycfg, want);
+			}
+			fEpcmdPhySaved = 0u;
 		}
-		fEpcmdPhySaved = 0u;
+		if (fEpcmdPhy3Saved != 0u) {
+			uint32_t reg3  = dwc3Read32(fDwc3Base, kIOQcomDwc3OffGusb3pipectl);
+			uint32_t want3 = reg3 | fEpcmdPhy3Saved;
+			if (want3 != reg3) {
+				writePhyPmLocked(kIOQcomDwc3OffGusb3pipectl, want3);
+			}
+			fEpcmdPhy3Saved = 0u;
+		}
 	}
 	IOLockUnlock(fLock);
 }
