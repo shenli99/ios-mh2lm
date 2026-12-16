@@ -870,6 +870,8 @@ IOQcomPIL::init(OSDictionary *dictionary)
 	fSysmonIndLock = NULL;
 	fSysmonIndWaitChan = 0u;
 	fSysmonIndSeq = 0u;
+	fGlinkSsrAckSeq = 0u;
+	fAdspGlinkSsrRegistered = false;
 	fBbDmsNode = 0u;
 	fBbDmsPort = 0u;
 	fBbProbeStep = 0u;
@@ -2168,6 +2170,29 @@ IOQcomPIL::modemSsrTrampoline(thread_call_param_t p0, thread_call_param_t p1)
 }
 
 void
+IOQcomPIL::adspGlinkSsrRxTrampoline(void *ctx, uint32_t edgeIdx,
+    const char *channelName, const void *data, uint32_t len)
+{
+	(void)edgeIdx; (void)channelName;
+	IOQcomPIL *self = (IOQcomPIL *)ctx;
+	if (!self || !data || len < 12u || !self->fSysmonIndLock) return;
+#if !defined(SWEET_PIL_HOST_TEST)
+	const uint8_t *b = (const uint8_t *)data;
+	uint32_t ver  = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+	uint32_t resp = (uint32_t)b[4] | ((uint32_t)b[5] << 8) | ((uint32_t)b[6] << 16) | ((uint32_t)b[7] << 24);
+	uint32_t seq  = (uint32_t)b[8] | ((uint32_t)b[9] << 8) | ((uint32_t)b[10] << 16) | ((uint32_t)b[11] << 24);
+	if (ver == 0u && resp == 1u /* GLINK_SSR_CLEANUP_DONE */) {
+		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(self->fSysmonIndLock);
+		self->fGlinkSsrAckSeq = seq;
+		thread_wakeup((event_t)&self->fSysmonIndWaitChan);
+		IOSimpleLockUnlockEnableInterrupt(self->fSysmonIndLock, saved);
+	}
+#else
+	(void)len;
+#endif
+}
+
+void
 IOQcomPIL::adspSysmonIndTrampoline(void *ctx, uint32_t srcNode, uint32_t srcPort,
     uint16_t msgId, const uint8_t *tlvData, uint32_t tlvLen)
 {
@@ -2283,6 +2308,73 @@ IOQcomPIL::runModemSsrWork(void)
 	IOLockUnlock(fLock);
 
 	sendAdspSysmon(3u /* AFTER_SHUTDOWN */, "after-shut");
+
+#if !defined(SWEET_PIL_HOST_TEST)
+	/* Send GLINK_SSR_DO_CLEANUP("mpss") on ADSP GLINK channel "glink_ssr" (glink_probe.c:127)
+	 * so ADSP resets its ADSP<->MPSS GLINK SMEM edge before MPSS powers back up. */
+	{
+		IOQcomGLINK *glink = IOQcomGLINK::copyController();
+		if (glink) {
+			if (!fAdspGlinkSsrRegistered) {
+				IOQcomGlinkClientOps ops = {};
+				ops.ctx = this;
+				ops.onRx = &IOQcomPIL::adspGlinkSsrRxTrampoline;
+				if (glink->registerChannelClient(kIOQcomGlinkEdgeAdsp, "glink_ssr",
+				    &ops, 2u, 64u) == kIOReturnSuccess) {
+					fAdspGlinkSsrRegistered = true;
+				}
+			}
+			IOReturn openRc = glink->openChannel(kIOQcomGlinkEdgeAdsp, "glink_ssr", 1000u);
+			IOReturn txRc = kIOReturnNotReady;
+			bool gotAck = false;
+			if (openRc == kIOReturnSuccess) {
+				struct {
+					uint32_t version;
+					uint32_t command;
+					uint32_t seqNum;
+					uint32_t nameLen;
+					char     name[32];
+				} msg;
+				memset(&msg, 0, sizeof(msg));
+				msg.version = 0u;
+				msg.command = 0u; /* GLINK_SSR_DO_CLEANUP */
+				msg.seqNum  = ssrNum;
+				msg.nameLen = 4u;
+				memcpy(msg.name, "mpss", 4u);
+				txRc = glink->send(kIOQcomGlinkEdgeAdsp, "glink_ssr", &msg, (uint32_t)sizeof(msg), 1000u);
+				if (txRc == kIOReturnSuccess && fSysmonIndLock) {
+					uint64_t waitAbs = 0ULL;
+					clock_interval_to_absolutetime_interval(1000u, kMillisecondScale, &waitAbs);
+					uint64_t deadline = mach_absolute_time() + waitAbs;
+					for (;;) {
+						IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fSysmonIndLock);
+						if (fGlinkSsrAckSeq == ssrNum) {
+							gotAck = true;
+							IOSimpleLockUnlockEnableInterrupt(fSysmonIndLock, saved);
+							break;
+						}
+						uint64_t now = mach_absolute_time();
+						if (now >= deadline || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+							IOSimpleLockUnlockEnableInterrupt(fSysmonIndLock, saved);
+							break;
+						}
+						wait_result_t wr = assert_wait_deadline_with_leeway(
+						    (event_t)&fSysmonIndWaitChan, THREAD_UNINT,
+						    TIMEOUT_URGENCY_SYS_CRITICAL, deadline, 0);
+						IOSimpleLockUnlockEnableInterrupt(fSysmonIndLock, saved);
+						if (wr == THREAD_WAITING) {
+							thread_block(THREAD_CONTINUE_NULL);
+						}
+					}
+				}
+			}
+			SWEET_LOG_INFO(
+			    "SWEET PIL: planID=B1 phase=glink-ssr-adsp target=mpss seq=%u open=%d tx=%d ack=%u\n",
+			    ssrNum, openRc, txRc, gotAck ? 1u : 0u);
+			glink->release();
+		}
+	}
+#endif
 
 	IOReturn bootRc = kIOReturnAborted;
 	if (!isStillBooted && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
@@ -2650,6 +2742,26 @@ IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs, bool allow
 	}
 	if (rc == kIOReturnSuccess) {
 		uint8_t *base = (uint8_t *)carveVa;
+		if (allowSsrOverride) {
+			/* On SSR, zero all unloaded inter-segment gaps in [0, memSpan) so RAM matches cold boot. */
+			uint64_t cursor = 0ULL;
+			while (cursor < plan->memSpan) {
+				uint64_t nextStart = plan->memSpan;
+				uint64_t coverEnd  = cursor;
+				for (uint32_t i = 0u; i < plan->loadSegCount; ++i) {
+					uint64_t s0 = plan->segs[i].relOffset;
+					uint64_t s1 = s0 + plan->segs[i].memsz;
+					if (s0 <= cursor && s1 > coverEnd) coverEnd = s1;
+					if (s0 > cursor && s0 < nextStart) nextStart = s0;
+				}
+				if (coverEnd > cursor) {
+					cursor = coverEnd;
+				} else {
+					memset(base + (size_t)cursor, 0, (size_t)(nextStart - cursor));
+					cursor = nextStart;
+				}
+			}
+		}
 		for (uint32_t i = 0u; i < plan->loadSegCount; ++i) {
 			const IOQcomPilElfSeg &seg = plan->segs[i];
 			uint8_t *dst = base + (size_t)seg.relOffset;
@@ -2787,6 +2899,40 @@ IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs, bool allow
 			    ssnap.ssrAckState ? 1u : 0u, (unsigned long long)ssnap.ssrAcksSent,
 			    (unsigned long long)ssnap.rxIrqs, (unsigned long long)ssnap.txRings,
 			    (unsigned long long)apcsBit14, ssnap.outMasterVal);
+#if !defined(SWEET_PIL_HOST_TEST)
+			/* Read-only SMEM 435/428/478 diagnostic snapshot to pinpoint SSR stall. */
+			IOQcomSMEM *smem = IOQcomSMEM::copyController();
+			if (smem) {
+				void *inPtr = NULL, *outPtr = NULL, *gdPtr = NULL;
+				size_t inSz = 0u, outSz = 0u, gdSz = 0u;
+				(void)smem->getItem(cfg.smemHost, 435u, &inPtr, &inSz);
+				(void)smem->getItem(cfg.smemHost, 428u, &outPtr, &outSz);
+				(void)smem->getItem(cfg.smemHost, 478u, &gdPtr, &gdSz);
+				if (inPtr && inSz >= sizeof(IOQcomSmp2pWireItem) && outPtr && outSz >= sizeof(IOQcomSmp2pWireItem)) {
+					const IOQcomSmp2pWireItem *inI = (const IOQcomSmp2pWireItem *)inPtr;
+					const IOQcomSmp2pWireItem *outI = (const IOQcomSmp2pWireItem *)outPtr;
+					uint32_t g0 = 0u, g1 = 0u, g2 = 0u, g3 = 0u;
+					if (gdPtr && gdSz >= 16u) {
+						const volatile uint32_t *gd = (const volatile uint32_t *)gdPtr;
+						g0 = gd[0]; g1 = gd[1]; g2 = gd[2]; g3 = gd[3];
+					}
+					SWEET_LOG_WARN(
+					    "SWEET PIL: planID=B1 phase=ssr-smem inVF=%#x inF=%#x inN=%u outVF=%#x outF=%#x gdesc=%u/%u/%u/%u\n",
+					    inI->verFeat, inI->flags, (unsigned)inI->validEntries,
+					    outI->verFeat, outI->flags, g0, g1, g2, g3);
+					uint16_t n = inI->validEntries;
+					if (n > 6u) n = 6u;
+					for (uint16_t ei = 0u; ei < n; ++ei) {
+						char nm[17];
+						memcpy(nm, inI->entries[ei].name, 16u);
+						nm[16] = '\0';
+						SWEET_LOG_WARN("SWEET PIL: planID=B1 phase=ssr-smp2p-in idx=%u name=%s val=%#x\n",
+						    (unsigned)ei, nm, inI->entries[ei].value);
+					}
+				}
+				smem->release();
+			}
+#endif
 			dumpCrashReason(subsysIdx);
 		}
 	}

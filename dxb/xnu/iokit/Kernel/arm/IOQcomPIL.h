@@ -273,6 +273,8 @@ protected:
 	    uint32_t oldVal, uint32_t newVal);
 	static void adspSysmonIndTrampoline(void *ctx, uint32_t srcNode, uint32_t srcPort,
 	    uint16_t msgId, const uint8_t *tlvData, uint32_t tlvLen);
+	static void adspGlinkSsrRxTrampoline(void *ctx, uint32_t edgeIdx,
+	    const char *channelName, const void *data, uint32_t len);
 	static IOReturn fatReadAdapter(void *ctx, uint64_t byteOff, void *buf, uint32_t len);
 
 	IOReturn ensureFatMountedLocked(void);
@@ -296,6 +298,8 @@ protected:
 	IOSimpleLock         *fSysmonIndLock;
 	uint32_t              fSysmonIndWaitChan;
 	uint32_t              fSysmonIndSeq;
+	uint32_t              fGlinkSsrAckSeq;
+	bool                  fAdspGlinkSsrRegistered;
 	uint32_t              fBbDmsNode;
 	uint32_t              fBbDmsPort;
 	uint32_t              fBbProbeStep;
