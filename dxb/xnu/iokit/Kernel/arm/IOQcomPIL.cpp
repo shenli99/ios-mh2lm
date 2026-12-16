@@ -1737,11 +1737,13 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort, const char *
 		if (csRc == kIOReturnSuccess) (void)ioQcomBbDecodeUimCardStatus(resp, rlen, &cs);
 
 		SWEET_LOG_INFO(
-		    "SWEET BB: planID=B0 phase=uim-status tag=%s sl-rc=%d pslots=%u pcard=%u/%u cs-rc=%d slots=%u pres=%#x pgw=%#x app=%u/%u perso=%u/%u\n",
+		    "SWEET BB: planID=B0 phase=uim-status tag=%s sl-rc=%d pslots=%u pcard=%u/%u pst=%u/%u cs-rc=%d slots=%u cst=%u/%u cerr=%u/%u pres=%#x pgw=%#x app=%u/%u\n",
 		    tag, slRc, (unsigned)sl.physicalSlots, (unsigned)sl.cardState[0], (unsigned)sl.cardState[1],
-		    csRc, (unsigned)cs.slotCount, (unsigned)cs.presentMask, (unsigned)cs.primaryGw,
-		    (unsigned)cs.usimAppType, (unsigned)cs.usimAppState,
-		    (unsigned)cs.usimPersoState, (unsigned)cs.usimPersoFeat);
+		    (unsigned)sl.physState[0], (unsigned)sl.logicalSlot[0],
+		    csRc, (unsigned)cs.slotCount, (unsigned)cs.cardState[0], (unsigned)cs.cardState[1],
+		    (unsigned)cs.cardError[0], (unsigned)cs.cardError[1],
+		    (unsigned)cs.presentMask, (unsigned)cs.primaryGw,
+		    (unsigned)cs.usimAppType, (unsigned)cs.usimAppState);
 
 		/* Note: UIM_GET_SLOT_STATUS physical_card_status uses 1=ABSENT, 2=PRESENT! */
 		bool cardPresent = ((cs.presentMask & 0x0fu) != 0u) || (sl.cardState[0] == 2u) || (sl.cardState[1] == 2u);
@@ -2010,12 +2012,20 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort, const char *
 				(void)IOQcomQmiTlvReader(resp, clen).readResult(&cres, &cerr);
 				uint32_t off = 0u, pos = 0u;
 				cfgTlvs[0] = '\0';
-				while (off + 3u <= clen && pos + 8u < sizeof(cfgTlvs)) {
+				while (off + 3u <= clen && pos + 10u < sizeof(cfgTlvs)) {
 					uint8_t tt = resp[off];
 					uint16_t tl = (uint16_t)((uint16_t)resp[off + 1u] | ((uint16_t)resp[off + 2u] << 8));
 					if (off + 3u + tl > clen) break;
-					int n = snprintf(cfgTlvs + pos, sizeof(cfgTlvs) - pos, "%s%02x:%u",
-					    pos ? "," : "", (unsigned)tt, (unsigned)tl);
+					char valHex[12] = "";
+					if (tt != 0x02u && tl > 0u) {
+						uint32_t cp = (tl <= 4u) ? tl : 4u;
+						ioQcomBbFormatHex(resp + off + 3u, cp, valHex, sizeof(valHex));
+					}
+					int n = (valHex[0] != '\0')
+					    ? snprintf(cfgTlvs + pos, sizeof(cfgTlvs) - pos, "%s%02x=%s",
+					          pos ? "," : "", (unsigned)tt, valHex)
+					    : snprintf(cfgTlvs + pos, sizeof(cfgTlvs) - pos, "%s%02x:%u",
+					          pos ? "," : "", (unsigned)tt, (unsigned)tl);
 					if (n > 0) pos += (uint32_t)n;
 					off += 3u + tl;
 				}
@@ -2816,7 +2826,7 @@ sysctl_sweet_uim_probe SYSCTL_HANDLER_ARGS
 		tlmm->release();
 	}
 
-	uint8_t pcard0 = 0xffu, pres = 0u, appType = 0u, appSt = 0u;
+	uint8_t pcard0 = 0xffu, pres = 0u, cst0 = 0xffu, cerr0 = 0xffu, appType = 0u, appSt = 0u;
 	uint16_t pgw = 0xffffu, atrErr = 0xffffu;
 	uint32_t atrLen = 0u;
 	IOQcomQRTR *qrtr = IOQcomQRTR::copyController();
@@ -2836,6 +2846,8 @@ sysctl_sweet_uim_probe SYSCTL_HANDLER_ARGS
 					IOQcomBbUimCardStatus cs;
 					if (ioQcomBbDecodeUimCardStatus(resp, rlen, &cs)) {
 						pres = cs.presentMask;
+						cst0 = cs.cardState[0];
+						cerr0 = cs.cardError[0];
 						pgw = cs.primaryGw;
 						appType = cs.usimAppType;
 						appSt = cs.usimAppState;
@@ -2862,10 +2874,10 @@ sysctl_sweet_uim_probe SYSCTL_HANDLER_ARGS
 	}
 
 	snprintf(out, sizeof(out),
-	    "g109=%#x/%x g110=%#x/%x g111=%#x/%x g112=%#x/%x g48=%#x/%x pcard=%u pres=%#x pgw=%#x app=%u/%u atr=%u/%u",
+	    "g109=%#x/%x g110=%#x/%x g111=%#x/%x g112=%#x/%x g48=%#x/%x pcard=%u cst=%u/%u pres=%#x pgw=%#x app=%u/%u atr=%u/%u",
 	    c[0].cfg, c[0].io, c[1].cfg, c[1].io, c[2].cfg, c[2].io,
 	    c[3].cfg, c[3].io, c48.cfg, c48.io,
-	    (unsigned)pcard0, (unsigned)pres, (unsigned)pgw,
+	    (unsigned)pcard0, (unsigned)cst0, (unsigned)cerr0, (unsigned)pres, (unsigned)pgw,
 	    (unsigned)appType, (unsigned)appSt, (unsigned)atrErr, atrLen);
 	return SYSCTL_OUT(req, out, strlen(out) + 1u);
 }

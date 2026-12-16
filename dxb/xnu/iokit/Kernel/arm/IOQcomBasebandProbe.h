@@ -58,6 +58,7 @@ struct IOQcomBbUimCardStatus {
 	uint8_t  slotCount;
 	uint8_t  presentMask;    /* bit i set if slot i has card_state == 1 (PRESENT) */
 	uint8_t  cardState[4];   /* 0=absent, 1=present, 2=error */
+	uint8_t  cardError[4];   /* 0=unknown, 1=power_down, 2=poll_err, 3=no_atr, 4=volt_mismatch, 6=removed */
 	uint8_t  pinState[4];
 	uint8_t  appCount[4];
 	bool     hasUsimApp;
@@ -217,9 +218,11 @@ ioQcomBbDecodeUimCardStatus(const uint8_t *tlv, uint32_t len, IOQcomBbUimCardSta
 		if ((uint32_t)stLen - at < 6u) return false;
 		uint8_t cState = st[at];
 		uint8_t pState = st[at + 1u];
+		uint8_t cErr   = st[at + 4u];
 		uint8_t apps   = st[at + 5u];
 		if (s < 4u) {
 			out->cardState[s] = cState;
+			out->cardError[s] = cErr;
 			out->pinState[s]  = pState;
 			out->appCount[s]  = apps;
 			if (cState == 1u) out->presentMask |= (uint8_t)(1u << s);
