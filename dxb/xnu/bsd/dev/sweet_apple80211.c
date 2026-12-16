@@ -515,8 +515,14 @@ sweet_a80211_eval_power_get(bool staPowered, bool powerChanging, bool drvReady, 
 A80211_TESTABLE int
 sweet_a80211_eval_power_set(bool want, bool canPowerOn)
 {
-	if (want && !canPowerOn) return 6 /* ENXIO */;
+	if (want && !canPowerOn) return 16 /* EBUSY */;
 	return 0;
+}
+
+A80211_TESTABLE bool
+sweet_a80211_eval_radio_ready(bool userOff)
+{
+	return !userOff;
 }
 
 #if !defined(SWEET_APPLE80211_HOST_TEST)
@@ -550,6 +556,7 @@ static uint32_t g_a80211_cursor_rr   = 0u;
 static uint32_t g_a80211_join_result = 0u;
 static bool     g_sta_powered        = true;
 static bool     g_sta_want_power     = true;
+static bool     g_sta_user_off       = false;
 static bool     g_sta_power_changing = false;
 static bool     g_sta_started        = false;
 static uint32_t g_sta_work_mask      = 0u;
@@ -642,6 +649,23 @@ a80211_post_rssi(int16_t rssi)
 	lqm[0x0e] = 1u;
 	memcpy(lqm + 0x10, &noise, sizeof(noise));
 	a80211_post_event(kSweetA80211EvRssiChanged, lqm, (uint32_t)sizeof(lqm));
+}
+
+void
+sweet_apple80211_on_radio_ready(void)
+{
+	lck_mtx_lock(&g_a80211_lock);
+	bool restore = sweet_a80211_eval_radio_ready(g_sta_user_off);
+	if (restore) {
+		g_sta_powered    = true;
+		g_sta_want_power = true;
+	}
+	lck_mtx_unlock(&g_a80211_lock);
+	if (restore) {
+		struct sweet_a80211_power_changed pc = { 1u, 1u };
+		a80211_post_event(kSweetA80211EvPowerChanged, &pc, (uint32_t)sizeof(pc));
+	}
+	SWEET_LOG_INFO("SWEET WIFI: planID=W7b phase=radio-ready restore=%u\n", restore ? 1u : 0u);
 }
 
 void
@@ -1281,14 +1305,11 @@ a80211_handle_set(const struct sweet_a80211_req *req)
 		bool want = (asked.state[0] != 0u);
 		int gateErr = sweet_a80211_eval_power_set(want, sweet_wcn3990_can_power_on());
 		if (gateErr != 0) {
-			lck_mtx_lock(&g_a80211_lock);
-			g_sta_want_power = false;
-			g_sta_powered    = false;
-			lck_mtx_unlock(&g_a80211_lock);
 			return gateErr;
 		}
 		lck_mtx_lock(&g_a80211_lock);
 		/* Update g_sta_powered immediately so GET POWER never bounces during async worker latency! */
+		g_sta_user_off       = !want;
 		g_sta_want_power     = want;
 		g_sta_powered        = want;
 		g_sta_power_changing = true;

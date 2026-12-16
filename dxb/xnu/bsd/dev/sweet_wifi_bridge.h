@@ -104,6 +104,7 @@ void sweet_apple80211_init(void);
 void sweet_apple80211_shutdown(void);
 int  sweet_apple80211_ioctl(unsigned long command, void *data);
 void sweet_apple80211_on_driver_event(uint8_t evType, int32_t statusOrReason);
+void sweet_apple80211_on_radio_ready(void);
 
 /* ---- Implemented by iokit/Kernel/arm/IOQcomWcn3990.cpp ---- */
 bool     sweet_wcn3990_is_ready(void);

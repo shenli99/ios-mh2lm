@@ -3272,6 +3272,12 @@ IOQcomICNSS::runWlfwProbeWork(bool isRecovery)
 	fW3aReady = true;
 	IOLockUnlock(fLock);
 
+#if !defined(SWEET_ICNSS_HOST_TEST)
+	if (keepMissionLive) {
+		sweet_apple80211_on_radio_ready();
+	}
+#endif
+
 	SWEET_LOG_INFO(
 	    "SWEET ICNSS: planID=W3a phase=w3a-ready result=0 mmio=1 ce-irq=%u spurious=%u dma-ok=1 mode-rt=%u live=%u cb-fsr=%#x\n",
 	    fCeIrqCountReg, __atomic_load_n(&fCeIrqSpurious, __ATOMIC_RELAXED),

@@ -221,8 +221,10 @@ int main(void) {
     assert(sweet_a80211_eval_power_get(true, false, false, true) == 1u);
     assert(sweet_a80211_eval_power_get(true, true, false, false) == 1u);
     assert(sweet_a80211_eval_power_set(false, false) == 0);
-    assert(sweet_a80211_eval_power_set(true, false) == 6);
+    assert(sweet_a80211_eval_power_set(true, false) == 16);
     assert(sweet_a80211_eval_power_set(true, true) == 0);
+    assert(sweet_a80211_eval_radio_ready(false));
+    assert(!sweet_a80211_eval_radio_ready(true));
 
     printf("ALL W5 Apple80211 ABI & CODEC TESTS PASSED\n");
     return 0;
@@ -248,7 +250,8 @@ MUTATIONS = [
     ("M14_skip_wpa3_sae_sec", "out->security      = isSae ? kSweetWifiSecWpa3Sae : kSweetWifiSecWpa2;",
                               "out->security      = kSweetWifiSecWpa2;"),
     ("M15_fake_power_on_unready", "return (drvReady || powerChanging || canPowerOn) ? 1u : 0u;", "return 1u;"),
-    ("M16_allow_power_set_unready", "if (want && !canPowerOn) return 6 /* ENXIO */;", "if (false) return 6;"),
+    ("M16_allow_power_set_unready", "if (want && !canPowerOn) return 16 /* EBUSY */;", "if (false) return 16;"),
+    ("M17_ignore_user_off_on_ready", "return !userOff;", "return true;"),
 ]
 
 def run_test(c_src_text, td, sanitize=True):
