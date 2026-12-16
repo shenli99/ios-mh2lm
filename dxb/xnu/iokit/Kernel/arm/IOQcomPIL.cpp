@@ -2528,6 +2528,9 @@ IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs, bool allow
 		    "SWEET PIL: planID=P1 phase=pas-mem subsys=%s base=%#llx span=%#llx result=%d\n",
 		    cfg.name, (unsigned long long)cfg.carveBase,
 		    (unsigned long long)plan->memSpan, rc);
+#if !defined(SWEET_PIL_HOST_TEST)
+		if (allowSsrOverride) sweet_log_flush_now();
+#endif
 	}
 
 	/* Step 5: Map LG G8X carve-out WCOMB, load all ELF segments, zero BSS, flush & unmap! */
@@ -2755,14 +2758,37 @@ IOQcomPIL::shutdownSubsystem(uint32_t subsysIdx, uint32_t stopTimeoutMs)
 		}
 	}
 
-	/* Step 3: TZ pasShutdown + AOSS QMP load_state=off. */
+	/* Step 3: Vote proxy rails (subsys-pil-tz.c:765-786 REQUIRES vdd_cx + vdd_mss
+	 * enabled around PAS_SHUTDOWN_CMD so TZ can safely tear down MPSS clocks/XPU!). */
+	bool shutCxVoted = false, shutMssVoted = false;
+	if (cfg.proxyCxLevel > 0u && setProxyCxFloor(subsysIdx, cfg.proxyCxLevel) == kIOReturnSuccess) {
+		shutCxVoted = true;
+	}
+	if (cfg.proxyMssLevel > 0u && setProxyMssFloor(subsysIdx, cfg.proxyMssLevel) == kIOReturnSuccess) {
+		shutMssVoted = true;
+	}
+
 	IOReturn scmRc = kIOReturnNotReady;
 	IOQcomSCM *scm = IOQcomSCM::copyController();
 	if (scm) {
+#if !defined(SWEET_PIL_HOST_TEST)
+		if (subsysIdx == kIOQcomPilSubsysModem) sweet_log_flush_now();
+#endif
 		scmRc = scm->pasShutdown(cfg.pasId);
 		scm->release();
 	}
-	if (cfg.qmpName) {
+
+	if (shutMssVoted) (void)setProxyMssFloor(subsysIdx, 0u);
+	if (shutCxVoted)  (void)setProxyCxFloor(subsysIdx, 0u);
+
+	SWEET_LOG_INFO(
+	    "SWEET PIL: planID=B1 phase=pas-shutdown subsys=%s pas=%u scm-rc=%d stop-rc=%d cx=%u mss=%u\n",
+	    cfg.name, cfg.pasId, scmRc, stopRc, shutCxVoted ? 1u : 0u, shutMssVoted ? 1u : 0u);
+#if !defined(SWEET_PIL_HOST_TEST)
+	if (subsysIdx == kIOQcomPilSubsysModem) sweet_log_flush_now();
+#endif
+
+	if (scmRc == kIOReturnSuccess && cfg.qmpName) {
 		IOQcomQMP *qmp = IOQcomQMP::copyController();
 		if (qmp) {
 			char offMsg[96];
@@ -2773,12 +2799,15 @@ IOQcomPIL::shutdownSubsystem(uint32_t subsysIdx, uint32_t stopTimeoutMs)
 	}
 
 	IOLockLock(fLock);
-	fStates[subsysIdx].booted = false;
-	fStates[subsysIdx].shutdownCount++;
-	fStates[subsysIdx].lastError = (stopRc != kIOReturnSuccess) ? stopRc : scmRc;
+	/* Fail closed: ONLY clear booted if TZ pasShutdown succeeded and unlocked the carveout XPU! */
+	if (scmRc == kIOReturnSuccess) {
+		fStates[subsysIdx].booted = false;
+		fStates[subsysIdx].shutdownCount++;
+	}
+	fStates[subsysIdx].lastError = (scmRc != kIOReturnSuccess) ? scmRc : stopRc;
 	IOLockUnlock(fLock);
 
-	return (stopRc != kIOReturnSuccess) ? stopRc : scmRc;
+	return (scmRc != kIOReturnSuccess) ? scmRc : stopRc;
 }
 
 IOReturn
