@@ -284,6 +284,7 @@ protected:
 	thread_call_t         fBbProbeCall;
 	uint32_t              fBbDmsNode;
 	uint32_t              fBbDmsPort;
+	uint32_t              fBbProbeStep;
 	IOQcomFatVolume       fFat;
 
 	uint32_t              fMode;          /* 0=disabled, 1=P0 dry-run RO, 2=P1 live ADSP, 3=ADSP+MPSS */

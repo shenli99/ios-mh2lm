@@ -1490,6 +1490,7 @@ IOQcomPIL::logPostBootDiscovery(uint32_t subsysIdx)
 			if (fBbProbeCall) {
 				fBbDmsNode = dmsNode;
 				fBbDmsPort = dmsPort;
+				fBbProbeStep = 0u;
 				uint64_t dl = 0ULL;
 				clock_interval_to_deadline(10000u, kMillisecondScale, &dl);
 				thread_call_enter_delayed(fBbProbeCall, dl);
@@ -1683,22 +1684,28 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort, const char *
 			}
 		}
 		uint8_t opMode = 0xffu;
+		uint16_t offReason = 0u;
+		uint8_t hwCtrl = 0u;
 		uint32_t omlen = 0u;
 		if (orc == kIOReturnSuccess &&
 		    dmsCli.sendRequestSync(dmsNode, dmsPort, 0x002du, NULL, 0u, resp, kRespCap, &omlen, 3000u) == kIOReturnSuccess) {
 			IOQcomQmiTlvReader omRd(resp, omlen);
 			uint16_t ores = 1u, oerr = 0u;
-			if (omRd.readResult(&ores, &oerr) && ores == 0u) (void)omRd.readU8(0x01u, &opMode);
+			if (omRd.readResult(&ores, &oerr) && ores == 0u) {
+				(void)omRd.readU8(0x01u, &opMode);
+				(void)omRd.readU16(0x10u, &offReason);
+				(void)omRd.readU8(0x11u, &hwCtrl);
+			}
 		}
 		dmsCli.close();
 		char mImei[16], mMeid[16];
 		ioQcomBbMaskId(ser.imei, mImei, sizeof(mImei));
 		ioQcomBbMaskId(ser.meid, mMeid, sizeof(mMeid));
 		SWEET_LOG_INFO(
-		    "SWEET BB: planID=B0 phase=dms-serials tag=%s rc=%d opmode=%u err=%u imei=%s(%u) meid=%s svn=%s tlvs=%s\n",
-		    tag, qrc, (unsigned)opMode, (unsigned)ser.qmiErr,
-		    mImei, (unsigned)strlen(ser.imei), mMeid, ser.svn[0] ? ser.svn : "-",
-		    tlvTypes[0] ? tlvTypes : "-");
+		    "SWEET BB: planID=B0 phase=dms-serials tag=%s rc=%d opmode=%u off=%#x hw=%u imei=%s(%u) svn=%s esn=%s tlvs=%s\n",
+		    tag, qrc, (unsigned)opMode, (unsigned)offReason, (unsigned)hwCtrl,
+		    mImei, (unsigned)strlen(ser.imei), ser.svn[0] ? ser.svn : "-",
+		    ser.esn[0] ? ser.esn : "-", tlvTypes[0] ? tlvTypes : "-");
 	}
 
 	/* 2) UIM (11:1) GET_SLOT_STATUS (0x0047), GET_CARD_STATUS (0x002f),
@@ -1890,22 +1897,29 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort, const char *
 		    (unsigned)nas.psAttach, (unsigned)nas.radioIf);
 	}
 
-	/* 5) On post-mcfg only: read-only TLMM UIM1/UIM2 pin dump + zero-RF LPM (opmode=1) & UIM_POWER_UP check. */
-	if (strcmp(tag, "post-mcfg") == 0) {
+	/* 5) On post-mcfg/post-lpm: read-only TLMM UIM1/UIM2/SD-CD pin dump; on post-mcfg issue LPM + UIM_POWER_UP and schedule t+2s verify. */
+	if (strcmp(tag, "post-mcfg") == 0 || strcmp(tag, "post-lpm") == 0) {
 		TLMMGPIOController *tlmm = TLMMGPIOController::copyController();
 		if (tlmm) {
-			struct tlmm_pin_config c[5];
-			memset(c, 0, sizeof(c));
-			for (uint32_t i = 0u; i < 5u; ++i) {
-				(void)tlmm->getPinConfig(109u + i, &c[i]);
-			}
+			struct tlmm_pin_config c1[5], c2[4], c48;
+			memset(c1, 0, sizeof(c1));
+			memset(c2, 0, sizeof(c2));
+			memset(&c48, 0, sizeof(c48));
+			for (uint32_t i = 0u; i < 5u; ++i) (void)tlmm->getPinConfig(109u + i, &c1[i]);
+			for (uint32_t i = 0u; i < 4u; ++i) (void)tlmm->getPinConfig(105u + i, &c2[i]);
+			(void)tlmm->getPinConfig(48u, &c48);
 			SWEET_LOG_INFO(
-			    "SWEET BB: planID=B0 phase=uim1-pins g109=%#x/%#x g110=%#x/%#x g111=%#x/%#x g112=%#x/%#x g113=%#x/%#x\n",
-			    c[0].cfg, c[0].io, c[1].cfg, c[1].io, c[2].cfg, c[2].io,
-			    c[3].cfg, c[3].io, c[4].cfg, c[4].io);
+			    "SWEET BB: planID=B0 phase=uim1-pins tag=%s g109=%#x/%#x g110=%#x/%#x g111=%#x/%#x g112=%#x/%#x g113=%#x/%#x\n",
+			    tag, c1[0].cfg, c1[0].io, c1[1].cfg, c1[1].io, c1[2].cfg, c1[2].io,
+			    c1[3].cfg, c1[3].io, c1[4].cfg, c1[4].io);
+			SWEET_LOG_INFO(
+			    "SWEET BB: planID=B0 phase=uim2-pins tag=%s g105=%#x/%#x g106=%#x/%#x g107=%#x/%#x g108=%#x/%#x g48=%#x/%#x\n",
+			    tag, c2[0].cfg, c2[0].io, c2[1].cfg, c2[1].io, c2[2].cfg, c2[2].io,
+			    c2[3].cfg, c2[3].io, c48.cfg, c48.io);
 			tlmm->release();
 		}
-
+	}
+	if (strcmp(tag, "post-mcfg") == 0) {
 		/* Test DMS_SET_OPERATING_MODE(1 = LOW_POWER / Airplane Mode: ZERO RF!) + UIM_POWER_UP(slot 1). */
 		{
 			IOQcomQmiClient dmsCli;
@@ -1918,17 +1932,10 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort, const char *
 				    dw.data(), dw.length(), resp, kRespCap, &rlen, 3000u);
 				uint16_t lres = 1u, lerr = 0u;
 				if (lrc == kIOReturnSuccess) (void)IOQcomQmiTlvReader(resp, rlen).readResult(&lres, &lerr);
-				uint8_t newMode = 0xffu;
-				rlen = 0u;
-				if (dmsCli.sendRequestSync(dmsNode, dmsPort, 0x002du, NULL, 0u, resp, kRespCap, &rlen, 3000u) == kIOReturnSuccess) {
-					IOQcomQmiTlvReader rd(resp, rlen);
-					uint16_t r2 = 1u, e2 = 0u;
-					if (rd.readResult(&r2, &e2) && r2 == 0u) (void)rd.readU8(0x01u, &newMode);
-				}
 				dmsCli.close();
 				SWEET_LOG_INFO(
-				    "SWEET BB: planID=B0 phase=dms-lpm rc=%d res=%u err=%u opmode=%u\n",
-				    lrc, (unsigned)lres, (unsigned)lerr, (unsigned)newMode);
+				    "SWEET BB: planID=B0 phase=dms-lpm rc=%d res=%u err=%u\n",
+				    lrc, (unsigned)lres, (unsigned)lerr);
 			}
 		}
 
@@ -1943,28 +1950,17 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort, const char *
 				    uw.data(), uw.length(), resp, kRespCap, &rlen, 3000u);
 				uint16_t pres = 1u, perr = 0u;
 				if (prc == kIOReturnSuccess) (void)IOQcomQmiTlvReader(resp, rlen).readResult(&pres, &perr);
-
-				IOQcomBbUimSlotStatus sl2;
-				IOQcomBbUimCardStatus cs2;
-				memset(&sl2, 0, sizeof(sl2));
-				memset(&cs2, 0, sizeof(cs2));
-				cs2.primaryGw = 0xffffu;
-				rlen = 0u;
-				if (uimCli.sendRequestSync(uimNode, uimPort, kIOQcomUimGetSlotStatus, NULL, 0u, resp, kRespCap, &rlen, 3000u) == kIOReturnSuccess) {
-					(void)ioQcomBbDecodeUimSlotStatus(resp, rlen, &sl2);
-				}
-				rlen = 0u;
-				if (uimCli.sendRequestSync(uimNode, uimPort, kIOQcomUimGetCardStatus, NULL, 0u, resp, kRespCap, &rlen, 3000u) == kIOReturnSuccess) {
-					(void)ioQcomBbDecodeUimCardStatus(resp, rlen, &cs2);
-				}
 				SWEET_LOG_INFO(
-				    "SWEET BB: planID=B0 phase=uim-lpm-pwr rc=%d res=%u err=%u pcard=%u/%u pres=%#x pgw=%#x app=%u/%u\n",
-				    prc, (unsigned)pres, (unsigned)perr,
-				    (unsigned)sl2.cardState[0], (unsigned)sl2.cardState[1],
-				    (unsigned)cs2.presentMask, (unsigned)cs2.primaryGw,
-				    (unsigned)cs2.usimAppType, (unsigned)cs2.usimAppState);
+				    "SWEET BB: planID=B0 phase=uim-pwr-up rc=%d res=%u err=%u\n",
+				    prc, (unsigned)pres, (unsigned)perr);
 				uimCli.close();
 			}
+		}
+		if (fBbProbeCall && !fStopping) {
+			fBbProbeStep = 1u;
+			uint64_t dl = 0ULL;
+			clock_interval_to_deadline(2500u, kMillisecondScale, &dl);
+			thread_call_enter_delayed(fBbProbeCall, dl);
 		}
 	}
 
@@ -1985,7 +1981,8 @@ IOQcomPIL::bbProbeDelayedTrampoline(thread_call_param_t p0, thread_call_param_t 
 	(void)p1;
 	IOQcomPIL *self = (IOQcomPIL *)p0;
 	if (!self || self->fStopping) return;
-	(void)self->probeModemBasebandB0(self->fBbDmsNode, self->fBbDmsPort, "post-mcfg");
+	const char *tag = (self->fBbProbeStep == 0u) ? "post-mcfg" : "post-lpm";
+	(void)self->probeModemBasebandB0(self->fBbDmsNode, self->fBbDmsPort, tag);
 }
 
 /* ---- Core PIL Operations ---- */
