@@ -175,6 +175,12 @@ public:
 	/* Clear dirty/stopped latch after a full cold power-cycle or explicit override. */
 	void resetFenceState(uint32_t edgeIdx);
 
+	/* Prepare edge outbound/fence state before SSR pasAuthAndReset; returns prior ssrAcksSent. */
+	uint32_t prepareForSsr(uint32_t edgeIdx);
+
+	/* Wait via GIC SPI until restarted DSP clears stale FATAL/READY or completes SMP2P SSR_ACK. */
+	IOReturn waitForSsrClear(uint32_t edgeIdx, uint32_t prevSsrAcks, uint32_t timeoutMs);
+
 	/* Register/unregister a callback fired in thread context when a named inbound entry changes. */
 	IOReturn registerInboundCallback(uint32_t edgeIdx, const char *entryName,
 	    IOQcomSmp2pCallback cb, void *ctx);

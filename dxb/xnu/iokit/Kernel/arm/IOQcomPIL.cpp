@@ -861,6 +861,14 @@ IOQcomPIL::init(OSDictionary *dictionary)
 	fModemServices = NULL;
 	fP3Enabled = true;
 	fDryRunCall = NULL;
+	fBbProbeCall = NULL;
+	fModemSsrCall = NULL;
+	fBbDmsNode = 0u;
+	fBbDmsPort = 0u;
+	fBbProbeStep = 0u;
+	fModemSsrCount = 0u;
+	fModemSsrInFlight = false;
+	fModemSmp2pRegistered = false;
 	fMode = 2u;
 	fReady = false;
 	fStopping = false;
@@ -1715,6 +1723,7 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort, const char *
 	/* 2) UIM (11:1) GET_SLOT_STATUS (0x0047), GET_CARD_STATUS (0x002f),
 	 *    and if card present: read-only EF_ICCID (0x2FE2) + EF_IMSI (0x6F07). */
 	uint32_t uimNode = 0u, uimPort = 0u;
+	bool simPresent = false;
 	if (qrtr->findService(kIOQcomBbSvcUim, 0u, 0u, &uimNode, &uimPort, NULL) == kIOReturnSuccess) {
 		IOQcomQmiClient uimCli;
 		IOReturn orc = uimCli.open(qrtr);
@@ -1750,6 +1759,7 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort, const char *
 
 		/* Note: UIM_GET_SLOT_STATUS physical_card_status uses 1=ABSENT, 2=PRESENT! */
 		bool cardPresent = ((cs.presentMask & 0x0fu) != 0u) || (sl.cardState[0] == 2u) || (sl.cardState[1] == 2u);
+		simPresent = cardPresent;
 		if (orc == kIOReturnSuccess && cardPresent) {
 			/* EF_ICCID (0x2FE2) via MF 3F00, fallback to slot-status ICCID. */
 			char iccid[24] = "";
@@ -1943,7 +1953,7 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort, const char *
 	if (strcmp(tag, "post-mcfg") == 0 && dmsRc == kIOReturnTimeout) {
 		dumpCrashReason(kIOQcomPilSubsysModem);
 	}
-	if (strcmp(tag, "post-mcfg") == 0 && dmsRc == kIOReturnSuccess) {
+	if (strcmp(tag, "post-mcfg") == 0 && dmsRc == kIOReturnSuccess && !simPresent) {
 		/* Test DMS_SET_OPERATING_MODE(1 = LOW_POWER / Airplane Mode: ZERO RF!) + UIM_POWER_UP(slot 1). */
 		{
 			IOQcomQmiClient dmsCli;
@@ -2079,6 +2089,84 @@ IOQcomPIL::bbProbeDelayedTrampoline(thread_call_param_t p0, thread_call_param_t 
 	if (!self || self->fStopping) return;
 	const char *tag = (self->fBbProbeStep == 0u) ? "post-mcfg" : "post-lpm";
 	(void)self->probeModemBasebandB0(self->fBbDmsNode, self->fBbDmsPort, tag);
+}
+
+void
+IOQcomPIL::modemSmp2pTrampoline(void *ctx, uint32_t edgeIdx, const char *entryName,
+    uint32_t oldVal, uint32_t newVal)
+{
+	IOQcomPIL *self = (IOQcomPIL *)ctx;
+	if (!self) return;
+	self->handleModemSmp2p(edgeIdx, entryName, oldVal, newVal);
+}
+
+void
+IOQcomPIL::handleModemSmp2p(uint32_t edgeIdx, const char *entryName,
+    uint32_t oldVal, uint32_t newVal)
+{
+	if (edgeIdx != kIOQcomSmp2pEdgeMpss || !entryName) return;
+	if (strcmp(entryName, "slave-kernel") != 0) return;
+	if ((newVal & kIOQcomSmp2pInFatal) == 0u || (oldVal & kIOQcomSmp2pInFatal) != 0u) return;
+	if (!fLock || !fModemSsrCall || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+
+	bool shouldSsr = false;
+	uint32_t ssrNum = 0u;
+	IOLockLock(fLock);
+	if (!fStopping && fStates[kIOQcomPilSubsysModem].booted &&
+	    !fModemSsrInFlight && fModemSsrCount < 2u) {
+		fModemSsrInFlight = true;
+		fModemSsrCount++;
+		ssrNum = fModemSsrCount;
+		shouldSsr = true;
+	}
+	IOLockUnlock(fLock);
+
+	if (shouldSsr) {
+		SWEET_LOG_WARN(
+		    "SWEET PIL: planID=B1 phase=modem-ssr-trigger count=%u old=%#x new=%#x\n",
+		    ssrNum, oldVal, newVal);
+		thread_call_enter(fModemSsrCall);
+	}
+}
+
+void
+IOQcomPIL::modemSsrTrampoline(thread_call_param_t p0, thread_call_param_t p1)
+{
+	(void)p1;
+	IOQcomPIL *self = (IOQcomPIL *)p0;
+	if (!self || __atomic_load_n(&self->fStopping, __ATOMIC_ACQUIRE)) return;
+	self->runModemSsrWork();
+}
+
+void
+IOQcomPIL::runModemSsrWork(void)
+{
+	if (!fLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+	uint32_t ssrNum = fModemSsrCount;
+	SWEET_LOG_INFO("SWEET PIL: planID=B1 phase=modem-ssr-start count=%u\n", ssrNum);
+
+	dumpCrashReason(kIOQcomPilSubsysModem);
+
+	if (fBbProbeCall) {
+		thread_call_cancel_wait(fBbProbeCall);
+	}
+
+	IOReturn shutRc = shutdownSubsystem(kIOQcomPilSubsysModem, 1500u);
+	IOLockLock(fLock);
+	bool isStillBooted = fStates[kIOQcomPilSubsysModem].booted;
+	IOLockUnlock(fLock);
+
+	IOReturn bootRc = kIOReturnAborted;
+	if (!isStillBooted && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		bootRc = bootSubsystem(kIOQcomPilSubsysModem, kIOQcomPilMpssReadyMs, true);
+	}
+
+	IOLockLock(fLock);
+	fModemSsrInFlight = false;
+	IOLockUnlock(fLock);
+
+	SWEET_LOG_INFO("SWEET PIL: planID=B1 phase=modem-ssr-done count=%u shut=%d boot=%d\n",
+	    ssrNum, shutRc, bootRc);
 }
 
 /* ---- Core PIL Operations ---- */
@@ -2270,7 +2358,7 @@ IOQcomPIL::dryRunSubsystem(uint32_t subsysIdx, IOQcomPilDryRunReport *reportOut)
 }
 
 IOReturn
-IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs)
+IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs, bool allowSsrOverride)
 {
 	if (subsysIdx >= kIOQcomPilSubsysCount) return kIOReturnBadArgument;
 	if (!fLock) return kIOReturnNotReady;
@@ -2283,7 +2371,7 @@ IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs)
 	if (cfg.smp2pEdge != kIOQcomPilNoEdge) {
 		smp2p = IOQcomSMP2P::copyController();
 		if (!smp2p) return kIOReturnNotReady;
-		IOReturn fenceRc = smp2p->checkReloadSafe(cfg.smp2pEdge, false);
+		IOReturn fenceRc = smp2p->checkReloadSafe(cfg.smp2pEdge, allowSsrOverride);
 		if (fenceRc != kIOReturnSuccess) {
 			SWEET_LOG_ERROR("SWEET PIL: planID=P0 phase=boot subsys=%s result=%d detail=smp2p-reload-fence-refused\n",
 			    cfg.name, fenceRc);
@@ -2465,6 +2553,10 @@ IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs)
 	if (rc == kIOReturnSuccess && glink && cfg.glinkEdge != kIOQcomPilNoEdge) {
 		(void)glink->prepareEdge(cfg.glinkEdge);
 	}
+	uint32_t prevSsrAcks = 0u;
+	if (rc == kIOReturnSuccess && allowSsrOverride && smp2p && cfg.smp2pEdge != kIOQcomPilNoEdge) {
+		prevSsrAcks = smp2p->prepareForSsr(cfg.smp2pEdge);
+	}
 
 	/* Step 7: Authenticate and release subsystem from reset via TrustZone! */
 	if (rc == kIOReturnSuccess) {
@@ -2500,6 +2592,11 @@ IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs)
 
 	/* Step 9: Wait via true GIC SPI for SMP2P READY + HANDOVER (catching FATAL immediately!). */
 	if (rc == kIOReturnSuccess && smp2p && cfg.smp2pEdge != kIOQcomPilNoEdge) {
+		if (allowSsrOverride) {
+			IOReturn clrRc = smp2p->waitForSsrClear(cfg.smp2pEdge, prevSsrAcks, 3000u);
+			SWEET_LOG_INFO("SWEET PIL: planID=B1 phase=smp2p-ssr-clear subsys=%s rc=%d\n",
+			    cfg.name, clrRc);
+		}
 		uint32_t bits = 0u;
 		rc = smp2p->waitForInboundAnyBits(cfg.smp2pEdge, "slave-kernel",
 		    kIOQcomSmp2pInReady | kIOQcomSmp2pInFatal, readyTimeoutMs, &bits);
@@ -2579,6 +2676,12 @@ IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs)
 	    cfg.name, cfg.pasId, rc);
 
 	if (rc == kIOReturnSuccess) {
+		if (subsysIdx == kIOQcomPilSubsysModem && smp2p && !fModemSmp2pRegistered) {
+			if (smp2p->registerInboundCallback(kIOQcomSmp2pEdgeMpss, "slave-kernel",
+			    &IOQcomPIL::modemSmp2pTrampoline, this) == kIOReturnSuccess) {
+				fModemSmp2pRegistered = true;
+			}
+		}
 		/* Re-kick GLINK if needed after READY and log discovered QRTR services. */
 		if (glink && cfg.glinkEdge != kIOQcomPilNoEdge) {
 			(void)glink->startEdgeIfNeeded(cfg.glinkEdge);
@@ -2949,7 +3052,8 @@ IOQcomPIL::start(IOService *provider)
 	fLock = IOLockAlloc();
 	fDryRunCall = thread_call_allocate(&IOQcomPIL::dryRunWorkTrampoline, (thread_call_param_t)this);
 	fBbProbeCall = thread_call_allocate(&IOQcomPIL::bbProbeDelayedTrampoline, (thread_call_param_t)this);
-	if (!fLock || !fDryRunCall || !fBbProbeCall) {
+	fModemSsrCall = thread_call_allocate(&IOQcomPIL::modemSsrTrampoline, (thread_call_param_t)this);
+	if (!fLock || !fDryRunCall || !fBbProbeCall || !fModemSsrCall) {
 		releaseResources();
 		IOService::stop(provider);
 		fSuperStarted = false;
@@ -3006,11 +3110,23 @@ IOQcomPIL::shutdown(void)
 		fReady = false;
 		IOLockUnlock(fLock);
 	}
+	if (fModemSmp2pRegistered) {
+		IOQcomSMP2P *smp2p = IOQcomSMP2P::copyController();
+		if (smp2p) {
+			(void)smp2p->unregisterInboundCallback(kIOQcomSmp2pEdgeMpss,
+			    &IOQcomPIL::modemSmp2pTrampoline, this);
+			smp2p->release();
+		}
+		fModemSmp2pRegistered = false;
+	}
 	if (fDryRunCall) {
 		thread_call_cancel_wait(fDryRunCall);
 	}
 	if (fBbProbeCall) {
 		thread_call_cancel_wait(fBbProbeCall);
+	}
+	if (fModemSsrCall) {
+		thread_call_cancel_wait(fModemSsrCall);
 	}
 }
 
@@ -3030,6 +3146,11 @@ IOQcomPIL::releaseResources(void)
 		thread_call_cancel_wait(fBbProbeCall);
 		thread_call_free(fBbProbeCall);
 		fBbProbeCall = NULL;
+	}
+	if (fModemSsrCall) {
+		thread_call_cancel_wait(fModemSsrCall);
+		thread_call_free(fModemSsrCall);
+		fModemSsrCall = NULL;
 	}
 #if !defined(SWEET_PIL_HOST_TEST)
 	if (fModemServices) {

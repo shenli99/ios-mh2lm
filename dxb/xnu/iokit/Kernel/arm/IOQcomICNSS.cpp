@@ -2143,6 +2143,9 @@ IOQcomICNSS::handleSmp2pInbound(uint32_t edgeIdx, const char *entryName,
 		}
 		if (wlanLive) {
 			triggerFirmwareCrashRecovery("smp2p-fatal", newVal);
+		} else {
+			/* Wake any in-flight W2 indication wait fast so MPSS SSR can re-drive W1->W3a. */
+			wakeIndicationWaiters();
 		}
 	}
 }
@@ -2501,7 +2504,10 @@ IOQcomICNSS::handlePdrServiceEvent(bool arrived, uint32_t service, uint32_t inst
 		fPdrArrived = arrived;
 		fPdrNode    = node;
 		fPdrPort    = port;
-		if (arrived && !fPdrSubscribed && !fPdrScheduled && fPdrCall != NULL) {
+		if (!arrived) {
+			fPdrSubscribed = false;
+			fPdrScheduled  = false;
+		} else if (!fPdrSubscribed && !fPdrScheduled && fPdrCall != NULL) {
 			fPdrScheduled = true;
 			shouldRun = true;
 		}
@@ -2649,6 +2655,7 @@ IOQcomICNSS::handleWlfwServiceEvent(bool arrived, uint32_t service, uint32_t ins
 			shouldRecover = true;
 		} else if (arrived && !fProbeScheduled && fProbeCall != NULL) {
 			fProbeScheduled = true;
+			__atomic_store_n(&fLifecycle, kLifecycleBooting, __ATOMIC_RELEASE);
 			shouldProbe = true;
 		}
 	}
@@ -2973,15 +2980,31 @@ IOQcomICNSS::runWlfwProbeWork(bool isRecovery)
 
 	auto rollbackW2 = [&]() {
 		IOLockLock(fLock);
-		fW1Ready = false;
+		fW1Ready        = false;
+		fW2Ready        = false;
+		fBdfLoaded      = false;
+		fBdfDownloaded  = false;
+		fCalReportOk    = false;
+		fMsaReadyInd    = false;
+		fFwReadyInd     = false;
+		fProbeScheduled = false;
 		__atomic_store_n(&fLifecycle, kLifecycleUnavailable, __ATOMIC_RELEASE);
+		bool retryNow = (!fStopping && fWlfwArrived && fProbeCall != NULL);
+		if (retryNow) {
+			fProbeScheduled = true;
+			__atomic_store_n(&fLifecycle, kLifecycleBooting, __ATOMIC_RELEASE);
+		}
 		IOLockUnlock(fLock);
 		(void)powerRailsAndQdss(false);
 		revokeMsaRegions();
 		teardownSmmuStage1();
+		if (retryNow) {
+			thread_call_enter(fProbeCall);
+		} else {
 #if !defined(SWEET_ICNSS_HOST_TEST)
-		sweet_apple80211_on_radio_failed();
+			sweet_apple80211_on_radio_failed();
 #endif
+		}
 	};
 
 	/* Step 8 (W2): Wait event-driven for WLFW_MSA_READY_IND (0x002b) before BDF download. */
@@ -3157,7 +3180,8 @@ IOQcomICNSS::runWlfwProbeWork(bool isRecovery)
 		teardownCeInterrupts();
 		unmapSnocMmio();
 		IOLockLock(fLock);
-		fW3aReady = false;
+		fW3aReady       = false;
+		fProbeScheduled = false;
 		__atomic_store_n(&fLifecycle, kLifecycleUnavailable, __ATOMIC_RELEASE);
 		IOLockUnlock(fLock);
 #if !defined(SWEET_ICNSS_HOST_TEST)

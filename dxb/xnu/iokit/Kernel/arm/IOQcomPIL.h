@@ -223,7 +223,8 @@ public:
 
 	/* Live PAS boot (requires mode >= 2 or explicit call; enforces SMP2P reload fence). */
 	IOReturn bootSubsystem(uint32_t subsysIdx,
-	    uint32_t readyTimeoutMs = kIOQcomPilDefaultReadyMs);
+	    uint32_t readyTimeoutMs = kIOQcomPilDefaultReadyMs,
+	    bool allowSsrOverride = false);
 
 	/* Clean PAS shutdown (enforces mandatory SMP2P DSP_STOP -> STOP_ACK fence). */
 	IOReturn shutdownSubsystem(uint32_t subsysIdx,
@@ -267,10 +268,16 @@ protected:
 	static void ufsReadyTrampoline(void *ctx);
 	static void dryRunWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 	static void bbProbeDelayedTrampoline(thread_call_param_t p0, thread_call_param_t p1);
+	static void modemSsrTrampoline(thread_call_param_t p0, thread_call_param_t p1);
+	static void modemSmp2pTrampoline(void *ctx, uint32_t edgeIdx, const char *entryName,
+	    uint32_t oldVal, uint32_t newVal);
 	static IOReturn fatReadAdapter(void *ctx, uint64_t byteOff, void *buf, uint32_t len);
 
 	IOReturn ensureFatMountedLocked(void);
 	void     runDryRunWork(void);
+	void     runModemSsrWork(void);
+	void     handleModemSmp2p(uint32_t edgeIdx, const char *entryName,
+	    uint32_t oldVal, uint32_t newVal);
 	void     shutdown(void);
 	void     releaseResources(void);
 
@@ -282,9 +289,13 @@ protected:
 	bool                  fP3Enabled;
 	thread_call_t         fDryRunCall;
 	thread_call_t         fBbProbeCall;
+	thread_call_t         fModemSsrCall;
 	uint32_t              fBbDmsNode;
 	uint32_t              fBbDmsPort;
 	uint32_t              fBbProbeStep;
+	uint32_t              fModemSsrCount;
+	bool                  fModemSsrInFlight;
+	bool                  fModemSmp2pRegistered;
 	IOQcomFatVolume       fFat;
 
 	uint32_t              fMode;          /* 0=disabled, 1=P0 dry-run RO, 2=P1 live ADSP, 3=ADSP+MPSS */
