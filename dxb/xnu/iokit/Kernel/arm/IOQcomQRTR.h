@@ -56,7 +56,7 @@ enum : uint32_t {
 	kIOQcomQrtrTypeDelProc       = 13u,
 
 	/* Table limits (heap-allocated via IONewZero so sizeof(IOQcomQRTR) <= 16 KiB). */
-	kIOQcomQrtrMaxPorts          = 32u,
+	kIOQcomQrtrMaxPorts          = 192u,
 	kIOQcomQrtrMaxServices       = 128u,
 	kIOQcomQrtrMaxWatchers       = 32u,
 	kIOQcomQrtrMaxPayload        = 16384u,

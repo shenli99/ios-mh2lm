@@ -27,6 +27,7 @@ extern "C" void sweet_log_flush_now(void);
 #include "IOQcomQMI.h"
 #include "IOQcomICNSS.h"
 #include "IOQcomBasebandProbe.h"
+#include "IOQcomBaseband.h"
 #include "IOQcomModemServices.h"
 #include "TLMMGPIOController.h"
 #include "../../../bsd/dev/sweet_spmi.h"
@@ -1825,6 +1826,9 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort, const char *
 		if (orc == kIOReturnSuccess && cardPresent) {
 			/* EF_ICCID (0x2FE2) via MF 3F00, fallback to slot-status ICCID. */
 			char iccid[24] = "";
+			uint8_t iccidReadOrder[kIOQcomBbIccidBytes] = {};
+			uint8_t imsiReadOrder[kIOQcomBbImsiBytes] = {};
+			bool hasIccidRo = false, hasImsiRo = false;
 			uint16_t iccErr = 0u;
 			IOReturn iccRc = kIOReturnNotFound;
 			static const uint8_t kMfPath[2] = { 0x00u, 0x3fu };
@@ -1841,10 +1845,12 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort, const char *
 				if (iccRc == kIOReturnSuccess &&
 				    ioQcomBbDecodeUimReadContent(resp, rlen, ef, sizeof(ef), &efLen, &iccErr)) {
 					(void)ioQcomBbDecodeIccidBcd(ef, efLen, iccid, sizeof(iccid));
+					hasIccidRo = ioQcomBbIccidFromEf(ef, efLen, iccidReadOrder);
 				}
 			}
 			if (!iccid[0] && sl.iccidRawLen > 0u) {
 				(void)ioQcomBbDecodeIccidBcd(sl.iccidRaw, sl.iccidRawLen, iccid, sizeof(iccid));
+				if (!hasIccidRo) hasIccidRo = ioQcomBbIccidFromEf(sl.iccidRaw, sl.iccidRawLen, iccidReadOrder);
 			}
 
 			/* EF_IMSI (0x6F07) via ADF 3F00/7FFF. */
@@ -1866,6 +1872,13 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort, const char *
 				if (imsiRc == kIOReturnSuccess &&
 				    ioQcomBbDecodeUimReadContent(resp, rlen, ef, sizeof(ef), &efLen, &imsiErr)) {
 					(void)ioQcomBbDecodeImsiBcd(ef, efLen, imsi, sizeof(imsi), mccmnc, sizeof(mccmnc));
+					hasImsiRo = ioQcomBbImsiFromEf(ef, efLen, imsiReadOrder);
+				}
+			}
+			if (hasIccidRo || hasImsiRo) {
+				if (IOQcomBaseband *bb = IOQcomBaseband::copyController()) {
+					bb->seedSimIdentity(iccidReadOrder, hasIccidRo, imsiReadOrder, hasImsiRo);
+					bb->release();
 				}
 			}
 			char mIccid[16], mImsi[16];
@@ -2346,11 +2359,15 @@ IOQcomPIL::runModemSsrWork(void)
 #endif
 	};
 
-	/* Synchronize ICNSS BEFORE pasShutdown so WLFW/QDSS/MSA never races PIL shutdown. */
+	/* Synchronize ICNSS & Baseband BEFORE pasShutdown so neither races PIL shutdown. */
 #if !defined(SWEET_PIL_HOST_TEST)
 	IOQcomICNSS *icnss = IOQcomICNSS::copyController();
 	if (icnss) {
 		icnss->onModemSsrBeforeShutdown();
+	}
+	IOQcomBaseband *bbCtrl = IOQcomBaseband::copyController();
+	if (bbCtrl) {
+		bbCtrl->onModemSsrBeforeShutdown();
 	}
 #endif
 
@@ -2449,6 +2466,11 @@ IOQcomPIL::runModemSsrWork(void)
 		icnss->onModemSsrAfterShutdown();
 		icnss->release();
 		icnss = NULL;
+	}
+	if (bbCtrl) {
+		bbCtrl->onModemSsrAfterShutdown();
+		bbCtrl->release();
+		bbCtrl = NULL;
 	}
 #endif
 	if (!isStillBooted && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
@@ -3450,7 +3472,7 @@ IOQcomPIL::start(IOService *provider)
 	(void)PE_parse_boot_argn("sweetpil", &mode, sizeof(mode));
 	uint32_t p3Mode = 1u;
 	(void)PE_parse_boot_argn("sweetp3", &p3Mode, sizeof(p3Mode));
-	uint32_t bbMode = 1u;
+	uint32_t bbMode = 2u; /* 0=off, 1=B0 probe only, 2=B1 control bridge (default), 3=full data */
 	(void)PE_parse_boot_argn("sweetbb", &bbMode, sizeof(bbMode));
 	fMode = mode;
 	fBbMode = bbMode;
@@ -3511,6 +3533,11 @@ IOQcomPIL::start(IOService *provider)
 	if (sweet_ufs_ctrl_register_ready_callback(&IOQcomPIL::ufsReadyTrampoline, this) == 0) {
 		fUfsCbRegistered = true;
 	}
+#if !defined(SWEET_PIL_HOST_TEST)
+	if (fBbMode >= kIOQcomBbModeControl) {
+		(void)IOQcomBaseband::ensurePublished(fBbMode);
+	}
+#endif
 
 	setProperty("SweetPilABI", (unsigned long long)kIOQcomPilAbiVersion, 32);
 	setProperty("SweetPilMode", (unsigned long long)fMode, 32);

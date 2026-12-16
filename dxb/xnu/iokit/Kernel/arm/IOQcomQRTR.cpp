@@ -248,7 +248,8 @@ IOQcomQRTR::notifyWatchers(bool arrived, uint32_t service, uint32_t instance,
 	if (fWatchers && !fStopping) {
 		for (uint32_t i = 0u; i < kIOQcomQrtrMaxWatchers; ++i) {
 			WatcherEntry &w = fWatchers[i];
-			if (!w.used || !w.cb || w.service != service) continue;
+			if (!w.used || !w.cb) continue;
+			if (w.service != 0u && w.service != service) continue;
 			if (w.instanceMask != 0u && ((instance & w.instanceMask) != (w.instanceMatch & w.instanceMask))) {
 				continue;
 			}
@@ -274,14 +275,14 @@ IOQcomQRTR::removeNodeServices(uint32_t node)
 		uint32_t node;
 		uint32_t port;
 	};
-	RemovedSvc removed[32];
+	RemovedSvc *removed = IONewZero(RemovedSvc, kIOQcomQrtrMaxServices);
 	uint32_t count = 0u;
 
 	IOLockLock(fLock);
 	if (fServices) {
 		for (uint32_t i = 0u; i < kIOQcomQrtrMaxServices; ++i) {
 			if (fServices[i].used && !fServices[i].isLocal && fServices[i].node == node) {
-				if (count < 32u) {
+				if (removed && count < kIOQcomQrtrMaxServices) {
 					removed[count].service  = fServices[i].service;
 					removed[count].instance = fServices[i].instance;
 					removed[count].node     = fServices[i].node;
@@ -294,9 +295,12 @@ IOQcomQRTR::removeNodeServices(uint32_t node)
 	}
 	IOLockUnlock(fLock);
 
-	for (uint32_t i = 0u; i < count; ++i) {
-		notifyWatchers(false, removed[i].service, removed[i].instance,
-		    removed[i].node, removed[i].port);
+	if (removed) {
+		for (uint32_t i = 0u; i < count; ++i) {
+			notifyWatchers(false, removed[i].service, removed[i].instance,
+			    removed[i].node, removed[i].port);
+		}
+		IODelete(removed, RemovedSvc, kIOQcomQrtrMaxServices);
 	}
 }
 
@@ -936,12 +940,13 @@ IOQcomQRTR::addServiceWatcher(uint32_t service, uint32_t instanceMask, uint32_t 
 	if (!cb || !fLock) return kIOReturnBadArgument;
 
 	struct ReplayEntry { uint32_t service, instance, node, port; };
-	ReplayEntry replays[32];
+	ReplayEntry *replays = IONewZero(ReplayEntry, kIOQcomQrtrMaxServices);
 	uint32_t rcount = 0u;
 
 	IOLockLock(fLock);
 	if (!fReady || fStopping || !fWatchers) {
 		IOLockUnlock(fLock);
+		if (replays) IODelete(replays, ReplayEntry, kIOQcomQrtrMaxServices);
 		return kIOReturnNotReady;
 	}
 	int32_t freeSlot = -1;
@@ -950,6 +955,7 @@ IOQcomQRTR::addServiceWatcher(uint32_t service, uint32_t instanceMask, uint32_t 
 	}
 	if (freeSlot < 0) {
 		IOLockUnlock(fLock);
+		if (replays) IODelete(replays, ReplayEntry, kIOQcomQrtrMaxServices);
 		return kIOReturnNoSpace;
 	}
 	WatcherEntry &w = fWatchers[(uint32_t)freeSlot];
@@ -962,10 +968,11 @@ IOQcomQRTR::addServiceWatcher(uint32_t service, uint32_t instanceMask, uint32_t 
 	w.ctx           = ctx;
 	if (watchIdOut) *watchIdOut = w.id;
 
-	if (fServices) {
-		for (uint32_t i = 0u; i < kIOQcomQrtrMaxServices && rcount < 32u; ++i) {
+	if (fServices && replays) {
+		for (uint32_t i = 0u; i < kIOQcomQrtrMaxServices && rcount < kIOQcomQrtrMaxServices; ++i) {
 			ServiceEntry &se = fServices[i];
-			if (!se.used || se.service != service) continue;
+			if (!se.used) continue;
+			if (service != 0u && se.service != service) continue;
 			if (instanceMask != 0u && ((se.instance & instanceMask) != (instanceMatch & instanceMask))) {
 				continue;
 			}
@@ -974,8 +981,11 @@ IOQcomQRTR::addServiceWatcher(uint32_t service, uint32_t instanceMask, uint32_t 
 	}
 	IOLockUnlock(fLock);
 
-	for (uint32_t i = 0u; i < rcount; ++i) {
-		cb(ctx, true, replays[i].service, replays[i].instance, replays[i].node, replays[i].port);
+	if (replays) {
+		for (uint32_t i = 0u; i < rcount; ++i) {
+			cb(ctx, true, replays[i].service, replays[i].instance, replays[i].node, replays[i].port);
+		}
+		IODelete(replays, ReplayEntry, kIOQcomQrtrMaxServices);
 	}
 	return kIOReturnSuccess;
 }
