@@ -338,6 +338,19 @@ sweet_wcn3990_do_leave(void)
 	return (drv->leaveNetwork() == kIOReturnSuccess) ? 0 : -1;
 }
 
+extern "C" bool
+sweet_wcn3990_can_power_on(void)
+{
+	if (WcnActiveRegistry::shared().peek() != NULL) {
+		return true;
+	}
+	IOQcomICNSS *icnss = IOQcomICNSS::copyController();
+	if (!icnss) return false;
+	bool ready = icnss->isW3aReady();
+	icnss->release();
+	return ready;
+}
+
 extern "C" int
 sweet_wcn3990_set_radio_power(bool enable)
 {

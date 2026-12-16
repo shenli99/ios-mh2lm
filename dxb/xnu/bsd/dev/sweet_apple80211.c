@@ -504,6 +504,21 @@ sweet_a80211_map_sta_state(uint8_t driverState)
 	}
 }
 
+/* Pure-logic host-testable power GET/SET readiness evaluation. */
+A80211_TESTABLE uint32_t
+sweet_a80211_eval_power_get(bool staPowered, bool powerChanging, bool drvReady, bool canPowerOn)
+{
+	if (!staPowered) return 0u;
+	return (drvReady || powerChanging || canPowerOn) ? 1u : 0u;
+}
+
+A80211_TESTABLE int
+sweet_a80211_eval_power_set(bool want, bool canPowerOn)
+{
+	if (want && !canPowerOn) return 6 /* ENXIO */;
+	return 0;
+}
+
 #if !defined(SWEET_APPLE80211_HOST_TEST)
 
 /* ---- Kernel Runtime: KEV_IEEE80211_CLASS Events & Event-Driven Station Worker ---- */
@@ -730,12 +745,10 @@ sweet_wifi_sta_worker(void *arg, __unused wait_result_t wr)
 			return;
 		}
 		if ((work & kStaWorkPower) != 0u) {
-			static uint32_t s_pwr_fail_streak = 0u;
 			bool want = g_sta_want_power;
 			g_sta_work_mask &= ~kStaWorkPower;
 			g_sta_power_changing = true;
 			if (!want) {
-				s_pwr_fail_streak = 0u;
 				g_sta_work_mask &= ~(kStaWorkJoin | kStaWorkScan | kStaWorkScanCached);
 				memset(&g_a80211_read_filter, 0, sizeof(g_a80211_read_filter));
 			}
@@ -744,22 +757,14 @@ sweet_wifi_sta_worker(void *arg, __unused wait_result_t wr)
 			int prc = sweet_wcn3990_set_radio_power(want);
 			lck_mtx_lock(&g_a80211_lock);
 			g_sta_power_changing = false;
-			bool suppressBounce = false;
 			if (want && prc != 0) {
 				g_sta_powered    = false;
 				g_sta_want_power = false;
 				want             = false;
-				if (++s_pwr_fail_streak > 2u) {
-					suppressBounce = true;
-				}
-			} else if (prc == 0) {
-				s_pwr_fail_streak = 0u;
 			}
 			lck_mtx_unlock(&g_a80211_lock);
-			if (!suppressBounce) {
-				struct sweet_a80211_power_changed pc = { 1u, want ? 1u : 0u };
-				a80211_post_event(kSweetA80211EvPowerChanged, &pc, (uint32_t)sizeof(pc));
-			}
+			struct sweet_a80211_power_changed pc = { 1u, want ? 1u : 0u };
+			a80211_post_event(kSweetA80211EvPowerChanged, &pc, (uint32_t)sizeof(pc));
 			continue;
 		}
 		if ((work & kStaWorkLeave) != 0u) {
@@ -942,8 +947,11 @@ a80211_handle_get(struct sweet_a80211_req *req)
 		ans.version = 1u;
 		ans.radios  = 1u;
 		lck_mtx_lock(&g_a80211_lock);
-		ans.state[0] = g_sta_powered ? 1u : 0u;
+		bool stPwr = g_sta_powered;
+		bool stChg = g_sta_power_changing;
 		lck_mtx_unlock(&g_a80211_lock);
+		ans.state[0] = sweet_a80211_eval_power_get(stPwr, stChg,
+		    sweet_wcn3990_is_ready(), sweet_wcn3990_can_power_on());
 		return a80211_give(req, &ans, sizeof(ans));
 	}
 	case 14: /* PHY_MODE */
@@ -1271,6 +1279,14 @@ a80211_handle_set(const struct sweet_a80211_req *req)
 		int err = copyin(req->req_data, &asked, sizeof(asked));
 		if (err != 0) return err;
 		bool want = (asked.state[0] != 0u);
+		int gateErr = sweet_a80211_eval_power_set(want, sweet_wcn3990_can_power_on());
+		if (gateErr != 0) {
+			lck_mtx_lock(&g_a80211_lock);
+			g_sta_want_power = false;
+			g_sta_powered    = false;
+			lck_mtx_unlock(&g_a80211_lock);
+			return gateErr;
+		}
 		lck_mtx_lock(&g_a80211_lock);
 		/* Update g_sta_powered immediately so GET POWER never bounces during async worker latency! */
 		g_sta_want_power     = want;
@@ -1372,10 +1388,18 @@ sweet_apple80211_ioctl(unsigned long command, void *data)
 	bool isSet = (command == SWEET_SIOCSA80211);
 	int err = isSet ? a80211_handle_set(req) : a80211_handle_get(req);
 
-	static uint32_t g_a80211_pwr_log_cnt = 0u;
-	bool pwrLog = isSet && req->req_type == 19 &&
-	    (__atomic_fetch_add(&g_a80211_pwr_log_cnt, 1u, __ATOMIC_RELAXED) < 16u);
-	bool alwaysLog = pwrLog || (isSet && (req->req_type == 20 || req->req_type == 22 ||
+	static uint32_t g_a80211_pwr_err_streak = 0u;
+	bool pwrLog = false;
+	if (isSet && req->req_type == 19) {
+		if (err == 0) {
+			__atomic_store_n(&g_a80211_pwr_err_streak, 0u, __ATOMIC_RELAXED);
+			pwrLog = true;
+		} else {
+			uint32_t st = __atomic_add_fetch(&g_a80211_pwr_err_streak, 1u, __ATOMIC_RELAXED);
+			pwrLog = (st <= 3u || (st % 100u) == 0u);
+		}
+	}
+	bool alwaysLog = pwrLog || (isSet && req->req_type != 19 && (req->req_type == 20 || req->req_type == 22 ||
 	    req->req_type == 29 || req->req_type == 86 || req->req_type == 90 || req->req_type == 382 ||
 	    (err != 0 && err != EOPNOTSUPP)));
 	if (isSet && req->req_type == 383 && err == EOPNOTSUPP) {

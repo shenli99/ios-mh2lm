@@ -1879,6 +1879,16 @@ IOQcomICNSS::disableWlanForTeardown(uint16_t *qmiErrOut)
 	return rc;
 }
 
+bool
+IOQcomICNSS::isW3aReady(void)
+{
+	if (!fLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return false;
+	IOLockLock(fLock);
+	bool ready = fW3aReady && !fStopping;
+	IOLockUnlock(fLock);
+	return ready;
+}
+
 IOReturn
 IOQcomICNSS::enableWlanForResume(uint16_t *qmiErrOut)
 {

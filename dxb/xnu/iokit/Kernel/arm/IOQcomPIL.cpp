@@ -25,6 +25,7 @@ extern "C" void sweet_log_flush_now(void);
 #include "IOQcomBasebandProbe.h"
 #include "IOQcomModemServices.h"
 #include "TLMMGPIOController.h"
+#include "../../../bsd/dev/sweet_spmi.h"
 #endif
 #define SWEET_LOG_SINK IOLog
 #include "../../../bsd/dev/sweet_log_level.h"
@@ -1921,6 +1922,19 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort, const char *
 			    c2[3].cfg, c2[3].io, c48.cfg, c48.io);
 			tlmm->release();
 		}
+		/* Read-only SPMI observer check of PM8150L LDO4 (VSIM1: SID=5, periph=0x43). */
+		uint8_t vtype = 0u, vsub = 0u, vst = 0u, ven = 0u, vlb = 0u, vub = 0u;
+		int r0 = sweet_spmi_read(5u, 0x4304u, &vtype);
+		int r1 = sweet_spmi_read(5u, 0x4305u, &vsub);
+		int r2 = sweet_spmi_read(5u, 0x4308u, &vst);
+		int r3 = sweet_spmi_read(5u, 0x4346u, &ven);
+		int r4 = sweet_spmi_read(5u, 0x4340u, &vlb);
+		int r5 = sweet_spmi_read(5u, 0x4341u, &vub);
+		uint32_t vmv = (uint32_t)vlb | ((uint32_t)vub << 8);
+		SWEET_LOG_INFO(
+		    "SWEET BB: planID=B0 phase=vsim1-spmi tag=%s rc=%d/%d/%d/%d/%d/%d type=%#x/%#x en=%#x st=%#x mv=%u\n",
+		    tag, r0, r1, r2, r3, r4, r5, (unsigned)vtype, (unsigned)vsub,
+		    (unsigned)ven, (unsigned)vst, vmv);
 	}
 	if (strcmp(tag, "post-mcfg") == 0) {
 		/* Test DMS_SET_OPERATING_MODE(1 = LOW_POWER / Airplane Mode: ZERO RF!) + UIM_POWER_UP(slot 1). */
@@ -2826,7 +2840,7 @@ sysctl_sweet_uim_probe SYSCTL_HANDLER_ARGS
 		tlmm->release();
 	}
 
-	uint8_t pcard0 = 0xffu, pres = 0u, cst0 = 0xffu, cerr0 = 0xffu, appType = 0u, appSt = 0u;
+	uint8_t pcard0 = 0xffu, pres = 0u, cst0 = 0xffu, cerr0 = 0xffu;
 	uint16_t pgw = 0xffffu, atrErr = 0xffffu;
 	uint32_t atrLen = 0u;
 	IOQcomQRTR *qrtr = IOQcomQRTR::copyController();
@@ -2849,8 +2863,6 @@ sysctl_sweet_uim_probe SYSCTL_HANDLER_ARGS
 						cst0 = cs.cardState[0];
 						cerr0 = cs.cardError[0];
 						pgw = cs.primaryGw;
-						appType = cs.usimAppType;
-						appSt = cs.usimAppState;
 					}
 				}
 				uint8_t reqBuf[16];
@@ -2873,12 +2885,17 @@ sysctl_sweet_uim_probe SYSCTL_HANDLER_ARGS
 		qrtr->release();
 	}
 
+	uint8_t vtype = 0u, vst = 0u, ven = 0u, vlb = 0u, vub = 0u;
+	int vr = sweet_spmi_read(5u, 0x4304u, &vtype) | sweet_spmi_read(5u, 0x4308u, &vst) |
+	    sweet_spmi_read(5u, 0x4346u, &ven) | sweet_spmi_read(5u, 0x4340u, &vlb) |
+	    sweet_spmi_read(5u, 0x4341u, &vub);
+	uint32_t vmv = (uint32_t)vlb | ((uint32_t)vub << 8);
 	snprintf(out, sizeof(out),
-	    "g109=%#x/%x g110=%#x/%x g111=%#x/%x g112=%#x/%x g48=%#x/%x pcard=%u cst=%u/%u pres=%#x pgw=%#x app=%u/%u atr=%u/%u",
+	    "g109=%#x/%x g110=%#x/%x g111=%#x/%x g112=%#x/%x g48=%#x/%x pcard=%u cst=%u/%u pres=%#x pgw=%#x atr=%u/%u vsim1=%d:%#x/%#x/%#x/%u",
 	    c[0].cfg, c[0].io, c[1].cfg, c[1].io, c[2].cfg, c[2].io,
 	    c[3].cfg, c[3].io, c48.cfg, c48.io,
 	    (unsigned)pcard0, (unsigned)cst0, (unsigned)cerr0, (unsigned)pres, (unsigned)pgw,
-	    (unsigned)appType, (unsigned)appSt, (unsigned)atrErr, atrLen);
+	    (unsigned)atrErr, atrLen, vr, (unsigned)vtype, (unsigned)ven, (unsigned)vst, vmv);
 	return SYSCTL_OUT(req, out, strlen(out) + 1u);
 }
 

@@ -214,6 +214,16 @@ int main(void) {
     assert(sweet_a80211_map_sta_state(0) == 0u && sweet_a80211_map_sta_state(1) == 1u);
     assert(sweet_a80211_map_sta_state(2) == 2u && sweet_a80211_map_sta_state(4) == 3u && sweet_a80211_map_sta_state(5) == 4u);
 
+    /* 7. Power GET/SET readiness gating */
+    assert(sweet_a80211_eval_power_get(false, false, true, true) == 0u);
+    assert(sweet_a80211_eval_power_get(true, false, false, false) == 0u);
+    assert(sweet_a80211_eval_power_get(true, false, true, false) == 1u);
+    assert(sweet_a80211_eval_power_get(true, false, false, true) == 1u);
+    assert(sweet_a80211_eval_power_get(true, true, false, false) == 1u);
+    assert(sweet_a80211_eval_power_set(false, false) == 0);
+    assert(sweet_a80211_eval_power_set(true, false) == 6);
+    assert(sweet_a80211_eval_power_set(true, true) == 0);
+
     printf("ALL W5 Apple80211 ABI & CODEC TESTS PASSED\n");
     return 0;
 }
@@ -237,6 +247,8 @@ MUTATIONS = [
     ("M13_leak_hidden_on_bcast", "if (!filter->hasBssid && (bss->flags & kSweetWifiBssFlagHiddenBeacon) != 0u) {", "if (false) {"),
     ("M14_skip_wpa3_sae_sec", "out->security      = isSae ? kSweetWifiSecWpa3Sae : kSweetWifiSecWpa2;",
                               "out->security      = kSweetWifiSecWpa2;"),
+    ("M15_fake_power_on_unready", "return (drvReady || powerChanging || canPowerOn) ? 1u : 0u;", "return 1u;"),
+    ("M16_allow_power_set_unready", "if (want && !canPowerOn) return 6 /* ENXIO */;", "if (false) return 6;"),
 ]
 
 def run_test(c_src_text, td, sanitize=True):

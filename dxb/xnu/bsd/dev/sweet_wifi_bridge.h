@@ -107,6 +107,7 @@ void sweet_apple80211_on_driver_event(uint8_t evType, int32_t statusOrReason);
 
 /* ---- Implemented by iokit/Kernel/arm/IOQcomWcn3990.cpp ---- */
 bool     sweet_wcn3990_is_ready(void);
+bool     sweet_wcn3990_can_power_on(void);
 uint8_t  sweet_wcn3990_get_state(void); /* 0=INIT, 1=SCAN, 2=AUTH, 3=ASSOC, 4=HANDSHAKE, 5=RUN */
 uint32_t sweet_wcn3990_get_channels(SweetWifiChan *out, uint32_t maxCount);
 bool     sweet_wcn3990_copy_bss(uint32_t index, SweetWifiBss *out);
