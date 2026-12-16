@@ -341,7 +341,9 @@ sweet_wcn3990_do_leave(void)
 extern "C" int
 sweet_wcn3990_set_radio_power(bool enable)
 {
+	static uint32_t sRadioPwrFailStreak = 0u;
 	if (!enable) {
+		sRadioPwrFailStreak = 0u;
 		/* Cancel any in-flight scan first, then detach WITHOUT abortForRecovery() so
 		 * drv->stop(false, true) keeps fStopping==false and runs the full ath10k_core_stop
 		 * graceful WMI teardown (leaveNetwork -> VDEV_DELETE -> PDEV_SUSPEND -> WLAN_MODE=OFF)! */
@@ -357,12 +359,16 @@ sweet_wcn3990_set_radio_power(bool enable)
 	}
 
 	if (WcnActiveRegistry::shared().peek() != NULL) {
+		sRadioPwrFailStreak = 0u;
 		return 0;
 	}
 	IOQcomICNSS *icnss = IOQcomICNSS::copyController();
 	if (!icnss) {
-		SWEET_LOG_WARN("SWEET WIFI: planID=W7b phase=radio-power enable=1 result=%d detail=no-icnss\n",
-		    kIOReturnNotReady);
+		uint32_t streak = ++sRadioPwrFailStreak;
+		if (streak <= 3u || (streak % 100u) == 0u) {
+			SWEET_LOG_WARN("SWEET WIFI: planID=W7b phase=radio-power enable=1 result=%d detail=no-icnss streak=%u\n",
+			    kIOReturnNotReady, streak);
+		}
 		return -1;
 	}
 	IOReturn rc = icnss->enableWlanForResume();
@@ -373,8 +379,16 @@ sweet_wcn3990_set_radio_power(bool enable)
 		}
 	}
 	icnss->release();
-	SWEET_LOG_INFO("SWEET WIFI: planID=W7b phase=radio-power enable=1 result=%d\n", rc);
-	return (rc == kIOReturnSuccess) ? 0 : -1;
+	if (rc == kIOReturnSuccess) {
+		sRadioPwrFailStreak = 0u;
+		SWEET_LOG_INFO("SWEET WIFI: planID=W7b phase=radio-power enable=1 result=0\n");
+		return 0;
+	}
+	uint32_t streak = ++sRadioPwrFailStreak;
+	if (streak <= 3u || (streak % 100u) == 0u) {
+		SWEET_LOG_INFO("SWEET WIFI: planID=W7b phase=radio-power enable=1 result=%d streak=%u\n", rc, streak);
+	}
+	return -1;
 }
 #endif /* !SWEET_ICNSS_HOST_TEST */
 

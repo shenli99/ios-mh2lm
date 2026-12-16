@@ -730,10 +730,12 @@ sweet_wifi_sta_worker(void *arg, __unused wait_result_t wr)
 			return;
 		}
 		if ((work & kStaWorkPower) != 0u) {
+			static uint32_t s_pwr_fail_streak = 0u;
 			bool want = g_sta_want_power;
 			g_sta_work_mask &= ~kStaWorkPower;
 			g_sta_power_changing = true;
 			if (!want) {
+				s_pwr_fail_streak = 0u;
 				g_sta_work_mask &= ~(kStaWorkJoin | kStaWorkScan | kStaWorkScanCached);
 				memset(&g_a80211_read_filter, 0, sizeof(g_a80211_read_filter));
 			}
@@ -742,14 +744,22 @@ sweet_wifi_sta_worker(void *arg, __unused wait_result_t wr)
 			int prc = sweet_wcn3990_set_radio_power(want);
 			lck_mtx_lock(&g_a80211_lock);
 			g_sta_power_changing = false;
+			bool suppressBounce = false;
 			if (want && prc != 0) {
 				g_sta_powered    = false;
 				g_sta_want_power = false;
 				want             = false;
+				if (++s_pwr_fail_streak > 2u) {
+					suppressBounce = true;
+				}
+			} else if (prc == 0) {
+				s_pwr_fail_streak = 0u;
 			}
 			lck_mtx_unlock(&g_a80211_lock);
-			struct sweet_a80211_power_changed pc = { 1u, want ? 1u : 0u };
-			a80211_post_event(kSweetA80211EvPowerChanged, &pc, (uint32_t)sizeof(pc));
+			if (!suppressBounce) {
+				struct sweet_a80211_power_changed pc = { 1u, want ? 1u : 0u };
+				a80211_post_event(kSweetA80211EvPowerChanged, &pc, (uint32_t)sizeof(pc));
+			}
 			continue;
 		}
 		if ((work & kStaWorkLeave) != 0u) {
@@ -1362,9 +1372,12 @@ sweet_apple80211_ioctl(unsigned long command, void *data)
 	bool isSet = (command == SWEET_SIOCSA80211);
 	int err = isSet ? a80211_handle_set(req) : a80211_handle_get(req);
 
-	bool alwaysLog = isSet && (req->req_type == 19 || req->req_type == 20 || req->req_type == 22 ||
+	static uint32_t g_a80211_pwr_log_cnt = 0u;
+	bool pwrLog = isSet && req->req_type == 19 &&
+	    (__atomic_fetch_add(&g_a80211_pwr_log_cnt, 1u, __ATOMIC_RELAXED) < 16u);
+	bool alwaysLog = pwrLog || (isSet && (req->req_type == 20 || req->req_type == 22 ||
 	    req->req_type == 29 || req->req_type == 86 || req->req_type == 90 || req->req_type == 382 ||
-	    (err != 0 && err != EOPNOTSUPP));
+	    (err != 0 && err != EOPNOTSUPP)));
 	if (isSet && req->req_type == 383 && err == EOPNOTSUPP) {
 		return err;
 	}
