@@ -249,6 +249,7 @@ static void testUimStatusAndEf(void) {
 }
 
 static void testPdcAndNas(void) {
+    static_assert(kIOQcomBbSvcPdc == 0x24u, "QMI PDC service ID must be 0x24 (36)");
     /* PDC_GET_SELECTED_CONFIG (0x0022) MUST include SM8150 TLV 0x11 (sub_id)! */
     uint8_t req[32];
     uint32_t rlen = ioQcomBbBuildPdcGetSelectedReq(kIOQcomPdcConfigTypeSw, 1u, 0u, req, sizeof(req));

@@ -1482,7 +1482,18 @@ IOQcomPIL::logPostBootDiscovery(uint32_t subsysIdx)
 	if (isModem && dmsFound) {
 		(void)queryModemDms(dmsNode, dmsPort);
 		if (fBbMode >= 1u) {
-			(void)probeModemBasebandB0(dmsNode, dmsPort);
+			(void)probeModemBasebandB0(dmsNode, dmsPort, "boot");
+#if !defined(SWEET_PIL_HOST_TEST)
+			/* Schedule one-shot post-MCFG re-probe at t+10s (zero polling!) so we observe
+			 * UIM/PDC/DMS state AFTER MPSS finishes loading mcfg_sw.mbn via TFTP. */
+			if (fBbProbeCall) {
+				fBbDmsNode = dmsNode;
+				fBbDmsPort = dmsPort;
+				uint64_t dl = 0ULL;
+				clock_interval_to_deadline(10000u, kMillisecondScale, &dl);
+				thread_call_enter_delayed(fBbProbeCall, dl);
+			}
+#endif
 		}
 	}
 #if !defined(SWEET_PIL_HOST_TEST)
@@ -1601,9 +1612,10 @@ IOQcomPIL::queryModemDms(uint32_t dmsNode, uint32_t dmsPort)
 }
 
 IOReturn
-IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort)
+IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort, const char *tag)
 {
 #if !defined(SWEET_PIL_HOST_TEST)
+	if (!tag) tag = "boot";
 	IOQcomQRTR *qrtr = IOQcomQRTR::copyController();
 	if (!qrtr) return kIOReturnNotReady;
 
@@ -1644,7 +1656,7 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort)
 		IOLockUnlock(w->lock);
 	};
 
-	/* 1) DMS (2:1) GET_DEVICE_SERIAL_NUMBERS (0x0025): IMEI / MEID / SVN. */
+	/* 1) DMS (2:1) GET_DEVICE_SERIAL_NUMBERS (0x0025) + GET_OPERATING_MODE (0x002d). */
 	{
 		IOQcomQmiClient dmsCli;
 		IOReturn orc = dmsCli.open(qrtr);
@@ -1655,15 +1667,37 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort)
 		    ? dmsCli.sendRequestSync(dmsNode, dmsPort, kIOQcomDmsGetSerialNumbers,
 		          NULL, 0u, resp, kRespCap, &rlen, 3000u)
 		    : orc;
-		if (qrc == kIOReturnSuccess) (void)ioQcomBbDecodeDmsSerials(resp, rlen, &ser);
+		char tlvTypes[48] = "";
+		if (qrc == kIOReturnSuccess) {
+			(void)ioQcomBbDecodeDmsSerials(resp, rlen, &ser);
+			uint32_t off = 0u, pos = 0u;
+			while (off + 3u <= rlen && pos + 8u < sizeof(tlvTypes)) {
+				uint8_t tt = resp[off];
+				uint16_t tl = (uint16_t)((uint16_t)resp[off + 1u] | ((uint16_t)resp[off + 2u] << 8));
+				if (off + 3u + tl > rlen) break;
+				int n = snprintf(tlvTypes + pos, sizeof(tlvTypes) - pos, "%s%02x:%u",
+				    pos ? "," : "", (unsigned)tt, (unsigned)tl);
+				if (n > 0) pos += (uint32_t)n;
+				off += 3u + tl;
+			}
+		}
+		uint8_t opMode = 0xffu;
+		uint32_t omlen = 0u;
+		if (orc == kIOReturnSuccess &&
+		    dmsCli.sendRequestSync(dmsNode, dmsPort, 0x002du, NULL, 0u, resp, kRespCap, &omlen, 3000u) == kIOReturnSuccess) {
+			IOQcomQmiTlvReader omRd(resp, omlen);
+			uint16_t ores = 1u, oerr = 0u;
+			if (omRd.readResult(&ores, &oerr) && ores == 0u) (void)omRd.readU8(0x01u, &opMode);
+		}
 		dmsCli.close();
 		char mImei[16], mMeid[16];
 		ioQcomBbMaskId(ser.imei, mImei, sizeof(mImei));
 		ioQcomBbMaskId(ser.meid, mMeid, sizeof(mMeid));
 		SWEET_LOG_INFO(
-		    "SWEET BB: planID=B0 phase=dms-serials rc=%d ok=%u err=%u imei=%s(len=%u) meid=%s svn=%s\n",
-		    qrc, ser.ok ? 1u : 0u, (unsigned)ser.qmiErr,
-		    mImei, (unsigned)strlen(ser.imei), mMeid, ser.svn[0] ? ser.svn : "-");
+		    "SWEET BB: planID=B0 phase=dms-serials tag=%s rc=%d opmode=%u err=%u imei=%s(%u) meid=%s svn=%s tlvs=%s\n",
+		    tag, qrc, (unsigned)opMode, (unsigned)ser.qmiErr,
+		    mImei, (unsigned)strlen(ser.imei), mMeid, ser.svn[0] ? ser.svn : "-",
+		    tlvTypes[0] ? tlvTypes : "-");
 	}
 
 	/* 2) UIM (11:1) GET_SLOT_STATUS (0x0047), GET_CARD_STATUS (0x002f),
@@ -1694,13 +1728,14 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort)
 		if (csRc == kIOReturnSuccess) (void)ioQcomBbDecodeUimCardStatus(resp, rlen, &cs);
 
 		SWEET_LOG_INFO(
-		    "SWEET BB: planID=B0 phase=uim-status sl-rc=%d pslots=%u pcard=%u/%u cs-rc=%d slots=%u pres=%#x pgw=%#x app=%u/%u perso=%u/%u\n",
-		    slRc, (unsigned)sl.physicalSlots, (unsigned)sl.cardState[0], (unsigned)sl.cardState[1],
+		    "SWEET BB: planID=B0 phase=uim-status tag=%s sl-rc=%d pslots=%u pcard=%u/%u cs-rc=%d slots=%u pres=%#x pgw=%#x app=%u/%u perso=%u/%u\n",
+		    tag, slRc, (unsigned)sl.physicalSlots, (unsigned)sl.cardState[0], (unsigned)sl.cardState[1],
 		    csRc, (unsigned)cs.slotCount, (unsigned)cs.presentMask, (unsigned)cs.primaryGw,
 		    (unsigned)cs.usimAppType, (unsigned)cs.usimAppState,
 		    (unsigned)cs.usimPersoState, (unsigned)cs.usimPersoFeat);
 
-		bool cardPresent = ((cs.presentMask & 0x0fu) != 0u) || (sl.cardState[0] == 1u);
+		/* Note: UIM_GET_SLOT_STATUS physical_card_status uses 1=ABSENT, 2=PRESENT! */
+		bool cardPresent = ((cs.presentMask & 0x0fu) != 0u) || (sl.cardState[0] == 2u) || (sl.cardState[1] == 2u);
 		if (orc == kIOReturnSuccess && cardPresent) {
 			/* EF_ICCID (0x2FE2) via MF 3F00, fallback to slot-status ICCID. */
 			char iccid[24] = "";
@@ -1794,10 +1829,12 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort)
 			uint32_t rlen = 0u;
 			IOReturn selRc = pdcCli.sendRequestSync(pdcNode, pdcPort, kIOQcomPdcGetSelected,
 			    reqBuf, reqLen, resp, kRespCap, &rlen, 3000u);
+			uint16_t selRespRes = 1u, selRespErr = 0u;
+			if (selRc == kIOReturnSuccess) (void)IOQcomQmiTlvReader(resp, rlen).readResult(&selRespRes, &selRespErr);
 			IOQcomBbPdcSelected pdcSel;
 			memset(&pdcSel, 0, sizeof(pdcSel));
 			uint32_t indLen = 0u;
-			bool gotSelInd = (selRc == kIOReturnSuccess) && waitInd(kIOQcomPdcGetSelected, 2000u, &indLen);
+			bool gotSelInd = (selRc == kIOReturnSuccess && selRespRes == 0u) && waitInd(kIOQcomPdcGetSelected, 2000u, &indLen);
 			if (gotSelInd) (void)ioQcomBbDecodePdcSelectedInd(indBuf, indLen, &pdcSel);
 
 			/* List resident SW configs */
@@ -1810,10 +1847,12 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort)
 			rlen = 0u;
 			IOReturn lstRc = pdcCli.sendRequestSync(pdcNode, pdcPort, kIOQcomPdcListConfigs,
 			    reqBuf, reqLen, resp, kRespCap, &rlen, 3000u);
+			uint16_t lstRespRes = 1u, lstRespErr = 0u;
+			if (lstRc == kIOReturnSuccess) (void)IOQcomQmiTlvReader(resp, rlen).readResult(&lstRespRes, &lstRespErr);
 			IOQcomBbPdcList pdcLst;
 			memset(&pdcLst, 0, sizeof(pdcLst));
 			indLen = 0u;
-			bool gotLstInd = (lstRc == kIOReturnSuccess) && waitInd(kIOQcomPdcListConfigs, 2000u, &indLen);
+			bool gotLstInd = (lstRc == kIOReturnSuccess && lstRespRes == 0u) && waitInd(kIOQcomPdcListConfigs, 2000u, &indLen);
 			if (gotLstInd) (void)ioQcomBbDecodePdcListInd(indBuf, indLen, &pdcLst);
 
 			pdcCli.close();
@@ -1821,12 +1860,11 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort)
 			ioQcomBbFormatHex(pdcSel.activeId, (pdcSel.activeLen > 8u) ? 8u : pdcSel.activeLen, actHex, sizeof(actHex));
 			ioQcomBbFormatHex(pdcLst.firstId, (pdcLst.firstLen > 8u) ? 8u : pdcLst.firstLen, firstHex, sizeof(firstHex));
 			SWEET_LOG_INFO(
-			    "SWEET BB: planID=B0 phase=pdc-sw sel-rc=%d ind=%u err=%u active=%u(%s) pend=%u list-rc=%d ind=%u cnt=%u more=%u first=%s\n",
-			    selRc, gotSelInd ? 1u : 0u, (unsigned)pdcSel.indErr,
+			    "SWEET BB: planID=B0 phase=pdc-sw tag=%s sel=%d/%u ind=%u/%u act=%u(%s) pend=%u list=%d/%u ind=%u cnt=%u first=%s\n",
+			    tag, selRc, (unsigned)selRespErr, gotSelInd ? 1u : 0u, (unsigned)pdcSel.indErr,
 			    pdcSel.hasActive ? 1u : 0u, actHex[0] ? actHex : "-",
-			    pdcSel.hasPending ? 1u : 0u, lstRc, gotLstInd ? 1u : 0u,
-			    (unsigned)pdcLst.count, (unsigned)pdcLst.moreAvailable,
-			    firstHex[0] ? firstHex : "-");
+			    pdcSel.hasPending ? 1u : 0u, lstRc, (unsigned)lstRespErr,
+			    gotLstInd ? 1u : 0u, (unsigned)pdcLst.count, firstHex[0] ? firstHex : "-");
 		}
 	}
 
@@ -1857,9 +1895,18 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort)
 	qrtr->release();
 	return kIOReturnSuccess;
 #else
-	(void)dmsNode; (void)dmsPort;
+	(void)dmsNode; (void)dmsPort; (void)tag;
 	return kIOReturnSuccess;
 #endif
+}
+
+void
+IOQcomPIL::bbProbeDelayedTrampoline(thread_call_param_t p0, thread_call_param_t p1)
+{
+	(void)p1;
+	IOQcomPIL *self = (IOQcomPIL *)p0;
+	if (!self || self->fStopping) return;
+	(void)self->probeModemBasebandB0(self->fBbDmsNode, self->fBbDmsPort, "post-mcfg");
 }
 
 /* ---- Core PIL Operations ---- */
@@ -2646,7 +2693,8 @@ IOQcomPIL::start(IOService *provider)
 
 	fLock = IOLockAlloc();
 	fDryRunCall = thread_call_allocate(&IOQcomPIL::dryRunWorkTrampoline, (thread_call_param_t)this);
-	if (!fLock || !fDryRunCall) {
+	fBbProbeCall = thread_call_allocate(&IOQcomPIL::bbProbeDelayedTrampoline, (thread_call_param_t)this);
+	if (!fLock || !fDryRunCall || !fBbProbeCall) {
 		releaseResources();
 		IOService::stop(provider);
 		fSuperStarted = false;
@@ -2706,6 +2754,9 @@ IOQcomPIL::shutdown(void)
 	if (fDryRunCall) {
 		thread_call_cancel_wait(fDryRunCall);
 	}
+	if (fBbProbeCall) {
+		thread_call_cancel_wait(fBbProbeCall);
+	}
 }
 
 void
@@ -2719,6 +2770,11 @@ IOQcomPIL::releaseResources(void)
 		thread_call_cancel_wait(fDryRunCall);
 		thread_call_free(fDryRunCall);
 		fDryRunCall = NULL;
+	}
+	if (fBbProbeCall) {
+		thread_call_cancel_wait(fBbProbeCall);
+		thread_call_free(fBbProbeCall);
+		fBbProbeCall = NULL;
 	}
 #if !defined(SWEET_PIL_HOST_TEST)
 	if (fModemServices) {

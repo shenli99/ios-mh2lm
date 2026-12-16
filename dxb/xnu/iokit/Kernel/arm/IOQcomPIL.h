@@ -258,7 +258,7 @@ public:
 	virtual bool     waitForBootDeps(uint32_t subsysIdx);
 	virtual void     logPostBootDiscovery(uint32_t subsysIdx);
 	virtual IOReturn queryModemDms(uint32_t dmsNode, uint32_t dmsPort);
-	virtual IOReturn probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort);
+	virtual IOReturn probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort, const char *tag = "boot");
 
 	/* Shutdown all currently booted subsystems cleanly (called on reboot/halt). */
 	void             shutdownAllBooted(uint32_t stopTimeoutMs = 1500u);
@@ -266,6 +266,7 @@ public:
 protected:
 	static void ufsReadyTrampoline(void *ctx);
 	static void dryRunWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
+	static void bbProbeDelayedTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 	static IOReturn fatReadAdapter(void *ctx, uint64_t byteOff, void *buf, uint32_t len);
 
 	IOReturn ensureFatMountedLocked(void);
@@ -280,6 +281,9 @@ protected:
 	IOQcomModemServices  *fModemServices;
 	bool                  fP3Enabled;
 	thread_call_t         fDryRunCall;
+	thread_call_t         fBbProbeCall;
+	uint32_t              fBbDmsNode;
+	uint32_t              fBbDmsPort;
 	IOQcomFatVolume       fFat;
 
 	uint32_t              fMode;          /* 0=disabled, 1=P0 dry-run RO, 2=P1 live ADSP, 3=ADSP+MPSS */

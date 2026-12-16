@@ -25,10 +25,10 @@
 
 #include "IOQcomQMI.h"
 
-static constexpr uint32_t kIOQcomBbSvcDms = 2u;
-static constexpr uint32_t kIOQcomBbSvcNas = 3u;
-static constexpr uint32_t kIOQcomBbSvcUim = 11u;
-static constexpr uint32_t kIOQcomBbSvcPdc = 34u;
+static constexpr uint32_t kIOQcomBbSvcDms = 2u;   /* 0x02 DMS */
+static constexpr uint32_t kIOQcomBbSvcNas = 3u;   /* 0x03 NAS */
+static constexpr uint32_t kIOQcomBbSvcUim = 11u;  /* 0x0b UIM */
+static constexpr uint32_t kIOQcomBbSvcPdc = 36u;  /* 0x24 PDC (NOT 34=0x22 COEX!) */
 
 static constexpr uint16_t kIOQcomDmsGetSerialNumbers = 0x0025u;
 static constexpr uint16_t kIOQcomNasGetServingSystem = 0x0024u;
