@@ -385,6 +385,7 @@ enum WcnLinkEventType : uint8_t {
 	kWcnLinkEvLinkUp       = 3u,
 	kWcnLinkEvLinkDown     = 4u,
 	kWcnLinkEvPowerChanged = 5u,
+	kWcnLinkEvRssiChanged  = 6u,
 };
 
 typedef void (*WcnRxDataFn)(void *ctx, const uint8_t *ethFrame, uint32_t len);
@@ -981,6 +982,8 @@ private:
 	bool           fKeysInstalled;
 	bool           fPowerSaveActive;
 	uint32_t       fPsTransitions;
+	int16_t        fLastRssiEvDbm;
+	uint64_t       fLastRssiEvMs;
 	uint32_t       fDataTxSubmitted;
 	uint32_t       fDataTxCompleted;
 	uint32_t       fDataTxErrors;

@@ -158,6 +158,8 @@ IOQcomWcn3990::IOQcomWcn3990(void)
       fKeysInstalled(false),
       fPowerSaveActive(false),
       fPsTransitions(0u),
+      fLastRssiEvDbm(0),
+      fLastRssiEvMs(0ULL),
       fDataTxSubmitted(0u),
       fDataTxCompleted(0u),
       fDataTxErrors(0u),
@@ -333,13 +335,30 @@ IOQcomWcn3990::recordScanBss(const WcnScanBss &bss)
 {
 	uint64_t nowMs = wcnNowMs();
 	/* Keep associated AP RSSI fresh from live Beacons/ProbeResps (zero lock nesting: fStateLock then fBssLock). */
+	bool notifyRssi = false;
+	int16_t notifyRssiDbm = 0;
 	if (fStateLock && bss.rssiDbm < 0) {
 		IOLockLock(fStateLock);
 		if (fStaState >= kWcnStaAssoc && memcmp(fJoinedBss.bssid, bss.bssid, 6u) == 0) {
 			fJoinedBss.rssiDbm    = bss.rssiDbm;
 			fJoinedBss.lastSeenMs = nowMs;
+			if (fStaState == kWcnStaRun && !fPowerSaveActive) {
+				int32_t delta = (int32_t)bss.rssiDbm - (int32_t)fLastRssiEvDbm;
+				if (delta < 0) delta = -delta;
+				uint64_t elapsed = (nowMs >= fLastRssiEvMs) ? (nowMs - fLastRssiEvMs) : 0ULL;
+				if (fLastRssiEvMs == 0ULL ||
+				    (elapsed >= 3000ULL && (delta >= 3 || elapsed >= 15000ULL))) {
+					fLastRssiEvDbm = bss.rssiDbm;
+					fLastRssiEvMs  = nowMs;
+					notifyRssi     = true;
+					notifyRssiDbm  = bss.rssiDbm;
+				}
+			}
 		}
 		IOLockUnlock(fStateLock);
+	}
+	if (notifyRssi) {
+		emitLinkEvent(kWcnLinkEvRssiChanged, (int32_t)notifyRssiDbm);
 	}
 	IOLockLock(fBssLock);
 	for (uint32_t i = 0u; i < fBssCount; ++i) {
@@ -1261,6 +1280,8 @@ IOQcomWcn3990::leaveNetwork(void)
 	fPendingM1Len  = 0u;
 	fKeysInstalled = false;
 	fPowerSaveActive = false;
+	fLastRssiEvDbm   = 0;
+	fLastRssiEvMs    = 0ULL;
 	memset(&fJoinedBss, 0, sizeof(fJoinedBss));
 	memset(fJoinBssid, 0, sizeof(fJoinBssid));
 	memset(fJoinPmk, 0, sizeof(fJoinPmk));
@@ -2337,6 +2358,8 @@ IOQcomWcn3990::setPowerSave(bool enable)
 	if (!live) {
 		IOLockLock(fStateLock);
 		fPowerSaveActive = false;
+		fLastRssiEvDbm   = 0;
+		fLastRssiEvMs    = 0ULL;
 		IOLockUnlock(fStateLock);
 		return kIOReturnSuccess;
 	}
@@ -2350,14 +2373,23 @@ IOQcomWcn3990::setPowerSave(bool enable)
 	}
 	IOReturn rc = wmiSendCmd(kWcnWmiCmdStaPsMode, tlv, tlen);
 	uint32_t cnt = 0u;
+	int16_t wakeRssi = 0;
 	if (rc == kIOReturnSuccess) {
 		IOLockLock(fStateLock);
 		fPowerSaveActive = enable;
 		cnt = ++fPsTransitions;
+		if (!enable && fStaState == kWcnStaRun && fJoinedBss.rssiDbm < 0) {
+			wakeRssi = fJoinedBss.rssiDbm;
+			fLastRssiEvDbm = wakeRssi;
+			fLastRssiEvMs  = wcnNowMs();
+		}
 		IOLockUnlock(fStateLock);
 	}
 	SWEET_LOG_INFO("SWEET WIFI: planID=W6 phase=sta-ps enable=%u result=%d count=%u\n",
 	    enable ? 1u : 0u, rc, cnt);
+	if (wakeRssi < 0) {
+		emitLinkEvent(kWcnLinkEvRssiChanged, (int32_t)wakeRssi);
+	}
 	return rc;
 }
 

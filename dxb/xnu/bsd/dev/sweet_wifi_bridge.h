@@ -25,6 +25,7 @@ enum {
 	kSweetWifiLinkEvLinkUp       = 3,
 	kSweetWifiLinkEvLinkDown     = 4,
 	kSweetWifiLinkEvPowerChanged = 5,
+	kSweetWifiLinkEvRssiChanged  = 6,
 };
 
 enum {

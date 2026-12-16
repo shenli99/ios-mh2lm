@@ -185,6 +185,7 @@ public:
     void setProperty(const char *, unsigned long long, unsigned) {}
     OSObject *getProperty(const char *) const { return nullptr; }
     static OSDictionary *serviceMatching(const char *) { return nullptr; }
+    static IOService *waitForMatchingService(OSDictionary *, uint64_t = 0) { return nullptr; }
     static IONotifier *addMatchingNotification(const void *, OSDictionary *,
         IOServiceMatchingNotificationHandler, void *, void * = nullptr, int = 0) { return nullptr; }
 };
@@ -272,6 +273,7 @@ struct IOQcomGlinkClientOps { void *ctx; IOQcomGlinkRxCallback onRx; IOQcomGlink
 class IOQcomGLINK : public IOService {
 public:
     static IOQcomGLINK *copyController(void) { return nullptr; }
+    static IONotifier *watchController(bool (*)(void *, IOQcomGLINK *), void *) { return nullptr; }
     IOReturn registerChannelClient(uint32_t, const char *, const IOQcomGlinkClientOps *, uint32_t, uint32_t) { return kIOReturnSuccess; }
     IOReturn unregisterChannelClient(uint32_t, const char *) { return kIOReturnSuccess; }
     IOReturn send(uint32_t, const char *, const void *, uint32_t) { return kIOReturnSuccess; }
@@ -887,6 +889,25 @@ static void testJsnAndAllServices(void) {
         qrtr->sent.clear();
         qrtr->feedFromMpss(kIOQcomQrtrTypeData, 120, kIOQcomQrtrLocalNode, xferPort, ack1, 4);
 
+        /* B0: RFC 2349 timeout + unknown Qualcomm option ignored (per RFC 2347) + dynamic /readwrite/mcfg_sw* slot. */
+        auto mcfgWrq = buildTftpReq(2, "/readwrite/mcfg_sw_cmcc.mbn",
+                                    { {"blksize", "16"}, {"timeout", "2"}, {"do_unlink", "1"}, {"tsize", "10"} });
+        qrtr->feedFromMpss(kIOQcomQrtrTypeData, 120, kIOQcomQrtrLocalNode, snap.tftpPort, mcfgWrq.data(), (uint32_t)mcfgWrq.size());
+        assert(qrtr->sent.size() == 1 && qrtr->sent[0].payload[1] == 6); /* OACK without do_unlink */
+        xferPort = qrtr->sent[0].hdr.srcPort;
+        qrtr->sent.clear();
+        uint8_t md1[14] = { 0, 3, 0, 1, 'M', 'C', 'F', 'G', '0', '1', '2', '3', '4', '5' };
+        qrtr->feedFromMpss(kIOQcomQrtrTypeData, 120, kIOQcomQrtrLocalNode, xferPort, md1, 14);
+        assert(qrtr->sent.size() == 1 && qrtr->sent[0].payload[1] == 4 && qrtr->sent[0].payload[3] == 1);
+        qrtr->sent.clear();
+        auto mcfgRrq = buildTftpReq(1, "/readwrite/mcfg_sw_cmcc.mbn");
+        qrtr->feedFromMpss(kIOQcomQrtrTypeData, 120, kIOQcomQrtrLocalNode, snap.tftpPort, mcfgRrq.data(), (uint32_t)mcfgRrq.size());
+        assert(qrtr->sent.size() == 1 && qrtr->sent[0].payload.size() == 14);
+        assert(memcmp(qrtr->sent[0].payload.data() + 4, "MCFG012345", 10) == 0);
+        xferPort = qrtr->sent[0].hdr.srcPort;
+        qrtr->sent.clear();
+        qrtr->feedFromMpss(kIOQcomQrtrTypeData, 120, kIOQcomQrtrLocalNode, xferPort, ack1, 4);
+
         /* Unauthorized scratch write -> ERROR 2. */
         auto badScratch = buildTftpReq(2, "/readwrite/other.txt");
         qrtr->feedFromMpss(kIOQcomQrtrTypeData, 120, kIOQcomQrtrLocalNode, snap.tftpPort, badScratch.data(), (uint32_t)badScratch.size());
@@ -992,7 +1013,7 @@ def build_and_run(work_dir: Path, ms_h_src: str, ms_cpp_src: str, label: str) ->
     (work_dir / "bsd/dev/sweet_log_level.h").write_text(SHIM_HEADERS["bsd/dev/sweet_log_level.h"])
     src_arm = work_dir / "iokit/Kernel/arm"
     src_arm.mkdir(parents=True, exist_ok=True)
-    for fn in ("IOQcomQRTR.h", "IOQcomQRTR.cpp", "IOQcomQMI.h", "IOQcomQMI.cpp"):
+    for fn in ("IOQcomQRTR.h", "IOQcomQRTR.cpp", "IOQcomQMI.h", "IOQcomQMI.cpp", "IOQcomServiceReady.h"):
         (src_arm / fn).write_text((arm_dir / fn).read_text())
     (src_arm / "IOQcomModemServices.h").write_text(ms_h_src)
     (src_arm / "IOQcomModemServices.cpp").write_text(ms_cpp_src)

@@ -60,6 +60,7 @@ enum {
 	kSweetA80211EvLinkChanged  = 4,
 	kSweetA80211EvAssocDone    = 9,
 	kSweetA80211EvScanDone     = 10,
+	kSweetA80211EvRssiChanged  = 39,
 };
 
 struct sweet_a80211_req {
@@ -603,9 +604,38 @@ a80211_post_event(uint32_t code, const void *data, uint32_t length)
 	kev_post_msg(&msg);
 }
 
+static void
+a80211_post_rssi(int16_t rssi)
+{
+	if (rssi >= 0 || rssi < -127) {
+		return;
+	}
+	/* iOS 16 APPLE80211_M_RSSI_CHANGED (39) LQM payload (0xb4 = 180 bytes):
+	 * IO80211 __dispatchlqmChangedEvent feeds wifid -> SpringBoard status bar bars. */
+	uint8_t lqm[0xb4];
+	memset(lqm, 0, sizeof(lqm));
+	int32_t all = (int32_t)rssi;
+	int16_t noise = -95;
+	int16_t snr = (int16_t)((rssi > noise) ? (rssi - noise) : 0);
+	lqm[0x00] = 1u;
+	memcpy(lqm + 0x04, &all, sizeof(all));
+	lqm[0x08] = 1u;
+	lqm[0x09] = (uint8_t)(int8_t)rssi;
+	lqm[0x0a] = (uint8_t)(int8_t)rssi;
+	lqm[0x0b] = 1u;
+	memcpy(lqm + 0x0c, &snr, sizeof(snr));
+	lqm[0x0e] = 1u;
+	memcpy(lqm + 0x10, &noise, sizeof(noise));
+	a80211_post_event(kSweetA80211EvRssiChanged, lqm, (uint32_t)sizeof(lqm));
+}
+
 void
 sweet_apple80211_on_driver_event(uint8_t evType, int32_t statusOrReason)
 {
+	if (evType == kSweetWifiLinkEvRssiChanged) {
+		a80211_post_rssi((int16_t)statusOrReason);
+		return;
+	}
 	SWEET_LOG_INFO("SWEET WIFI: planID=W5 phase=a80211-ev ev=%u st=%d\n",
 	    (unsigned)evType, (int)statusOrReason);
 	if (evType == kSweetWifiLinkEvScanDone) {
@@ -666,6 +696,9 @@ sweet_apple80211_on_driver_event(uint8_t evType, int32_t statusOrReason)
 		a80211_post_event(kSweetA80211EvSsidChanged, &sc, (uint32_t)sizeof(sc));
 		a80211_post_event(kSweetA80211EvBssidChanged, &bc, (uint32_t)sizeof(bc));
 		a80211_post_event(kSweetA80211EvLinkChanged, &lc, (uint32_t)sizeof(lc));
+		if (isUp && lc.rssi < 0) {
+			a80211_post_rssi((int16_t)lc.rssi);
+		}
 	} else if (evType == kSweetWifiLinkEvPowerChanged) {
 		lck_mtx_lock(&g_a80211_lock);
 		bool pwr = g_sta_powered;

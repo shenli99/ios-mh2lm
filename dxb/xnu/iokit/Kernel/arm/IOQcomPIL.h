@@ -258,6 +258,7 @@ public:
 	virtual bool     waitForBootDeps(uint32_t subsysIdx);
 	virtual void     logPostBootDiscovery(uint32_t subsysIdx);
 	virtual IOReturn queryModemDms(uint32_t dmsNode, uint32_t dmsPort);
+	virtual IOReturn probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort);
 
 	/* Shutdown all currently booted subsystems cleanly (called on reboot/halt). */
 	void             shutdownAllBooted(uint32_t stopTimeoutMs = 1500u);
@@ -281,7 +282,8 @@ protected:
 	thread_call_t         fDryRunCall;
 	IOQcomFatVolume       fFat;
 
-	uint32_t              fMode;          /* 0=disabled, 1=P0 dry-run RO, 2=P1 live ADSP */
+	uint32_t              fMode;          /* 0=disabled, 1=P0 dry-run RO, 2=P1 live ADSP, 3=ADSP+MPSS */
+	uint32_t              fBbMode;        /* sweetbb: 0=off, 1=B0 read-only QMI probe (default) */
 	bool                  fReady;
 	bool                  fStopping;
 	bool                  fSuperStarted;

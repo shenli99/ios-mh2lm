@@ -295,6 +295,44 @@ p3SanitizeModemImagePath(const char *tftpPath, char *fatPathOut, size_t fatPathC
 }
 
 static bool
+p3IsAllowedTftpScratchPath(const char *normPath)
+{
+	if (!normPath || !normPath[0]) return false;
+	size_t n = strnlen(normPath, kIOQcomTftpMaxScratchPath);
+	if (n == 0u || n >= kIOQcomTftpMaxScratchPath) return false;
+	if (strcmp(normPath, "readwrite/server_check.txt") == 0 ||
+	    strcmp(normPath, "readwrite/mcfg.tmp") == 0) {
+		return true;
+	}
+	/* B0: Allow Qualcomm MCFG RAM scratch files (readwrite/mcfg_sw*, readwrite/mcfg_hw*)
+	 * while strictly rejecting arbitrary unauthorized paths and traversal. */
+	static const char kMcfgSw[] = "readwrite/mcfg_sw";
+	static const char kMcfgHw[] = "readwrite/mcfg_hw";
+	if (strncmp(normPath, kMcfgSw, sizeof(kMcfgSw) - 1u) != 0 &&
+	    strncmp(normPath, kMcfgHw, sizeof(kMcfgHw) - 1u) != 0) {
+		return false;
+	}
+	bool atSegStart = true;
+	for (size_t i = 0u; i < n; ++i) {
+		char c = normPath[i];
+		if ((unsigned char)c < 0x20u || (unsigned char)c > 0x7eu || c == '\\') return false;
+		if (c == '/') {
+			if (atSegStart) return false;
+			atSegStart = true;
+			continue;
+		}
+		if (atSegStart && c == '.') {
+			if (i + 1u == n || normPath[i + 1u] == '/' ||
+			    (normPath[i + 1u] == '.' && (i + 2u == n || normPath[i + 2u] == '/'))) {
+				return false;
+			}
+		}
+		atSegStart = false;
+	}
+	return !atSegStart;
+}
+
+static bool
 p3ParseDecimalU64(const char *s, uint64_t *out)
 {
 	if (!s || !s[0] || !out) return false;
@@ -350,10 +388,13 @@ IOQcomModemServices::init(void)
 	fTftpWrites = 0u;
 	fTftpErrors = 0u;
 	fTftpRejectLogged = 0u;
+	fTftpOptIgnoredLogged = 0u;
 	fTftpRrqLogged = 0u;
 	memset(fTftpScratch, 0, sizeof(fTftpScratch));
-	fTftpScratch[0].path = "readwrite/server_check.txt";
-	fTftpScratch[1].path = "readwrite/mcfg.tmp";
+	strlcpy(fTftpScratch[0].path, "readwrite/server_check.txt", kIOQcomTftpMaxScratchPath);
+	fTftpScratch[0].used = true;
+	strlcpy(fTftpScratch[1].path, "readwrite/mcfg.tmp", kIOQcomTftpMaxScratchPath);
+	fTftpScratch[1].used = true;
 	memset(fTftpSessions, 0, sizeof(fTftpSessions));
 	for (uint32_t i = 0u; i < kIOQcomTftpMaxSessions; ++i) {
 		fTftpTags[i].self = this;
@@ -1198,10 +1239,11 @@ IOQcomModemServices::handleRmtfsRequest(uint32_t srcNode, uint32_t srcPort,
 IOReturn
 IOQcomModemServices::startTftp(void)
 {
+	/* B0: Lazy-allocate per-file RAM scratch buffers on WRQ commit (0 B wasted at boot,
+	 * up to kIOQcomTftpScratchCount x 1 MiB RAM-only, disk-writes=0). */
 	for (uint32_t i = 0u; i < kIOQcomTftpScratchCount; ++i) {
-		fTftpScratch[i].data = (uint8_t *)IOMallocData(kIOQcomTftpScratchCapacity);
-		if (!fTftpScratch[i].data) return kIOReturnNoMemory;
-		bzero(fTftpScratch[i].data, kIOQcomTftpScratchCapacity);
+		fTftpScratch[i].data = NULL;
+		fTftpScratch[i].cap = 0u;
 		fTftpScratch[i].size = 0u;
 		fTftpScratch[i].exists = false;
 		fTftpScratch[i].writing = false;
@@ -1476,18 +1518,37 @@ IOQcomModemServices::handleTftpSessionPacket(uint32_t slotIdx, uint32_t srcNode,
 		ack[2] = (uint8_t)(s.sent >> 8);
 		ack[3] = (uint8_t)(s.sent & 0xffu);
 
-		if (s.lastSent && s.scratch && s.scratch->data) {
-			if (s.size > 0u) {
-				memcpy(s.scratch->data + s.offset, s.buf, (size_t)s.size);
-			}
+		if (s.lastSent && s.scratch) {
 			uint32_t endPos = (uint32_t)(s.offset + s.size);
-			s.scratch->size = (s.offset == 0u || endPos > s.scratch->size) ? endPos : s.scratch->size;
-			s.scratch->exists = true;
+			uint8_t *oldScratchData = NULL;
+			uint32_t oldScratchCap = 0u;
+			if (s.offset == 0u) {
+				/* Transfer WRQ buffer ownership directly into scratch slot (zero extra alloc/copy). */
+				oldScratchData = s.scratch->data;
+				oldScratchCap  = s.scratch->cap;
+				s.scratch->data = s.buf;
+				s.scratch->cap  = s.bufCap;
+				s.scratch->size = endPos;
+				s.scratch->exists = true;
+				s.buf = NULL;
+				s.bufCap = 0u;
+			} else if (s.scratch->data && endPos <= s.scratch->cap) {
+				if (s.size > 0u) {
+					memcpy(s.scratch->data + s.offset, s.buf, (size_t)s.size);
+				}
+				s.scratch->size = (endPos > s.scratch->size) ? endPos : s.scratch->size;
+				s.scratch->exists = true;
+			}
 			fTftpWrites++;
 			SWEET_LOG_INFO(
 			    "SWEET P3: planID=P3 phase=tftp-wrq-done node=%u path=%s bytes=%u ram-only=1\n",
 			    srcNode, s.scratch->path, s.scratch->size);
 			detachTftpSessionLocked(slotIdx, &detached);
+			if (oldScratchData && oldScratchCap > 0u) {
+				/* Free replaced scratch backing outside fLock (detached.buf is NULL here since s.buf moved). */
+				detached.buf = oldScratchData;
+				detached.cap = oldScratchCap;
+			}
 		}
 		IOLockUnlock(fLock);
 
@@ -1598,11 +1659,27 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 	}
 	const char *normPath = fieldAt(0) + ((fieldAt(0)[0] == '/') ? 1u : 0u);
 	TftpScratchFile *scratch = NULL;
-	for (uint32_t i = 0u; i < kIOQcomTftpScratchCount; ++i) {
-		if (strcmp(normPath, fTftpScratch[i].path) == 0) {
-			scratch = &fTftpScratch[i];
-			break;
+	if (p3IsAllowedTftpScratchPath(normPath)) {
+		IOLockLock(fLock);
+		for (uint32_t i = 0u; i < kIOQcomTftpScratchCount; ++i) {
+			if (fTftpScratch[i].used && strcmp(normPath, fTftpScratch[i].path) == 0) {
+				scratch = &fTftpScratch[i];
+				break;
+			}
 		}
+		if (!scratch && writing) {
+			for (uint32_t i = 0u; i < kIOQcomTftpScratchCount; ++i) {
+				if (!fTftpScratch[i].used) {
+					strlcpy(fTftpScratch[i].path, normPath, kIOQcomTftpMaxScratchPath);
+					fTftpScratch[i].used = true;
+					fTftpScratch[i].exists = false;
+					fTftpScratch[i].size = 0u;
+					scratch = &fTftpScratch[i];
+					break;
+				}
+			}
+		}
+		IOLockUnlock(fLock);
 	}
 
 	uint64_t fileSize = 0ULL;
@@ -1650,33 +1727,44 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 	}
 
 	/* Parse and validate Qualcomm / RFC 2347 options. */
-	uint32_t blockSize = 512u;
-	uint32_t window    = 1u;
-	uint32_t timeoutMs = 1000u;
-	uint64_t seek      = 0ULL;
-	uint64_t rsize     = 0ULL;
-	uint64_t writeSize = 0ULL;
-	uint32_t optMask   = 0u;
+	uint32_t blockSize  = 512u;
+	uint32_t window     = 1u;
+	uint32_t timeoutMs  = 1000u;
+	uint32_t timeoutSec = 1u;
+	uint64_t seek       = 0ULL;
+	uint64_t rsize      = 0ULL;
+	uint64_t writeSize  = 0ULL;
+	uint32_t optMask    = 0u;
 
-	static const char *const kOptNames[6] = {
-		"blksize", "wsize", "timeoutms", "tsize", "rsize", "seek"
+	static const char *const kOptNames[7] = {
+		"blksize", "wsize", "timeoutms", "tsize", "rsize", "seek", "timeout"
 	};
 
 	for (uint32_t i = 2u; i < count; i += 2u) {
+		uint32_t opt = 0u;
+		while (opt < 7u && strcmp(fieldAt(i), kOptNames[opt]) != 0) ++opt;
+		if (opt >= 7u) {
+			/* RFC 2347: Unknown options are omitted from OACK rather than aborting WRQ/RRQ. */
+			uint32_t ign = __atomic_fetch_add(&fTftpOptIgnoredLogged, 1u, __ATOMIC_RELAXED);
+			if (ign < kIOQcomTftpMaxOptIgnoreLogs) {
+				SWEET_LOG_INFO(
+				    "SWEET P3: planID=B0 phase=tftp-opt-ignored op=%u path=\"%s\" opt=\"%s\" val=\"%s\"\n",
+				    (unsigned)op, reqPath, fieldAt(i), fieldAt(i + 1u));
+			}
+			continue;
+		}
+		if ((optMask & (1u << opt)) != 0u) {
+			IOFreeData(fieldsBuf, kMaxFields * kFieldCap);
+			IOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);
+			logTftpReject(srcNode, op, 8u, "dup-opt", reqPath);
+			sendTftpError(fTftpListenPort, srcNode, srcPort, 8u);
+			return;
+		}
 		uint64_t val = 0ULL;
 		if (!p3ParseDecimalU64(fieldAt(i + 1u), &val)) {
 			IOFreeData(fieldsBuf, kMaxFields * kFieldCap);
 			IOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);
 			logTftpReject(srcNode, op, 8u, "bad-opt-val", reqPath);
-			sendTftpError(fTftpListenPort, srcNode, srcPort, 8u);
-			return;
-		}
-		uint32_t opt = 0u;
-		while (opt < 6u && strcmp(fieldAt(i), kOptNames[opt]) != 0) ++opt;
-		if (opt >= 6u || (optMask & (1u << opt)) != 0u) {
-			IOFreeData(fieldsBuf, kMaxFields * kFieldCap);
-			IOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);
-			logTftpReject(srcNode, op, 8u, "unknown-opt", reqPath);
 			sendTftpError(fTftpListenPort, srcNode, srcPort, 8u);
 			return;
 		}
@@ -1706,6 +1794,13 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 		case 5u: /* seek */
 			if (val > fileSize) badOpt = true;
 			else seek = val;
+			break;
+		case 6u: /* timeout (RFC 2349 seconds) */
+			if (val < 1ULL || val > 255ULL) badOpt = true;
+			else {
+				timeoutSec = (uint32_t)val;
+				timeoutMs = timeoutSec * 1000u;
+			}
 			break;
 		}
 		if (badOpt) {
@@ -1758,9 +1853,13 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 			    (unsigned long long)xferSize, blockSize, window);
 		}
 	} else {
-		loadedCap = writing ? (uint32_t)(kIOQcomTftpScratchCapacity - seek)
-		                    : (uint32_t)(xferSize ? xferSize : 1u);
-		if (loadedCap == 0u) loadedCap = 1u;
+		if (writing) {
+			uint64_t wantCap = (writeSize > 0ULL && writeSize <= kIOQcomTftpScratchCapacity - seek)
+			    ? writeSize : (kIOQcomTftpScratchCapacity - seek);
+			loadedCap = (wantCap > 0ULL) ? (uint32_t)wantCap : 1u;
+		} else {
+			loadedCap = (xferSize > 0ULL) ? (uint32_t)xferSize : 1u;
+		}
 		loadedFile = (uint8_t *)IOMallocData(loadedCap);
 		if (!loadedFile) {
 			IOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);
@@ -1768,6 +1867,21 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 			sendTftpError(fTftpListenPort, srcNode, srcPort, 0u);
 			return;
 		}
+	}
+
+	uint8_t *seekGrowBuf = NULL;
+	uint32_t seekGrowCap = 0u;
+	if (scratch && writing && seek > 0ULL) {
+		seekGrowCap = kIOQcomTftpScratchCapacity;
+		seekGrowBuf = (uint8_t *)IOMallocData(seekGrowCap);
+		if (!seekGrowBuf) {
+			IOFreeData(loadedFile, loadedCap);
+			IOLockLock(fLock); fTftpErrors++; IOLockUnlock(fLock);
+			logTftpReject(srcNode, op, 0u, "oom-scratch-seek", reqPath);
+			sendTftpError(fTftpListenPort, srcNode, srcPort, 0u);
+			return;
+		}
+		bzero(seekGrowBuf, seekGrowCap);
 	}
 
 	uint64_t now = nowUs();
@@ -1796,13 +1910,32 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 		IOLockUnlock(fLock);
 		for (uint32_t i = 0u; i < detachedCount; ++i) finishDetachedSession(detached[i]);
 		IOFreeData(loadedFile, loadedCap);
+		if (seekGrowBuf) IOFreeData(seekGrowBuf, seekGrowCap);
 		logTftpReject(srcNode, op, 0u, "slot-busy", reqPath);
 		sendTftpError(fTftpListenPort, srcNode, srcPort, 0u);
 		return;
 	}
 
+	uint8_t *oldGrowDrop = NULL;
+	uint32_t oldGrowDropCap = 0u;
+	if (seekGrowBuf && scratch && writing) {
+		if (scratch->cap < seekGrowCap) {
+			if (scratch->data && scratch->size > 0u) {
+				uint32_t cp = (scratch->size <= seekGrowCap) ? scratch->size : seekGrowCap;
+				memcpy(seekGrowBuf, scratch->data, cp);
+			}
+			oldGrowDrop = scratch->data;
+			oldGrowDropCap = scratch->cap;
+			scratch->data = seekGrowBuf;
+			scratch->cap = seekGrowCap;
+			seekGrowBuf = NULL;
+		}
+	}
+
 	if (scratch && !writing && xferSize > 0u) {
-		memcpy(loadedFile, scratch->data + seek, (size_t)xferSize);
+		if (scratch->data && seek + xferSize <= scratch->cap) {
+			memcpy(loadedFile, scratch->data + seek, (size_t)xferSize);
+		}
 	}
 	if (writing) {
 		window = 1u;
@@ -1829,6 +1962,8 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 	for (uint32_t i = 0u; i < detachedCount; ++i) {
 		finishDetachedSession(detached[i]);
 	}
+	if (seekGrowBuf) IOFreeData(seekGrowBuf, seekGrowCap);
+	if (oldGrowDrop && oldGrowDropCap > 0u) IOFreeData(oldGrowDrop, oldGrowDropCap);
 
 	uint32_t xferPort = 0u;
 	IOReturn orc = fQrtr->openPort(&IOQcomModemServices::tftpSessionTrampoline,
@@ -1859,12 +1994,12 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 		oack[0] = 0u;
 		oack[1] = 6u; /* OACK */
 		size_t used = 2u;
-		uint64_t vals[6] = {
+		uint64_t vals[7] = {
 			blockSize, window, timeoutMs,
-			writing ? writeSize : fileSize, rsize, seek
+			writing ? writeSize : fileSize, rsize, seek, timeoutSec
 		};
 		bool oackOk = true;
-		for (uint32_t i = 0u; i < 6u; ++i) {
+		for (uint32_t i = 0u; i < 7u; ++i) {
 			if (!(optMask & (1u << i))) continue;
 			int n1 = snprintf((char *)oack + used, sizeof(oack) - used, "%s", kOptNames[i]);
 			if (n1 < 0 || (size_t)n1 >= sizeof(oack) - used) { oackOk = false; break; }
@@ -1977,9 +2112,10 @@ IOQcomModemServices::stopServices(void)
 		}
 	}
 	for (uint32_t i = 0u; i < kIOQcomTftpScratchCount; ++i) {
-		if (fTftpScratch[i].data) {
-			IOFreeData(fTftpScratch[i].data, kIOQcomTftpScratchCapacity);
+		if (fTftpScratch[i].data && fTftpScratch[i].cap > 0u) {
+			IOFreeData(fTftpScratch[i].data, fTftpScratch[i].cap);
 			fTftpScratch[i].data = NULL;
+			fTftpScratch[i].cap = 0u;
 		}
 		fTftpScratch[i].size = 0u;
 		fTftpScratch[i].exists = false;

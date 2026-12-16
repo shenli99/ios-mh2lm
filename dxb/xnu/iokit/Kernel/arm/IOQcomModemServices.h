@@ -65,13 +65,15 @@ enum : uint32_t {
 	kIOQcomPdMaxJsnBytes          = 65536u,
 
 	kIOQcomTftpMaxSessions        = 4u,
-	kIOQcomTftpScratchCount       = 2u,
-	kIOQcomTftpScratchCapacity    = 65536u,            /* 64 KiB RAM-only scratch */
+	kIOQcomTftpScratchCount       = 8u,
+	kIOQcomTftpMaxScratchPath     = 64u,
+	kIOQcomTftpScratchCapacity    = (1024u * 1024u),   /* 1 MiB RAM-only scratch per file */
 	kIOQcomTftpMaxReadFileBytes   = (16u * 1024u * 1024u),
 	kIOQcomTftpMaxBlockSize       = 7680u,             /* Fits comfortably in 16 KiB QRTR MTU */
 	kIOQcomTftpMaxWindow          = 10u,
 	kIOQcomTftpSessionTimeoutUs   = 30000000u,         /* 30 s stale transfer expiry */
 	kIOQcomTftpMaxRejectLogs      = 16u,               /* W0: rate-limited rejected path logs */
+	kIOQcomTftpMaxOptIgnoreLogs   = 8u,                /* B0: rate-limited ignored opt logs */
 };
 
 struct IOQcomP3Snapshot {
@@ -163,9 +165,11 @@ protected:
 	};
 
 	struct TftpScratchFile {
-		const char *path;
+		char        path[kIOQcomTftpMaxScratchPath];
 		uint8_t    *data;
+		uint32_t    cap;
 		uint32_t    size;
+		bool        used;
 		bool        exists;
 		bool        writing;
 	};
@@ -274,6 +278,7 @@ protected:
 	uint32_t           fTftpWrites;
 	uint32_t           fTftpErrors;
 	uint32_t           fTftpRejectLogged;
+	uint32_t           fTftpOptIgnoredLogged;
 	uint32_t           fTftpRrqLogged;
 	TftpScratchFile    fTftpScratch[kIOQcomTftpScratchCount];
 	TftpSession        fTftpSessions[kIOQcomTftpMaxSessions];

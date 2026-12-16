@@ -21,6 +21,7 @@
 #if !defined(SWEET_PIL_HOST_TEST)
 extern "C" void sweet_log_flush_now(void);
 #include "IOQcomQMI.h"
+#include "IOQcomBasebandProbe.h"
 #include "IOQcomModemServices.h"
 #endif
 #define SWEET_LOG_SINK IOLog
@@ -1480,6 +1481,9 @@ IOQcomPIL::logPostBootDiscovery(uint32_t subsysIdx)
 
 	if (isModem && dmsFound) {
 		(void)queryModemDms(dmsNode, dmsPort);
+		if (fBbMode >= 1u) {
+			(void)probeModemBasebandB0(dmsNode, dmsPort);
+		}
 	}
 #if !defined(SWEET_PIL_HOST_TEST)
 	if (isModem && fModemServices) {
@@ -1590,6 +1594,268 @@ IOQcomPIL::queryModemDms(uint32_t dmsNode, uint32_t dmsPort)
 	    macRc, macValid ? 1u : 0u, (unsigned)macQmiErr,
 	    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 	return (revRc == kIOReturnSuccess || modelRc == kIOReturnSuccess) ? kIOReturnSuccess : revRc;
+#else
+	(void)dmsNode; (void)dmsPort;
+	return kIOReturnSuccess;
+#endif
+}
+
+IOReturn
+IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort)
+{
+#if !defined(SWEET_PIL_HOST_TEST)
+	IOQcomQRTR *qrtr = IOQcomQRTR::copyController();
+	if (!qrtr) return kIOReturnNotReady;
+
+	struct PdcIndWaiter {
+		IOLock  *lock;
+		uint16_t wantMsg;
+		bool     got;
+		uint32_t len;
+		uint8_t *buf;
+		uint32_t cap;
+	};
+	static constexpr uint32_t kRespCap = 1024u;
+	uint8_t *resp = (uint8_t *)IOMallocData(kRespCap);
+	uint8_t *indBuf = (uint8_t *)IOMallocData(kRespCap);
+	IOLock *indLock = IOLockAlloc();
+	if (!resp || !indBuf || !indLock) {
+		if (resp) IOFreeData(resp, kRespCap);
+		if (indBuf) IOFreeData(indBuf, kRespCap);
+		if (indLock) IOLockFree(indLock);
+		qrtr->release();
+		return kIOReturnNoMemory;
+	}
+
+	PdcIndWaiter waiter = { indLock, 0u, false, 0u, indBuf, kRespCap };
+	auto onInd = [](void *ctx, uint32_t srcNode, uint32_t srcPort,
+	    uint16_t msgId, const uint8_t *tlvData, uint32_t tlvLen) {
+		(void)srcNode; (void)srcPort;
+		PdcIndWaiter *w = (PdcIndWaiter *)ctx;
+		if (!w || !w->lock) return;
+		IOLockLock(w->lock);
+		if (w->wantMsg != 0u && msgId == w->wantMsg && !w->got) {
+			uint32_t cp = (tlvLen <= w->cap) ? tlvLen : w->cap;
+			if (cp > 0u && tlvData) memcpy(w->buf, tlvData, cp);
+			w->len = cp;
+			w->got = true;
+			IOLockWakeup(w->lock, w, false);
+		}
+		IOLockUnlock(w->lock);
+	};
+
+	/* 1) DMS (2:1) GET_DEVICE_SERIAL_NUMBERS (0x0025): IMEI / MEID / SVN. */
+	{
+		IOQcomQmiClient dmsCli;
+		IOReturn orc = dmsCli.open(qrtr);
+		IOQcomBbDmsSerials ser;
+		memset(&ser, 0, sizeof(ser));
+		uint32_t rlen = 0u;
+		IOReturn qrc = (orc == kIOReturnSuccess)
+		    ? dmsCli.sendRequestSync(dmsNode, dmsPort, kIOQcomDmsGetSerialNumbers,
+		          NULL, 0u, resp, kRespCap, &rlen, 3000u)
+		    : orc;
+		if (qrc == kIOReturnSuccess) (void)ioQcomBbDecodeDmsSerials(resp, rlen, &ser);
+		dmsCli.close();
+		char mImei[16], mMeid[16];
+		ioQcomBbMaskId(ser.imei, mImei, sizeof(mImei));
+		ioQcomBbMaskId(ser.meid, mMeid, sizeof(mMeid));
+		SWEET_LOG_INFO(
+		    "SWEET BB: planID=B0 phase=dms-serials rc=%d ok=%u err=%u imei=%s(len=%u) meid=%s svn=%s\n",
+		    qrc, ser.ok ? 1u : 0u, (unsigned)ser.qmiErr,
+		    mImei, (unsigned)strlen(ser.imei), mMeid, ser.svn[0] ? ser.svn : "-");
+	}
+
+	/* 2) UIM (11:1) GET_SLOT_STATUS (0x0047), GET_CARD_STATUS (0x002f),
+	 *    and if card present: read-only EF_ICCID (0x2FE2) + EF_IMSI (0x6F07). */
+	uint32_t uimNode = 0u, uimPort = 0u;
+	if (qrtr->findService(kIOQcomBbSvcUim, 0u, 0u, &uimNode, &uimPort, NULL) == kIOReturnSuccess) {
+		IOQcomQmiClient uimCli;
+		IOReturn orc = uimCli.open(qrtr);
+		IOQcomBbUimSlotStatus sl;
+		IOQcomBbUimCardStatus cs;
+		memset(&sl, 0, sizeof(sl));
+		memset(&cs, 0, sizeof(cs));
+		cs.primaryGw = 0xffffu;
+		cs.secondaryGw = 0xffffu;
+
+		uint32_t rlen = 0u;
+		IOReturn slRc = (orc == kIOReturnSuccess)
+		    ? uimCli.sendRequestSync(uimNode, uimPort, kIOQcomUimGetSlotStatus,
+		          NULL, 0u, resp, kRespCap, &rlen, 3000u)
+		    : orc;
+		if (slRc == kIOReturnSuccess) (void)ioQcomBbDecodeUimSlotStatus(resp, rlen, &sl);
+
+		rlen = 0u;
+		IOReturn csRc = (orc == kIOReturnSuccess)
+		    ? uimCli.sendRequestSync(uimNode, uimPort, kIOQcomUimGetCardStatus,
+		          NULL, 0u, resp, kRespCap, &rlen, 3000u)
+		    : orc;
+		if (csRc == kIOReturnSuccess) (void)ioQcomBbDecodeUimCardStatus(resp, rlen, &cs);
+
+		SWEET_LOG_INFO(
+		    "SWEET BB: planID=B0 phase=uim-status sl-rc=%d pslots=%u pcard=%u/%u cs-rc=%d slots=%u pres=%#x pgw=%#x app=%u/%u perso=%u/%u\n",
+		    slRc, (unsigned)sl.physicalSlots, (unsigned)sl.cardState[0], (unsigned)sl.cardState[1],
+		    csRc, (unsigned)cs.slotCount, (unsigned)cs.presentMask, (unsigned)cs.primaryGw,
+		    (unsigned)cs.usimAppType, (unsigned)cs.usimAppState,
+		    (unsigned)cs.usimPersoState, (unsigned)cs.usimPersoFeat);
+
+		bool cardPresent = ((cs.presentMask & 0x0fu) != 0u) || (sl.cardState[0] == 1u);
+		if (orc == kIOReturnSuccess && cardPresent) {
+			/* EF_ICCID (0x2FE2) via MF 3F00, fallback to slot-status ICCID. */
+			char iccid[24] = "";
+			uint16_t iccErr = 0u;
+			IOReturn iccRc = kIOReturnNotFound;
+			static const uint8_t kMfPath[2] = { 0x00u, 0x3fu };
+			uint8_t reqBuf[48];
+			uint8_t iccSession = (cs.primaryGw != 0xffffu) ? 0u : 6u; /* 0=PRIMARY_GW, 6=CARD_ON_SLOT_1 */
+			uint32_t reqLen = ioQcomBbBuildUimReadTransparentReq(
+			    iccSession, NULL, 0u, 0x2fe2u, kMfPath, 2u, reqBuf, sizeof(reqBuf));
+			if (reqLen > 0u) {
+				rlen = 0u;
+				iccRc = uimCli.sendRequestSync(uimNode, uimPort, kIOQcomUimReadTransparent,
+				    reqBuf, reqLen, resp, kRespCap, &rlen, 3000u);
+				uint8_t ef[16];
+				uint32_t efLen = 0u;
+				if (iccRc == kIOReturnSuccess &&
+				    ioQcomBbDecodeUimReadContent(resp, rlen, ef, sizeof(ef), &efLen, &iccErr)) {
+					(void)ioQcomBbDecodeIccidBcd(ef, efLen, iccid, sizeof(iccid));
+				}
+			}
+			if (!iccid[0] && sl.iccidRawLen > 0u) {
+				(void)ioQcomBbDecodeIccidBcd(sl.iccidRaw, sl.iccidRawLen, iccid, sizeof(iccid));
+			}
+
+			/* EF_IMSI (0x6F07) via ADF 3F00/7FFF. */
+			char imsi[20] = "", mccmnc[8] = "-";
+			uint16_t imsiErr = 0u;
+			IOReturn imsiRc = kIOReturnNotFound;
+			static const uint8_t kAdfPath[4] = { 0x00u, 0x3fu, 0xffu, 0x7fu };
+			uint8_t imsiSess = (cs.primaryGw != 0xffffu) ? 0u : 4u; /* 0=PRIMARY_GW, 4=NONPROV_SLOT_1 */
+			const uint8_t *aidPtr = (imsiSess == 4u && cs.usimAidLen > 0u) ? cs.usimAid : NULL;
+			uint8_t aidLen = (aidPtr) ? cs.usimAidLen : 0u;
+			reqLen = ioQcomBbBuildUimReadTransparentReq(
+			    imsiSess, aidPtr, aidLen, 0x6f07u, kAdfPath, 4u, reqBuf, sizeof(reqBuf));
+			if (reqLen > 0u) {
+				rlen = 0u;
+				imsiRc = uimCli.sendRequestSync(uimNode, uimPort, kIOQcomUimReadTransparent,
+				    reqBuf, reqLen, resp, kRespCap, &rlen, 3000u);
+				uint8_t ef[16];
+				uint32_t efLen = 0u;
+				if (imsiRc == kIOReturnSuccess &&
+				    ioQcomBbDecodeUimReadContent(resp, rlen, ef, sizeof(ef), &efLen, &imsiErr)) {
+					(void)ioQcomBbDecodeImsiBcd(ef, efLen, imsi, sizeof(imsi), mccmnc, sizeof(mccmnc));
+				}
+			}
+			char mIccid[16], mImsi[16];
+			ioQcomBbMaskId(iccid, mIccid, sizeof(mIccid));
+			ioQcomBbMaskId(imsi, mImsi, sizeof(mImsi));
+			SWEET_LOG_INFO(
+			    "SWEET BB: planID=B0 phase=uim-sim icc-rc=%d/%u iccid=%s(len=%u) imsi-rc=%d/%u mccmnc=%s imsi=%s\n",
+			    iccRc, (unsigned)iccErr, mIccid, (unsigned)strlen(iccid),
+			    imsiRc, (unsigned)imsiErr, mccmnc, mImsi);
+		}
+		uimCli.close();
+	} else {
+		SWEET_LOG_WARN("SWEET BB: planID=B0 phase=uim-status detail=svc-not-found\n");
+	}
+
+	/* 3) PDC (34:1) GET_SELECTED_CONFIG (0x0022, SM8150 TLV 0x11=0) + LIST_CONFIGS (0x0024). */
+	uint32_t pdcNode = 0u, pdcPort = 0u;
+	if (qrtr->findService(kIOQcomBbSvcPdc, 0u, 0u, &pdcNode, &pdcPort, NULL) == kIOReturnSuccess) {
+		IOQcomQmiClient pdcCli;
+		if (pdcCli.open(qrtr, onInd, &waiter) == kIOReturnSuccess) {
+			auto waitInd = [&](uint16_t msgId, uint32_t timeoutMs, uint32_t *lenOut) -> bool {
+				*lenOut = 0u;
+				AbsoluteTime dl;
+				clock_interval_to_deadline(timeoutMs, kMillisecondScale, &dl);
+				IOLockLock(indLock);
+				while (!waiter.got) {
+					int wr = IOLockSleepDeadline(indLock, &waiter, dl, THREAD_UNINT);
+					if (wr == THREAD_TIMED_OUT) break;
+				}
+				bool ok = waiter.got && waiter.wantMsg == msgId;
+				if (ok) *lenOut = waiter.len;
+				waiter.wantMsg = 0u;
+				waiter.got = false;
+				IOLockUnlock(indLock);
+				return ok;
+			};
+
+			/* SW selected config (sub 0) */
+			uint8_t reqBuf[32];
+			uint32_t reqLen = ioQcomBbBuildPdcGetSelectedReq(
+			    kIOQcomPdcConfigTypeSw, 1u, 0u, reqBuf, sizeof(reqBuf));
+			IOLockLock(indLock);
+			waiter.wantMsg = kIOQcomPdcGetSelected;
+			waiter.got = false;
+			waiter.len = 0u;
+			IOLockUnlock(indLock);
+			uint32_t rlen = 0u;
+			IOReturn selRc = pdcCli.sendRequestSync(pdcNode, pdcPort, kIOQcomPdcGetSelected,
+			    reqBuf, reqLen, resp, kRespCap, &rlen, 3000u);
+			IOQcomBbPdcSelected pdcSel;
+			memset(&pdcSel, 0, sizeof(pdcSel));
+			uint32_t indLen = 0u;
+			bool gotSelInd = (selRc == kIOReturnSuccess) && waitInd(kIOQcomPdcGetSelected, 2000u, &indLen);
+			if (gotSelInd) (void)ioQcomBbDecodePdcSelectedInd(indBuf, indLen, &pdcSel);
+
+			/* List resident SW configs */
+			reqLen = ioQcomBbBuildPdcListReq(2u, 16u, kIOQcomPdcConfigTypeSw, reqBuf, sizeof(reqBuf));
+			IOLockLock(indLock);
+			waiter.wantMsg = kIOQcomPdcListConfigs;
+			waiter.got = false;
+			waiter.len = 0u;
+			IOLockUnlock(indLock);
+			rlen = 0u;
+			IOReturn lstRc = pdcCli.sendRequestSync(pdcNode, pdcPort, kIOQcomPdcListConfigs,
+			    reqBuf, reqLen, resp, kRespCap, &rlen, 3000u);
+			IOQcomBbPdcList pdcLst;
+			memset(&pdcLst, 0, sizeof(pdcLst));
+			indLen = 0u;
+			bool gotLstInd = (lstRc == kIOReturnSuccess) && waitInd(kIOQcomPdcListConfigs, 2000u, &indLen);
+			if (gotLstInd) (void)ioQcomBbDecodePdcListInd(indBuf, indLen, &pdcLst);
+
+			pdcCli.close();
+			char actHex[20], firstHex[20];
+			ioQcomBbFormatHex(pdcSel.activeId, (pdcSel.activeLen > 8u) ? 8u : pdcSel.activeLen, actHex, sizeof(actHex));
+			ioQcomBbFormatHex(pdcLst.firstId, (pdcLst.firstLen > 8u) ? 8u : pdcLst.firstLen, firstHex, sizeof(firstHex));
+			SWEET_LOG_INFO(
+			    "SWEET BB: planID=B0 phase=pdc-sw sel-rc=%d ind=%u err=%u active=%u(%s) pend=%u list-rc=%d ind=%u cnt=%u more=%u first=%s\n",
+			    selRc, gotSelInd ? 1u : 0u, (unsigned)pdcSel.indErr,
+			    pdcSel.hasActive ? 1u : 0u, actHex[0] ? actHex : "-",
+			    pdcSel.hasPending ? 1u : 0u, lstRc, gotLstInd ? 1u : 0u,
+			    (unsigned)pdcLst.count, (unsigned)pdcLst.moreAvailable,
+			    firstHex[0] ? firstHex : "-");
+		}
+	}
+
+	/* 4) NAS (3:1) GET_SERVING_SYSTEM (0x0024): confirm zero-RF offline/LPM baseline. */
+	uint32_t nasNode = 0u, nasPort = 0u;
+	if (qrtr->findService(kIOQcomBbSvcNas, 0u, 0u, &nasNode, &nasPort, NULL) == kIOReturnSuccess) {
+		IOQcomQmiClient nasCli;
+		IOReturn orc = nasCli.open(qrtr);
+		IOQcomBbNasServing nas;
+		memset(&nas, 0, sizeof(nas));
+		uint32_t rlen = 0u;
+		IOReturn nrc = (orc == kIOReturnSuccess)
+		    ? nasCli.sendRequestSync(nasNode, nasPort, kIOQcomNasGetServingSystem,
+		          NULL, 0u, resp, kRespCap, &rlen, 3000u)
+		    : orc;
+		if (nrc == kIOReturnSuccess) (void)ioQcomBbDecodeNasServingSystem(resp, rlen, &nas);
+		nasCli.close();
+		SWEET_LOG_INFO(
+		    "SWEET BB: planID=B0 phase=nas-serving rc=%d ok=%u err=%u reg=%u cs=%u ps=%u rif=%u\n",
+		    nrc, nas.ok ? 1u : 0u, (unsigned)nas.qmiErr,
+		    (unsigned)nas.regState, (unsigned)nas.csAttach,
+		    (unsigned)nas.psAttach, (unsigned)nas.radioIf);
+	}
+
+	IOFreeData(resp, kRespCap);
+	IOFreeData(indBuf, kRespCap);
+	IOLockFree(indLock);
+	qrtr->release();
+	return kIOReturnSuccess;
 #else
 	(void)dmsNode; (void)dmsPort;
 	return kIOReturnSuccess;
@@ -2366,7 +2632,10 @@ IOQcomPIL::start(IOService *provider)
 	(void)PE_parse_boot_argn("sweetpil", &mode, sizeof(mode));
 	uint32_t p3Mode = 1u;
 	(void)PE_parse_boot_argn("sweetp3", &p3Mode, sizeof(p3Mode));
+	uint32_t bbMode = 1u;
+	(void)PE_parse_boot_argn("sweetbb", &bbMode, sizeof(bbMode));
 	fMode = mode;
+	fBbMode = bbMode;
 	fP3Enabled = (p3Mode != 0u);
 	if (mode == 0u) {
 		SWEET_LOG_INFO("SWEET PIL: planID=P0 phase=start result=0 detail=boot-arg-disabled writes=0\n");
