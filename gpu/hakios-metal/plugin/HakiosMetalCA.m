@@ -1590,16 +1590,23 @@ hm_ca_nearest(NSString *frag)
 	if (w == nil) {
 		return nil;
 	}
-	/* Input matching rules verified against QuartzCore AIR LLVM IR:
+	/* Input matching rules verified against QuartzCore AIR LLVM IR & real MH2LM silicon:
 	 *  - M1 suffix (e.g. IsrcM1) reads MRT [[color(1)]] with NO texture sample, whereas non-M1
 	 *    (Isrc) samples texture slot 3! Never mix M1 with non-M1 (fixes TimgA3Xhf_IsrcM1 ->
 	 *    TimgA3Xhfcx_IsrcM1 so WebKit.GPU reads color(1) instead of stale Bing wallpaper!).
+	 *  - Same 4-char base input family (e.g. Isrc <-> IsrcCcl, Igrn <-> IgrnCcl, Isrg <-> IsrgCcl,
+	 *    Isup <-> IsupCcl) keeps the exact same data source and channel swizzle.
 	 *  - Isrg is 2-channel RG8Unorm (LA88) swizzled .rrrg -> alpha is channel .g (index 1)!
 	 *    On alpha-only blend/material ops (Bvcm/Bdso/Bpld/Bpll), Igrn (.gggg, channel 1) is
 	 *    bit-for-bit identical to Isrg, whereas Isrc/Ialp read .a = 1.0 everywhere (which
 	 *    painted Safari's bottom toolbar backdrop solid dark gray-black!).
-	 *  - Prefer same 4-char base channel (e.g. Igrn -> IgrnCcl over Ialp).
-	 *  - Prefer analytic SDF pairs (Isqr <-> Icir) over sampled Ialp. */
+	 *  - NEVER substitute across incompatible input families (return -1 -> compile QuartzCore's
+	 *    own specialized shader and cache its ir3 binary on disk):
+	 *      * Icir -> Ialp turned SpringBoard jiggle-mode (-) badges (TcimBdsoA2Xhf_Icir) into
+	 *        solid black square cutouts!
+	 *      * Igrn -> Ialp turned SpringBoard's top-right Done text (TcimBcbnA2Xhf_Igrn) into a
+	 *        solid black rectangle!
+	 *      * Isqr -> Icir distorted rounded-rect SDFs into circles! */
 	NSInteger (^inputCost)(NSString *, NSArray *, NSArray *) = ^NSInteger(NSString *wantB, NSArray *wantIn, NSArray *haveIn) {
 		if ([wantIn count] != [haveIn count]) return -1;
 		BOOL alphaOnlyBlend = [wantB isEqualToString:@"Bvcm"] || [wantB isEqualToString:@"Bdso"] ||
@@ -1615,14 +1622,8 @@ hm_ca_nearest(NSString *frag)
 				c += 15 + lenDiff;
 			} else if (alphaOnlyBlend && [wi hasPrefix:@"Isrg"] && [hi hasPrefix:@"Igrn"]) {
 				c += 12 + lenDiff;
-			} else if (alphaOnlyBlend && [wi hasPrefix:@"Isrg"] &&
-			           ([hi hasPrefix:@"Isrc"] || [hi hasPrefix:@"Ialp"])) {
-				c += 250 + lenDiff;
-			} else if (([wi hasPrefix:@"Isqr"] && [hi hasPrefix:@"Icir"]) ||
-			           ([wi hasPrefix:@"Icir"] && [hi hasPrefix:@"Isqr"])) {
-				c += 25 + lenDiff;
 			} else {
-				c += 100 + lenDiff;
+				return -1;
 			}
 		}
 		return c;
@@ -1717,7 +1718,7 @@ hm_ca_nearest(NSString *frag)
 			           [[wantT substringToIndex:2] isEqualToString:[haveT substringToIndex:2]]) {
 				cost += 100; /* same T family: e.g. Tvdk -> Tvcm */
 			} else {
-				cost += 300;
+				continue; /* NEVER swap across incompatible T families (e.g. Timg -> Tcim turns images into solid fills) */
 			}
 			NSString *wantFlags = part(w, 7, want), *haveFlags = part(h, 7, have);
 			NSArray *wantIn = [part(w, 8, want) componentsSeparatedByString:@"_"], *haveIn = [part(h, 8, have) componentsSeparatedByString:@"_"];

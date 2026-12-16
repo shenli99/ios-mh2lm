@@ -23,6 +23,7 @@
 #include <thread>
 #include <algorithm>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "hakios-metal/compute.hpp"
@@ -173,6 +174,7 @@ public:
     const std::string& gmemRefusal() const { return gmemWhy_; }
     // the words recorded so far (what the command processor will read)
     size_t streamWords() const { return stream_.words().size(); }
+    const std::vector<uint32_t>& streamData() const { return stream_.words(); }
     std::vector<PassTime> passTimes() const;
     // why profiled pass I of a draw was drawn in sysmem ("" for a GMEM pass, or one not profiled); valid while the buffer lives
     const char* passSysmemWhy(size_t i) const { return i < profiled_.size() ? profiled_[i].sysmemWhy.c_str() : ""; }
@@ -286,10 +288,23 @@ private:
         uint64_t kind = 0;          // render::tuneKeyOf the pass and its ordinal in the buffer among passes of that kind
         uint32_t ordinal = 0, draws = 0;
         bool lastFetched = false;   // the last draw read its attachments (render::encodeInPass's AFTER_FETCH for the next)
+        bool wroteUche = false;     // a draw in this pass wrote through UCHE (SSBO/image/visibility)
     };
     void closePass();
+    bool flushDirtyCcu(bool color, bool depth, bool cacheFlush, bool invalidateUche, std::string* why, bool forceColor = false);
+    void flushForSubmit();
     void useAttachments(const RenderPass& pass);
     std::unique_ptr<OpenPass> open_;
+    // Sysmem pass state persistence across consecutive 3D passes inside one command buffer:
+    // avoids redundant batchStart (kStaticState + WFI) and per-pass CCU/UCHE full-drain stalls
+    // when passes write disjoint textures with no RAW hazard; always flushed on RAW, Clear, GMEM,
+    // blit/clear/compute/buffer-copy, append, and before submit.
+    bool hwSysmemInit_ = false;
+    bool needEndCacheFlush_ = false;
+    bool dirtyLrz_ = false;
+    std::unordered_set<uint32_t> dirtyColorBos_;
+    std::unordered_set<uint32_t> dirtyDepthBos_;
+    uint32_t flushSeq_ = 0;
     // A piece of a larger buffer, for a draw's or a dispatch's table and a program's words. A buffer of its own for each
     // was three requests to the kernel for every draw, which on the phone cost about 200 us a draw (probe 9r) while the
     // GPU spent 3 us on it. A piece is the command buffer's: written once, used for writing, kept until completion.
@@ -300,6 +315,7 @@ private:
         uint8_t* contents() const { return static_cast<uint8_t*>(buffer->contents()) + offset; }
     };
     bool piece(uint64_t bytes, Piece* out, std::string* why);
+    Piece flushPiece_;
     std::shared_ptr<Buffer> slab_;
     uint64_t slabUsed_ = 0;
     std::vector<std::shared_ptr<Buffer>> slabs_;   // every slab this buffer took, given back to the queue when it is done

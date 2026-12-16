@@ -5768,3 +5768,107 @@ TEST(a_visibility_stream_overflow_turns_the_binning_off) {
     CHECK_EQ(coordsWrong(*t), 0u);
     CHECK_EQ(r.fake->stats().faults, 0u);
 }
+
+// Persistent sysmem batch state & lazy CCU/UCHE flush across consecutive passes:
+//  1) Disjoint sysmem passes skip redundant batchStart (RB_CCU_CNTL) and mid-CB CCU flushes.
+//  2) Back-to-back producer -> consumer (Pass 1 writes T1, Pass 2 immediately samples T1) MUST
+//     emit PC_CCU_FLUSH_COLOR_TS + CACHE_INVALIDATE + HLSQ_INVALIDATE_CMD + WFI between the passes
+//     (regression test for Safari black toolbar backdrop & SpringBoard jiggle-mode flicker!).
+//  3) blitInto() resets hwSysmemInit_ so the next 3D pass re-runs batchStart (CACHE_INVALIDATE + WFI).
+TEST(sysmem_batch_state_and_producer_consumer_ccu_flush) {
+    Rig r;
+    auto t1 = target(r, 64, 64, kTextureUsageRenderTarget | kTextureUsageRead);
+    auto t2 = target(r, 64, 64, kTextureUsageRenderTarget | kTextureUsageRead);
+    Sampler smp = nearestClamp();
+
+    auto countPackets = [](const std::vector<uint32_t>& w, uint32_t& ccuCntl, uint32_t& ccuFlush, uint32_t& cacheInv, uint32_t& hlsqInv) {
+        ccuCntl = ccuFlush = cacheInv = hlsqInv = 0;
+        for (size_t i = 0; i < w.size();) {
+            pm4::Header h = pm4::decode(w[i]);
+            if (h.kind == pm4::Header::kRegisters) {
+                for (uint32_t k = 0; k < h.count; k++) {
+                    if (h.reg + k == a6xx::REG_A6XX_RB_CCU_CNTL) ccuCntl++;
+                    if (h.reg + k == a6xx::REG_A6XX_HLSQ_INVALIDATE_CMD) hlsqInv++;
+                }
+            } else if (h.kind == pm4::Header::kCommand && h.opcode == a6xx::CP_EVENT_WRITE && h.count >= 1) {
+                uint32_t ev = w[i + 1] & 0xffu;
+                if (ev == a6xx::PC_CCU_FLUSH_COLOR_TS) ccuFlush++;
+                if (ev == a6xx::CACHE_INVALIDATE) cacheInv++;
+            }
+            i += 1 + h.count;
+        }
+    };
+
+    render::Options sysOpt;
+    sysOpt.gmem = false;
+
+    // Case 1: two disjoint LoadAction::kLoad sysmem passes -> 1 RB_CCU_CNTL, 1 PC_CCU_FLUSH_COLOR_TS (submit).
+    {
+        RenderPass p1, p2;
+        p1.color0 = t1.get();
+        p1.load = LoadAction::kLoad;
+        p2.color0 = t2.get();
+        p2.load = LoadAction::kLoad;
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->draw(flatProgram(), p1, wholeDraw(3, 64, 64), Bindings{}, Bindings{}, sysOpt));
+        CHECK(cb->draw(flatProgram(), p2, wholeDraw(3, 64, 64), Bindings{}, Bindings{}, sysOpt));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        uint32_t ccuCntl, ccuFlush, cacheInv, hlsqInv;
+        countPackets(cb->streamData(), ccuCntl, ccuFlush, cacheInv, hlsqInv);
+        CHECK_EQ(ccuCntl, 1u);
+        CHECK_EQ(ccuFlush, 1u);
+        CHECK_EQ(cacheInv, 1u);
+    }
+
+    // Case 2: back-to-back producer -> consumer (Pass 1 writes t1, Pass 2 immediately samples t1).
+    {
+        RenderPass p1, p2;
+        p1.color0 = t1.get();
+        p1.load = LoadAction::kLoad;
+        p2.color0 = t2.get();
+        p2.load = LoadAction::kLoad;
+        Bindings fsb;
+        fsb.textures = {t1.get()};
+        fsb.samplers = {&smp};
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->draw(flatProgram(), p1, wholeDraw(3, 64, 64), Bindings{}, Bindings{}, sysOpt));
+        CHECK(cb->draw(texProgram(), p2, wholeDraw(6, 64, 64), Bindings{}, fsb, sysOpt));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        uint32_t ccuCntl, ccuFlush, cacheInv, hlsqInv;
+        countPackets(cb->streamData(), ccuCntl, ccuFlush, cacheInv, hlsqInv);
+        CHECK_EQ(ccuCntl, 1u);    // Pass 2 reused sysmem batch state
+        CHECK_EQ(ccuFlush, 2u);   // 1 RAW flush between Pass 1 & Pass 2 + 1 submit flush
+        CHECK_EQ(cacheInv, 2u);   // 1 initial batchStart + 1 RAW CACHE_INVALIDATE
+        CHECK_EQ(hlsqInv, 4u);    // 1 batchStart + 1 RAW HLSQ_INVALIDATE_CMD + 2 draws
+    }
+
+    // Case 3: blitInto resets hwSysmemInit_ so the following 3D pass invalidates UCHE via batchStart.
+    {
+        RenderPass p1, p2;
+        p1.color0 = t1.get();
+        p1.load = LoadAction::kLoad;
+        p2.color0 = t1.get();
+        p2.load = LoadAction::kLoad;
+        Bindings fsb;
+        fsb.textures = {t2.get()};
+        fsb.samplers = {&smp};
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->draw(flatProgram(), p1, wholeDraw(3, 64, 64), Bindings{}, Bindings{}, sysOpt));
+        CHECK(cb->blit(*t1, 0, {0, 0, 64, 64}, *t2, 0, {0, 0, 64, 64}, false, sysOpt));
+        CHECK(cb->draw(texProgram(), p2, wholeDraw(6, 64, 64), Bindings{}, fsb, sysOpt));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        uint32_t ccuCntl, ccuFlush, cacheInv, hlsqInv;
+        countPackets(cb->streamData(), ccuCntl, ccuFlush, cacheInv, hlsqInv);
+        CHECK(ccuCntl >= 3u);     // Pass 1 + blit + Pass 2 full batchStart
+        CHECK(cacheInv >= 3u);    // Pass 1 + RAW before blit + blit + Pass 2 batchStart
+    }
+}

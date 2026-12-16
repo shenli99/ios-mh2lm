@@ -2170,6 +2170,34 @@ bool encodeBegin(pm4::Stream& stream, const RenderPass& pass, uint64_t table, ui
 
 void encodeEnd(pm4::Stream& stream, const RenderPass& pass, uint64_t table, const Options& o) { passTail(stream, table, o, pass.depth != nullptr); }
 
+void encodeFlush(pm4::Stream& stream, uint64_t flushTable, uint32_t seq, bool color, bool depth, bool lrz, bool cacheFlush, bool invalidateUche) {
+    if (!color && !depth && !lrz && !cacheFlush && !invalidateUche) {
+        return;
+    }
+    stream.waitForIdle();
+    // Space each timestamp slot by 16 bytes so hardware writes never overlap.
+    if (color) {
+        eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, flushTable + 0, seq, false);
+        waitForWord(stream, flushTable + 0, seq);
+    }
+    if (depth) {
+        eventTimestamp(stream, PC_CCU_FLUSH_DEPTH_TS, flushTable + 16, seq, false);
+        waitForWord(stream, flushTable + 16, seq);
+    }
+    if (lrz) {
+        event(stream, LRZ_FLUSH);
+    }
+    if (cacheFlush) {
+        eventTimestamp(stream, CACHE_FLUSH_TS, flushTable + 32, seq, false);
+        waitForWordAtLeast(stream, flushTable + 32, seq);
+    }
+    if (invalidateUche) {
+        event(stream, CACHE_INVALIDATE);
+        reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD, hlsqInvalidateCmdAll());
+        stream.waitForIdle();
+    }
+}
+
 namespace {
 uint32_t alignUp(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 uint32_t divUp(uint32_t v, uint32_t d) { return (v + d - 1) / d; }
@@ -2877,8 +2905,38 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         gmemWhy_ = gmemWhy;
         joins = false;
     }
+    const bool fastSysmem = options.batchStart && options.ccuCntl && options.tailCcuFlush &&
+                            options.tailCacheFlush && !options.tailRbDone && !options.tailTimestampBit;
     if (!joins) {
         closePass();
+    }
+    // Check if any input texture/buffer/index/indirect/fbRead touches a BO still dirty in sysmem CCU.
+    // MUST run AFTER closePass() so a back-to-back producer -> consumer pair (Pass N writes X,
+    // Pass N+1 immediately samples X, e.g. Safari toolbar backdrop / SpringBoard jiggle layers)
+    // sees Pass N's BOs in dirtyColorBos_/dirtyDepthBos_ and flushes CCU + invalidates UCHE/HLSQ!
+    bool rawColor = false, rawDepth = false;
+    if (!dirtyColorBos_.empty() || !dirtyDepthBos_.empty()) {
+        auto checkBo = [&](uint32_t handle) {
+            if (!rawColor && dirtyColorBos_.count(handle)) rawColor = true;
+            if (!rawDepth && dirtyDepthBos_.count(handle)) rawDepth = true;
+        };
+        for (const Bindings* b : {vsb, fsb}) {
+            for (const Texture* t : b->textures) {
+                if (t != nullptr && t->buffer() != nullptr) checkBo(t->buffer()->bo().handle());
+            }
+            for (const Binding& x : b->buffers) {
+                if (x.buffer != nullptr) checkBo(x.buffer->bo().handle());
+            }
+        }
+        if (program.fs.fbRead != 0) {
+            if (pass.color0 != nullptr && pass.color0->buffer() != nullptr) checkBo(pass.color0->buffer()->bo().handle());
+            for (uint32_t i = 0; i < kMaxColorOutputs - 1; i++) {
+                const Texture* t = pass.more[i].texture;
+                if (t != nullptr && t->buffer() != nullptr) checkBo(t->buffer()->bo().handle());
+            }
+        }
+        if (d.indexBuffer != nullptr) checkBo(d.indexBuffer->bo().handle());
+        if (d.indirect != nullptr) checkBo(d.indirect->bo().handle());
     }
     render::GmemPlan plan;
     bool gmem = false, dual = false;
@@ -2919,6 +2977,31 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
             gmem = queue_.preferGmem(tuneKey);
         }
     }
+    // Flush dirty CCU before opening a pass that needs Clear/GMEM/non-fastSysmem, or before any RAW read.
+    if (!joins) {
+        if (gmem || dual || !fastSysmem) {
+            rawColor = true;
+            rawDepth = true;
+        } else {
+            if (pass.color0 != nullptr && pass.load == LoadAction::kClear) rawColor = true;
+            for (uint32_t i = 0; i < kMaxColorOutputs - 1; i++) {
+                if (pass.more[i].texture != nullptr && pass.more[i].load == LoadAction::kClear) rawColor = true;
+            }
+            if ((pass.depth != nullptr && pass.depthLoad == LoadAction::kClear) ||
+                (pass.stencil != nullptr && pass.stencilLoad == LoadAction::kClear)) {
+                rawColor = true;
+                rawDepth = true;
+            }
+        }
+        if ((rawColor || rawDepth) && !flushDirtyCcu(rawColor, rawDepth, false, true, &why)) {
+            return fail(why);
+        }
+    } else if ((rawColor || rawDepth) && !open_->gmem) {
+        // Draw #2+ in an open sysmem pass samples a texture written by an earlier pass still in CCU.
+        if (!flushDirtyCcu(rawColor, rawDepth, false, true, &why)) {
+            return fail(why);
+        }
+    }
     Piece passTable;
     pm4::Stream head, body, headSys, bodySys;
     if (!joins) {
@@ -2933,8 +3016,14 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
                 if (t != nullptr && la == LoadAction::kClear && render::gmemClearWords(t->info(), cc, gmemClearWords_[i])) gmemClears_ |= 1u << i;
             }
         }
-        if (!render::encodeBegin(head, pass, passTable.gpuAddress(), passTable.contents(), &why, options, gmemClears_) ||
-            (dual && !render::encodeBegin(headSys, pass, passTable.gpuAddress(), passTable.contents(), &why, options))) {
+        render::Options sysBeginOpts = options;
+        if (fastSysmem && hwSysmemInit_) {
+            sysBeginOpts.batchStart = false;
+            sysBeginOpts.ccuCntl = false;
+        }
+        const render::Options& headOpts = gmem ? options : sysBeginOpts;
+        if (!render::encodeBegin(head, pass, passTable.gpuAddress(), passTable.contents(), &why, headOpts, gmemClears_) ||
+            (dual && !render::encodeBegin(headSys, pass, passTable.gpuAddress(), passTable.contents(), &why, sysBeginOpts))) {
             gmemClears_ = 0;
             return refuseWork(why);
         }
@@ -3035,6 +3124,17 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& pass, const D
         }
     }
     open_->lastFetched = program.fs.fbRead != 0;
+    if (program.vs.k.numSsbos != 0 || program.fs.k.numSsbos != 0 || d.visibilityMode != 0) {
+        open_->wroteUche = true;
+    }
+    for (const Stage* st : {&program.vs, &program.fs}) {
+        for (uint32_t i = 0; i < kMaxTextureSlots && i < st->k.numTextureSlots; i++) {
+            if (st->k.textures[i].kind == kTexImage) {
+                open_->wroteUche = true;
+                break;
+            }
+        }
+    }
     open_->draws++;
     pm4::Stream& into = open_->gmem ? open_->bodies : stream_;
     const bool timed = profileDraws_ && !open_->gmem && drawsProfiled_.size() < kMaxProfiledDraws;
@@ -3135,6 +3235,9 @@ bool CommandBuffer::blitInto(const Texture& src, uint32_t srcLevel, render::Blit
     }
     closePass();   // the copy reads what the draws before it wrote: their pass's tail first
     std::string why;
+    if (!flushDirtyCcu(true, true, false, true, &why)) {
+        return fail(why);
+    }
     // A copy of a level onto itself. Metal leaves it to the GPU, and an Apple GPU does it -- VectorKit (MapKit's snapshot
     // service) copies its glyph textures onto themselves, in place and shifted by part of their width. The rectangle onto
     // itself is nothing to do; overlapping ones go through a texture of their own, so the result is that of a memmove.
@@ -3166,6 +3269,10 @@ bool CommandBuffer::blitInto(const Texture& src, uint32_t srcLevel, render::Blit
     if (!render::encodeBlit(added, src, srcLevel, s, dst, dstLevel, d, linear, table.gpuAddress(), table.contents(), &why, options)) {
         return refuseWork(why);
     }
+    // encodeBlit writes dst via 2D blit + passTail without CACHE_INVALIDATE; force full batchStart
+    // (including CACHE_INVALIDATE + HLSQ_INVALIDATE_CMD + WFI) on the next 3D pass so TP never
+    // samples stale UCHE lines from the blitted destination (e.g. keyboard IOSurface / backdrop).
+    hwSysmemInit_ = false;
     counts_.copies++;
     stampStart(kPassCopy, d.w, d.h);
     appendStream(stream_, added);
@@ -3232,6 +3339,9 @@ bool CommandBuffer::append(CommandBuffer& other) {
     }
     closePass();         // each pass ends in its own stream: nothing of this one's continues into the other's
     other.closePass();
+    flushForSubmit();
+    other.flushForSubmit();
+    hwSysmemInit_ = false;
     appendStream(stream_, other.stream_);
     other.stream_ = pm4::Stream{};
     uses_.insert(uses_.end(), other.uses_.begin(), other.uses_.end());
@@ -3335,11 +3445,84 @@ void CommandBuffer::closePass() {
             profiled_.back().touched = uint8_t(open_->written | open_->read);
         }
     }
-    pm4::Stream tail;
-    render::encodeEnd(tail, open_->pass, open_->table, open_->options);
-    appendStream(stream_, tail);
+    if (open_->gmem) {
+        pm4::Stream tail;
+        render::encodeEnd(tail, open_->pass, open_->table, open_->options);
+        appendStream(stream_, tail);
+        hwSysmemInit_ = false;
+    } else {
+        const render::Options& o = open_->options;
+        const bool fastSysmem = o.batchStart && o.ccuCntl && o.tailCcuFlush &&
+                                o.tailCacheFlush && !o.tailRbDone && !o.tailTimestampBit;
+        if (fastSysmem) {
+            hwSysmemInit_ = true;
+            if (open_->pass.color0 != nullptr && open_->pass.color0->buffer() != nullptr) {
+                dirtyColorBos_.insert(open_->pass.color0->buffer()->bo().handle());
+            }
+            for (uint32_t i = 0; i < kMaxColorOutputs - 1; i++) {
+                const Texture* t = open_->pass.more[i].texture;
+                if (t != nullptr && t->buffer() != nullptr) {
+                    dirtyColorBos_.insert(t->buffer()->bo().handle());
+                }
+            }
+            if (open_->pass.depth != nullptr && open_->pass.depth->buffer() != nullptr) {
+                dirtyDepthBos_.insert(open_->pass.depth->buffer()->bo().handle());
+                if (o.tailLrzFlush) dirtyLrz_ = true;
+            }
+            if (open_->pass.stencil != nullptr && open_->pass.stencil->buffer() != nullptr) {
+                dirtyDepthBos_.insert(open_->pass.stencil->buffer()->bo().handle());
+            }
+            needEndCacheFlush_ = true;
+            if (open_->wroteUche) {
+                std::string why;
+                if (!flushDirtyCcu(false, false, true, true, &why)) {
+                    open_.reset();
+                    fail(why);
+                    return;
+                }
+            }
+        } else {
+            pm4::Stream tail;
+            render::encodeEnd(tail, open_->pass, open_->table, o);
+            appendStream(stream_, tail);
+            hwSysmemInit_ = false;
+        }
+    }
     stampEnd();
     open_.reset();
+}
+
+bool CommandBuffer::flushDirtyCcu(bool color, bool depth, bool cacheFlush, bool invalidateUche, std::string* why, bool forceColor) {
+    const bool doColor = (color && !dirtyColorBos_.empty()) || (forceColor && needEndCacheFlush_);
+    const bool doDepth = depth && !dirtyDepthBos_.empty();
+    const bool doLrz = doDepth && dirtyLrz_;
+    const bool doCache = cacheFlush && (needEndCacheFlush_ || doColor || doDepth);
+    if (!doColor && !doDepth && !doLrz && !doCache) {
+        return true;
+    }
+    if (flushPiece_.buffer == nullptr) {
+        if (!piece(256, &flushPiece_, why)) {
+            if (why != nullptr) *why = std::string("no memory for CCU flush timestamps: ") + *why;
+            return false;
+        }
+        std::memset(flushPiece_.contents(), 0, 256);
+    }
+    render::encodeFlush(stream_, flushPiece_.gpuAddress(), ++flushSeq_, doColor, doDepth, doLrz, doCache,
+                        invalidateUche && (doColor || doDepth || doCache));
+    if (doColor) dirtyColorBos_.clear();
+    if (doDepth) {
+        dirtyDepthBos_.clear();
+        dirtyLrz_ = false;
+    }
+    if (doCache) needEndCacheFlush_ = false;
+    return true;
+}
+
+void CommandBuffer::flushForSubmit() {
+    std::string why;
+    if (!flushDirtyCcu(true, true, true, false, &why, true)) {
+        fail(why);
+    }
 }
 
 bool CommandBuffer::clear(const RenderPass& pass, const render::Options& options) {
@@ -3348,6 +3531,9 @@ bool CommandBuffer::clear(const RenderPass& pass, const render::Options& options
     }
     closePass();
     std::string why;
+    if (!flushDirtyCcu(true, true, false, true, &why)) {
+        return fail(why);
+    }
     Piece table;
     if (!piece(render::kTableBytes, &table, &why)) {
         return fail(std::string("no memory for the pass's table: ") + why);
@@ -3356,6 +3542,9 @@ bool CommandBuffer::clear(const RenderPass& pass, const render::Options& options
     if (!render::encodeClear(added, pass, table.gpuAddress(), table.contents(), &why, options)) {
         return refuseWork(why);
     }
+    // encodeClear writes target via 2D clear + passTail without CACHE_INVALIDATE; force full
+    // batchStart on the next 3D pass so TP never samples stale UCHE lines from the cleared target.
+    hwSysmemInit_ = false;
     counts_.clears++;
     {
         const Texture* first = pass.color0 != nullptr ? pass.color0 : pass.depth;
