@@ -34,11 +34,6 @@ static IOPMPowerState kIOQcomGpiDmaPowerStates[kIOQcomGpiDmaPowerStateCount] = {
 	  kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }
 };
 
-class IOQcomGPIDMADevice : public IOService {
-	OSDeclareDefaultStructors(IOQcomGPIDMADevice);
-};
-OSDefineMetaClassAndStructors(IOQcomGPIDMADevice, IOService);
-
 OSDefineMetaClassAndStructors(IOQcomGPIDMA, IOService);
 IOQcomSingletonSlot<IOQcomGPIDMA> IOQcomGPIDMA::sSlot = { NULL, NULL };
 
@@ -983,52 +978,6 @@ IOQcomGPIDMA::resetChannels(void)
 	return rc;
 }
 
-IOReturn
-IOQcomGPIDMA::runG2LifecycleVerification(IOQcomGpiDmaG2Report *out)
-{
-	IOQcomGpiDmaG2Report rep;
-	memset(&rep, 0, sizeof(rep));
-
-	IOReturn openRc = openSe17I2c(&rep.openInfo);
-	if (openRc == kIOReturnSuccess) {
-		SWEET_LOG_INFO(
-		    "SWEET GPI: planID=G2 phase=open result=0 gpii=%u cb=%u smr=%u ev=%u ch0=%u ch1=%u err=%#x glob=%#x gfsr=%#x\n",
-		    rep.openInfo.gpii, rep.openInfo.cb, rep.openInfo.smr,
-		    rep.openInfo.evState, rep.openInfo.ch0State, rep.openInfo.ch1State,
-		    rep.openInfo.errorLog, rep.openInfo.globIrq, rep.openInfo.smmuGfsr);
-	}
-
-	IOReturn closeRc = closeSe17I2c(&rep.clocksRestored);
-	rep.deallocated = (closeRc == kIOReturnSuccess);
-
-	IOQcomSMMU *smmu = IOQcomSMMU::copyController();
-	if (smmu) {
-		IOQcomSmmuFaultStatus gfs;
-		if (smmu->queryGlobalFault(&gfs) == kIOReturnSuccess) {
-			rep.gfsrAfter = gfs.gfsr;
-		}
-		smmu->release();
-	}
-
-	IOLockLock(fLock);
-	rep.writes = fWriteCount;
-	IOLockUnlock(fLock);
-
-	IOReturn finalRc = (openRc != kIOReturnSuccess) ? openRc : closeRc;
-	if (finalRc == kIOReturnSuccess && (!rep.clocksRestored || rep.gfsrAfter != 0u)) {
-		finalRc = kIOReturnIOError;
-	}
-	rep.passed = (finalRc == kIOReturnSuccess);
-
-	SWEET_LOG_INFO(
-	    "SWEET GPI: planID=G2 phase=close result=%d dealloc=%u clk-rest=%u gfsr=%#x writes=%u\n",
-	    finalRc, rep.deallocated ? 1u : 0u, rep.clocksRestored ? 1u : 0u,
-	    rep.gfsrAfter, rep.writes);
-
-	if (out) *out = rep;
-	return finalRc;
-}
-
 /* ---- IOKit Power Plane (gIOPowerPlane) ---- */
 
 bool
@@ -1291,54 +1240,6 @@ IOQcomGPIDMA::free(void)
 	shutdown();
 	releaseResources();
 	IOService::free();
-}
-
-/* ---- Board Startup & G2 Verification ---- */
-
-int
-IOQcomGPIDMA::startPlatform(void)
-{
-	IOQcomGPIDMA *existing = IOQcomGPIDMA::copyController();
-	if (existing) {
-		existing->release();
-		return 0;
-	}
-	IOService *platform = IOService::getPlatform();
-	if (!platform) return -1;
-
-	IOQcomGPIDMADevice *nub = OSTypeAlloc(IOQcomGPIDMADevice);
-	if (!nub) return -1;
-	if (!nub->init()) {
-		nub->release();
-		return -1;
-	}
-	nub->setName("gpi-dma2");
-	if (!nub->attach(platform)) {
-		nub->release();
-		return -1;
-	}
-	nub->registerService(kIOServiceSynchronous);
-	nub->release();
-
-	IOQcomGPIDMA *ctrl = IOQcomGPIDMA::copyController();
-	if (!ctrl) return -1;
-	ctrl->release();
-	return 0;
-}
-
-int
-IOQcomGPIDMA::verifyG2(void)
-{
-	IOQcomGPIDMA *ctrl = IOQcomGPIDMA::copyController();
-	if (!ctrl) return -1;
-	if (ctrl->isSessionOpen()) {
-		SWEET_LOG_DEBUG("SWEET GPI: planID=G2 phase=skip result=0 detail=live-session-active\n");
-		ctrl->release();
-		return 0;
-	}
-	IOReturn rc = ctrl->runG2LifecycleVerification(NULL);
-	ctrl->release();
-	return (rc == kIOReturnSuccess) ? 0 : -1;
 }
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

@@ -445,6 +445,9 @@ IOQcomDWC3::start(IOService *provider)
 	    pmState.registryConnected ? 1u : 0u, pmState.parentName);
 
 	ensurePdcWakeClaimed();
+#if defined(KERNEL)
+	startGadgetPlatform();
+#endif
 	return true;
 }
 

@@ -75,12 +75,6 @@ static const MuxRoute routeTemplates[] = {
 static_assert(sizeof(routeTemplates) / sizeof(routeTemplates[0]) == SWEET_MUX_ROUTE_COUNT,
     "route layout must match the instance storage");
 
-/* The board publishes a late nub. IOKit matches and owns this service. */
-class SweetSpmiMuxDevice : public IOService {
-	OSDeclareDefaultStructors(SweetSpmiMuxDevice);
-};
-OSDefineMetaClassAndStructors(SweetSpmiMuxDevice, IOService);
-
 OSDefineMetaClassAndStructors(SweetSpmiInterruptMux, IOService);
 
 /* The only service pointer global is the physical GIC dispatch slot. It is
@@ -1156,6 +1150,42 @@ SweetSpmiInterruptMux::init(OSDictionary *dictionary)
 }
 
 bool
+SweetSpmiInterruptMux::finishStartup(IOService *provider)
+{
+	if (initializeHardware() != 0) {
+		shutdown();
+		return false;
+	}
+	setProperty("SweetMuxLifecycle", "ready");
+	if (provider) {
+		provider->setProperty("SweetMuxReady", true);
+	}
+	registerService();
+	SWEET_LOG_INFO("SWEET MUX: IOService started; owns workloop, routes and MMIO\n");
+	return true;
+}
+
+bool
+SweetSpmiInterruptMux::pdcMatchedCallback(void *target, void *refCon __unused,
+    IOService *newService __unused, IONotifier *notifier)
+{
+	SweetSpmiInterruptMux *self = OSDynamicCast(SweetSpmiInterruptMux, (OSObject *)target);
+	if (!self || self->quiesced || self->isInactive()) {
+		if (notifier) notifier->remove();
+		return false;
+	}
+	IOQcomPDC *pdc = IOQcomPDC::copyController();
+	if (!pdc) {
+		return true; /* wait for IOQcomPDC to publish singleton */
+	}
+	pdc->release();
+	if (notifier) notifier->remove();
+	self->pdcNotifier = NULL;
+	(void)self->finishStartup(self->getProvider());
+	return false;
+}
+
+bool
 SweetSpmiInterruptMux::start(IOService *provider)
 {
 	if (!IOService::start(provider)) {
@@ -1182,17 +1212,35 @@ SweetSpmiInterruptMux::start(IOService *provider)
 	claimed = true;
 	bootClaimed = true;
 	IOSimpleLockUnlockEnableInterrupt(dispatch, saved);
-	if (initializeHardware() != 0) {
-		shutdown();
-		IOService::stop(provider);
-		superStarted = false;
-		return false;
+
+	/* Fast path: IOQcomPDC already started from ADT (usual order). */
+	if (IOQcomPDC *pdc = IOQcomPDC::copyController()) {
+		pdc->release();
+		if (!finishStartup(provider)) {
+			IOService::stop(provider);
+			superStarted = false;
+			return false;
+		}
+		return true;
 	}
-	setProperty("SweetMuxLifecycle", "ready");
-	provider->setProperty("SweetMuxReady", true);
-	registerService();
-	SWEET_LOG_INFO("SWEET MUX: IOService started; owns workloop, routes and MMIO\n");
-	return true;
+#if defined(KERNEL)
+	/* Async ADT match fallback: defer hardware init & registerService() until
+	 * IOQcomPDC publishes (zero blocking inside start(), zero match deadlock). */
+	OSDictionary *match = serviceMatching("IOQcomPDC");
+	if (match) {
+		pdcNotifier = addMatchingNotification(gIOFirstPublishNotification,
+		    match, &SweetSpmiInterruptMux::pdcMatchedCallback, this);
+		match->release();
+	}
+	if (pdcNotifier) {
+		SWEET_LOG_INFO("SWEET MUX: waiting asynchronously for IOQcomPDC publication\n");
+		return true;
+	}
+#endif
+	shutdown();
+	IOService::stop(provider);
+	superStarted = false;
+	return false;
 }
 
 IOReturn
@@ -1268,6 +1316,10 @@ SweetSpmiInterruptMux::shutdown(void)
 		return;
 	}
 	quiesced = true;
+	if (pdcNotifier) {
+		pdcNotifier->remove();
+		pdcNotifier = NULL;
+	}
 	if (claimed) {
 		if (workLoop) {
 			(void)workLoop->runAction(stopAction, this);
@@ -1354,39 +1406,6 @@ sweet_spmi_mux_irq(unsigned int intid)
 		IOSimpleLockUnlockEnableInterrupt(lock, saved);
 	}
 	return true; /* reserved SPI: stopped/unpublished delivery only needs EOI */
-}
-
-int
-SweetSpmiInterruptMux::startPlatform(void)
-{
-	/* Board publication only. Consumers discover the service via IOKit;
-	 * this one-shot scalar is not a provider lookup or readiness rendezvous. */
-	static bool requested;
-	if (requested) {
-		return 0;
-	}
-	requested = true;
-	IOPlatformExpert *platform = IOService::getPlatform();
-	if (!platform) {
-		return -1;
-	}
-	SweetSpmiMuxDevice *nub = new SweetSpmiMuxDevice;
-	if (!nub) {
-		return -1;
-	}
-	if (!nub->init() || !nub->attach(platform)) {
-		nub->release();
-		return -1;
-	}
-	nub->setName("mh2lm-spmi-mux");
-	nub->registerService(kIOServiceSynchronous);
-	bool ready = nub->getProperty("SweetMuxReady") == kOSBooleanTrue;
-	if (!ready) {
-		SWEET_LOG_ERROR("SWEET MUX: IOService matching/start failed; no polling fallback\n");
-		(void)nub->terminate(kIOServiceSynchronous);
-	}
-	nub->release();
-	return ready ? 0 : -1;
 }
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

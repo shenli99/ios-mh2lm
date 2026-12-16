@@ -47,10 +47,25 @@ assert 'sweet_keys_' not in mux
 assert 'keyConsumer' not in mux
 if 'class SweetSpmiInterruptMux : public IOService' in mux or registry_clients:
     config = (r/'iokit/KernelConfigTables.cpp').read_text()
-    assert "'IOProviderClass' = SweetSpmiMuxDevice;" in config
-    assert "'IOClass'         = SweetSpmiInterruptMux;" in config
-    assert 'nub->attach(platform)' in mux
-    assert 'nub->registerService(kIOServiceSynchronous)' in mux
+    for cls, compat in [
+        ('IOQcomPDC', 'qcom,sm8150-pdc'),
+        ('IOQcomSMMU', 'qcom,sm8150-apps-smmu'),
+        ('IOQcomQupClock', 'qcom,sm8150-qup2-clock'),
+        ('IOQcomGPIDMA', 'qcom,sm8150-gpi-dma2'),
+        ('SweetSpmiInterruptMux', 'qcom,sm8150-spmi-mux'),
+        ('SweetPmicAdc5', 'qcom,pm8150b-adc5'),
+        ('SweetPmicKeys', 'qcom,pm8150-keys'),
+    ]:
+        assert f"'IOClass'         = {cls};" in config, f'missing IOClass {cls}'
+        assert f"'{compat}'" in config, f'missing IONameMatch {compat}'
+    for legacy_nub in ['IOQcomPDCDevice', 'IOQcomSMMUDevice', 'IOQcomQupClockDevice',
+                       'IOQcomGPIDMADevice', 'SweetSpmiMuxDevice', 'SweetPmicAdc5Device',
+                       'SweetPmicKeysDevice']:
+        assert legacy_nub not in config, f'stale synthetic nub in KernelConfigTables: {legacy_nub}'
+    for legacy_call in ['startPlatform(', 'startGadgetPlatform(', 'sweetPlatformProbeRun',
+                        'verifyS3S4', 'verifyG2', 'verifyC803b', 'probeClocked']:
+        assert legacy_call not in board, f'stale board call: {legacy_call}'
+    assert not (r/'iokit/Kernel/arm/SweetPlatformProbe.cpp').exists()
     assert 'IOInterruptEventSource::interruptEventSource(this,' in mux
     assert 'static MuxBinding bindings' not in mux
     assert 'ml_io_map_unmappable(physical, size, VM_WIMG_IO)' in mux
@@ -65,62 +80,38 @@ prelude = r'''
 #define ARM64_BOARD_CONFIG_MH2LM 1
 #define SWEET_LOG_INFO(...) ((void)0)
 #define SWEET_LOG_DEBUG(...) ((void)0)
-#define SWEET_LOG_ERROR(...) ((void)0)
-static bool sweet_log_level_enabled(unsigned) { return false; }
+#define SWEET_LOG_ERROR(...) (++errorLogs)
+static bool gicPresent = true;
+static bool logLevel3 = false;
+static unsigned errorLogs = 0;
+static bool sweet_log_level_enabled(unsigned lvl) { return lvl == 3u && logLevel3; }
 static std::vector<int> calls;
-static bool pdcFail, smmuFail, qupClkFail, gpiDmaFail, muxFail, keysDisabled, keyFail, adcFail;
 struct GenericInterruptController {
-    static GenericInterruptController *controller() { static GenericInterruptController g; return &g; }
-    void logEnabledSPIs(const char *) {}
-};
-struct IOQcomPDC { static int startPlatform() { calls.push_back(0); return pdcFail ? -1 : 0; } };
-struct IOQcomSMMU {
-    static int startPlatform() { calls.push_back(9); return smmuFail ? -1 : 0; }
-    static int verifyS3S4() { calls.push_back(12); return smmuFail ? -1 : 0; }
-};
-struct IOQcomQupClock {
-    static int startPlatform() { calls.push_back(10); return qupClkFail ? -1 : 0; }
-    static int probeClocked() { calls.push_back(11); return qupClkFail ? -1 : 0; }
-};
-struct IOQcomGPIDMA {
-    static int startPlatform() { calls.push_back(13); return gpiDmaFail ? -1 : 0; }
-    static int verifyG2() { calls.push_back(14); return gpiDmaFail ? -1 : 0; }
-};
-struct SweetSpmiInterruptMux { static int startPlatform() { calls.push_back(1); return muxFail ? -1 : 0; } };
-struct SweetPmicAdc5 { static int startPlatform() { calls.push_back(7); return adcFail ? -1 : 0; } };
-struct SweetPmicKeys {
-    static void startPlatform() {
-        calls.push_back(2);
-        if (keysDisabled || keyFail) return;
+    static GenericInterruptController *controller() {
+        static GenericInterruptController g;
+        return gicPresent ? &g : nullptr;
     }
+    void logEnabledSPIs(const char *) { calls.push_back(2); }
 };
-struct IOQcomRscSleepTcs { static int verifyC803b() { calls.push_back(15); return 0; } };
-struct IOQcomDWC3 { static void startGadgetPlatform() { calls.push_back(4); } };
-void sweetPlatformProbeRun() { calls.push_back(8); }
 extern "C" {
-void sweet_sample_start() { calls.push_back(5); }
+void sweet_sample_start() { calls.push_back(1); }
 }
 '''
 checks = r'''
 int main(int argc, char **argv) {
-    if (argc>1) {
-        pdcFail=!std::strcmp(argv[1],"pdc-fail");
-        smmuFail=!std::strcmp(argv[1],"smmu-fail");
-        qupClkFail=!std::strcmp(argv[1],"qupclk-fail");
-        gpiDmaFail=!std::strcmp(argv[1],"gpidma-fail");
-        muxFail=!std::strcmp(argv[1],"mux-fail");
-        adcFail=!std::strcmp(argv[1],"adc-fail");
-        keysDisabled=!std::strcmp(argv[1],"keys-disabled");
-        keyFail=!std::strcmp(argv[1],"keys-fail");
+    if (argc > 1) {
+        if (!std::strcmp(argv[1], "no-gic")) gicPresent = false;
+        if (!std::strcmp(argv[1], "debug3")) logLevel3 = true;
     }
     sweet_board_init();
-    std::vector<int> expected = smmuFail
-        ? std::vector<int>{0,9,10,13,1,7,2,4,5,8,15,11,12}
-        : std::vector<int>{0,9,10,13,1,7,2,4,5,8,15,11,12,14};
+    std::vector<int> expected = (gicPresent && logLevel3)
+        ? std::vector<int>{1, 2}
+        : std::vector<int>{1};
     assert(calls == expected);
-    sweet_board_init(); // root mount retries must not duplicate drivers
+    assert(errorLogs == (gicPresent ? 0u : 1u));
+    sweet_board_init(); // root mount retries must not duplicate startup
     assert(calls.size() == expected.size());
-    std::printf("PASS: board startup %s; independent fan-out, one-shot\n",argc>1?argv[1]:"normal");
+    std::printf("PASS: board startup %s; ADT-native controllers, one-shot\n", argc > 1 ? argv[1] : "normal");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='mh2lm-board-start-') as d:
@@ -129,7 +120,7 @@ with tempfile.TemporaryDirectory(prefix='mh2lm-board-start-') as d:
     src.write_text(prelude+body+checks)
     subprocess.run([os.environ.get('CXX','c++'), '-std=c++17', '-O1', '-g',
                     '-fsanitize=address,undefined', str(src), '-o', str(binary)], check=True)
-    for scenario in ['normal','pdc-fail','smmu-fail','qupclk-fail','gpidma-fail','keys-disabled','keys-fail','mux-fail','adc-fail']:
+    for scenario in ['normal', 'no-gic', 'debug3']:
         subprocess.run([str(binary),scenario],
                        env=dict(os.environ, ASAN_OPTIONS='detect_leaks=0'), check=True)
-print('PASS: BSD phase, UFS storage-only startup, key consumer ownership')
+print('PASS: BSD phase, ADT-native controller matching, UFS storage-only startup, key consumer ownership')

@@ -80,11 +80,6 @@ static IOPMPowerState kIOQcomPdcPowerStates[kIOQcomPdcPowerStateCount] = {
 	  kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }
 };
 
-class IOQcomPDCDevice : public IOService {
-	OSDeclareDefaultStructors(IOQcomPDCDevice);
-};
-OSDefineMetaClassAndStructors(IOQcomPDCDevice, IOService);
-
 OSDefineMetaClassAndStructors(IOQcomPDC, IOService);
 
 IOQcomPDC    *IOQcomPDC::sInstance   = NULL;
@@ -915,38 +910,7 @@ IOQcomPDC::free(void)
 	IOService::free();
 }
 
-/* ---- Board Publication & C Diagnostic Facade ---- */
-
-int
-IOQcomPDC::startPlatform(void)
-{
-	if (IOQcomPDC *existing = IOQcomPDC::copyController()) {
-		existing->release();
-		return 0;
-	}
-	static bool requested;
-	if (requested) return 0;
-	requested = true;
-
-	IOPlatformExpert *platform = IOService::getPlatform();
-	if (!platform) return -1;
-
-	IOQcomPDCDevice *nub = new IOQcomPDCDevice;
-	if (!nub) return -1;
-	if (!nub->init() || !nub->attach(platform)) {
-		nub->release();
-		return -1;
-	}
-	nub->setName("mh2lm-pdc");
-	nub->registerService(kIOServiceSynchronous);
-	bool ready = nub->getProperty("SweetPdcReady") == kOSBooleanTrue;
-	if (!ready) {
-		SWEET_LOG_ERROR("SWEET PDC: IOService matching/start failed\n");
-		(void)nub->terminate(kIOServiceSynchronous);
-	}
-	nub->release();
-	return ready ? 0 : -1;
-}
+/* ---- Read-only SPI/GPIO Query Helpers ---- */
 
 IOReturn
 IOQcomPDC::querySpi(uint32_t spi, IOQcomPdcPinState *out)

@@ -3,8 +3,10 @@
  *
  * Called once from bsd_init (via the single C entry sweet_board_init()),
  * after bsd_autoconf/IOBSD and inittodr, before root lookup/mount.
- * Lives in IOKit C++ so platform controllers are started and verified
- * directly via their C++ static methods with zero C-wrapper shims.
+ * All hardware controllers (PDC, SMMU, QUPv3 clock, GPI DMA, SPMI mux,
+ * ADC5, PMIC keys, DWC3 USB gadget, UFS, GPU, Wi-Fi, MDSS, touch) match
+ * natively from ADT via IOKit; this hook only starts optional debug
+ * tooling (opt-in sweet_sample and sweetlog=3 SPI inventory).
  */
 #include <pexpert/arm64/board_config.h>
 
@@ -12,19 +14,6 @@
 
 #include <IOKit/IOLib.h>
 #include "GenericInterruptController.h"
-
-#if defined(ARM64_BOARD_CONFIG_MH2LM)
-#include "IOQcomPDC.h"
-#include "IOQcomSMMU.h"
-#include "IOQcomQupClock.h"
-#include "IOQcomGPIDMA.h"
-#include "IOQcomRscSleepTcs.h"
-#include "IOQcomDWC3.h"
-#include "SweetPlatformProbe.h"
-#include "SweetPmicKeys.h"
-#include "../../../bsd/dev/sweet_spmi_mux.h"
-#include "../../../bsd/dev/sweet_adc5_service.h"
-#endif
 
 #define SWEET_LOG_SINK IOLog
 #include "../../../bsd/dev/sweet_log_level.h"
@@ -43,56 +32,14 @@ sweet_board_init(void)
 		return;
 	}
 	started = true;
-	SWEET_LOG_DEBUG("SWEET BOARD: late init before root lookup; independent of UFS\n");
 
-	/*
-	 * Verify the GICv3 distributor IOService matched before any driver
-	 * publishes an SPI.
-	 */
 	GenericInterruptController *gic = GenericInterruptController::controller();
 	if (!gic) {
 		SWEET_LOG_ERROR("SWEET BOARD: GIC controller unavailable; legacy dispatch retained\n");
 	}
 
-#if defined(ARM64_BOARD_CONFIG_MH2LM)
-	/* Publish IOQcomPDC single-writer before SPMI mux claims its wake pin. */
-	if (IOQcomPDC::startPlatform() != 0) {
-		SWEET_LOG_ERROR("SWEET BOARD: IOQcomPDC unavailable; continuing independent devices\n");
-	}
-	/* Publish IOQcomSMMU single-writer (0-write arrival snapshot & ABL slot protection). */
-	if (IOQcomSMMU::startPlatform() != 0) {
-		SWEET_LOG_ERROR("SWEET BOARD: IOQcomSMMU unavailable; continuing independent devices\n");
-	}
-	/* Publish IOQcomQupClock single-writer (0 writes at start; gates QUPv3_2 clocks). */
-	if (IOQcomQupClock::startPlatform() != 0) {
-		SWEET_LOG_ERROR("SWEET BOARD: IOQcomQupClock unavailable; continuing independent devices\n");
-	}
-	/* Publish IOQcomGPIDMA single-writer (0 writes at start; HLOS GPII 1 engine). */
-	if (IOQcomGPIDMA::startPlatform() != 0) {
-		SWEET_LOG_ERROR("SWEET BOARD: IOQcomGPIDMA unavailable; continuing independent devices\n");
-	}
-	/* Publish the late nub and synchronously match its mux IOService.
-	 * Consumers own only their routes; sweetkeys=0 does not suppress it. */
-	if (SweetSpmiInterruptMux::startPlatform() != 0) {
-		SWEET_LOG_ERROR("SWEET BOARD: shared PMIC mux unavailable; continuing independent devices\n");
-	}
-	if (SweetPmicAdc5::startPlatform() != 0) {
-		SWEET_LOG_ERROR("SWEET BOARD: ADC5 provider unavailable; continuing independent devices\n");
-	}
-	SweetPmicKeys::startPlatform();
-	IOQcomDWC3::startGadgetPlatform();
-#endif
-
 	sweet_sample_start();
-#if defined(ARM64_BOARD_CONFIG_MH2LM)
-	sweetPlatformProbeRun();
-	(void)IOQcomRscSleepTcs::verifyC803b();
-	(void)IOQcomQupClock::probeClocked();
-	if (IOQcomSMMU::verifyS3S4() == 0) {
-		(void)IOQcomGPIDMA::verifyG2();
-	}
-#endif
-	SWEET_LOG_DEBUG("SWEET BOARD: device init dispatched; storage remains root-owned\n");
+
 	/* Live SPI inventory only when debug logging is enabled (sweetlog=3). */
 	if (gic && sweet_log_level_enabled(3u)) {
 		gic->logEnabledSPIs("board-init");

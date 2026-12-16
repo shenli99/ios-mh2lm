@@ -26,16 +26,6 @@
 #include <stddef.h>
 
 #ifdef __cplusplus
-extern "C" {
-#endif
-
-/* Read-only C fault diagnostic facade (0 writes). */
-int sweet_smmu_query_fault(uint32_t *scr0_out, uint32_t *gfsr_out,
-    uint32_t *gfsynr0_out, uint32_t *gfsynr1_out);
-
-#ifdef __cplusplus
-}
-
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 #include <IOKit/IOService.h>
 #include <IOKit/IOLocks.h>
@@ -299,10 +289,6 @@ public:
 	IOReturn powerStateWillChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 	IOReturn powerStateDidChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 
-	/* Board publication & controlled S3+S4 verification. */
-	static int startPlatform(void);
-	static int verifyS3S4(void);
-
 	/* Retained instance accessors; caller must release() when non-NULL.
 	 * copyController() returns apps_smmu (0x15000000) for backward compatibility;
 	 * copyControllerByPa() / copyGpuController() address multi-instance SMMUs (S5).
@@ -355,9 +341,6 @@ public:
 	    uint64_t iova, uint32_t flags, IOQcomSmmuDmaBuffer *buf);
 	IOReturn unmapDmaBuffer(IOQcomIommuDomain *domain, uint32_t cb, uint64_t cbToken,
 	    IOQcomSmmuDmaBuffer *buf);
-
-	/* Controlled S3+S4 QUPv3_2 verification: bind CB4 + SMR[6..7] -> verify -> unbind. */
-	IOReturn runS3S4Qup2Verification(IOQcomSmmuS3S4Report *out = NULL);
 
 	/* Read-only diagnostics & IOKit Power Plane state. */
 	IOReturn queryGlobalFault(IOQcomSmmuFaultStatus *out);

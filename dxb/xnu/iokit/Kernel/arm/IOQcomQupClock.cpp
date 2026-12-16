@@ -35,11 +35,6 @@ static IOPMPowerState kIOQcomQupClkPowerStates[kIOQcomQupClkPowerStateCount] = {
 	  kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }
 };
 
-class IOQcomQupClockDevice : public IOService {
-	OSDeclareDefaultStructors(IOQcomQupClockDevice);
-};
-OSDefineMetaClassAndStructors(IOQcomQupClockDevice, IOService);
-
 OSDefineMetaClassAndStructors(IOQcomQupClock, IOService);
 IOQcomSingletonSlot<IOQcomQupClock> IOQcomQupClock::sSlot = { NULL, NULL };
 
@@ -419,91 +414,6 @@ IOQcomQupClock::copySnapshot(IOQcomQup2ClkSnapshot *out)
 	return kIOReturnSuccess;
 }
 
-IOReturn
-IOQcomQupClock::runClockedSe17GpiiProbe(IOQcomQup2ProbeResult *out)
-{
-	IOQcomQup2ProbeResult local;
-	memset(&local, 0, sizeof(local));
-
-	IOQcomQup2ClkSnapshot onSnap, offSnap;
-	IOReturn ahbRc = acquireClocks(kIOQcomQup2ClkAhbMask, "q0b-probe", &onSnap);
-	if (ahbRc != kIOReturnSuccess) {
-		SWEET_LOG_WARN("SWEET QUPV3 CLK: planID=Q1 phase=q0b-enable result=%d detail=ahb-failed vote2=%#x\n",
-		    ahbRc, onSnap.vote2);
-		if (out) *out = local;
-		return ahbRc;
-	}
-	local.ahbAcquired = true;
-
-	IOReturn s0Rc = acquireClocks(kIOQcomQup2ClkS0, "q0b-probe", &onSnap);
-	local.s0Acquired = (s0Rc == kIOReturnSuccess);
-	SWEET_LOG_INFO(
-	    "SWEET QUPV3 CLK: planID=Q1 phase=q0b-enable result=0 ahb=1 s0-rc=%d m-ahb=%#x s-ahb=%#x s0=%#x vote2=%#x writes=%u\n",
-	    s0Rc, onSnap.mAhbCbcr, onSnap.sAhbCbcr, onSnap.s0Cbcr, onSnap.vote2, onSnap.writeCount);
-
-	/* Q0b: strictly read-only probe of QUPv3_2 wrapper (0x00cc0000) & SE17 (0x00c80000). */
-	vm_offset_t wrap2 = qupMapMMIO(kIOQcomQup2WrapPa, kIOQcomQup2PageSize);
-	vm_offset_t se17  = qupMapMMIO(kIOQcomQup2Se17Pa, kIOQcomQup2PageSize);
-	if (wrap2 && se17) {
-		local.wrapVer  = qupRead32(wrap2, 0x004u);
-		local.seStatus = qupRead32(se17, 0x040u);
-		local.seMclk   = qupRead32(se17, 0x048u);
-		local.seFwRev  = qupRead32(se17, 0x068u);
-		local.seDmaEn  = qupRead32(se17, 0x258u);
-		local.seHwp0   = qupRead32(se17, 0xe24u);
-		local.seHwp1   = qupRead32(se17, 0xe28u);
-		local.seProto  = (local.seFwRev >> 28) & 0xfu;
-		local.se17Read = true;
-		SWEET_LOG_INFO(
-		    "SWEET QUPV3 Q0B: wrap2 ver=%#x se17=0xc80000 st=%#x mclk=%#x fw=%#x proto=%u dma=%#x hwp0=%#x hwp1=%#x\n",
-		    local.wrapVer, local.seStatus, local.seMclk, local.seFwRev,
-		    local.seProto, local.seDmaEn, local.seHwp0, local.seHwp1);
-	} else {
-		SWEET_LOG_WARN("SWEET QUPV3 Q0B: map-failed wrap2=%u se17=%u\n",
-		    wrap2 ? 1u : 0u, se17 ? 1u : 0u);
-	}
-	if (se17) qupUnmapMMIO(se17, kIOQcomQup2PageSize);
-	if (wrap2) qupUnmapMMIO(wrap2, kIOQcomQup2PageSize);
-
-	/* G0b: strictly read-only probe of HLOS GPII 1 (0x00c24000); never touch secure GPII 0/2. */
-	vm_offset_t gpii1 = qupMapMMIO(kIOQcomQup2Gpii1Pa, kIOQcomQup2GpiiSize);
-	if (gpii1) {
-		local.gpiiCh0  = qupRead32(gpii1, 0x0000u);
-		local.gpiiCh1  = qupRead32(gpii1, 0x0080u);
-		local.gpiiEv0  = qupRead32(gpii1, 0x1000u);
-		local.gpiiIrq  = qupRead32(gpii1, 0x3080u);
-		local.gpiiMsk  = qupRead32(gpii1, 0x3088u);
-		local.gpiiGlob = qupRead32(gpii1, 0x3100u);
-		local.gpiiErr  = qupRead32(gpii1, 0x3200u);
-		local.gsiRead  = true;
-		SWEET_LOG_INFO(
-		    "SWEET GSI G0B: gpi2=0xc00000 gpii=1 ch0=%#x ch1=%#x ev0=%#x irq=%#x msk=%#x glob=%#x err=%#x\n",
-		    local.gpiiCh0, local.gpiiCh1, local.gpiiEv0, local.gpiiIrq,
-		    local.gpiiMsk, local.gpiiGlob, local.gpiiErr);
-		qupUnmapMMIO(gpii1, kIOQcomQup2GpiiSize);
-	} else {
-		SWEET_LOG_WARN("SWEET GSI G0B: gpii=1 map-failed\n");
-	}
-
-	/* Cleanly release QUPv3_2 clocks in reverse order so vote2 returns to idle. */
-	IOReturn relRc = kIOReturnSuccess;
-	if (local.s0Acquired) {
-		relRc = releaseClocks(kIOQcomQup2ClkS0, "q0b-probe", &offSnap);
-	}
-	IOReturn relAhb = releaseClocks(kIOQcomQup2ClkAhbMask, "q0b-probe", &offSnap);
-	if (relRc == kIOReturnSuccess) relRc = relAhb;
-	local.voteAfter = offSnap.vote2;
-	local.restoredClean = (relRc == kIOReturnSuccess &&
-	    (offSnap.vote2 & kIOQcomQup2ClkAllMask) == 0u);
-	SWEET_LOG_INFO(
-	    "SWEET QUPV3 CLK: planID=Q1 phase=q0b-done result=%d se17=%u gsi=%u vote2=%#x restored=%u writes=%u\n",
-	    relRc, local.se17Read ? 1u : 0u, local.gsiRead ? 1u : 0u,
-	    offSnap.vote2, local.restoredClean ? 1u : 0u, offSnap.writeCount);
-
-	if (out) *out = local;
-	return relRc;
-}
-
 /* ---- IOKit Power Plane (gIOPowerPlane) ---- */
 
 bool
@@ -795,52 +705,6 @@ IOQcomQupClock::free(void)
 	shutdown();
 	releaseResources();
 	IOService::free();
-}
-
-/* ---- Board startup & Q0b/G0b probe entry points ---- */
-
-int
-IOQcomQupClock::startPlatform(void)
-{
-	IOQcomQupClock *existing = IOQcomQupClock::copyController();
-	if (existing) {
-		existing->release();
-		return 0;
-	}
-	IOService *platform = IOService::getPlatform();
-	if (!platform) return -1;
-	IOQcomQupClockDevice *nub = OSTypeAlloc(IOQcomQupClockDevice);
-	if (!nub) return -1;
-	if (!nub->init() || !nub->attach(platform)) {
-		nub->release();
-		return -1;
-	}
-	nub->setName("qup2-clock");
-	nub->registerService(kIOServiceSynchronous);
-	nub->release();
-
-	IOQcomQupClock *ctrl = IOQcomQupClock::copyController();
-	if (!ctrl) return -1;
-	ctrl->release();
-	return 0;
-}
-
-int
-IOQcomQupClock::probeClocked(void)
-{
-	IOQcomQupClock *ctrl = IOQcomQupClock::copyController();
-	if (!ctrl) return -1;
-	IOQcomQup2ClkSnapshot snap;
-	if (ctrl->copySnapshot(&snap) == kIOReturnSuccess &&
-	    (snap.refMAhb > 0u || snap.refSAhb > 0u || snap.refS0 > 0u)) {
-		SWEET_LOG_DEBUG("SWEET QUPV3 CLK: planID=Q1 phase=q0b-skip result=0 detail=live-consumer refs=%u,%u,%u\n",
-		    snap.refMAhb, snap.refSAhb, snap.refS0);
-		ctrl->release();
-		return 0;
-	}
-	IOReturn rc = ctrl->runClockedSe17GpiiProbe(NULL);
-	ctrl->release();
-	return (rc == kIOReturnSuccess) ? 0 : -1;
 }
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

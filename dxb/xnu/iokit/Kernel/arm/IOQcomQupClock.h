@@ -142,9 +142,7 @@ public:
 	IOReturn powerStateWillChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 	IOReturn powerStateDidChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 
-	/* Board publication, Q0b/G0b probe, & unified event-driven readiness waits. */
-	static int startPlatform(void);
-	static int probeClocked(void);
+	/* Unified event-driven readiness waits. */
 	static IOQcomQupClock *copyController(void);
 	static IONotifier     *watchController(bool (*cb)(void *ctx, IOQcomQupClock *ctrl), void *ctx);
 	static IOQcomQupClock *waitForController(uint64_t timeoutNs = 5000000000ULL);
@@ -153,9 +151,6 @@ public:
 	IOReturn acquireClocks(uint32_t mask, const char *owner, IOQcomQup2ClkSnapshot *out = NULL);
 	IOReturn releaseClocks(uint32_t mask, const char *owner, IOQcomQup2ClkSnapshot *out = NULL);
 	IOReturn copySnapshot(IOQcomQup2ClkSnapshot *out);
-
-	/* Controlled Q1 enable -> Q0b/G0b read-only SE17 & GPII 1 probe -> Q1 disable. */
-	IOReturn runClockedSe17GpiiProbe(IOQcomQup2ProbeResult *out = NULL);
 
 	IOReturn copyPowerPlaneState(IOQcomQupClkPowerPlaneState *out);
 	IOReturn requestPowerPlaneTransition(unsigned long targetState, IOQcomQupClkPowerPlaneState *out);

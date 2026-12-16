@@ -686,6 +686,27 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
                                                   337, 0, 4)),
                 ])
             arm.children.append(gpu_node)
+        if not any(n.name == 'spmi-mux' for n in arm.children):
+            # Shared PMIC SPMI interrupt mux (GIC SPI 481 / INTID 513, PDC pin 1).
+            mux_node = adt.Node()
+            mux_node.props = [('name', 0, b'spmi-mux\0'),
+                              ('compatible', 0, b'qcom,sm8150-spmi-mux\0'),
+                              ('sweet,spmi-mux-abi', 0, struct.pack('<I', 1))]
+            arm.children.append(mux_node)
+        if not any(n.name == 'pm8150b-adc5' for n in arm.children):
+            # PM8150B ADC5 measurement provider (SID 2, 0x3100/0x3700 via SPMI mux).
+            adc5_node = adt.Node()
+            adc5_node.props = [('name', 0, b'pm8150b-adc5\0'),
+                               ('compatible', 0, b'qcom,pm8150b-adc5\0'),
+                               ('sweet,adc5-abi', 0, struct.pack('<I', 1))]
+            arm.children.append(adc5_node)
+        if not any(n.name == 'pmic-keys' for n in arm.children):
+            # PM8150 PON/GPIO physical keys (Power / Vol+ / Vol- via SPMI mux).
+            keys_node = adt.Node()
+            keys_node.props = [('name', 0, b'pmic-keys\0'),
+                               ('compatible', 0, b'qcom,pm8150-keys\0'),
+                               ('sweet,keys-abi', 0, struct.pack('<I', 1))]
+            arm.children.append(keys_node)
     if qupv3_2 and not any(n.name == 'qupv3-2' for n in arm.children):
         # Q2/Q3/G3: ADT-driven QUPv3_2 wrapper (0x00cc0000) with child generic
         # GENI SE17 I2C controller (0x00c80000, 400 kHz, gpio55/56 func=1,

@@ -10,10 +10,6 @@
 #include "../../../bsd/dev/sweet_spmi.h"
 #define SWEET_LOG_SINK IOLog
 #include "../../../bsd/dev/sweet_log_level.h"
-class SweetPmicAdc5Device : public IOService {
- OSDeclareDefaultStructors(SweetPmicAdc5Device);
-};
-OSDefineMetaClassAndStructors(SweetPmicAdc5Device, IOService);
 OSDefineMetaClassAndStructors(SweetPmicAdc5, IOService);
 
 static uint64_t
@@ -289,27 +285,5 @@ SweetPmicAdc5::free(void)
  if (timer && loop && timerAdded) { loop->removeEventSource(timer); timerAdded = false; }
  OSSafeReleaseNULL(connection); OSSafeReleaseNULL(timer); OSSafeReleaseNULL(loop);
  IOService::free();
-}
-/* Late board publication, never a global service discovery bridge. */
-int
-SweetPmicAdc5::startPlatform(void)
-{
- static bool requested;
- if (requested) { return 0; }
- requested = true;
- IOPlatformExpert *platform = IOService::getPlatform();
- if (!platform) { return -1; }
- SweetPmicAdc5Device *nub = new SweetPmicAdc5Device;
- if (!nub) { return -1; }
- if (!nub->init() || !nub->attach(platform)) { nub->release(); return -1; }
- nub->setName("mh2lm-pmic-adc5");
- nub->registerService(kIOServiceSynchronous);
- bool started = nub->getProperty("SweetADC5ServiceStarted") == kOSBooleanTrue;
- if (!started) {
-  SWEET_LOG_ERROR("SWEET ADC5 SERVICE: matching/start failed; provider unavailable\n");
-  (void)nub->terminate(kIOServiceSynchronous);
- }
- nub->release();
- return started ? 0 : -1;
 }
 #endif

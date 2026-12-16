@@ -115,8 +115,7 @@ public:
 	IOReturn powerStateWillChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 	IOReturn powerStateDidChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 
-	/* Board publication & retained singleton accessor; caller must release() when non-NULL. */
-	static int startPlatform(void);
+	/* Retained singleton accessor; caller must release() when non-NULL. */
 	static IOQcomPDC *copyController(void);
 
 	/* Pure SM8150 static map & validation helpers (no MMIO). */

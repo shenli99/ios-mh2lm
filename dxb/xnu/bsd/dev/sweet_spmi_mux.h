@@ -71,7 +71,6 @@ struct BindingRequest {
 class SweetSpmiInterruptMux : public IOService {
 	OSDeclareDefaultStructors(SweetSpmiInterruptMux);
 public:
-	static int startPlatform(void);
 	bool init(OSDictionary *dictionary = NULL) APPLE_KEXT_OVERRIDE;
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	bool willTerminate(IOService *provider, IOOptionBits options) APPLE_KEXT_OVERRIDE;
@@ -95,6 +94,7 @@ private:
 	MuxRoute routes[SWEET_MUX_ROUTE_COUNT] = {};
 	vm_offset_t gicd = 0, core = 0, cfg = 0, obs = 0;
 	IOQcomPDC *pdcController = NULL;
+	IONotifier *pdcNotifier = NULL;
 	uint32_t pdcPin = 0;
 	uint64_t pdcToken = 0;
 	IOWorkLoop *workLoop = NULL;
@@ -109,6 +109,8 @@ private:
 	bool eventAdded = false, stopping = false, quiesced = false;
 	bool claimed = false, superStarted = false, hardwareTouched = false;
 	int initializeHardware(void);
+	bool finishStartup(IOService *provider);
+	static bool pdcMatchedCallback(void *target, void *refCon, IOService *newService, IONotifier *notifier);
 	void shutdown(void);
 	void disconnectIRQ(void);
 	void releaseResources(void);

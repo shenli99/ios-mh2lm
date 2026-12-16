@@ -18,7 +18,6 @@ class SweetPmicKeys : public IOService {
 	OSDeclareDefaultStructors(SweetPmicKeys);
 
 public:
-	static void startPlatform(void);
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	bool willTerminate(IOService *provider, IOOptionBits options) APPLE_KEXT_OVERRIDE;
 	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;

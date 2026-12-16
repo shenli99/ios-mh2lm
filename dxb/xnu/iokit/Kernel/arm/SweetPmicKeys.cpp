@@ -34,10 +34,6 @@ void        delay(int usec);
 #define SWEET_DEV_VOL_DOWN_PON 1
 #endif
 
-class SweetPmicKeysDevice : public IOService {
-	OSDeclareDefaultStructors(SweetPmicKeysDevice);
-};
-OSDefineMetaClassAndStructors(SweetPmicKeysDevice, IOService);
 OSDefineMetaClassAndStructors(SweetPmicKeys, IOService);
 
 vm_offset_t
@@ -509,6 +505,12 @@ SweetPmicKeys::muxEvent(void *context, unsigned events)
 bool
 SweetPmicKeys::start(IOService *provider)
 {
+	int enabled = 1;
+	(void)PE_parse_boot_argn("sweetkeys", &enabled, sizeof(enabled));
+	if (!enabled) {
+		SWEET_LOG_INFO("SWEET KEYS: disabled (sweetkeys=0)\n");
+		return false;
+	}
 	if (!IOService::start(provider)) {
 		return false;
 	}
@@ -579,33 +581,5 @@ SweetPmicKeys::free(void)
 	OSSafeReleaseNULL(connection);
 	OSSafeReleaseNULL(loop);
 	IOService::free();
-}
-
-void
-SweetPmicKeys::startPlatform(void)
-{
-	int enabled = 1;
-	(void)PE_parse_boot_argn("sweetkeys", &enabled, sizeof(enabled));
-	if (!enabled) {
-		SWEET_LOG_INFO("SWEET KEYS: disabled (sweetkeys=0)\n");
-		return;
-	}
-	IOPlatformExpert *platform = IOService::getPlatform();
-	SweetPmicKeysDevice *nub = new SweetPmicKeysDevice;
-	if (!platform || !nub) {
-		OSSafeReleaseNULL(nub);
-		return;
-	}
-	if (!nub->init() || !nub->attach(platform)) {
-		nub->release();
-		return;
-	}
-	nub->setName("mh2lm-pmic-keys");
-	nub->registerService(kIOServiceSynchronous);
-	if (nub->getProperty("SweetKeysClientStarted") != kOSBooleanTrue) {
-		SWEET_LOG_ERROR("SWEET KEYS IRQ: consumer IOService failed to match/start\n");
-		(void)nub->terminate(kIOServiceSynchronous);
-	}
-	nub->release();
 }
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

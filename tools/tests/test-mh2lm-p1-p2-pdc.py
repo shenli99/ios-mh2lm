@@ -29,9 +29,11 @@ cfg_tables = (root / 'iokit/KernelConfigTables.cpp').read_text()
 # ---- Static P1+P2 single-writer invariants ----
 assert 'iokit/Kernel/arm/IOQcomPDC.cpp' in files_arm64
 assert "'IOClass'         = IOQcomPDC;" in cfg_tables
-assert "'IOProviderClass' = IOQcomPDCDevice;" in cfg_tables
-assert 'IOQcomPDC::startPlatform()' in board_cpp
-assert board_cpp.index('IOQcomPDC::startPlatform()') < board_cpp.index('SweetSpmiInterruptMux::startPlatform()')
+assert "'qcom,sm8150-pdc'" in cfg_tables
+assert "'IOClass'         = SweetSpmiInterruptMux;" in cfg_tables
+assert "'qcom,sm8150-spmi-mux'" in cfg_tables
+assert 'IOQcomPDCDevice' not in cfg_tables and 'SweetSpmiMuxDevice' not in cfg_tables
+assert 'startPlatform' not in board_cpp and 'startPlatform' not in pdc_cpp and 'startPlatform' not in mux_cpp
 
 # Zero direct 0x0b220000 / MUX_PDC_PA / KEYS_PDC_PA in migrated consumers!
 for banned in ('0x0b220000', '0xb220000', 'MUX_PDC_PA', '0x114u'):
@@ -107,6 +109,9 @@ struct IOPMPowerState {
 #define OSDefineMetaClassAndStructors(name, base)
 #define APPLE_KEXT_OVERRIDE override
 #define OSDynamicCast(t, p) dynamic_cast<t *>(p)
+#ifndef __unused
+#define __unused __attribute__((unused))
+#endif
 using IOLock = std::mutex;
 static IOLock *IOLockAlloc() { return new IOLock; }
 static void IOLockFree(IOLock *p) { delete p; }
@@ -133,6 +138,10 @@ struct OSObject {
     void setName(const char *n) { objName = n ? n : ""; }
 };
 struct OSDictionary : OSObject {};
+struct IONotifier {
+    bool removed = false;
+    void remove() { removed = true; }
+};
 static OSObject kTrueObj;
 static OSObject *kOSBooleanTrue = &kTrueObj;
 static constexpr unsigned kIOServiceSynchronous = 2;
@@ -346,13 +355,6 @@ static void hwWrite(uintptr_t base, uint32_t off, uint32_t v) {
 
 tests = r'''
 void IOService::registerService(unsigned) {
-    if (dynamic_cast<IOQcomPDCDevice *>(this)) {
-        auto *svc = new IOQcomPDC();
-        if (svc->init() && svc->attach(this)) {
-            if (!svc->start(this)) svc->terminate(kIOServiceSynchronous);
-        }
-        svc->release();
-    }
 }
 
 static void resetHw() {
@@ -397,7 +399,8 @@ int main() {
 
     // ---- T2: Single-writer start (0 writes), Power Plane, competing instance refused ----
     resetHw();
-    auto *nub = new IOQcomPDCDevice();
+    auto *nub = new IOService();
+    nub->setName("pdc");
     assert(nub->init() && nub->attach(&gPlatform));
     auto *pdc = new IOQcomPDC();
     assert(pdc->init() && pdc->attach(nub) && pdc->start(nub));
@@ -449,7 +452,8 @@ int main() {
     assert(IOQcomPDC::querySpi(999u, &qSt) != kIOReturnSuccess);
 
     // ---- T5: Real SweetSpmiInterruptMux delegates 100% through IOQcomPDC ----
-    auto *muxNub = new SweetSpmiMuxDevice();
+    auto *muxNub = new IOService();
+    muxNub->setName("spmi-mux");
     assert(muxNub->init() && muxNub->attach(&gPlatform));
     auto *mux = new SweetSpmiInterruptMux();
     assert(mux->init() && mux->attach(muxNub) && mux->start(muxNub));
@@ -480,7 +484,8 @@ int main() {
     // 6a: dropPdcEnable -> Mux attachConsumer fails closed and disables hardware.
     bootClaimed = false;
     dropPdcEnable = true;
-    muxNub = new SweetSpmiMuxDevice();
+    muxNub = new IOService();
+    muxNub->setName("spmi-mux");
     assert(muxNub->init() && muxNub->attach(&gPlatform));
     mux = new SweetSpmiInterruptMux();
     assert(mux->init() && mux->attach(muxNub) && mux->start(muxNub));
@@ -507,7 +512,8 @@ int main() {
     assert(IOQcomPDC::copyController() == nullptr);
 
     bootClaimed = false;
-    muxNub = new SweetSpmiMuxDevice();
+    muxNub = new IOService();
+    muxNub->setName("spmi-mux");
     assert(muxNub->init() && muxNub->attach(&gPlatform));
     mux = new SweetSpmiInterruptMux();
     assert(mux->init() && mux->attach(muxNub) && !mux->start(muxNub));

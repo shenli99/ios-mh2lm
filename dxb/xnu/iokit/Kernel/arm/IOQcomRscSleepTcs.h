@@ -102,7 +102,6 @@ public:
 	static bool decodeApssProfile(const uint32_t *words, uint32_t wordCount,
 	    IOQcomApssProfileStats *out);
 
-	static int verifyC803b(void);
 	static int invalidateSleepWake(void);
 	static int enterDisplaySleep(void);
 	static int exitDisplaySleep(void);

@@ -187,8 +187,6 @@ public:
 	IOReturn powerStateWillChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 	IOReturn powerStateDidChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 
-	static int startPlatform(void);
-	static int verifyG2(void);
 	static IOQcomGPIDMA *copyController(void);
 	static IONotifier   *watchController(bool (*cb)(void *ctx, IOQcomGPIDMA *ctrl), void *ctx);
 	static IOQcomGPIDMA *waitForController(uint64_t timeoutNs = 5000000000ULL);
@@ -212,9 +210,6 @@ public:
 	IOReturn pollEvent(IOQcomGpiDecodedEvent *out, uint32_t timeoutUs);
 	IOReturn resetChannels(void);
 	uint32_t resetCount(void) const { return fResetCount; }
-
-	/* Controlled G2 real-silicon verification (open -> verify states/faults -> clean close). */
-	IOReturn runG2LifecycleVerification(IOQcomGpiDmaG2Report *out = NULL);
 
 	IOReturn copyPowerPlaneState(IOQcomGpiDmaPowerPlaneState *out);
 	IOReturn requestPowerPlaneTransition(unsigned long targetState, IOQcomGpiDmaPowerPlaneState *out);
