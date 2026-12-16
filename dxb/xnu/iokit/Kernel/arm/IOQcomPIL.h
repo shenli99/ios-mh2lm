@@ -271,6 +271,8 @@ protected:
 	static void modemSsrTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 	static void modemSmp2pTrampoline(void *ctx, uint32_t edgeIdx, const char *entryName,
 	    uint32_t oldVal, uint32_t newVal);
+	static void adspSysmonIndTrampoline(void *ctx, uint32_t srcNode, uint32_t srcPort,
+	    uint16_t msgId, const uint8_t *tlvData, uint32_t tlvLen);
 	static IOReturn fatReadAdapter(void *ctx, uint64_t byteOff, void *buf, uint32_t len);
 
 	IOReturn ensureFatMountedLocked(void);
@@ -290,6 +292,10 @@ protected:
 	thread_call_t         fDryRunCall;
 	thread_call_t         fBbProbeCall;
 	thread_call_t         fModemSsrCall;
+	void                 *fAdspSysmonCli;
+	IOSimpleLock         *fSysmonIndLock;
+	uint32_t              fSysmonIndWaitChan;
+	uint32_t              fSysmonIndSeq;
 	uint32_t              fBbDmsNode;
 	uint32_t              fBbDmsPort;
 	uint32_t              fBbProbeStep;

@@ -1010,7 +1010,7 @@ uint32_t
 IOQcomSMP2P::prepareForSsr(uint32_t edgeIdx)
 {
 	if (edgeIdx >= kIOQcomSmp2pEdgeCount || !fEdges[edgeIdx].lock) return 0u;
-	(void)updateOutboundBits(edgeIdx, "master-kernel", kIOQcomSmp2pOutStop, 0u);
+	(void)updateOutboundBits(edgeIdx, "master-kernel", kIOQcomSmp2pOutStop, 0u, false);
 	EdgeState &e = fEdges[edgeIdx];
 	IOLockLock(e.lock);
 	e.dirtyShutdown  = false;

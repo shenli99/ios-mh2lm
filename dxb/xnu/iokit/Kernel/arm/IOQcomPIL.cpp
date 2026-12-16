@@ -21,6 +21,9 @@
 #if !defined(SWEET_PIL_HOST_TEST)
 extern "C" void sweet_log_flush_now(void);
 #include <sys/sysctl.h>
+#include <kern/clock.h>
+#include <kern/sched_prim.h>
+#include "IOQcomAPCS.h"
 #include "IOQcomQMI.h"
 #include "IOQcomBasebandProbe.h"
 #include "IOQcomModemServices.h"
@@ -863,6 +866,10 @@ IOQcomPIL::init(OSDictionary *dictionary)
 	fDryRunCall = NULL;
 	fBbProbeCall = NULL;
 	fModemSsrCall = NULL;
+	fAdspSysmonCli = NULL;
+	fSysmonIndLock = NULL;
+	fSysmonIndWaitChan = 0u;
+	fSysmonIndSeq = 0u;
 	fBbDmsNode = 0u;
 	fBbDmsPort = 0u;
 	fBbProbeStep = 0u;
@@ -2161,6 +2168,21 @@ IOQcomPIL::modemSsrTrampoline(thread_call_param_t p0, thread_call_param_t p1)
 }
 
 void
+IOQcomPIL::adspSysmonIndTrampoline(void *ctx, uint32_t srcNode, uint32_t srcPort,
+    uint16_t msgId, const uint8_t *tlvData, uint32_t tlvLen)
+{
+	(void)srcNode; (void)srcPort; (void)tlvData; (void)tlvLen;
+	IOQcomPIL *self = (IOQcomPIL *)ctx;
+	if (!self || msgId != 0x0023u || !self->fSysmonIndLock) return;
+#if !defined(SWEET_PIL_HOST_TEST)
+	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(self->fSysmonIndLock);
+	self->fSysmonIndSeq++;
+	thread_wakeup((event_t)&self->fSysmonIndWaitChan);
+	IOSimpleLockUnlockEnableInterrupt(self->fSysmonIndLock, saved);
+#endif
+}
+
+void
 IOQcomPIL::runModemSsrWork(void)
 {
 	if (!fLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
@@ -2173,18 +2195,37 @@ IOQcomPIL::runModemSsrWork(void)
 		thread_call_cancel_wait(fBbProbeCall);
 	}
 
-	/* Notify ADSP (QMI SSCTL 0x2b:0x0023 on node 5) of MPSS SSR transitions so ADSP
-	 * resets its ADSP<->MPSS GLINK/SMP2P edges (matching sysmon-qmi.c!). */
+	/* Notify ADSP (QMI SSCTL 0x2b:0x0023 on node 5) using ONE persistent QMI client
+	 * (ADSP qmi_ssctl_ser_v02 only allows 1 client connection!) and wait event-driven
+	 * for SUBSYS_EVENT_READY_IND_V02 (0x0023) before proceeding. */
 	auto sendAdspSysmon = [&](uint32_t evVal, const char *evName) {
 #if !defined(SWEET_PIL_HOST_TEST)
 		IOQcomQRTR *qrtr = IOQcomQRTR::copyController();
 		if (!qrtr) return;
 		uint32_t adspNode = 0u, adspPort = 0u;
-		/* ADSP advertises SSCTL service 43 (0x2b) with instance 5122 (0x1402) on node 5. */
 		IOReturn frc = qrtr->findService(43u, 0x1402u, 0xffffu, &adspNode, &adspPort, NULL);
 		if (frc == kIOReturnSuccess && adspNode != 0u) {
-			IOQcomQmiClient cli;
-			if (cli.open(qrtr) == kIOReturnSuccess) {
+			IOQcomQmiClient *cli = (IOQcomQmiClient *)fAdspSysmonCli;
+			if (!cli) {
+				cli = IONew(IOQcomQmiClient, 1u);
+				if (cli) {
+					new (cli) IOQcomQmiClient();
+					if (cli->open(qrtr, &IOQcomPIL::adspSysmonIndTrampoline, this) == kIOReturnSuccess) {
+						fAdspSysmonCli = cli;
+					} else {
+						cli->~IOQcomQmiClient();
+						IODelete(cli, IOQcomQmiClient, 1u);
+						cli = NULL;
+					}
+				}
+			}
+			if (cli) {
+				uint32_t seqBefore = 0u;
+				if (fSysmonIndLock) {
+					IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fSysmonIndLock);
+					seqBefore = fSysmonIndSeq;
+					IOSimpleLockUnlockEnableInterrupt(fSysmonIndLock, saved);
+				}
 				uint8_t reqBuf[40], respBuf[32];
 				IOQcomQmiTlvWriter w(reqBuf, sizeof(reqBuf));
 				uint8_t nameTlv[6] = { 5u, 'm', 'o', 'd', 'e', 'm' };
@@ -2192,14 +2233,40 @@ IOQcomPIL::runModemSsrWork(void)
 				(void)w.putU32(0x02u, evVal);
 				(void)w.putU32(0x10u, 0u); /* SSCTL_SSR_EVENT_FORCED */
 				uint32_t rlen = 0u;
-				IOReturn qrc = cli.sendRequestSync(adspNode, adspPort, 0x0023u,
+				IOReturn qrc = cli->sendRequestSync(adspNode, adspPort, 0x0023u,
 				    w.data(), w.length(), respBuf, sizeof(respBuf), &rlen, 1000u);
 				uint16_t res = 1u, err = 0u;
 				if (qrc == kIOReturnSuccess) (void)IOQcomQmiTlvReader(respBuf, rlen).readResult(&res, &err);
-				cli.close();
+				bool gotInd = false;
+				if (qrc == kIOReturnSuccess && res == 0u && fSysmonIndLock) {
+					uint64_t waitAbs = 0ULL;
+					clock_interval_to_absolutetime_interval(500u, kMillisecondScale, &waitAbs);
+					uint64_t deadline = mach_absolute_time() + waitAbs;
+					for (;;) {
+						IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fSysmonIndLock);
+						if (fSysmonIndSeq != seqBefore) {
+							gotInd = true;
+							IOSimpleLockUnlockEnableInterrupt(fSysmonIndLock, saved);
+							break;
+						}
+						uint64_t now = mach_absolute_time();
+						if (now >= deadline || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+							IOSimpleLockUnlockEnableInterrupt(fSysmonIndLock, saved);
+							break;
+						}
+						wait_result_t wr = assert_wait_deadline_with_leeway(
+						    (event_t)&fSysmonIndWaitChan, THREAD_UNINT,
+						    TIMEOUT_URGENCY_SYS_CRITICAL, deadline, 0);
+						IOSimpleLockUnlockEnableInterrupt(fSysmonIndLock, saved);
+						if (wr == THREAD_WAITING) {
+							thread_block(THREAD_CONTINUE_NULL);
+						}
+					}
+				}
 				SWEET_LOG_INFO(
-				    "SWEET PIL: planID=B1 phase=sysmon-adsp ev=%s(%u) node=%u:%u rc=%d/%u/%u\n",
-				    evName, evVal, adspNode, adspPort, qrc, (unsigned)res, (unsigned)err);
+				    "SWEET PIL: planID=B1 phase=sysmon-adsp ev=%s(%u) node=%u:%u rc=%d/%u/%u ind=%u\n",
+				    evName, evVal, adspNode, adspPort, qrc, (unsigned)res, (unsigned)err,
+				    gotInd ? 1u : 0u);
 			}
 		}
 		qrtr->release();
@@ -2617,8 +2684,10 @@ IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs, bool allow
 		mdtDmaHandle = NULL;
 	}
 
-	/* Step 6: Prepare GLINK local FIFO pointers BEFORE releasing subsystem from reset! */
-	if (rc == kIOReturnSuccess && glink && cfg.glinkEdge != kIOQcomPilNoEdge) {
+	/* Step 6: Prepare GLINK local FIFO pointers BEFORE releasing subsystem from reset
+	 * on cold boot. On SSR, keep GLINK in reset (inReset=true) until SMP2P READY so we
+	 * never parse stale Boot #1 rxHead/txTail pointers (matching qcom_glink_smem_register). */
+	if (rc == kIOReturnSuccess && !allowSsrOverride && glink && cfg.glinkEdge != kIOQcomPilNoEdge) {
 		(void)glink->prepareEdge(cfg.glinkEdge);
 	}
 	uint32_t prevSsrAcks = 0u;
@@ -2653,8 +2722,8 @@ IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs, bool allow
 		    (unsigned long long)intrDelta, (unsigned long long)ebusyDelta);
 	}
 
-	/* Step 8: Kick GLINK VERSION only if remote DSP hasn't already initiated it. */
-	if (rc == kIOReturnSuccess && glink && cfg.glinkEdge != kIOQcomPilNoEdge) {
+	/* Step 8: Kick GLINK VERSION on cold boot only (SSR kicks after SMP2P READY). */
+	if (rc == kIOReturnSuccess && !allowSsrOverride && glink && cfg.glinkEdge != kIOQcomPilNoEdge) {
 		(void)glink->startEdgeIfNeeded(cfg.glinkEdge);
 	}
 
@@ -2701,11 +2770,23 @@ IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs, bool allow
 		if (rc != kIOReturnSuccess && !fatalSeen) {
 			IOQcomSmp2pEdgeSnapshot ssnap = {};
 			(void)smp2p->copyEdgeSnapshot(cfg.smp2pEdge, &ssnap);
+			uint64_t apcsBit14 = 0ULL;
+#if !defined(SWEET_PIL_HOST_TEST)
+			IOQcomAPCS *apcs = IOQcomAPCS::copyController();
+			if (apcs) {
+				IOQcomApcsSnapshot asnap = {};
+				if (apcs->copySnapshot(&asnap) == kIOReturnSuccess) {
+					apcsBit14 = asnap.bitRings[kIOQcomApcsBitMpssSmp2p];
+				}
+				apcs->release();
+			}
+#endif
 			SWEET_LOG_WARN(
-			    "SWEET PIL: planID=B1 phase=smp2p-timeout subsys=%s open=%u ssrEn=%u ssrSt=%u acks=%llu irqs=%llu\n",
+			    "SWEET PIL: planID=B1 phase=smp2p-timeout subsys=%s open=%u ssrEn=%u ssrSt=%u acks=%llu irqs=%llu tx=%llu apcs14=%llu outM=%#x\n",
 			    cfg.name, ssnap.open ? 1u : 0u, ssnap.ssrAckEnabled ? 1u : 0u,
 			    ssnap.ssrAckState ? 1u : 0u, (unsigned long long)ssnap.ssrAcksSent,
-			    (unsigned long long)ssnap.rxIrqs);
+			    (unsigned long long)ssnap.rxIrqs, (unsigned long long)ssnap.txRings,
+			    (unsigned long long)apcsBit14, ssnap.outMasterVal);
 			dumpCrashReason(subsysIdx);
 		}
 	}
@@ -2763,8 +2844,11 @@ IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs, bool allow
 				fModemSmp2pRegistered = true;
 			}
 		}
-		/* Re-kick GLINK if needed after READY and log discovered QRTR services. */
+		/* Re-kick GLINK after READY (preparing fresh local pointers on SSR). */
 		if (glink && cfg.glinkEdge != kIOQcomPilNoEdge) {
+			if (allowSsrOverride) {
+				(void)glink->prepareEdge(cfg.glinkEdge);
+			}
 			(void)glink->startEdgeIfNeeded(cfg.glinkEdge);
 		}
 		logPostBootDiscovery(subsysIdx);
@@ -2837,22 +2921,23 @@ IOQcomPIL::shutdownSubsystem(uint32_t subsysIdx, uint32_t stopTimeoutMs)
 	if (shutMssVoted) (void)setProxyMssFloor(subsysIdx, 0u);
 	if (shutCxVoted)  (void)setProxyCxFloor(subsysIdx, 0u);
 
-	SWEET_LOG_INFO(
-	    "SWEET PIL: planID=B1 phase=pas-shutdown subsys=%s pas=%u scm-rc=%d stop-rc=%d cx=%u mss=%u\n",
-	    cfg.name, cfg.pasId, scmRc, stopRc, shutCxVoted ? 1u : 0u, shutMssVoted ? 1u : 0u);
-#if !defined(SWEET_PIL_HOST_TEST)
-	if (subsysIdx == kIOQcomPilSubsysModem) sweet_log_flush_now();
-#endif
-
+	IOReturn qmpOffRc = kIOReturnSuccess;
 	if (scmRc == kIOReturnSuccess && cfg.qmpName) {
 		IOQcomQMP *qmp = IOQcomQMP::copyController();
 		if (qmp) {
 			char offMsg[96];
 			snprintf(offMsg, sizeof(offMsg), "{class: image, res: load_state, name: %s, val: off}", cfg.qmpName);
-			(void)qmp->sendText(offMsg);
+			qmpOffRc = qmp->sendText(offMsg);
 			qmp->release();
 		}
 	}
+
+	SWEET_LOG_INFO(
+	    "SWEET PIL: planID=B1 phase=pas-shutdown subsys=%s pas=%u scm-rc=%d stop-rc=%d qmp=%d cx=%u mss=%u\n",
+	    cfg.name, cfg.pasId, scmRc, stopRc, qmpOffRc, shutCxVoted ? 1u : 0u, shutMssVoted ? 1u : 0u);
+#if !defined(SWEET_PIL_HOST_TEST)
+	if (subsysIdx == kIOQcomPilSubsysModem) sweet_log_flush_now();
+#endif
 
 	IOLockLock(fLock);
 	/* Fail closed: ONLY clear booted if TZ pasShutdown succeeded and unlocked the carveout XPU! */
@@ -3157,10 +3242,11 @@ IOQcomPIL::start(IOService *provider)
 	}
 
 	fLock = IOLockAlloc();
+	fSysmonIndLock = IOSimpleLockAlloc();
 	fDryRunCall = thread_call_allocate(&IOQcomPIL::dryRunWorkTrampoline, (thread_call_param_t)this);
 	fBbProbeCall = thread_call_allocate(&IOQcomPIL::bbProbeDelayedTrampoline, (thread_call_param_t)this);
 	fModemSsrCall = thread_call_allocate(&IOQcomPIL::modemSsrTrampoline, (thread_call_param_t)this);
-	if (!fLock || !fDryRunCall || !fBbProbeCall || !fModemSsrCall) {
+	if (!fLock || !fSysmonIndLock || !fDryRunCall || !fBbProbeCall || !fModemSsrCall) {
 		releaseResources();
 		IOService::stop(provider);
 		fSuperStarted = false;
@@ -3240,9 +3326,25 @@ IOQcomPIL::shutdown(void)
 	if (fBbProbeCall) {
 		thread_call_cancel_wait(fBbProbeCall);
 	}
+#if !defined(SWEET_PIL_HOST_TEST)
+	if (fSysmonIndLock) {
+		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fSysmonIndLock);
+		thread_wakeup((event_t)&fSysmonIndWaitChan);
+		IOSimpleLockUnlockEnableInterrupt(fSysmonIndLock, saved);
+	}
+#endif
 	if (fModemSsrCall) {
 		thread_call_cancel_wait(fModemSsrCall);
 	}
+#if !defined(SWEET_PIL_HOST_TEST)
+	if (fAdspSysmonCli) {
+		IOQcomQmiClient *cli = (IOQcomQmiClient *)fAdspSysmonCli;
+		fAdspSysmonCli = NULL;
+		cli->close();
+		cli->~IOQcomQmiClient();
+		IODelete(cli, IOQcomQmiClient, 1u);
+	}
+#endif
 }
 
 void
@@ -3266,6 +3368,19 @@ IOQcomPIL::releaseResources(void)
 		thread_call_cancel_wait(fModemSsrCall);
 		thread_call_free(fModemSsrCall);
 		fModemSsrCall = NULL;
+	}
+#if !defined(SWEET_PIL_HOST_TEST)
+	if (fAdspSysmonCli) {
+		IOQcomQmiClient *cli = (IOQcomQmiClient *)fAdspSysmonCli;
+		fAdspSysmonCli = NULL;
+		cli->close();
+		cli->~IOQcomQmiClient();
+		IODelete(cli, IOQcomQmiClient, 1u);
+	}
+#endif
+	if (fSysmonIndLock) {
+		IOSimpleLockFree(fSysmonIndLock);
+		fSysmonIndLock = NULL;
 	}
 	if (fCachedMdtHandle) {
 		freeMdtDma(fCachedMdtHandle);

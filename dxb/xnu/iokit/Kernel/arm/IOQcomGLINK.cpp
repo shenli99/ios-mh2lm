@@ -1243,6 +1243,14 @@ IOQcomGLINK::resetEdge(uint32_t edgeIdx)
 	EdgeState &e = fEdges[edgeIdx];
 	if (!e.lock) return kIOReturnNotReady;
 
+	struct CloseNotify {
+		IOQcomGlinkStateCallback onState;
+		void                    *ctx;
+		char                     name[kIOQcomGlinkMaxNameLen];
+	};
+	CloseNotify closed[4];
+	uint32_t closedCount = 0u;
+
 	IOLockLock(e.lock);
 	e.inReset = true;
 	e.versionSent = false;
@@ -1251,6 +1259,14 @@ IOQcomGLINK::resetEdge(uint32_t edgeIdx)
 	e.rxFifoLen = 0u;
 	for (uint32_t i = 0u; e.channels && i < kIOQcomGlinkMaxChannels; ++i) {
 		if (e.channels[i].used) {
+			if (e.channels[i].hasClient && e.channels[i].ops.onState &&
+			    (e.channels[i].localOpen || e.channels[i].localOpenAcked || e.channels[i].remoteOpen) &&
+			    closedCount < 4u) {
+				closed[closedCount].onState = e.channels[i].ops.onState;
+				closed[closedCount].ctx     = e.channels[i].ops.ctx;
+				strlcpy(closed[closedCount].name, e.channels[i].name, kIOQcomGlinkMaxNameLen);
+				closedCount++;
+			}
 			e.channels[i].localOpen = false;
 			e.channels[i].localOpenAcked = false;
 			e.channels[i].remoteOpen = false;
@@ -1271,6 +1287,9 @@ IOQcomGLINK::resetEdge(uint32_t edgeIdx)
 	IOLockUnlock(e.lock);
 
 	wakeEdgeWaiters(edgeIdx);
+	for (uint32_t i = 0u; i < closedCount; ++i) {
+		closed[i].onState(closed[i].ctx, edgeIdx, closed[i].name, false);
+	}
 	return kIOReturnSuccess;
 }
 

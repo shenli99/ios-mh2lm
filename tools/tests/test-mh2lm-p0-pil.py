@@ -526,6 +526,23 @@ IOReturn IOQcomSMP2P::requestStop(uint32_t edgeIdx, uint32_t, bool *ackedOut) {
     if (ackedOut) *ackedOut = true;
     return kIOReturnSuccess;
 }
+uint32_t IOQcomSMP2P::prepareForSsr(uint32_t) { return 0u; }
+IOReturn IOQcomSMP2P::waitForSsrClear(uint32_t, uint32_t, uint32_t, uint32_t *inF, uint32_t *outF, uint32_t *acks) {
+    if (inF) *inF = 1u;
+    if (outF) *outF = 2u;
+    if (acks) *acks = 1u;
+    return kIOReturnSuccess;
+}
+IOReturn IOQcomSMP2P::copyEdgeSnapshot(uint32_t, IOQcomSmp2pEdgeSnapshot *out) {
+    if (out) memset(out, 0, sizeof(*out));
+    return kIOReturnSuccess;
+}
+IOReturn IOQcomSMP2P::registerInboundCallback(uint32_t, const char *, IOQcomSmp2pCallback, void *) {
+    return kIOReturnSuccess;
+}
+IOReturn IOQcomSMP2P::unregisterInboundCallback(uint32_t, IOQcomSmp2pCallback, void *) {
+    return kIOReturnSuccess;
+}
 
 IOQcomGLINK *IOQcomGLINK::copyController(void) { if (gMockGlink) gMockGlink->retain(); return gMockGlink; }
 bool IOQcomGLINK::init(OSDictionary *d) { return IOService::init(d); }
@@ -991,11 +1008,13 @@ int main() {
         /* Verify sweet_pil_shutdown_all() cleanly stops booted ADSP (reboot/halt hook)! */
         gTrace.clear();
         sweet_pil_shutdown_all();
-        assert(gTrace.size() == 4u);
+        assert(gTrace.size() == 6u);
         assert(gTrace[0] == "SMP2P:stop:1");
         assert(gTrace[1] == "GLINK:reset:1");
-        assert(gTrace[2] == "SCM:shut:1");
-        assert(gTrace[3] == "QMP:{class: image, res: load_state, name: adsp, val: off}");
+        assert(gTrace[2] == "RPMH:cx:0:384");
+        assert(gTrace[3] == "SCM:shut:1");
+        assert(gTrace[4] == "RPMH:cx:0:0");
+        assert(gTrace[5] == "QMP:{class: image, res: load_state, name: adsp, val: off}");
         assert(pil->copySubsysState(kIOQcomPilSubsysAdsp, &st) == kIOReturnSuccess && !st.booted);
 
         /* Verify FATAL handling: reads SMEM crash item 423, withdraws cx.lvl=0, resets GLINK, calls pasShutdown + QMP off! */
@@ -1102,7 +1121,7 @@ MUTATIONS = [
      'if (bpb[510] != 0x55u || bpb[511] != 0xaau) {',
      'if (false && (bpb[510] != 0x55u || bpb[511] != 0xaau)) {'),
     ('M8_skip_reload_fence',
-     'IOReturn fenceRc = smp2p->checkReloadSafe(cfg.smp2pEdge, false);',
+     'IOReturn fenceRc = smp2p->checkReloadSafe(cfg.smp2pEdge, allowSsrOverride);',
      'IOReturn fenceRc = kIOReturnSuccess;'),
     ('M9_skip_bss_zero',
      'memset(dst + (size_t)seg.filesz, 0, (size_t)(seg.memsz - seg.filesz));',
