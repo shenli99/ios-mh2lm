@@ -305,14 +305,17 @@ IOReturn AppleCLCD::requestCoordinatedPower(bool off)
       off ? 1u : 0u, (unsigned long long)fPanelLifecycleToken);
   return kIOReturnSuccess;
  }
- if (off==fPanelLifecycleDisplayOff) {
-  SWEET_LOG_INFO("SWEET FB PANEL: coordinated off=%u is the current state\n",off ? 1u : 0u);
-  return kIOReturnSuccess;
- }
  if (fOwnScanoutRequested && !fOwnScanoutActive) {
   fPowerOff=off;
-  if (!off) fDirty=true;
+  if (!off) {
+   fDirty=true;
+   if (fVsync) fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
+  }
   SWEET_LOG_INFO("SWEET FB PANEL: coordinated off=%u deferred before scanout takeover\n",off ? 1u : 0u);
+  return kIOReturnSuccess;
+ }
+ if (off==fPanelLifecycleDisplayOff) {
+  SWEET_LOG_INFO("SWEET FB PANEL: coordinated off=%u is the current state\n",off ? 1u : 0u);
   return kIOReturnSuccess;
  }
  if (!off) {
