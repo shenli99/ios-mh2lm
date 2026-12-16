@@ -953,7 +953,7 @@ int main(){
  };
  auto timer=[](SweetMDSS*p){std::lock_guard<std::recursive_mutex> l(p->fLoop->gate);
   p->fIrqTimer->timeout=0;SweetMDSS::irqTimerAction(p,p->fIrqTimer);};
- auto startProbe=[&](SweetMDSS*p){assert(p->fIrqTimer->timeout==35000);timer(p);
+ auto startProbe=[&](SweetMDSS*p){assert(p->fIrqTimer->timeout==12000);timer(p);
   assert(p->fIrqPhase==1&&p->fIrqState==SweetMDSS::IrqProbe);
   assert(regs[0x0ae6e800]==0); // GIC probe cannot enable a peripheral
   assert(sweet_mdss_irq(115));assert(p->fProbeHits==1);fakeTicks+=50000000;timer(p);

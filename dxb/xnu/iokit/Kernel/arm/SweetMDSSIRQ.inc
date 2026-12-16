@@ -121,8 +121,8 @@ SweetMDSS::setupIRQ(IOService *provider)
  if (!fIrqClaimed) { failIRQ("INTID115 already claimed"); return; }
  __atomic_store_n(&fIrqState,IrqIdle,__ATOMIC_RELEASE);
  setProperty("SweetDisplayIRQMode",(unsigned long long)fIrqMode,32);
- SWEET_LOG_INFO("SWEET MDSS IRQ: F3 v2 staged mode=%u intid=115; GIC probe at35s, RD_PTR bit2 only\n",fIrqMode);
- fIrqTimer->setTimeoutMS(35000);
+ SWEET_LOG_INFO("SWEET MDSS IRQ: F3 v2 staged mode=%u intid=115; GIC probe at12s, RD_PTR bit2 only\n",fIrqMode);
+ fIrqTimer->setTimeoutMS(12000);
 }
 
 bool

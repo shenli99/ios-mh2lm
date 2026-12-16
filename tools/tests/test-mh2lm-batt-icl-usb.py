@@ -416,14 +416,14 @@ int main() {
         SB_USB_CUR_CONFIGURED, 500u, true, false, runChargerCmd, nullptr, &dec) == SB_ICL_STEP_APPLIED);
     assert(st.appliedMa == 500u && gPmic[0x1366u] == 0x02u && gPmic[0x1342u] == 0x01u);
 
-    /* T3: USB suspend -> 100mA (no USBIN_SUSPEND); resume -> 500mA */
+    /* T3: USB suspend on SDP stays at 500mA (no USBIN_SUSPEND, no 100mA starvation); resume -> 500mA */
     gNowNs = 20000000000ULL;
     assert(sb_icl_step(st, makeSnap(20, 0x10u, 0x11u, 0x01u), gNowNs,
-        SB_USB_CUR_SUSPENDED, 100u, true, false, runChargerCmd, nullptr, &dec) == SB_ICL_STEP_APPLIED);
-    assert(st.appliedMa == 100u && gPmic[0x1340u] == 0x00u);
+        SB_USB_CUR_SUSPENDED, 100u, true, false, runChargerCmd, nullptr, &dec) == SB_ICL_STEP_IDLE);
+    assert(st.appliedMa == 500u && gPmic[0x1340u] == 0x00u);
     gNowNs = 25000000000ULL;
     assert(sb_icl_step(st, makeSnap(25, 0x10u, 0x11u, 0x01u), gNowNs,
-        SB_USB_CUR_CONFIGURED, 500u, true, false, runChargerCmd, nullptr, &dec) == SB_ICL_STEP_APPLIED);
+        SB_USB_CUR_CONFIGURED, 500u, true, false, runChargerCmd, nullptr, &dec) == SB_ICL_STEP_IDLE);
     assert(st.appliedMa == 500u && gPmic[0x1366u] == 0x02u);
 
     /* T4: Hot-swap to DCP wall charger releases override to HW_AUTO; fresh DCP boot writes 0 */
@@ -439,7 +439,7 @@ int main() {
         assert(gSpmiWrites == 0u);
     }
 
-    /* T5: FLOAT with active USB gadget follows USB; FLOAT without USB stays KEEP */
+    /* T5: FLOAT with configured USB gadget follows USB; FLOAT without USB or with DWC3 suspend releases to HW_AUTO */
     resetPmicAblArrival();
     {
         SweetBattIclState fl = {};
@@ -450,6 +450,22 @@ int main() {
         assert(sb_icl_step(fl, makeSnap(41, 0x10u, 0x01u, 0x10u), gNowNs,
             SB_USB_CUR_CONFIGURED, 500u, true, false, runChargerCmd, nullptr, &dec) == SB_ICL_STEP_APPLIED);
         assert(fl.appliedMode == SB_ICL_MODE_USB51 && fl.appliedMa == 500u);
+        /* Wall brick (FLOAT) with DWC3 suspended must release override to HW_AUTO, not clamp to 100mA */
+        gNowNs = 42000000000ULL;
+        assert(sb_icl_step(fl, makeSnap(42, 0x10u, 0x21u, 0x10u), gNowNs,
+            SB_USB_CUR_SUSPENDED, 100u, true, false, runChargerCmd, nullptr, &dec) == SB_ICL_STEP_RELEASED);
+        assert(fl.appliedMode == SB_ICL_MODE_HW_AUTO && gPmic[0x1342u] == 0x00u);
+    }
+
+    /* T5b: UNKNOWN (VBUS rise before APSD completes) with DWC3 UNCONFIGURED/SUSPENDED must KEEP (0 writes) */
+    resetPmicAblArrival();
+    {
+        SweetBattIclState uk = {};
+        assert(sb_icl_step(uk, makeSnap(43, 0x10u, 0x00u, 0x00u), 43000000000ULL,
+            SB_USB_CUR_UNCONFIGURED, 100u, true, false, runChargerCmd, nullptr, &dec) == SB_ICL_STEP_IDLE);
+        assert(sb_icl_step(uk, makeSnap(44, 0x10u, 0x00u, 0x00u), 44000000000ULL,
+            SB_USB_CUR_SUSPENDED, 100u, true, false, runChargerCmd, nullptr, &dec) == SB_ICL_STEP_IDLE);
+        assert(gSpmiWrites == 0u && gPmic[0x1342u] == 0x00u);
     }
 
     /* T6: Unplug releases active USB51 override once, then 0 writes while unplugged */
@@ -678,6 +694,9 @@ MUTATIONS = [
     ('M8_suspend_drops_configured', 'dwc3',
      'fUsbCurrentState = (uint32_t)kIOQcomDwc3UsbCurrentSuspended;\n\t\t\tfUsbMaxMa = 100u;',
      'fUsbConfigured = false; fUsbCurrentState = (uint32_t)kIOQcomDwc3UsbCurrentSuspended;\n\t\t\tfUsbMaxMa = 100u;'),
+    ('M9_float_wall_clamped_on_suspend', 'icl',
+     '(src == SB_SOURCE_FLOAT && !usbConfigured)) {',
+     '(false && src == SB_SOURCE_FLOAT && !usbConfigured)) {'),
 ]
 
 killed = 0

@@ -114,9 +114,7 @@ sb_icl_decide(const SweetBattIclState &c, const SweetBattSnapshot &s,
 		return d;
 	}
 	bool vbusPresent = (s.raw[SB_USB] & 0x10u) != 0u;
-	bool usbActive = (usbState == SB_USB_CUR_UNCONFIGURED ||
-	                  usbState == SB_USB_CUR_CONFIGURED ||
-	                  usbState == SB_USB_CUR_SUSPENDED);
+	bool usbConfigured = (usbState == SB_USB_CUR_CONFIGURED);
 	if (!vbusPresent) {
 		/* Unplugged: release any active SW override so the next plug-in starts clean. */
 		bool hwOverridden = sb_valid(s, SB_OVERRIDE) && ((s.raw[SB_OVERRIDE] & 0x01u) != 0u);
@@ -129,9 +127,11 @@ sb_icl_decide(const SweetBattIclState &c, const SweetBattSnapshot &s,
 	SweetBattSourceType src = sb_source_type(s);
 	d.source = src;
 
-	/* Dedicated or high-current sources (DCP/CDP/OCP/QC2/QC3): let PM8150B HW auto run. */
+	/* Dedicated/high-current sources (DCP/CDP/OCP/QC2/QC3), or FLOAT wall bricks
+	 * not enumerated by a USB host: let PM8150B HW auto/AICL run unrestricted. */
 	if (src == SB_SOURCE_DCP || src == SB_SOURCE_CDP || src == SB_SOURCE_OCP ||
-	    src == SB_SOURCE_QC2 || src == SB_SOURCE_QC3) {
+	    src == SB_SOURCE_QC2 || src == SB_SOURCE_QC3 ||
+	    (src == SB_SOURCE_FLOAT && !usbConfigured)) {
 		bool hwOverridden = sb_valid(s, SB_OVERRIDE) && ((s.raw[SB_OVERRIDE] & 0x01u) != 0u);
 		if (c.appliedMode == SB_ICL_MODE_USB51 || hwOverridden) {
 			d.mode = SB_ICL_MODE_HW_AUTO;
@@ -139,16 +139,19 @@ sb_icl_decide(const SweetBattIclState &c, const SweetBattSnapshot &s,
 		return d;
 	}
 
-	/* PC USB SDP (or FLOAT/UNKNOWN actively enumerating on USB gadget): apply USB51 override. */
-	if (src == SB_SOURCE_SDP || usbActive) {
+	/* PC USB SDP (or FLOAT/UNKNOWN actively configured by a USB host): apply USB51 override.
+	 * Note: UNCONFIGURED/SUSPENDED with src==UNKNOWN (e.g. VBUS rise on a wall charger before
+	 * APSD completes) MUST NOT prematurely clamp to 100 mA USB51. */
+	if (src == SB_SOURCE_SDP || usbConfigured) {
 		d.mode = SB_ICL_MODE_USB51;
 		if (usbState == SB_USB_CUR_CONFIGURED) {
 			d.ma = sb_icl_quantize_usb51(usbMaxMa);
 		} else if (usbState == SB_USB_CUR_UNCONFIGURED) {
 			d.ma = sb_icl_quantize_usb51(usbMaxMa);
 		} else if (usbState == SB_USB_CUR_SUSPENDED) {
-			/* Keep USBIN unsuspended at 100 mA USB51 floor so iOS UI does not flicker. */
-			d.ma = 100u;
+			/* Keep SDP USB51 at 500 mA during host USB autosuspend so idle Linux/macOS
+			 * USB ports still charge instead of starving the battery at 100 mA. */
+			d.ma = 500u;
 		} else {
 			/* APSD SDP before gadget starts (first 15s of boot or sweetusb=0):
 			 * cap to 500 mA USB51 immediately to stop ABL's 1500 mA VBUS collapse. */

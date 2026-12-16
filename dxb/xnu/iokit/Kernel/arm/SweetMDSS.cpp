@@ -781,7 +781,7 @@ SweetMDSS::start(IOService *provider)
  __atomic_store_n(&sPanicIntf1,dp_intf1,__ATOMIC_RELEASE);
  __atomic_store_n(&sPanicDisplayOn,1u,__ATOMIC_RELEASE);
  int probe=1; (void)PE_parse_boot_argn("sweetdispprobe",&probe,sizeof(probe));
- if (probe) fProbe->setTimeoutMS(30000);
+ if (probe) fProbe->setTimeoutMS(8000);
  setProperty("SweetDisplayBackendVersion",1ULL,32);
  setProperty("SweetDisplayInterruptEnabled",false);
  setupIrqProbe(provider);

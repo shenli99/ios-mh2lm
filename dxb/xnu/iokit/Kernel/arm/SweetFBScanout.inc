@@ -150,6 +150,10 @@ AppleCLCD::scanoutStep(void)
     }
    }
   }
+  if (fPanelLifecycleRequested && fPanelLifecycleDesiredOff && !fPanelLifecycleDisplayOff &&
+      !fPanelLifecycleBackend && !fPanelLifecycleFault) {
+   (void)requestCoordinatedPower(true);
+  }
  }
 }
 void
