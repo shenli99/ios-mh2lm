@@ -118,6 +118,7 @@ IOQcomAdrenoUserClient::initWithTask(task_t owningTask, void *securityID, UInt32
 	fNextHandleIdx   = 0u;
 	fLeftCount       = 0u;
 	fLeakedCount     = 0u;
+	fEnomemLogs      = 0u;
 	fNextQueueId     = 0u;
 	fLastFence       = 0u;
 	fUsedQuotaBytes  = 0ULL;
@@ -463,6 +464,27 @@ IOQcomAdrenoUserClient::hwNowContinuousNs(void)
 
 /* ---- Internal Buffer & Deferred-Free Helpers ---- */
 
+void
+IOQcomAdrenoUserClient::logAllocFailLocked(const char *op, const char *reason,
+    uint64_t reqBytes, IOReturn rc)
+{
+	if (fEnomemLogs >= 8u) return;
+	fEnomemLogs++;
+	uint32_t active = 0u;
+	if (fBuffers) {
+		for (uint32_t i = 0u; i < kQcomGpuClientMaxBuffers; ++i) {
+			if (fBuffers[i].inUse) active++;
+		}
+	}
+	SWEET_LOG_WARN("SWEET GPU: alloc-fail op=%s why=%s req=%lluKB active=%u/%u left=%u quota=%lluMB/%lluMB rc=0x%x\n",
+	    op ? op : "?", reason ? reason : "?",
+	    (unsigned long long)(reqBytes >> 10),
+	    active, kQcomGpuClientMaxBuffers, fLeftCount,
+	    (unsigned long long)(fUsedQuotaBytes >> 20),
+	    (unsigned long long)(kQcomGpuClientQuotaBytes >> 20),
+	    (unsigned)rc);
+}
+
 QcomGpuBoSlot *
 IOQcomAdrenoUserClient::lookupBufferLocked(uint32_t handle)
 {
@@ -644,11 +666,13 @@ IOQcomAdrenoUserClient::handleGemNew(QcomGpuGemNew *req)
 	IOLockLock(fLock);
 	reapDeferredLocked();
 	if (fUsedQuotaBytes + alignedSize > kQcomGpuClientQuotaBytes) {
+		logAllocFailLocked("gem-new", "quota", alignedSize, kIOReturnNoMemory);
 		IOLockUnlock(fLock);
 		return kIOReturnNoMemory;
 	}
 	uint32_t handle = allocHandleSlotLocked();
 	if (handle == 0u) {
+		logAllocFailLocked("gem-new", "handles", alignedSize, kIOReturnNoMemory);
 		IOLockUnlock(fLock);
 		return kIOReturnNoMemory;
 	}
@@ -661,9 +685,11 @@ IOQcomAdrenoUserClient::handleGemNew(QcomGpuGemNew *req)
 
 	IOMemoryDescriptor *desc = NULL;
 	void *cpuVa = NULL;
+	const char *failWhy = "backing";
 	IOReturn rc = hwAllocGemBuffer(alignedSize, req->flags, &desc, &cpuVa);
 	uint64_t iova = 0ULL;
 	if (rc == kIOReturnSuccess) {
+		failWhy = "iova";
 		uint32_t prot = kIOQcomIommuProtRead | kIOQcomIommuProtExec;
 		if ((req->flags & kMsmBoGpuReadOnly) == 0u) prot |= kIOQcomIommuProtWrite;
 		rc = fGpu->mapUserMemory(desc, 0ULL, alignedSize, alignedSize, prot, &iova);
@@ -674,6 +700,7 @@ IOQcomAdrenoUserClient::handleGemNew(QcomGpuGemNew *req)
 		if (fUsedQuotaBytes >= alignedSize) fUsedQuotaBytes -= alignedSize;
 		else fUsedQuotaBytes = 0ULL;
 		memset(&fBuffers[handle - 1u], 0, sizeof(QcomGpuBoSlot));
+		logAllocFailLocked("gem-new", failWhy, alignedSize, rc);
 		IOLockUnlock(fLock);
 #if !defined(SWEET_GPU_HOST_TEST)
 		if (desc) desc->release();
@@ -969,11 +996,13 @@ IOQcomAdrenoUserClient::handleHostImport(QcomGpuHostImport *req)
 	IOLockLock(fLock);
 	reapDeferredLocked();
 	if (fUsedQuotaBytes + alignedSize > kQcomGpuClientQuotaBytes) {
+		logAllocFailLocked("host-imp", "quota", alignedSize, kIOReturnNoMemory);
 		IOLockUnlock(fLock);
 		return kIOReturnNoMemory;
 	}
 	uint32_t handle = allocHandleSlotLocked();
 	if (handle == 0u) {
+		logAllocFailLocked("host-imp", "handles", alignedSize, kIOReturnNoMemory);
 		IOLockUnlock(fLock);
 		return kIOReturnNoMemory;
 	}
@@ -988,10 +1017,12 @@ IOQcomAdrenoUserClient::handleHostImport(QcomGpuHostImport *req)
 	IOMemoryMap *kmap = NULL;
 	void *cpuVa = NULL;
 	uint64_t descOffset = 0ULL, actualAligned = alignedSize;
+	const char *failWhy = "backing";
 	IOReturn rc = hwImportHostBuffer(req->address, req->size, &boFlags,
 	    &desc, &kmap, &cpuVa, &descOffset, &actualAligned);
 	uint64_t iova = 0ULL;
 	if (rc == kIOReturnSuccess) {
+		failWhy = "iova";
 		uint32_t prot = kIOQcomIommuProtRead | kIOQcomIommuProtExec;
 		if ((boFlags & kMsmBoGpuReadOnly) == 0u) prot |= kIOQcomIommuProtWrite;
 		rc = fGpu->mapUserMemory(desc, descOffset, actualAligned, actualAligned, prot, &iova);
@@ -1002,6 +1033,7 @@ IOQcomAdrenoUserClient::handleHostImport(QcomGpuHostImport *req)
 		if (fUsedQuotaBytes >= alignedSize) fUsedQuotaBytes -= alignedSize;
 		else fUsedQuotaBytes = 0ULL;
 		memset(&fBuffers[handle - 1u], 0, sizeof(QcomGpuBoSlot));
+		logAllocFailLocked("host-imp", failWhy, alignedSize, rc);
 		IOLockUnlock(fLock);
 #if !defined(SWEET_GPU_HOST_TEST)
 		if (kmap) kmap->release();
@@ -1074,6 +1106,7 @@ IOQcomAdrenoUserClient::handleSurfaceImport(QcomGpuSurfaceImport *req)
 	}
 	uint32_t handle = allocHandleSlotLocked();
 	if (handle == 0u) {
+		logAllocFailLocked("surf-imp", "handles", logicalSize, kIOReturnNoMemory);
 		IOLockUnlock(fLock);
 		hwReleaseSurface(meta.surfaceOpaque);
 		return kIOReturnNoMemory;
@@ -1095,6 +1128,7 @@ IOQcomAdrenoUserClient::handleSurfaceImport(QcomGpuSurfaceImport *req)
 	if (rc != kIOReturnSuccess) {
 		IOLockLock(fLock);
 		memset(&fBuffers[handle - 1u], 0, sizeof(QcomGpuBoSlot));
+		logAllocFailLocked("surf-imp", "iova", tailPad, rc);
 		IOLockUnlock(fLock);
 		hwReleaseSurface(meta.surfaceOpaque);
 		return rc;

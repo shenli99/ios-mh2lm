@@ -67,6 +67,19 @@ void Gpu::closePooled(const std::vector<PooledEntry>& entries) {
     }
 }
 
+size_t Gpu::drainBoPool() {
+    std::vector<PooledEntry> drain;
+    {
+        std::lock_guard<std::mutex> g(poolLock_);
+        drain.assign(lru_.begin(), lru_.end());
+        lru_.clear();
+        pool_.clear();
+        poolBytes_ = 0;
+    }
+    closePooled(drain);
+    return drain.size();
+}
+
 Gpu::~Gpu() {
     std::vector<PooledEntry> drain;
     {
@@ -86,31 +99,44 @@ std::unique_ptr<Bo> Gpu::newBo(uint64_t size, uint32_t flags, int* error) {
         *error = EINVAL;
         return nullptr;
     }
-    MsmGemNew n{};
-    n.size = (size + kPage - 1) & ~(kPage - 1);
-    n.flags = flags;
-    if ((*error = t_->call(kGemNew, &n, sizeof(n))) != 0) {
-        return nullptr;
+    const uint64_t alignedSize = (size + kPage - 1) & ~(kPage - 1);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        MsmGemNew n{};
+        n.size = alignedSize;
+        n.flags = flags;
+        if ((*error = t_->call(kGemNew, &n, sizeof(n))) != 0) {
+            if (attempt == 0 && (*error == ENOMEM || *error == ENOSPC) && drainBoPool() > 0) {
+                continue;
+            }
+            return nullptr;
+        }
+        MsmGemInfo info{};
+        info.handle = n.handle;
+        info.info = kInfoGetIova;
+        if ((*error = t_->call(kGemInfo, &info, sizeof(info))) != 0) {
+            DrmGemClose c{n.handle, 0};
+            t_->call(kGemClose, &c, sizeof(c));
+            if (attempt == 0 && (*error == ENOMEM || *error == ENOSPC) && drainBoPool() > 0) {
+                continue;
+            }
+            return nullptr;
+        }
+        void* cpu = t_->map(n.handle, n.size);
+        if (cpu == nullptr) {
+            DrmGemClose c{n.handle, 0};
+            t_->call(kGemClose, &c, sizeof(c));
+            *error = ENOMEM;
+            if (attempt == 0 && drainBoPool() > 0) {
+                continue;
+            }
+            return nullptr;
+        }
+        std::unique_ptr<Bo> bo(new Bo(*this, n.handle, n.size, info.value, cpu));
+        bo->counted_ = true;
+        allocated_ += n.size;
+        return bo;
     }
-    MsmGemInfo info{};
-    info.handle = n.handle;
-    info.info = kInfoGetIova;
-    if ((*error = t_->call(kGemInfo, &info, sizeof(info))) != 0) {
-        DrmGemClose c{n.handle, 0};
-        t_->call(kGemClose, &c, sizeof(c));
-        return nullptr;
-    }
-    void* cpu = t_->map(n.handle, n.size);
-    if (cpu == nullptr) {
-        DrmGemClose c{n.handle, 0};
-        t_->call(kGemClose, &c, sizeof(c));
-        *error = ENOMEM;
-        return nullptr;
-    }
-    std::unique_ptr<Bo> bo(new Bo(*this, n.handle, n.size, info.value, cpu));
-    bo->counted_ = true;
-    allocated_ += n.size;
-    return bo;
+    return nullptr;
 }
 
 void Gpu::setBoPoolBytes(uint64_t maxBytes) {
@@ -118,7 +144,30 @@ void Gpu::setBoPoolBytes(uint64_t maxBytes) {
     {
         std::lock_guard<std::mutex> g(poolLock_);
         poolCapBytes_ = maxBytes;
-        while (poolBytes_ > poolCapBytes_ && !lru_.empty()) {
+        while ((poolBytes_ > poolCapBytes_ || lru_.size() > poolCapEntries_) && !lru_.empty()) {
+            auto oldIt = std::prev(lru_.end());
+            PooledEntry e = *oldIt;
+            auto pit = pool_.find(e.size);
+            if (pit != pool_.end()) {
+                auto& vec = pit->second;
+                auto vit = std::find(vec.begin(), vec.end(), oldIt);
+                if (vit != vec.end()) vec.erase(vit);
+                if (vec.empty()) pool_.erase(pit);
+            }
+            lru_.erase(oldIt);
+            poolBytes_ -= e.size;
+            evicted.push_back(e);
+        }
+    }
+    closePooled(evicted);
+}
+
+void Gpu::setBoPoolMaxEntries(size_t maxEntries) {
+    std::vector<PooledEntry> evicted;
+    {
+        std::lock_guard<std::mutex> g(poolLock_);
+        poolCapEntries_ = maxEntries;
+        while (lru_.size() > poolCapEntries_ && !lru_.empty()) {
             auto oldIt = std::prev(lru_.end());
             PooledEntry e = *oldIt;
             auto pit = pool_.find(e.size);
@@ -195,21 +244,30 @@ std::unique_ptr<Bo> Gpu::newPooledBo(uint64_t size, uint32_t flags, bool zeroOnR
 }
 
 std::unique_ptr<Bo> Gpu::surfaceBo(uint32_t surfaceId, SurfaceInfo* out, int* error) {
-    HakiosSurface s{};
-    s.surface = surfaceId;
-    if ((*error = t_->call(kHakiosSurface, &s, sizeof(s))) != 0) {
-        return nullptr;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        HakiosSurface s{};
+        s.surface = surfaceId;
+        if ((*error = t_->call(kHakiosSurface, &s, sizeof(s))) != 0) {
+            if (attempt == 0 && (*error == ENOMEM || *error == ENOSPC) && drainBoPool() > 0) {
+                continue;
+            }
+            return nullptr;
+        }
+        MsmGemInfo info{};
+        info.handle = s.handle;
+        info.info = kInfoGetIova;
+        if ((*error = t_->call(kGemInfo, &info, sizeof(info))) != 0) {
+            DrmGemClose c{s.handle, 0};
+            t_->call(kGemClose, &c, sizeof(c));
+            if (attempt == 0 && (*error == ENOMEM || *error == ENOSPC) && drainBoPool() > 0) {
+                continue;
+            }
+            return nullptr;
+        }
+        *out = SurfaceInfo{s.size, s.offset, s.rowBytes, s.width, s.height, s.pixelFormat, s.planes};
+        return std::unique_ptr<Bo>(new Bo(*this, s.handle, s.size, info.value, t_->map(s.handle, s.size)));
     }
-    MsmGemInfo info{};
-    info.handle = s.handle;
-    info.info = kInfoGetIova;
-    if ((*error = t_->call(kGemInfo, &info, sizeof(info))) != 0) {
-        DrmGemClose c{s.handle, 0};
-        t_->call(kGemClose, &c, sizeof(c));
-        return nullptr;
-    }
-    *out = SurfaceInfo{s.size, s.offset, s.rowBytes, s.width, s.height, s.pixelFormat, s.planes};
-    return std::unique_ptr<Bo>(new Bo(*this, s.handle, s.size, info.value, t_->map(s.handle, s.size)));
+    return nullptr;
 }
 
 void Gpu::disown(std::unique_ptr<Bo> bo) {
@@ -240,8 +298,8 @@ void Gpu::release(Bo& bo) {
         bool kept = false;
         {
             std::lock_guard<std::mutex> g(poolLock_);
-            if (!destroying_ && poolCapBytes_ > 0 && bo.size_ <= poolCapBytes_) {
-                while (poolBytes_ + bo.size_ > poolCapBytes_ && !lru_.empty()) {
+            if (!destroying_ && poolCapBytes_ > 0 && poolCapEntries_ > 0 && bo.size_ <= poolCapBytes_) {
+                while ((poolBytes_ + bo.size_ > poolCapBytes_ || lru_.size() >= poolCapEntries_) && !lru_.empty()) {
                     auto oldIt = std::prev(lru_.end());
                     PooledEntry e = *oldIt;
                     auto pit = pool_.find(e.size);

@@ -84,7 +84,7 @@ enum : uint32_t {
 
 /* ---- Limits & Quotas ---- */
 enum : uint32_t {
-	kQcomGpuClientMaxBuffers = 1024u, /* 1-based handles 1..1024 (heap-allocated per client) */
+	kQcomGpuClientMaxBuffers = 4096u, /* 1-based handles 1..4096 (heap-allocated per client) */
 	kQcomGpuClientMaxLeft    = 64u,   /* Deferred-free queue for in-flight closed BOs */
 	kQcomGpuMaxSubmitCmds    = 128u,
 	kQcomGpuMaxSubmitBos     = 1024u,

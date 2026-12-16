@@ -145,6 +145,8 @@ protected:
 	void           reapDeferredLocked(void);
 	void           closeSlotLocked(uint32_t handle);
 	void           releaseAllBuffers(void);
+	void           logAllocFailLocked(const char *op, const char *reason,
+	                   uint64_t reqBytes, IOReturn rc);
 
 	task_t           fTask;
 	IOQcomAdreno640 *fGpu;
@@ -154,6 +156,7 @@ protected:
 	uint32_t         fNextHandleIdx; /* Rotating cursor avoiding ABA handle reuse */
 	uint32_t         fLeftCount;
 	uint32_t         fLeakedCount;
+	uint32_t         fEnomemLogs;    /* Rate-limit kernel alloc-failure diagnostics */
 	uint32_t         fNextQueueId;
 	uint32_t         fLastFence;
 	uint64_t         fUsedQuotaBytes;

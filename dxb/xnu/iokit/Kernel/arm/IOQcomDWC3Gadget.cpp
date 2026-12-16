@@ -120,6 +120,7 @@ constexpr uint32_t kDstsDevctrlhlt      = (1u << 22);
 constexpr uint32_t kDepcmdSetEpConfig   = 1u;
 constexpr uint32_t kDepcmdSetXferRsc    = 2u;
 constexpr uint32_t kDepcmdSetStall      = 4u;
+constexpr uint32_t kDepcmdClearStall    = 5u;
 constexpr uint32_t kDepcmdStartXfer     = 6u;
 constexpr uint32_t kDepcmdEndXfer       = 8u;
 constexpr uint32_t kDepcmdDepStartCfg   = 9u;
@@ -152,8 +153,10 @@ constexpr uint32_t kUdData              = 0x1100u; /* ep0 data stage, 512 bytes 
 constexpr uint32_t kUdNotify            = 0x1300u; /* 10-byte notification */
 constexpr uint32_t kUdRx                = 0x1400u; /* bulk OUT data (dropped), 512 bytes */
 constexpr uint32_t kUdTx                = 0x2000u; /* console bytes waiting for host */
-constexpr uint32_t kUdBulkMps           = 512u;
-constexpr uint32_t kUdRxMax             = kUdBulkMps;
+constexpr uint32_t kUdBulkMpsHs         = 512u;
+constexpr uint32_t kUdBulkMpsFs         = 64u;
+constexpr uint32_t kUdBulkMps           = kUdBulkMpsHs;
+constexpr uint32_t kUdRxMax             = kUdBulkMpsHs;
 constexpr uint32_t kUdTxMax             = 0x1fffu;
 constexpr uint32_t kUdSize              = 0x4000u;
 
@@ -179,6 +182,10 @@ constexpr uint8_t kDevDesc[18] = {
 	0x09, 0x12, 0x02, 0x00, 0x00, 0x01, 1, 2, 3, 1,
 };
 
+constexpr uint8_t kDevQualDesc[10] = {
+	10, 6, 0x00, 0x02, 0xef, 0x02, 0x01, 64, 1, 0,
+};
+
 constexpr uint8_t kCfgDesc[75] = {
 	9, 2, 75, 0, 2, 1, 0, 0x80, 250,                /* config: 2 interfaces, 500 mA */
 	8, 0x0b, 0, 2, 0x02, 0x02, 0x01, 0,             /* IAD: interfaces 0..1, CDC ACM */
@@ -189,9 +196,13 @@ constexpr uint8_t kCfgDesc[75] = {
 	5, 0x24, 0x06, 0, 1,                            /* union: control 0, data 1 */
 	7, 5, 0x82, 0x03, 16, 0, 8,                     /* ep 0x82 interrupt IN, 16 bytes */
 	9, 4, 1, 0, 2, 0x0a, 0x00, 0x00, 0,             /* data interface 1: two bulk endpoints */
-	7, 5, 0x81, 0x02, 0, 2, 0,                      /* ep 0x81 bulk IN, 512 */
-	7, 5, 0x01, 0x02, 0, 2, 0,                      /* ep 0x01 bulk OUT, 512 */
+	7, 5, 0x81, 0x02, 0, 2, 0,                      /* ep 0x81 bulk IN, 512 (patched to 64 at FS) */
+	7, 5, 0x01, 0x02, 0, 2, 0,                      /* ep 0x01 bulk OUT, 512 (patched to 64 at FS) */
 };
+constexpr size_t kCfgDescBulkInMpsOff   = 65u;
+constexpr size_t kCfgDescBulkOutMpsOff  = 72u;
+static_assert(kCfgDesc[61] == 7u && kCfgDesc[63] == 0x81u && kCfgDesc[68] == 7u && kCfgDesc[70] == 0x01u,
+    "kCfgDesc bulk endpoint descriptor offsets mismatch");
 
 constexpr const char *kUsbStrings[] = {
 	NULL, "ios-sweet", "Sweet iOS serial console", "0001",
@@ -234,6 +245,7 @@ private:
 	bool              fConfigured = false;
 	bool              fDtr = false;
 	bool              fTxBusy = false;
+	uint32_t          fSpeed = 0u; /* DSTS[2:0]: 0=HS, 1/3=FS, 4=SS */
 	bool              fEpActive[kUdMaxEps] = {};
 	uint8_t           fEpRsc[kUdMaxEps] = {};
 	uint64_t          fLogPos = 0;
@@ -264,6 +276,12 @@ private:
 	{
 		*(volatile uint32_t *)(fDwc + off) = v;
 		__asm__ volatile ("dsb sy" ::: "memory");
+	}
+
+	inline uint32_t currentBulkMps(void) const
+	{
+		uint32_t sp = __atomic_load_n(&fSpeed, __ATOMIC_ACQUIRE);
+		return (sp == 0u || sp == 4u) ? kUdBulkMpsHs : kUdBulkMpsFs;
 	}
 
 	inline uint32_t dwcRd(uint32_t off) const { return rd32(fDwc, off); }
@@ -793,11 +811,16 @@ SweetUsbGadget::ep0ResetToSetup(const char *reason)
 		SWEET_LOG_INFO("SWEET USB: ep0 %s recovery state=%u data-in=%u ep0-act=%u ep1-act=%u\n",
 		    reason, prevState, fDataIn ? 1u : 0u,
 		    fEpActive[0] ? 1u : 0u, fEpActive[1] ? 1u : 0u);
-		endTransfer(activeEp, false);
-		endTransfer(activeEp ^ 1u, false);
-		stallEp0();
-	} else if (!fEpActive[0]) {
+		endTransfer(activeEp, true);
+		endTransfer(activeEp ^ 1u, true);
+		(void)epCmd(0u, kDepcmdClearStall, 0u, 0u, 0u);
+		fState = kEp0Setup;
 		startSetup();
+	} else {
+		(void)epCmd(0u, kDepcmdClearStall, 0u, 0u, 0u);
+		if (!fEpActive[0]) {
+			startSetup();
+		}
 	}
 }
 
@@ -838,7 +861,7 @@ SweetUsbGadget::notifySerialState(void)
 void
 SweetUsbGadget::rxArm(void)
 {
-	(void)startTrb(kEpRx, kUdTrbRx, kUdRx, kUdRxMax, kTrbCtlNormal);
+	(void)startTrb(kEpRx, kUdTrbRx, kUdRx, currentBulkMps(), kTrbCtlNormal);
 }
 
 void
@@ -847,10 +870,11 @@ SweetUsbGadget::configureDataEps(void)
 	if (fConfigured) {
 		return;
 	}
+	uint32_t mps = currentBulkMps();
 	if (epCmd(0u, kDepcmdDepStartCfg | (2u << 16), 0u, 0u, 0u) ||
-	    epCmd(kEpRx, kDepcmdSetEpConfig, (2u << 1) | (kUdBulkMps << 3), (1u << 8) | ((uint32_t)kEpRx << 25), 0u) ||
+	    epCmd(kEpRx, kDepcmdSetEpConfig, (2u << 1) | (mps << 3), (1u << 8) | ((uint32_t)kEpRx << 25), 0u) ||
 	    epCmd(kEpRx, kDepcmdSetXferRsc, 1u, 0u, 0u) ||
-	    epCmd(kEpTx, kDepcmdSetEpConfig, (2u << 1) | (kUdBulkMps << 3) | (1u << 17), (1u << 8) | ((uint32_t)kEpTx << 25), 0u) ||
+	    epCmd(kEpTx, kDepcmdSetEpConfig, (2u << 1) | (mps << 3) | (1u << 17), (1u << 8) | ((uint32_t)kEpTx << 25), 0u) ||
 	    epCmd(kEpTx, kDepcmdSetXferRsc, 1u, 0u, 0u) ||
 	    epCmd(kEpInt, kDepcmdSetEpConfig, (3u << 1) | (16u << 3) | (2u << 17),
 	    (1u << 8) | (7u << 16) | ((uint32_t)kEpInt << 25), 0u) ||
@@ -862,7 +886,7 @@ SweetUsbGadget::configureDataEps(void)
 	__atomic_store_n(&fConfigured, true, __ATOMIC_RELEASE);
 	rxArm();
 	notifySerialState();
-	SWEET_LOG_INFO("SWEET USB: ACM endpoints configured\n");
+	SWEET_LOG_INFO("SWEET USB: ACM endpoints configured mps=%u\n", mps);
 }
 
 void
@@ -913,9 +937,39 @@ SweetUsbGadget::handleSetup(void)
 		ok = false;
 	} else if (req == 6u) { /* GET_DESCRIPTOR */
 		switch (value >> 8) {
-		case 1: memcpy(data, kDevDesc, sizeof(kDevDesc)); n = sizeof(kDevDesc); break;
-		case 2: memcpy(data, kCfgDesc, sizeof(kCfgDesc)); n = sizeof(kCfgDesc); break;
-		case 3: n = buildStringDesc(value & 0xffu, data); ok = n != 0u; break;
+		case 1:
+			memcpy(data, kDevDesc, sizeof(kDevDesc));
+			n = sizeof(kDevDesc);
+			break;
+		case 2: {
+			uint32_t mps = currentBulkMps();
+			memcpy(data, kCfgDesc, sizeof(kCfgDesc));
+			data[kCfgDescBulkInMpsOff] = (uint8_t)(mps & 0xffu);
+			data[kCfgDescBulkInMpsOff + 1u] = (uint8_t)((mps >> 8) & 0xffu);
+			data[kCfgDescBulkOutMpsOff] = (uint8_t)(mps & 0xffu);
+			data[kCfgDescBulkOutMpsOff + 1u] = (uint8_t)((mps >> 8) & 0xffu);
+			n = sizeof(kCfgDesc);
+			break;
+		}
+		case 3:
+			n = buildStringDesc(value & 0xffu, data);
+			ok = n != 0u;
+			break;
+		case 6: /* DEVICE_QUALIFIER */
+			memcpy(data, kDevQualDesc, sizeof(kDevQualDesc));
+			n = sizeof(kDevQualDesc);
+			break;
+		case 7: { /* OTHER_SPEED_CONFIGURATION */
+			uint32_t otherMps = (currentBulkMps() == kUdBulkMpsHs) ? kUdBulkMpsFs : kUdBulkMpsHs;
+			memcpy(data, kCfgDesc, sizeof(kCfgDesc));
+			data[1] = 7u;
+			data[kCfgDescBulkInMpsOff] = (uint8_t)(otherMps & 0xffu);
+			data[kCfgDescBulkInMpsOff + 1u] = (uint8_t)((otherMps >> 8) & 0xffu);
+			data[kCfgDescBulkOutMpsOff] = (uint8_t)(otherMps & 0xffu);
+			data[kCfgDescBulkOutMpsOff + 1u] = (uint8_t)((otherMps >> 8) & 0xffu);
+			n = sizeof(kCfgDesc);
+			break;
+		}
 		default: ok = false; break;
 		}
 	} else if (req == 5u) { /* SET_ADDRESS */
@@ -1009,8 +1063,9 @@ SweetUsbGadget::logWorkerLoop(void)
 		__atomic_store_n(&fLogPending, 0u, __ATOMIC_RELEASE);
 		if (__atomic_load_n(&fConfigured, __ATOMIC_ACQUIRE) && !fTxBusy) {
 			uint64_t next = fLogPos;
+			uint32_t mps = currentBulkMps();
 			uint32_t n = sweet_log_copy(&next, (char *)(fDma + kUdTx), kUdTxMax);
-			if (n > 1u && (n % kUdBulkMps) == 0u) {
+			if (n > 1u && (n % mps) == 0u) {
 				next = fLogPos;
 				n = sweet_log_copy(&next, (char *)(fDma + kUdTx), n - 1u);
 			}
@@ -1066,11 +1121,16 @@ SweetUsbGadget::handleEvent(uint32_t ev)
 		} else if (type == 2u) { /* connect done */
 			uint32_t dsts = dwcRd(kRegDsts);
 			uint32_t speed = dsts & 7u;
-			(void)epCmd(0u, kDepcmdSetEpConfig, (0u << 1) | (64u << 3) | (2u << 30),
+			__atomic_store_n(&fSpeed, speed, __ATOMIC_RELEASE);
+			uint32_t ep0Mps = (speed == 4u) ? 512u : 64u;
+			(void)epCmd(0u, kDepcmdSetEpConfig, (0u << 1) | (ep0Mps << 3) | (2u << 30),
 			    (1u << 8) | (1u << 10) | (0u << 25), 0u);
-			(void)epCmd(1u, kDepcmdSetEpConfig, (0u << 1) | (64u << 3) | (2u << 30),
+			(void)epCmd(1u, kDepcmdSetEpConfig, (0u << 1) | (ep0Mps << 3) | (2u << 30),
 			    (1u << 8) | (1u << 10) | (1u << 25), 0u);
-			SWEET_LOG_INFO("SWEET USB: connected, speed %u\n", speed);
+			if (fState == kEp0Setup && !fEpActive[0]) {
+				startSetup();
+			}
+			SWEET_LOG_INFO("SWEET USB: connected, speed %u mps %u\n", speed, currentBulkMps());
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 			IOQcomDWC3::notifyLinkStatic(1u, dsts);
 			IOQcomDWC3::notifyConfigStatic(false, (speed == 4u) ? 150u : 100u, dsts);

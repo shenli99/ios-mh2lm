@@ -171,6 +171,8 @@ public:
     std::unique_ptr<Bo> newBo(uint64_t size, uint32_t flags, int* error);
     // pooled variant for transient GPU textures/buffers (avoids 500+ MB/2s SMMU map/unmap churn in WebKit.GPU)
     void setBoPoolBytes(uint64_t maxBytes);
+    void setBoPoolMaxEntries(size_t maxEntries);
+    size_t drainBoPool();
     std::unique_ptr<Bo> newPooledBo(uint64_t size, uint32_t flags, bool zeroOnReuse, bool* reused, int* error);
     // the bytes of every Bo newBo made and that is still the GPU's: MTLDevice's currentAllocatedSize, which a game
     // sizes what it keeps resident by (Resident Evil 4 asks)
@@ -218,6 +220,7 @@ private:
     std::map<uint64_t, std::vector<PoolLru::iterator>> pool_;
     uint64_t poolBytes_ = 0;
     uint64_t poolCapBytes_ = 0;
+    size_t poolCapEntries_ = 256;
     bool destroying_ = false;
     void closePooled(const std::vector<PooledEntry>& entries);
     void release(Bo& bo);

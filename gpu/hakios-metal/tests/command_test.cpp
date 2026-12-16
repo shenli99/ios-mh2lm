@@ -271,6 +271,60 @@ TEST(pooled_buffers_are_reused_and_drained) {
     }
 }
 
+TEST(pool_entry_cap_and_enomem_drain_retry) {
+    struct CappedTransport : Transport {
+        FakeGpu inner;
+        uint32_t maxLive = 2;
+        uint32_t enomems = 0;
+        int call(uint32_t selector, void* body, size_t size) override {
+            if (selector == kGemNew && inner.liveBuffers() >= maxLive) {
+                enomems++;
+                return ENOMEM;
+            }
+            return inner.call(selector, body, size);
+        }
+        void* map(uint32_t handle, uint64_t size) override { return inner.map(handle, size); }
+        void unmap(uint32_t handle, void* p) override { inner.unmap(handle, p); }
+        int64_t nowNs() override { return inner.nowNs(); }
+    };
+    auto cap = std::make_unique<CappedTransport>();
+    CappedTransport* t = cap.get();
+    Gpu gpu(std::move(cap));
+    gpu.setBoPoolBytes(8ull << 20);
+    gpu.setBoPoolMaxEntries(2);
+    t->maxLive = 2;
+
+    std::string why;
+    // Create 2 pooled BOs, release them into the pool (pool holds 2/2 handles).
+    {
+        auto b1 = newBuffer(gpu, 32 * 1024, &why, false);
+        auto b2 = newBuffer(gpu, 48 * 1024, &why, false);
+        CHECK(b1 != nullptr && b2 != nullptr);
+    }
+    CHECK_EQ(t->inner.liveBuffers(), 2u);
+
+    // Direct newBo() (e.g., shader BO or 256 KB draw table) hits ENOMEM on attempt 0,
+    // drains the idle pool, and succeeds on attempt 1.
+    int err = 0;
+    auto direct = gpu.newBo(262144, kBoWriteCombined, &err);
+    CHECK(direct != nullptr);
+    CHECK_EQ(err, 0);
+    CHECK_EQ(t->enomems, 1u);
+    CHECK_EQ(t->inner.liveBuffers(), 1u);
+    direct.reset();
+
+    // Entry-count cap = 2: releasing 3 distinct pooled BOs must keep only 2 live in the pool.
+    t->maxLive = 4;
+    {
+        auto p1 = newBuffer(gpu, 16 * 1024, &why, false);
+        auto p2 = newBuffer(gpu, 32 * 1024, &why, false);
+        auto p3 = newBuffer(gpu, 64 * 1024, &why, false);
+        CHECK(p1 != nullptr && p2 != nullptr && p3 != nullptr);
+        CHECK_EQ(t->inner.liveBuffers(), 3u);
+    }
+    CHECK_EQ(t->inner.liveBuffers(), 2u);
+}
+
 TEST(a_bad_stream_is_a_hang_the_kernel_resets_the_gpu_for) {
     // a packet the real GPU hangs on, with the kernel's gpu_recover=1: the hung submission's own wait fails, FAULTS
     // counts the reset, and the GPU takes work again
