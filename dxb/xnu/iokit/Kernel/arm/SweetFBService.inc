@@ -416,6 +416,10 @@ void AppleCLCD::servicePanelLifecycle(void)
   resetFlipInFlight();
   OSSafeReleaseNULL(fZcFrontSurface);
   fFlipFrontIdx=0;
+  if (fScanoutPool && fScanoutPool->address(0) && fScanoutPool->bytes()) {
+   bzero(fScanoutPool->address(0), fScanoutPool->bytes());
+   __asm__ volatile("dsb oshst" ::: "memory");
+  }
  }
  setProperty("SweetPanelPowerLastResult",(unsigned long long)(uint32_t)kIOReturnSuccess,32);
  if (fPanelLifecycleDisplayOff) {
