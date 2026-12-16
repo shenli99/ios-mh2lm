@@ -24,6 +24,7 @@ extern "C" void (*sweet_mdss_panic_hook)(void);
 #include "SweetDSILink.h"
 #include "SweetPanelProfile.h"
 #include "SweetPanelSDRColor.h"
+#include "SweetMDSSQseed3.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/IOCommandGate.h>
@@ -645,6 +646,9 @@ class SweetMDSS : public SweetDisplayBackend {
  enum PanelState { PanelOn, PanelOffPending, PanelOff, PanelOnPending, PanelUnknown };
  PanelState fPanelState;
  bool fPanelPowerEnabled, fPanelFallback;
+ bool fQseedEnabled;
+ uint32_t fQseedHwVersion;
+ void programVIG0Geometry(bool useQseed);
  static IOReturn panelAction(OSObject *,void *,void *,void *,void *);
  IOReturn panelCommand(bool);
  void publishPanelState(void);
@@ -712,7 +716,13 @@ SweetMDSS::panicRestoreDisplay(void)
  vm_offset_t ctl=__atomic_load_n(&sPanicCtl,__ATOMIC_ACQUIRE);
  vm_offset_t intf=__atomic_load_n(&sPanicIntf1,__ATOMIC_ACQUIRE);
  if (!sspp || !ctl || !intf) return;
+ *(volatile uint32_t *)(sspp+0xa04)=0u;
+ *(volatile uint32_t *)(sspp+0x00)=0x09240438u;
  *(volatile uint32_t *)(sspp+0x08)=0u;
+ *(volatile uint32_t *)(sspp+0x0c)=0x09240438u;
+ *(volatile uint32_t *)(sspp+0x108)=0x09240438u;
+ *(volatile uint32_t *)(sspp+0x118)=0x09240438u;
+ *(volatile uint32_t *)(sspp+0x128)=0x09240438u;
  *(volatile uint32_t *)(sspp+0x24)=4320u;
  *(volatile uint32_t *)(sspp+0x14)=0x9d200000u;
  *(volatile uint32_t *)(ctl+0x18)=1u;
@@ -769,6 +779,12 @@ SweetMDSS::start(IOService *provider)
  int kick=1; (void)PE_parse_boot_argn("sweetfbkick",&kick,sizeof(kick));
  fKickoffEnabled=fFlipEnabled && kick!=0;
  setProperty("SweetDisplayKickoffEnabled",fKickoffEnabled);
+ int qseed=1, native=0;
+ (void)PE_parse_boot_argn("sweetqseed",&qseed,sizeof(qseed));
+ (void)PE_parse_boot_argn("sweetfb_native",&native,sizeof(native));
+ fQseedEnabled=(qseed!=0 && !native);
+ fQseedHwVersion=0u;
+ setProperty("SweetDisplayQseed3Enabled",fQseedEnabled);
  int dsi=0; (void)PE_parse_boot_argn("sweetdsi",&dsi,sizeof(dsi));
  fDsiEnabled=dsi==1;
  setProperty("SweetDSISequenceEnabled",fDsiEnabled);

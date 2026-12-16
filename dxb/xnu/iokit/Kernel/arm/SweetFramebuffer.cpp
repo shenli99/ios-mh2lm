@@ -213,6 +213,7 @@ public:
 	uint32_t      fWidth, fHeight, fRowBytes;
 	uint32_t      fLogicalW, fLogicalH;     /* size reported to userland */
 	int32_t       fOffX, fOffY;             /* logical origin of the panel */
+	bool          fQseedActive;             /* QSEED3 full-screen 1125x2436->1080x2340 */
 	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
 	IOMemoryMap  *fMap;
 	SweetSurface *fSurface;         /* the panel memory as an IOSurface */
@@ -662,6 +663,17 @@ AppleCLCD::start(IOService *provider)
 	}
 	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
 	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	{
+		int qseed = 1;
+		(void)PE_parse_boot_argn("sweetqseed", &qseed, sizeof(qseed));
+		fQseedActive = (qseed != 0 && !native && fLogicalW == 1125u && fLogicalH == 2436u &&
+		    fWidth == 1080u && fHeight == 2340u);
+		setProperty("SweetFramebufferQseed3Active", fQseedActive);
+	}
+#else
+	fQseedActive = false;
+#endif
 	fLock = IOLockAlloc();
 	fClients = OSArray::withCapacity(4);
 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
@@ -1085,7 +1097,7 @@ AppleCLCD::present(const uint8_t *rec)
  if (fOwnScanoutStarted && (!fOwnScanoutActive || fOwnScanoutFailed)) return;
  bool useFlip=fOwnScanoutActive && fFlipActive && fScanoutPool && fScanoutBackend && !fFlipInFlight;
  uint32_t targetIdx=useFlip ? (1u-fFlipFrontIdx) : fFlipFrontIdx;
- uintptr_t target=fOwnScanoutActive ? (uintptr_t)fScanoutPool->address(targetIdx)+48u*4608u+88u : fPixels;
+ uintptr_t target=fOwnScanoutActive ? ((uintptr_t)fScanoutPool->address(targetIdx)+(fQseedActive ? 0u : (48u*4608u+88u))) : fPixels;
  uint32_t targetStride=fOwnScanoutActive ? 4608u : fRowBytes;
  uint64_t perfStart=fPerf.enabled ? sweet_fb_trace_now() : 0;
  uint64_t perfBytes=0;
@@ -1157,7 +1169,11 @@ AppleCLCD::present(const uint8_t *rec)
 					(void)zs->waitDrawn(500u);
 				} else {
 					uint64_t cleanStart = fPerf.enabled ? sweet_fb_trace_now() : 0;
-					CleanPoC_DcacheRegion((vm_offset_t)(zva + 48u * 4608u), 2340u * 4608u);
+					if (fQseedActive) {
+						CleanPoC_DcacheRegion((vm_offset_t)zva, 2436u * 4608u);
+					} else {
+						CleanPoC_DcacheRegion((vm_offset_t)(zva + 48u * 4608u), 2340u * 4608u);
+					}
 					if (fPerf.enabled) {
 						uint64_t cleanDur = sweet_fb_trace_now() - cleanStart;
 						fPerf.copy.add(cleanDur, 16666667ULL);
@@ -1165,7 +1181,8 @@ AppleCLCD::present(const uint8_t *rec)
 					}
 				}
 				uint64_t seq = 0;
-				IOReturn rc = fScanoutBackend->submitFlip(zpa, 4608u, 22u, 48u, &seq);
+				IOReturn rc = fScanoutBackend->submitFlip(zpa, 4608u,
+				    fQseedActive ? 0u : 22u, fQseedActive ? 0u : 48u, &seq);
 				if (rc == kIOReturnSuccess) {
 					zs->retain();
 					OSSafeReleaseNULL(fZcPendingSurface);
@@ -1238,9 +1255,17 @@ AppleCLCD::present(const uint8_t *rec)
 		if (dx < 0 || dy < 0) {
 			dx = dy = 0;
 		}
-		/* Logical (presented) display coordinates -> panel coordinates. */
-		dx -= fOffX;
-		dy -= fOffY;
+		/* Logical (presented) display coordinates -> scanout coordinates. */
+		bool fullCanvas = false;
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+		fullCanvas = (fOwnScanoutActive && fQseedActive);
+#endif
+		int32_t copyOffX = fullCanvas ? 0 : fOffX;
+		int32_t copyOffY = fullCanvas ? 0 : fOffY;
+		uint32_t copyW = fullCanvas ? fLogicalW : fWidth;
+		uint32_t copyH = fullCanvas ? fLogicalH : fHeight;
+		dx -= copyOffX;
+		dy -= copyOffY;
 		if (dx < 0) {
 			sx -= dx;
 			w += dx;
@@ -1257,11 +1282,11 @@ AppleCLCD::present(const uint8_t *rec)
 		if (h > (int32_t)s->height - sy) {
 			h = (int32_t)s->height - sy;
 		}
-		if (w > (int32_t)fWidth - dx) {
-			w = (int32_t)fWidth - dx;
+		if (w > (int32_t)copyW - dx) {
+			w = (int32_t)copyW - dx;
 		}
-		if (h > (int32_t)fHeight - dy) {
-			h = (int32_t)fHeight - dy;
+		if (h > (int32_t)copyH - dy) {
+			h = (int32_t)copyH - dy;
 		}
 		uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow +
 		    (uint64_t)(sx + w) * 4;
@@ -1293,7 +1318,8 @@ AppleCLCD::present(const uint8_t *rec)
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
  if (useFlip && drewPixels) {
   uint64_t seq=0;
-  IOReturn rc=fScanoutBackend->submitFlip(fScanoutPool->physical(targetIdx),4608u,22u,48u,&seq);
+  IOReturn rc=fScanoutBackend->submitFlip(fScanoutPool->physical(targetIdx),4608u,
+      fQseedActive ? 0u : 22u,fQseedActive ? 0u : 48u,&seq);
   if (rc==kIOReturnSuccess) {
    OSSafeReleaseNULL(fZcPendingSurface);
    fFlipPendingIsZc=false;

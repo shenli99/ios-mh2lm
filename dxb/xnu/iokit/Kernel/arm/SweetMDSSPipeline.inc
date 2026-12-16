@@ -64,6 +64,55 @@ IOReturn SweetMDSS::beginPipeline(void)
  return kIOReturnSuccess;
 }
 
+void SweetMDSS::programVIG0Geometry(bool useQseed)
+{
+ const vm_offset_t p=dp_sspp;
+ if (useQseed) {
+  uint32_t qver=dp_rd(p,kSweetQseed3RegHwVersion);
+  fQseedHwVersion=qver;
+  SweetMDSSQseed3Regs qr={};
+  if (sweetMdssComputeQseed3Bilinear(kSweetLogicalW,kSweetLogicalH,kSweetPanelW,kSweetPanelH,qver,&qr)) {
+   dp_wr(p,0x00,qr.srcSize);
+   dp_wr(p,0x08,qr.srcXY);
+   dp_wr(p,0x0c,qr.outSize);
+   dp_wr(p,0x10,0u);
+   for (unsigned n=0;n<3;++n) {
+    dp_wr(p,0x100+n*0x10,0u);
+    dp_wr(p,0x104+n*0x10,0u);
+    dp_wr(p,0x108+n*0x10,qr.srcSize);
+   }
+   if (qr.legacyVer1002) {
+    dp_wr(p,kSweetQseed3RegPhaseInit,0u);
+   } else {
+    dp_wr(p,kSweetQseed3RegPhaseInitYH,0u);
+    dp_wr(p,kSweetQseed3RegPhaseInitYV,0u);
+    dp_wr(p,kSweetQseed3RegPhaseInitUvH,0u);
+    dp_wr(p,kSweetQseed3RegPhaseInitUvV,0u);
+   }
+   dp_wr(p,kSweetQseed3RegPhaseStepYH,qr.phaseStepH);
+   dp_wr(p,kSweetQseed3RegPhaseStepYV,qr.phaseStepV);
+   dp_wr(p,kSweetQseed3RegPhaseStepUvH,qr.phaseStepH);
+   dp_wr(p,kSweetQseed3RegPhaseStepUvV,qr.phaseStepV);
+   dp_wr(p,kSweetQseed3RegPreload,qr.preload);
+   dp_wr(p,kSweetQseed3RegSrcSizeYRgbA,qr.srcSize);
+   dp_wr(p,kSweetQseed3RegSrcSizeUv,qr.srcSize);
+   dp_wr(p,kSweetQseed3RegDstSize,qr.outSize);
+   dp_wr(p,kSweetQseed3RegOpMode,qr.opMode);
+   return;
+  }
+ }
+ dp_wr(p,kSweetQseed3RegOpMode,0u);
+ dp_wr(p,0x00,kSweetPanelSizeReg);
+ dp_wr(p,0x08,kSweetLegacyCropXY);
+ dp_wr(p,0x0c,kSweetPanelSizeReg);
+ dp_wr(p,0x10,0u);
+ for (unsigned n=0;n<3;++n) {
+  dp_wr(p,0x100+n*0x10,0u);
+  dp_wr(p,0x104+n*0x10,0u);
+  dp_wr(p,0x108+n*0x10,kSweetPanelSizeReg);
+ }
+}
+
 IOReturn SweetMDSS::advancePipeline(void)
 {
  if (!fPipelinePending || !lifecycleParticipants() || !lifecycleResourcesHeld() ||
@@ -80,17 +129,13 @@ IOReturn SweetMDSS::advancePipeline(void)
  /* L1-3 / C8-07: restore MDP_TOP DISP_INTF_SEL (INTF1 = INTF_DSI) after any
   * MDSS Core GDSC power-collapse reset (0xae01004 resets to 0 on POR). */
  dp_wr(fMaps[9]->getVirtualAddress(),0x1004,1u<<8);
- /* Lineage format/rect/multirect/pixel-extension and scaler bypass. */
+ /* Lineage format/rect/multirect/pixel-extension and QSEED3 bilinear (or 1:1 bypass). */
  dp_wr(fMaps[18]->getVirtualAddress(),0,dp_rd(fMaps[18]->getVirtualAddress(),0)&~3u);
- dp_wr(p,0xa04,0); /* QSEED3 disabled for 1:1 RGB. */
  dp_wr(p,0x30,0x237ffu);dp_wr(p,0x34,0x03020001u);dp_wr(p,0x38,1u<<31);
  dp_wr(p,0x70,0);dp_wr(p,0x138,1u<<31); /* non-secure, UBWC error clear */
  dp_wr(p,0x170,0);dp_wr(p,0xb4,0);
- dp_wr(p,0,size);dp_wr(p,8,0x00300016u);dp_wr(p,0xc,size);dp_wr(p,0x10,0);
+ programVIG0Geometry(fQseedEnabled);
  dp_wr(p,0x24,4608);dp_wr(p,0x28,0);
- for (unsigned n=0;n<3;++n) {
-  dp_wr(p,0x100+n*0x10,0);dp_wr(p,0x104+n*0x10,0);dp_wr(p,0x108+n*0x10,size);
- }
  fActiveScanoutPA=fHardwarePool ? fHardwarePool->physical(0) : 0ULL;
  fFlipInFlight=false;
  fFlipPendingPA=0ULL;
@@ -116,7 +161,12 @@ IOReturn SweetMDSS::advancePipeline(void)
  fPipelineConfigured=true;++fPipelineGeneration;
  fLifecycle.pipelineGeneration=fPipelineGeneration;
  setProperty("SweetDisplayPipelineGeneration",(unsigned long long)fPipelineGeneration,64);
- SWEET_LOG_INFO("SWEET MDSS PIPELINE: configured generation=%llu source=%#llx 1080x2340 stride=4608 crop=22,48; fresh frame still required\n",fPipelineGeneration,activeScanoutPhys());
+ if (fQseedEnabled) {
+  SWEET_LOG_INFO("SWEET MDSS PIPELINE: configured generation=%llu source=%#llx qseed3=1 ver=%#x 1125x2436->1080x2340 stride=4608\n",
+      fPipelineGeneration,activeScanoutPhys(),fQseedHwVersion);
+ } else {
+  SWEET_LOG_INFO("SWEET MDSS PIPELINE: configured generation=%llu source=%#llx 1080x2340 stride=4608 crop=22,48; fresh frame still required\n",fPipelineGeneration,activeScanoutPhys());
+ }
  return kIOReturnSuccess;
 }
 

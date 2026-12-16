@@ -29,6 +29,7 @@
 #include "IOHIDKeys.h"
 #include "IOHIDPrivateKeys.h"
 #include "IOHIDUsageTables.h"
+#include "../SweetMDSSQseed3.h"
 
 extern "C" uint64_t mach_absolute_time(void);
 
@@ -369,6 +370,7 @@ protected:
 private:
 	IOLock *fLock;
 	int fLogicalW, fLogicalH, fOffX, fOffY;
+	bool fQseedScaled;
 	bool fDown[SWEET_TOUCH_FINGERS];
 	bool fEdge[SWEET_TOUCH_FINGERS];
 	IOFixed fX[SWEET_TOUCH_FINGERS];
@@ -433,19 +435,21 @@ SweetHIDTouch::start(IOService *provider)
 	if (!fLock || !IOHIDEventService::start(provider)) {
 		return false;
 	}
-	int native = 0;
+	int native = 0, qseed = 1;
 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+	PE_parse_boot_argn("sweetqseed", &qseed, sizeof(qseed));
 	fLogicalW = native ? SWEET_DEV_FB_W : 1125;
 	fLogicalH = native ? SWEET_DEV_FB_H : 2436;
 	fOffX = (fLogicalW - SWEET_DEV_FB_W) / 2;
 	fOffY = (fLogicalH - SWEET_DEV_FB_H) / 2;
+	fQseedScaled = (qseed != 0 && !native);
 	/* The digitizer covers the main display (backboardd maps it 1:1). */
 	setProperty("DisplayIntegrated", kOSBooleanTrue);
 	setProperty("SurfaceWidth", (unsigned long long)(SWEET_DEV_PANEL_MM_W << 16), 32);	/* mm, 16.16 */
 	setProperty("SurfaceHeight", (unsigned long long)(SWEET_DEV_PANEL_MM_H << 16), 32);
 	gSweetTouch = this;
 	registerService();
-	IOLog("SWEET HID: touch registered\n");
+	IOLog("SWEET HID: touch registered mode=%s\n", fQseedScaled ? "qseed3-full" : "crop");
 	return true;
 }
 
@@ -465,9 +469,10 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
 
 	IOLockLock(fLock);
 	bool was = fDown[finger];
-	/* Panel pixels -> the presented 1125x2436 display (SweetFramebuffer.cpp). */
-	IOFixed nx = (IOFixed)(((int64_t)(x + fOffX) << 16) / fLogicalW);
-	IOFixed ny = (IOFixed)(((int64_t)(y + fOffY) << 16) / fLogicalH);
+	/* Panel pixels -> the presented 1125x2436 display (QSEED3 full-screen or legacy crop). */
+	IOFixed nx = 0, ny = 0;
+	sweetHidNormalizeTouch(x, y, SWEET_DEV_FB_W, SWEET_DEV_FB_H,
+	    (uint32_t)fLogicalW, (uint32_t)fLogicalH, fOffX, fOffY, fQseedScaled, &nx, &ny);
 	bool moved = down && (nx != fX[finger] || ny != fY[finger]);
 	if (was == down && !moved) {
 		IOLockUnlock(fLock);

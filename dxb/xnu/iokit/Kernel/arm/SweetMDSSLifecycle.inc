@@ -455,7 +455,7 @@ void SweetMDSS::restoreLifecycleStream(void)
   fActiveScanoutPA=fHardwarePool ? fHardwarePool->physical(0) : 0ULL;
   fFlipInFlight=false;
   fFlipPendingPA=0ULL;
-  dp_wr(dp_sspp,8,0x00300016u);dp_wr(dp_sspp,0x24,4608);
+  programVIG0Geometry(fQseedEnabled);dp_wr(dp_sspp,0x24,4608);
   dp_wr(dp_sspp,0x14,(uint32_t)activeScanoutPhys());
   dp_wr(dp_intf1,0x288,fLifecycleTE); /* encoder enable before KMS commit */
   dp_wr(dp_ctl,0x18,1u);

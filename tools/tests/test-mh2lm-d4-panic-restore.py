@@ -24,10 +24,10 @@ fb = (arm / 'SweetFramebuffer.cpp').read_text()
 
 for s in ('void (*sweet_mdss_panic_hook)(void);', 'sweet_panic_display_restored', '__atomic_exchange_n(&sweet_panic_display_restored'):
     assert s in con, f'Missing {s} in serial_console.c'
-for s in ('sweet_mdss_panic_restore_display(void)', 'gMdssPanicDisplayOn', '0x9d200000u', '0x80000001u', '4320u'):
+for s in ('SweetMDSS::panicRestoreDisplay(void)', 'sPanicDisplayOn', '0x9d200000u', '0x80000001u', '4320u', '*(volatile uint32_t *)(sspp+0xa04)=0u;'):
     assert s in mdss, f'Missing {s} in SweetMDSS.cpp'
-assert '__atomic_store_n(&gMdssPanicDisplayOn,0u,__ATOMIC_RELEASE);' in irq
-assert '__atomic_store_n(&gMdssPanicDisplayOn,1u,__ATOMIC_RELEASE);' in irq
+assert '__atomic_store_n(&sPanicDisplayOn,0u,__ATOMIC_RELEASE);' in irq
+assert '__atomic_store_n(&sPanicDisplayOn,1u,__ATOMIC_RELEASE);' in irq
 assert 'SWEET MDSS PANIC: planID=D4 phase=armed abl=0x9d200000 stride=4320 restore-auto=1' in scan
 assert 'uint32_t hz = fFlipRequested ? 60 : 10;' in fb
 print('Static invariants: OK')
@@ -45,7 +45,7 @@ def extract_fn(src, sig):
     raise RuntimeError(f'unclosed {sig}')
 
 def build_cpp(mdss_src):
-    fn = extract_fn(mdss_src, 'static void\nsweet_mdss_panic_restore_display(void)')
+    fn = extract_fn(mdss_src, 'void\nSweetMDSS::panicRestoreDisplay(void)')
     return r'''
 #include <cassert>
 #include <cstdint>
@@ -54,8 +54,13 @@ def build_cpp(mdss_src):
 
 using vm_offset_t = uintptr_t;
 extern "C" void (*sweet_mdss_panic_hook)(void) = nullptr;
-static vm_offset_t gMdssPanicSspp = 0, gMdssPanicCtl = 0, gMdssPanicIntf1 = 0;
-static unsigned gMdssPanicDisplayOn = 0;
+struct SweetMDSS {
+ static vm_offset_t sPanicSspp, sPanicCtl, sPanicIntf1;
+ static unsigned sPanicDisplayOn;
+ static void panicRestoreDisplay(void);
+};
+vm_offset_t SweetMDSS::sPanicSspp = 0, SweetMDSS::sPanicCtl = 0, SweetMDSS::sPanicIntf1 = 0;
+unsigned SweetMDSS::sPanicDisplayOn = 0;
 
 ''' + fn + r'''
 
@@ -70,37 +75,42 @@ static void simulatePanicPrint() {
 }
 
 int main() {
- uint32_t sspp[0x100]{}, ctl[0x100]{}, intf[0x200]{};
- gMdssPanicSspp = (vm_offset_t)sspp;
- gMdssPanicCtl = (vm_offset_t)ctl;
- gMdssPanicIntf1 = (vm_offset_t)intf;
+ uint32_t sspp[0x300]{}, ctl[0x100]{}, intf[0x200]{};
+ SweetMDSS::sPanicSspp = (vm_offset_t)sspp;
+ SweetMDSS::sPanicCtl = (vm_offset_t)ctl;
+ SweetMDSS::sPanicIntf1 = (vm_offset_t)intf;
 
- // T1: Screen ON + zero-copy surface + D3 autorefresh=0 -> panic restores ABL 0x9d200000 + stride=4320 + crop=0 + flush + autorefresh
+ // T1: Screen ON + QSEED3 active + zero-copy surface + D3 autorefresh=0 -> panic disables QSEED3 and restores ABL 1080x2340
+ sspp[0xa04 / 4] = 0xa0034401u;
+ sspp[0x00 / 4] = 0x09840465u;
  sspp[0x08 / 4] = 0x00300016u;
  sspp[0x24 / 4] = 4608u;
  sspp[0x14 / 4] = 0xc3c4c000u;
  ctl[0x18 / 4]  = 0u;
  intf[0x2b4 / 4] = 0u;
- gMdssPanicDisplayOn = 1u;
- gWrapped = &sweet_mdss_panic_restore_display;
+ SweetMDSS::sPanicDisplayOn = 1u;
+ gWrapped = &SweetMDSS::panicRestoreDisplay;
  __atomic_store_n(&sweet_mdss_panic_hook, &countingWrapper, __ATOMIC_RELEASE);
 
  simulatePanicPrint();
  simulatePanicPrint(); // second call must be a no-op
  assert(gHookInvocations == 1);
+ assert(sspp[0xa04 / 4] == 0u);
+ assert(sspp[0x00 / 4] == 0x09240438u);
  assert(sspp[0x08 / 4] == 0u);
  assert(sspp[0x24 / 4] == 4320u);
  assert(sspp[0x14 / 4] == 0x9d200000u);
  assert(ctl[0x18 / 4] == 1u);
  assert(intf[0x2b4 / 4] == 0x80000001u);
 
- // T2: Screen OFF (L1-3 MDSS GDSC collapsed, gMdssPanicDisplayOn==0) -> ZERO MMIO writes!
+ // T2: Screen OFF (L1-3 MDSS GDSC collapsed, sPanicDisplayOn==0) -> ZERO MMIO writes!
  memset(sspp, 0xaa, sizeof(sspp));
  memset(ctl, 0xaa, sizeof(ctl));
  memset(intf, 0xaa, sizeof(intf));
- gMdssPanicDisplayOn = 0u;
+ SweetMDSS::sPanicDisplayOn = 0u;
  gPanicRestored = 0;
  simulatePanicPrint();
+ assert(sspp[0xa04 / 4] == 0xaaaaaaaau);
  assert(sspp[0x08 / 4] == 0xaaaaaaaau);
  assert(sspp[0x14 / 4] == 0xaaaaaaaau);
  assert(ctl[0x18 / 4] == 0xaaaaaaaau);
@@ -108,7 +118,7 @@ int main() {
 
  // T3: stop() clears hook -> no invocation on panic
  __atomic_store_n(&sweet_mdss_panic_hook, (void (*)(void))nullptr, __ATOMIC_RELEASE);
- gMdssPanicDisplayOn = 1u;
+ SweetMDSS::sPanicDisplayOn = 1u;
  gPanicRestored = 0;
  gHookInvocations = 0;
  simulatePanicPrint();
@@ -137,7 +147,8 @@ def run_test(cpp_code, expect_pass=True, label='baseline'):
 
 run_test(build_cpp(mdss), True, 'baseline')
 mutations = [
-    ('MUT_SKIP_DISPLAY_ON_GUARD', mdss.replace('if (!__atomic_load_n(&gMdssPanicDisplayOn,__ATOMIC_ACQUIRE)) return;', '/* mutated */')),
+    ('MUT_SKIP_DISPLAY_ON_GUARD', mdss.replace('if (!__atomic_load_n(&sPanicDisplayOn,__ATOMIC_ACQUIRE)) return;', '/* mutated */')),
+    ('MUT_SKIP_QSEED3_DISABLE', mdss.replace('*(volatile uint32_t *)(sspp+0xa04)=0u;', '/* mutated */')),
     ('MUT_SKIP_ABL_ADDR', mdss.replace('*(volatile uint32_t *)(sspp+0x14)=0x9d200000u;', '/* mutated */')),
     ('MUT_SKIP_STRIDE', mdss.replace('*(volatile uint32_t *)(sspp+0x24)=4320u;', '/* mutated */')),
     ('MUT_SKIP_CROP_ZERO', mdss.replace('*(volatile uint32_t *)(sspp+0x08)=0u;', '/* mutated */')),

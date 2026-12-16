@@ -74,9 +74,11 @@ AppleCLCD::auditScanout(void)
  uint64_t pendingPA=(fOwnScanoutActive && fFlipInFlight) ?
      ((fFlipPendingIsZc && fZcPendingSurface) ? fZcPendingSurface->scanoutPhys() : fScanoutPool->physical(fFlipPendingIdx)) : 0ULL;
  bool addrOK=(v.address==expectedPA) || (pendingPA!=0ULL && v.address==pendingPA);
+ const uint32_t expSize=(fOwnScanoutActive && fQseedActive) ? 0x09840465u : 0x09240438u;
+ const uint32_t expXY=(fOwnScanoutActive && !fQseedActive) ? 0x00300016u : 0u;
  bool layoutOK=addrOK &&
-     v.stride==(fOwnScanoutActive ? 4608u : fRowBytes) && v.xy==(fOwnScanoutActive ? 0x00300016u : 0u) &&
-     v.size==0x09240438u && v.out==0x09240438u && !v.outXY && v.format==0x237ffu &&
+     v.stride==(fOwnScanoutActive ? 4608u : fRowBytes) && v.xy==expXY &&
+     v.size==expSize && v.out==0x09240438u && !v.outXY && v.format==0x237ffu &&
      v.unpack==0x03020001u && v.op==0x80000000u && !v.secure;
  bool routeOK=v.knownSmmu && v.matches==1 && v.cb2Observed && !v.smmuFault &&
      !(v.cbFault&~0x400u) && v.sctlr==0xe0u && v.cbar==0x1f000u && v.cba2r==1u;

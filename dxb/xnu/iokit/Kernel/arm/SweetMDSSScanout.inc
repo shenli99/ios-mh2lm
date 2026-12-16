@@ -93,7 +93,8 @@ SweetMDSS::scanoutConfiguration(bool inherited)
    * Pipeline generation + fresh frame fences govern the rebuilt submission. */
   return fHardwarePool && fScanoutTouched && fScanoutStatus.hardwareReachable;
  }
- if (v.secure || v.size!=0x09240438u || v.out!=0x09240438u || v.outXY ||
+ const uint32_t expectedSize=(!inherited && fQseedEnabled) ? kSweetLogicalSizeReg : kSweetPanelSizeReg;
+ if (v.secure || v.size!=expectedSize || v.out!=kSweetPanelSizeReg || v.outXY ||
      v.format!=0x237ffu || v.unpack!=0x03020001u || v.op!=0x80000000u ||
      v.ctlTop!=0x20000u || v.start || (v.te!=1u && (inherited || !fLifecycleLineage))) return false;
  fScanoutStatus.fsr=v.cbFault; /* raw bit10 is retained, never silently cleared */
@@ -101,7 +102,7 @@ SweetMDSS::scanoutConfiguration(bool inherited)
  if (!fHardwarePool || !fScanoutTouched || !fScanoutStatus.hardwareReachable) return false;
  observeLineageValue("scanout-source",0x14,(uint32_t)activeScanoutPhys(),v.address,~0u,false);
  observeLineageValue("scanout-stride",0x24,4608,v.stride,~0u,false);
- observeLineageValue("scanout-crop",8,0x00300016u,v.xy,~0u,false);
+ observeLineageValue("scanout-crop",8,fQseedEnabled ? 0u : kSweetLegacyCropXY,v.xy,~0u,false);
  return true; /* SMMU/layout and real frame completion remain checked. */
 }
 IOReturn
@@ -260,7 +261,7 @@ SweetMDSS::scanoutTimerAction(OSObject *owner,IOTimerEventSource *sender)
   s->fHardwarePool->pinHardware(); s->fScanoutTouched=true;
   s->fScanoutStatus.hardwareReachable=true;
   s->setProperty("SweetScanoutHardwarePinned",true);
-  dp_wr(s->dp_sspp,0x8,0x00300016u);
+  s->programVIG0Geometry(s->fQseedEnabled);
   dp_wr(s->dp_sspp,0x24,4608);
   dp_wr(s->dp_sspp,0x14,(uint32_t)s->fHardwarePool->physical(0));
   s->fScanoutSubmitFrame=s->fFrameCount;
@@ -368,9 +369,11 @@ SweetMDSS::flipSubmitAction(OSObject *owner,void *arg0,void *,void *,void *)
  unsigned irq=__atomic_load_n(&s->fIrqState,__ATOMIC_ACQUIRE);
  if (irq!=IrqArmed && irq!=IrqPending) return kIOReturnNotReady;
  if (s->fFlipInFlight) return kIOReturnBusy;
+ const uint32_t expCropX=s->fQseedEnabled ? 0u : 22u;
+ const uint32_t expCropY=s->fQseedEnabled ? 0u : 48u;
  if (!r->physAddr || (r->physAddr&4095u) || r->physAddr>=0x100000000ULL ||
      (r->physAddr<0x9e400000ULL && 0x9d200000ULL<r->physAddr+11225088ULL) ||
-     r->stride!=4608u || r->cropX!=22u || r->cropY!=48u)
+     r->stride!=4608u || r->cropX!=expCropX || r->cropY!=expCropY)
   return kIOReturnBadArgument;
 #ifndef MDSS_PP0_DONE_BIT
 #define MDSS_PP0_DONE_BIT (1u<<8)
