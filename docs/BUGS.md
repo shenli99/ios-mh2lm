@@ -1,6 +1,6 @@
 # MH2LM 遗留与回归 Bug 台账
 
-更新：2026-12-16。
+更新：2026-12-17。
 
 这里记录已有功能基本实现后，在后续使用或其他阶段测试中暴露的问题。与当前大目标的实施计划
 独立维护：发现 bug 不自动重开原任务，也不自动插入 framebuffer 的步骤或成为其验收前置。
@@ -34,6 +34,8 @@
 | BUG-009 | 音量指示 | 按键HUD与控制中心滑条不一致 | 未修；音量类别/路由与状态来源待核实 | 输入已送达，未证明实际输出音量异常 |
 | BUG-010 | 触摸 IRQ / 共享中断控制器 | 每次触摸中断都带走 `IOSharedInterruptController::disableInterrupt`，同一线程重入 `controllerLock` 触发递归 hwlock panic | 代码已修复（3018be8）；b15 实机待验 | 触摸中断后系统 panic，桌面无触摸 |
 | BUG-011 | 打包 / 设备树（ADT） | 0121b15 镜像嵌入了未派生的基础 ADT，`sweet,mdss`/`panel-pins`/`touch-panel` 节点全部缺失，面板与触摸 nub 不匹配，scanout 退化为 ABL 预置像素并在第一次 coordinated off 冻结 | 已修复；脚本改为现场派生并加节点/参考哈希守卫，r2 镜像重打 | 无触摸、无 MDSS 后端、进桌面后画面冻结 |
+| BUG-018 | 基带 / `IOQcomBaseband` (`B2`) | 开关飞行模式（`DMS LPM 1 → ONLINE 0`）后基带暂驻 `reg=2 LIMITED`（`n4d.39=2`，状态栏四灰点），重启可恢复；冷启动 100% 正常 `reg=1` | 未修复；`0390` `B2` 收官留存，计划在后续基带迭代排查 | 手动开关飞行模式后需重启才能恢复 4G `FULL SERVICE`；不阻塞 `B3` IPA v4.1 |
+| BUG-019 | GPU / `HakiosMetal` / 显示 | 唤出系统键盘时屏幕右下角安全区偶现闪烁矩形（`VID_20261216_205751.mp4`） | 未修复；排入后续 GPU/显示专项 | 仅唤出键盘瞬间右下角局部闪块，不影响输入与 60 Hz 流畅度 |
 
 ## BUG-001：USB 多次插拔后无法识别
 
@@ -763,4 +765,38 @@ BUG-015 的兜底让接管继续，然后：
   `fLifecycle.touchQuiesced` 为真（这正是 MDP 准入依赖的那条）。
 
 CI marker 151/151；tlmm-gpio / panel-touch / panel-lifecycle / display-service 全绿。
+
+## BUG-018：B2 开关飞行模式后基带驻留 `reg=2 LIMITED`（四灰点）
+
+**状态：未修复；`0390` `B2` 实机收官时建档，冷启动 100% 正常，不阻塞 `B3` IPA v4.1。**
+
+**现象与证据**
+
+- 冷启动后基带稳定自动驻留中国电信 `460-11` 4G LTE `FULL SERVICE`（`reg=1 cs=2 ps=1 rif=8 tac=0x9c72 RSRP -86~-88 dBm`，120s 6/6 稳态通过）。
+- 在系统控制中心或设置手动开启飞行模式（`DMS LPM=1`）再关闭（`DMS ONLINE=0`）后，基带切回 `reg=2 LIMITED`（`tac=0`，`NAS 0x004d` 返回 `TLV 0x39 = 2` `sim_rej_info`，0 条 `NAS 0x0068` 拒绝指示、0 崩溃 SSR），状态栏图标变为四个灰点。重启设备后自动恢复 `reg=1 FULL SERVICE`。
+
+**已确认边界（非 bug）**
+
+- `B2` 状态下状态栏显示 **0 信号格**（四空柱）已由本机 `CommCenter` 二进制逆向确证为原版苹果策略（`SignalStrengthController`: `#I Data-only attached, reporting zero bars`），因中国电信纯 LTE 卡无 2G/3G CS 域且尚未注册 VoLTE/IMS，实测信号强度为 `-86 ~ -88 dBm`（4 格）；待 `B4`+`B6` 后自然恢复。
+- `B2` 阶段无 IMEI 为 LG TrustZone `imeiprot` 屏蔽 `DMS 0x0025` TLV `0x11`（不伪造）；Pre-IPA 下偶发 `ipa_dl_opt_lte.c:550` 断言将由 `B3` 加载 `IOQcomIPA` + `ipa_fws PAS 15` 根治。
+
+**待查方向与关闭条件**
+
+- 核查 `DMS LPM → ONLINE` 周期内 `CommCenter` 对 `NAS 0x0033` / `UIM` / `PDC` 的重配置顺序，以及 `NAS 0x004d TLV 0x39=2`（`sim_rej_info`）与 LPM 预钳位时序的交互。
+- 关闭条件：实机连续 3/3 轮开关飞行模式均自动恢复 `reg=1 FULL SERVICE` 且无 SSR、无功耗反弹。
+
+## BUG-019：唤出系统键盘时屏幕右下角安全区偶现闪烁矩形
+
+**状态：未修复；`2026-12-16` 实机发现，已排入后续 GPU/显示专项。**
+
+**现象与证据**
+
+- 在输入界面唤出 iOS 系统键盘过程中，屏幕右下角底部安全区出现短暂闪烁矩形（实机录像 `VID_20261216_205751.mp4`）。
+- 不影响触控、输入流畅度与 Safari 60 Hz 帧率，与 `B2` 基带无关。
+
+**待查方向与关闭条件**
+
+- 结合 `HakiosMetal.bundle` GMEM / load-store 策略与 `SweetMDSS` VIG0 QSEED3 缩放窗口检查键盘动画层边界裁剪与清屏。
+- 关闭条件：连续多次唤出/收起键盘右下角零闪烁且无渲染回归。
+
 

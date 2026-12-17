@@ -46,6 +46,36 @@ assert bb_cpp.index("OSTypeAlloc(AppleIPAppender)") < bb_cpp.index("OSTypeAlloc(
 assert bb_cpp.index("OSTypeAlloc(AppleBasebandPCIMAVPDPManager)") < bb_cpp.index("OSTypeAlloc(AppleBaseband)")
 print("PASS: B1 static architectural invariants (files.arm64, 22 services, order, dual matchPropertyTable, 0 IOSleep)")
 
+# 1b. B2 ADT --baseband derivation invariant (emits /baseband + /arm-io/baseband; default ADT byte-exact)
+import importlib.util, struct as _struct
+_tools = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_tools))
+import adt as _adt
+_spec = importlib.util.spec_from_file_location("mk_adt", _tools / "mk-mh2lm-mdss-adt.py")
+_mk = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_mk)
+_root = _adt.Node()
+_root.props = [("name", 0, b"device-tree\0"), ("compatible", 0, b"D22AP\0lge,mh2lm\0")]
+_arm = _adt.Node()
+_arm.props = [("name", 0, b"arm-io\0"), ("ranges", 0, _struct.pack("<QQQ", 0, _mk.SOC_BASE, 0x100000000 - _mk.SOC_BASE))]
+_root.children.append(_arm)
+_base_blob = _adt.serialize(_root)
+_no_bb = _mk.derive(_base_blob, dispcc=True)
+_with_bb = _mk.derive(_base_blob, dispcc=True, baseband=True)
+assert _no_bb != _with_bb
+_r_no, _ = _adt.parse(_no_bb)
+assert not any(c.name == "baseband" for c in _r_no.children)
+_r_bb, _ = _adt.parse(_with_bb)
+_bb_root = next(c for c in _r_bb.children if c.name == "baseband")
+_bb_arm = next(c for c in next(c for c in _r_bb.children if c.name == "arm-io").children if c.name == "baseband")
+_exp_cfg = _struct.pack("<10I", 250, 500, 18500, 1000, 100, 100, 131, 37, 20, 100)
+for _n in (_bb_root, _bb_arm):
+    assert _n.prop("device_type") == b"baseband\0"
+    assert _n.prop("compatible") == b"baseband,n41\0"
+    assert _n.prop("class") == _struct.pack("<I", 3)
+    assert _n.prop("config") == _exp_cfg
+print("PASS: B2 ADT --baseband invariant (/baseband + /arm-io/baseband D22AP config, default unchanged)")
+
 SHIMS = {
     "IOKit/IOReturn.h": r"""
 #pragma once
@@ -669,6 +699,31 @@ int main(void) {
         qrtr->injectModemData(0u, 57u, kIOQcomNasMuxPortBase, nasRsp, sizeof(nasRsp));
         auto got = readFrame(bb, kIOQcomBbChQmux1, qOwner);
         assert(got[4] == kIOQcomQmuxSvcNas && got[5] == nasCids[2] && ioQcomQmuxRd16(&got[7]) == 102u);
+
+        /* T7b: NAS 0x0003 Apple-only >=0x80 TLVs -> stripped to empty & answered locally SUCCESS (fixes MPSS err 17)! */
+        qrtr->txLog.clear();
+        auto nas03AppleOnly = makeSvcReq(kIOQcomQmuxSvcNas, nasCids[0], 200u, 0x0003u, { 0xa0, 1, 0, 1, 0xb0, 1, 0, 1 });
+        bb->handleChannelWrite(kIOQcomBbChQmux1, nas03AppleOnly.data(), (uint32_t)nas03AppleOnly.size());
+        assert(qrtr->txLog.empty());
+        auto nas03Rsp = readFrame(bb, kIOQcomBbChQmux1, qOwner);
+        assert(nas03Rsp[4] == kIOQcomQmuxSvcNas && ioQcomQmuxRd16(&nas03Rsp[7]) == 200u);
+        assert(ioQcomDataRespError(nas03Rsp.data() + kIOQcomQmuxHdrLen, (uint32_t)nas03Rsp.size() - kIOQcomQmuxHdrLen) == 0u);
+
+        /* NAS 0x0003 mixed standard (0x16=1, 0x55=1) + Apple (0xa0=1) -> strips 0xa0, forwards standard TLVs,
+         * and second client sending 0x55=0 preserves 0x55=1 via monotonic OR-union! */
+        auto nas03Mix = makeSvcReq(kIOQcomQmuxSvcNas, nasCids[0], 201u, 0x0003u,
+            { 0x16, 1, 0, 1, 0x55, 1, 0, 1, 0xa0, 1, 0, 1 });
+        bb->handleChannelWrite(kIOQcomBbChQmux1, nas03Mix.data(), (uint32_t)nas03Mix.size());
+        assert(qrtr->txLog.size() == 1u);
+        assert(qrtr->txLog[0].body.size() == kIOQcomQmuxSduHdrLen + 8u);
+        assert(ioQcomDataFindTlv(qrtr->txLog[0].body.data(), (uint32_t)qrtr->txLog[0].body.size(), 0xa0u, nullptr) == nullptr);
+        assert(ioQcomDataFindTlv(qrtr->txLog[0].body.data(), (uint32_t)qrtr->txLog[0].body.size(), 0x55u, nullptr) != nullptr);
+        auto nas03Clr = makeSvcReq(kIOQcomQmuxSvcNas, nasCids[1], 202u, 0x0003u, { 0x55, 1, 0, 0 });
+        bb->handleChannelWrite(kIOQcomBbChQmux1, nas03Clr.data(), (uint32_t)nas03Clr.size());
+        assert(qrtr->txLog.size() == 2u);
+        uint32_t v55l = 0u;
+        const uint8_t *v55 = ioQcomDataFindTlv(qrtr->txLog[1].body.data(), (uint32_t)qrtr->txLog[1].body.size(), 0x55u, &v55l);
+        assert(v55 && v55l == 1u && v55[0] == 1u);
     }
 
     /* T8: DMS 0x002e 4/5->1 rewrite + 8s pending timeout guard + WDS 0x0020 gated under sweetbb=2 + WDS 0x0028(255) + Endpoint {4,1} */
@@ -690,13 +745,15 @@ int main(void) {
         assert(expRsp[4] == kIOQcomQmuxSvcDms && ioQcomQmuxRd16(&expRsp[7]) == 50u);
         assert(ioQcomDataRespError(expRsp.data() + kIOQcomQmuxHdrLen, (uint32_t)expRsp.size() - kIOQcomQmuxHdrLen) == kIOQcomQmuxErrInternal);
 
-        /* WDS 0x0020 StartNetwork gated cleanly under sweetbb=2 */
+        /* WDS 0x0020 StartNetwork gated cleanly under sweetbb=2 -> QMI_ERR_CALL_FAILED (0x000e) + WDS 0x0022 IND */
         qrtr->txLog.clear();
         auto wdsStart = makeSvcReq(kIOQcomQmuxSvcWds, wdsCid, 60u, kIOQcomWdsStartNetwork);
         bb->handleChannelWrite(kIOQcomBbChQmux1, wdsStart.data(), (uint32_t)wdsStart.size());
         assert(qrtr->txLog.empty());
         auto wdsGateRsp = readFrame(bb, kIOQcomBbChQmux1, qOwner);
-        assert(ioQcomDataRespError(wdsGateRsp.data() + kIOQcomQmuxHdrLen, (uint32_t)wdsGateRsp.size() - kIOQcomQmuxHdrLen) == kIOQcomQmuxErrNotSupported);
+        assert(ioQcomDataRespError(wdsGateRsp.data() + kIOQcomQmuxHdrLen, (uint32_t)wdsGateRsp.size() - kIOQcomQmuxHdrLen) == 0x000eu);
+        auto wdsGateInd = readFrame(bb, kIOQcomBbChQmux1, qOwner);
+        assert(wdsGateInd[4] == kIOQcomQmuxSvcWds && wdsGateInd[6] == kIOQcomQmuxTypeIndication && ioQcomQmuxRd16(&wdsGateInd[9]) == kIOQcomWdsPacketSvcStatus);
 
         /* WDS 0x0028 ModifyProfile(profile 255) answered locally */
         auto wdsMod = makeSvcReq(kIOQcomQmuxSvcWds, wdsCid, 61u, kIOQcomWdsModifyProfile, { 0x01, 2, 0, 0, 255 });
@@ -705,13 +762,37 @@ int main(void) {
         auto wdsModRsp = readFrame(bb, kIOQcomBbChQmux1, qOwner);
         assert(ioQcomDataRespError(wdsModRsp.data() + kIOQcomQmuxHdrLen, (uint32_t)wdsModRsp.size() - kIOQcomQmuxHdrLen) == 0u);
 
-        /* WDS 0x00a2 BindMuxDataPort (no endpoint TLV) -> SM8150 Embedded {4, 1} inserted! */
+        /* WDS 0x00a2 BindMuxDataPort & WDA 0x0020 SetDataFormat answered locally SUCCESS under sweetbb=2 (pre-IPA),
+         * while pure ioQcomBbRewriteEndpoint still inserts SM8150 Embedded {4, 1} for sweetbb=3! */
+        uint8_t wdaCid = allocCid(bb, qOwner, kIOQcomQmuxSvcWda, 43u);
+        qrtr->txLog.clear();
         auto wdsBind = makeSvcReq(kIOQcomQmuxSvcWds, wdsCid, 62u, kIOQcomWdsBindMuxDataPort, { 0x11, 1, 0, 1 });
         bb->handleChannelWrite(kIOQcomBbChQmux1, wdsBind.data(), (uint32_t)wdsBind.size());
-        assert(qrtr->txLog.size() == 1u);
+        assert(qrtr->txLog.empty());
+        auto wdsBindRsp = readFrame(bb, kIOQcomBbChQmux1, qOwner);
+        assert(ioQcomDataRespError(wdsBindRsp.data() + kIOQcomQmuxHdrLen, (uint32_t)wdsBindRsp.size() - kIOQcomQmuxHdrLen) == 0u);
+
+        auto wdaFmt = makeSvcReq(kIOQcomQmuxSvcWda, wdaCid, 63u, kIOQcomWdaSetDataFormat, { 0x11, 4, 0, 2, 0, 0, 0 });
+        bb->handleChannelWrite(kIOQcomBbChQmux1, wdaFmt.data(), (uint32_t)wdaFmt.size());
+        assert(qrtr->txLog.empty());
+        auto wdaFmtRsp = readFrame(bb, kIOQcomBbChQmux1, qOwner);
+        assert(ioQcomDataRespError(wdaFmtRsp.data() + kIOQcomQmuxHdrLen, (uint32_t)wdaFmtRsp.size() - kIOQcomQmuxHdrLen) == 0u);
+
+        uint8_t epOut[64];
+        IOQcomEndpointFixResult efix = ioQcomBbRewriteEndpoint(kIOQcomQmuxSvcWds,
+            wdsBind.data() + kIOQcomQmuxHdrLen, (uint32_t)wdsBind.size() - kIOQcomQmuxHdrLen, epOut, sizeof(epOut));
+        assert(efix.inserted && efix.len > 0u);
         uint32_t eplen = 0u;
-        const uint8_t *ep = ioQcomDataFindTlv(qrtr->txLog[0].body.data(), (uint32_t)qrtr->txLog[0].body.size(), 0x10u, &eplen);
+        const uint8_t *ep = ioQcomDataFindTlv(epOut, efix.len, 0x10u, &eplen);
         assert(ep && eplen == 8u && ioQcomDataRd32(ep) == kIOQcomEpEmbedded && ioQcomDataRd32(ep + 4) == kIOQcomEpEmbeddedIface);
+
+        /* WDS outbound Apple TLV 0xdd stripped before forwarding */
+        qrtr->txLog.clear();
+        auto wdsProf = makeSvcReq(kIOQcomQmuxSvcWds, wdsCid, 64u, 0x0027u, { 0x10, 1, 0, 1, 0xdd, 2, 0, 1, 0 });
+        bb->handleChannelWrite(kIOQcomBbChQmux1, wdsProf.data(), (uint32_t)wdsProf.size());
+        assert(qrtr->txLog.size() == 1u);
+        assert(qrtr->txLog[0].body.size() == kIOQcomQmuxSduHdrLen + 4u);
+        assert(ioQcomDataFindTlv(qrtr->txLog[0].body.data(), (uint32_t)qrtr->txLog[0].body.size(), 0xddu, nullptr) == nullptr);
 
         /* PDC 0x0027 ActivateConfig -> local success + 0x0027 indication echoing token 0x10 */
         auto pdcAct = makeSvcReq(kIOQcomQmuxSvcPdc, pdcCid, 70u, kIOQcomPdcActivateConfig, { 0x10, 4, 0, 0x34, 0x12, 0, 0 });
@@ -821,7 +902,13 @@ with tempfile.TemporaryDirectory(prefix="bb-b1-") as tmp:
         ("M11_skip_wds_endpoint_insert",
          {"IOQcomBasebandData.h": data_h.replace("tlvType = 0x10u; allowInsert = true;", "tlvType = 0x10u; allowInsert = false;", 1)}),
         ("M12_skip_wds_sweetbb2_gate",
-         {"IOQcomBaseband.cpp": bb_cpp.replace("if (fMode < kIOQcomBbModeFullData && r.service == kIOQcomQmuxSvcWds && msg == kIOQcomWdsStartNetwork)", "if (false && fMode < kIOQcomBbModeFullData && r.service == kIOQcomQmuxSvcWds && msg == kIOQcomWdsStartNetwork)")}),
+         {"IOQcomBaseband.cpp": bb_cpp.replace(
+             "if (fMode < kIOQcomBbModeFullData) {",
+             "if (false && fMode < kIOQcomBbModeFullData) {")}),
+        ("M13_skip_apple_tlv_strip",
+         {"IOQcomBasebandQmux.h": qmux_h.replace("if (ioQcomBbIsAppleVendorTlv(service, msgId, t)) {", "if (false && ioQcomBbIsAppleVendorTlv(service, msgId, t)) {")}),
+        ("M14_skip_empty_nas03_local_ok",
+         {"IOQcomBasebandQmux.h": qmux_h.replace("if (ctlen == 0u && stripped > 0u) {", "if (false && ctlen == 0u && stripped > 0u) {")}),
     ]
     def run_mut(item):
         name, ov = item

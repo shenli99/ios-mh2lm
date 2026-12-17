@@ -808,7 +808,8 @@ static void testJsnAndAllServices(void) {
         qrtr->sent.clear();
         uint8_t ack1[4] = { 0, 4, 0, 1 };
         qrtr->feedFromMpss(kIOQcomQrtrTypeData, 120, kIOQcomQrtrLocalNode, xferPort, ack1, 4);
-        assert(qrtr->sent.empty());
+        for (const auto &s : qrtr->sent) assert(s.hdr.type == kIOQcomQrtrTypeDelClient);
+        qrtr->sent.clear();
 
         /* Windowed RRQ: blksize=8, wsize=2, tsize=0 -> OACK + 2+2+1(0B EOF) DATA blocks. */
         auto rrq2 = buildTftpReq(1, "/readonly/firmware/image/wlanmdsp.mbn",
@@ -831,6 +832,8 @@ static void testJsnAndAllServices(void) {
         qrtr->sent.clear();
         uint8_t ack5[4] = { 0, 4, 0, 5 };
         qrtr->feedFromMpss(kIOQcomQrtrTypeData, 120, kIOQcomQrtrLocalNode, xferPort, ack5, 4);
+        for (const auto &s : qrtr->sent) assert(s.hdr.type == kIOQcomQrtrTypeDelClient);
+        qrtr->sent.clear();
 
         /* Seek + rsize partial read. */
         auto rrq3 = buildTftpReq(1, "/readonly/firmware/image/wlanmdsp.mbn", { {"seek", "3"}, {"rsize", "5"} });
@@ -842,6 +845,8 @@ static void testJsnAndAllServices(void) {
         assert(memcmp(qrtr->sent[0].payload.data() + 4, wlanFw.data() + 3, 5) == 0);
         qrtr->sent.clear();
         qrtr->feedFromMpss(kIOQcomQrtrTypeData, 120, kIOQcomQrtrLocalNode, xferPort, ack1, 4);
+        for (const auto &s : qrtr->sent) assert(s.hdr.type == kIOQcomQrtrTypeDelClient);
+        qrtr->sent.clear();
 
         /* Path traversal & RO-write & bad options rejections. */
         auto badTrav = buildTftpReq(1, "/readonly/firmware/image/../secret.bin");
@@ -878,7 +883,8 @@ static void testJsnAndAllServices(void) {
         qrtr->sent.clear();
         uint8_t d2[4] = { 0, 3, 0, 2 }; /* 0-byte final block commits */
         qrtr->feedFromMpss(kIOQcomQrtrTypeData, 120, kIOQcomQrtrLocalNode, xferPort, d2, 4);
-        assert(qrtr->sent.size() == 1 && qrtr->sent[0].payload[1] == 4 && qrtr->sent[0].payload[3] == 2);
+        assert(qrtr->sent.size() >= 1 && qrtr->sent[0].payload[1] == 4 && qrtr->sent[0].payload[3] == 2);
+        for (size_t i = 1; i < qrtr->sent.size(); ++i) assert(qrtr->sent[i].hdr.type == kIOQcomQrtrTypeDelClient);
         qrtr->sent.clear();
 
         auto rrqChk = buildTftpReq(1, "/readwrite/server_check.txt");
@@ -888,6 +894,8 @@ static void testJsnAndAllServices(void) {
         xferPort = qrtr->sent[0].hdr.srcPort;
         qrtr->sent.clear();
         qrtr->feedFromMpss(kIOQcomQrtrTypeData, 120, kIOQcomQrtrLocalNode, xferPort, ack1, 4);
+        for (const auto &s : qrtr->sent) assert(s.hdr.type == kIOQcomQrtrTypeDelClient);
+        qrtr->sent.clear();
 
         /* B0: RFC 2349 timeout + unknown Qualcomm option ignored (per RFC 2347) + dynamic /readwrite/mcfg_sw* slot. */
         auto mcfgWrq = buildTftpReq(2, "/readwrite/mcfg_sw_cmcc.mbn",
@@ -898,7 +906,8 @@ static void testJsnAndAllServices(void) {
         qrtr->sent.clear();
         uint8_t md1[14] = { 0, 3, 0, 1, 'M', 'C', 'F', 'G', '0', '1', '2', '3', '4', '5' };
         qrtr->feedFromMpss(kIOQcomQrtrTypeData, 120, kIOQcomQrtrLocalNode, xferPort, md1, 14);
-        assert(qrtr->sent.size() == 1 && qrtr->sent[0].payload[1] == 4 && qrtr->sent[0].payload[3] == 1);
+        assert(qrtr->sent.size() >= 1 && qrtr->sent[0].payload[1] == 4 && qrtr->sent[0].payload[3] == 1);
+        for (size_t i = 1; i < qrtr->sent.size(); ++i) assert(qrtr->sent[i].hdr.type == kIOQcomQrtrTypeDelClient);
         qrtr->sent.clear();
         auto mcfgRrq = buildTftpReq(1, "/readwrite/mcfg_sw_cmcc.mbn");
         qrtr->feedFromMpss(kIOQcomQrtrTypeData, 120, kIOQcomQrtrLocalNode, snap.tftpPort, mcfgRrq.data(), (uint32_t)mcfgRrq.size());
@@ -907,6 +916,8 @@ static void testJsnAndAllServices(void) {
         xferPort = qrtr->sent[0].hdr.srcPort;
         qrtr->sent.clear();
         qrtr->feedFromMpss(kIOQcomQrtrTypeData, 120, kIOQcomQrtrLocalNode, xferPort, ack1, 4);
+        for (const auto &s : qrtr->sent) assert(s.hdr.type == kIOQcomQrtrTypeDelClient);
+        qrtr->sent.clear();
 
         /* Unauthorized scratch write -> ERROR 2. */
         auto badScratch = buildTftpReq(2, "/readwrite/other.txt");
@@ -968,6 +979,8 @@ static void testJsnAndAllServices(void) {
         /* Now simulate MPSS SSR reset: must reclaim all orphaned sessions & clear writing flag! */
         assert(ms->onModemSsrReset(0u) >= 1u);
         assert(ms->onModemSsrReset(0u) == 0u);
+        for (const auto &s : qrtr->sent) assert(s.hdr.type == kIOQcomQrtrTypeDelClient);
+        qrtr->sent.clear();
         qrtr->feedFromMpss(kIOQcomQrtrTypeData, 132, kIOQcomQrtrLocalNode, snap.tftpPort, wrqSsr.data(), (uint32_t)wrqSsr.size());
         assert(qrtr->sent.size() == 1u && qrtr->sent[0].payload.size() >= 2u && qrtr->sent[0].payload[1] == 6u); /* OACK! */
         uint32_t ssrPort = qrtr->sent[0].hdr.srcPort;

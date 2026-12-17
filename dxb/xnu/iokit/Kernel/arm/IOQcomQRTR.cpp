@@ -767,6 +767,20 @@ IOQcomQRTR::closePort(uint32_t port)
 		notifyWatchers(false, withdrawn[i].service, withdrawn[i].instance,
 		    withdrawn[i].node, withdrawn[i].port);
 	}
+	if (port != kIOQcomQrtrPortCtrl && port != kIOQcomQrtrPortCtrlLegacy) {
+		IOQcomQrtrCtrlPkt cdel;
+		memset(&cdel, 0, sizeof(cdel));
+		cdel.cmd           = kIOQcomQrtrTypeDelClient;
+		cdel.u.client.node = fLocalNode;
+		cdel.u.client.port = port;
+		for (uint32_t e = 0u; e < kIOQcomGlinkEdgeCount; ++e) {
+			if (openEdges[e]) {
+				(void)sendWirePacketOnEdge(e, kIOQcomQrtrTypeDelClient,
+				    fLocalNode, kIOQcomQrtrPortCtrl, edgeNodes[e], kIOQcomQrtrPortCtrl,
+				    &cdel, (uint32_t)sizeof(cdel));
+			}
+		}
+	}
 	return kIOReturnSuccess;
 }
 

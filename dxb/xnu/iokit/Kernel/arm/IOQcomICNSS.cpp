@@ -2198,7 +2198,9 @@ IOQcomICNSS::handleSleepWakeEvent(uint32_t pmEvent)
 	if (!fPmLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
 	if (pmEvent == kIOQcomIcnssPmEvShutdown) {
 		SWEET_LOG_INFO("SWEET ICNSS: planID=W6 phase=pm-shutdown\n");
-		shutdown();
+		/* Running inside fPowerNotice's IOPMrootDomain callback: skip
+		 * fPowerNotice->remove() / detachPowerPlane() to avoid self-deadlock. */
+		shutdown(true);
 		return;
 	}
 	if (pmEvent != kIOQcomIcnssPmEvSleep && pmEvent != kIOQcomIcnssPmEvWake) {
@@ -3663,11 +3665,12 @@ IOQcomICNSS::copySnapshot(IOQcomIcnssSnapshot *out)
 void
 IOQcomICNSS::shutdownNow(void)
 {
-	shutdown();
+	/* System reboot/poweroff path: never revoke MSA while MPSS is still live. */
+	shutdown(true);
 }
 
 void
-IOQcomICNSS::shutdown(void)
+IOQcomICNSS::shutdown(bool fromPowerNotice)
 {
 	if (__atomic_exchange_n(&fStopping, true, __ATOMIC_ACQ_REL)) return;
 	wakeIndicationWaiters();
@@ -3675,7 +3678,7 @@ IOQcomICNSS::shutdown(void)
 	sweet_wcn3990_stop();
 #endif
 
-	if (fPowerNotice) {
+	if (!fromPowerNotice && fPowerNotice) {
 		fPowerNotice->remove();
 		fPowerNotice = NULL;
 	}
@@ -3688,7 +3691,9 @@ IOQcomICNSS::shutdown(void)
 		fQrtrNotifier = NULL;
 	}
 #if !defined(SWEET_ICNSS_HOST_TEST)
-	detachPowerPlane();
+	if (!fromPowerNotice) {
+		detachPowerPlane();
+	}
 #endif
 	if (fPmWorkCall)  thread_call_cancel_wait(fPmWorkCall);
 	if (fBindCall)    thread_call_cancel_wait(fBindCall);
@@ -3706,12 +3711,20 @@ IOQcomICNSS::shutdown(void)
 	if (fQdssOn || fVrmTouched) {
 		(void)powerRailsAndQdss(false);
 	}
-	if (fMsaAssigned) {
-		revokeMsaRegions();
+	/* On system shutdown/reboot (pm-shutdown / haltRestart), MPSS is still live:
+	 * never issue SCM hyp_assign_table to steal VMID_MSS_MSA back to HLOS (aligns
+	 * with LG icnss.c which has no .shutdown MSA revoke; revoking while MPSS runs
+	 * triggers TZ/XPU violation -> LG hardware watchdog). */
+	if (!fromPowerNotice) {
+		if (fMsaAssigned) {
+			revokeMsaRegions();
+		}
+		if (fSmmuActive) {
+			teardownSmmuStage1();
+		}
 	}
-	if (fSmmuActive) {
-		teardownSmmuStage1();
-	}
+	SWEET_LOG_INFO("SWEET ICNSS: planID=W6 phase=pm-shutdown-done msa-kept=%u\n",
+	    fromPowerNotice ? 1u : 0u);
 
 	IOQcomQRTR *qrtr = NULL;
 	IOQcomSMP2P *smp2p = NULL;

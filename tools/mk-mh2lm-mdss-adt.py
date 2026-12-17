@@ -46,7 +46,7 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
             rpmh_queue_selftest=False, rpmh_queue_cancel=False,
             rpmh_transaction_query=False, rpmh_command_group=False,
             rpmhcc=False, display_rsc_channel=False,
-            display_rsc_executor=False, qupv3_2=False):
+            display_rsc_executor=False, qupv3_2=False, baseband=False):
     # C6-01 names the same physical page the display node already reaches. A page
     # described as 0x3000 in one node and 0x20000 in the other would make the two
     # descriptions of one block disagree, so the wider extent is requested too -
@@ -751,6 +751,24 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
         se17.children.append(tcm)
         qup2.children.append(se17)
         arm.children.append(qup2)
+    if baseband:
+        # B2: emit /baseband (and /arm-io/baseband) matching D22AP (iPhone10,3 / Mav17)
+        # so launchd loads com.apple.CommCenter (_LimitLoadToDeviceTree=baseband),
+        # MobileGestalt reports HasBaseband=true, and AppleBaseband copies config.
+        # Opt-in under --baseband so ADT_DISPCC stays bit-exact.
+        bb_cfg = struct.pack('<10I', 250, 500, 18500, 1000, 100, 100, 131, 37, 20, 100)
+        def make_bb_node():
+            bb = adt.Node()
+            bb.props = [('name', 0, b'baseband\0'),
+                        ('device_type', 0, b'baseband\0'),
+                        ('compatible', 0, b'baseband,n41\0'),
+                        ('class', 0, struct.pack('<I', 3)),
+                        ('config', 0, bb_cfg)]
+            return bb
+        if not any(n.name == 'baseband' for n in root.children):
+            root.children.append(make_bb_node())
+        if not any(n.name == 'baseband' for n in arm.children):
+            arm.children.append(make_bb_node())
     return adt.serialize(root)
 
 
@@ -786,6 +804,7 @@ if __name__ == '__main__':
     parser.add_argument('--display-rsc-channel', action='store_true', help='C6-11: append the read-only display RSC channel (DRV0, NOC_WINDOWS, INTID 161 described-not-armed, zero MMIO before lease); requires --display-noc')
     parser.add_argument('--display-rsc-executor', action='store_true', help='C6-13: hand display RSC/TCS/wrapper & INTID 161 execution ownership to display-rsc-channel (4th GIC range, sweet,rsc-executor=1) and set sweet,display-noc-delegated=1 on mdss; requires --display-rsc-channel and --display-noc')
     parser.add_argument('--qupv3-2', action='store_true', help='Q2/Q3: append /arm-io/qupv3-2 wrapper (0x00cc0000) and child se17-i2c (0x00c80000, 400 kHz, gpio55/56 func=1, GPII 1)')
+    parser.add_argument('--baseband', action='store_true', help='B2: append /baseband and /arm-io/baseband (baseband,n41, class=3, D22AP config) for stock CommCenter')
     parser.add_argument('source', type=Path)
     parser.add_argument('destination', type=Path)
     args = parser.parse_args()
@@ -799,4 +818,4 @@ if __name__ == '__main__':
                       args.rpmh_queue_selftest, args.rpmh_queue_cancel,
                       args.rpmh_transaction_query, args.rpmh_command_group,
                       args.rpmhcc, args.display_rsc_channel,
-                      args.display_rsc_executor, args.qupv3_2))
+                      args.display_rsc_executor, args.qupv3_2, args.baseband))

@@ -22,6 +22,7 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <kern/clock.h>
 #include <sys/sysctl.h>
+#include "IOQcomPIL.h"
 #else
 extern "C" uint32_t sweet_bb_host_now_ms(void);
 #endif
@@ -586,11 +587,12 @@ sweet_bb_selftest_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *re
 		memset(&snap, 0, sizeof(snap));
 		(void)bb->copySnapshot(&snap);
 		snprintf(out, sizeof(out),
-		    "ok=%u mode=%u pub=%u svcs=%u srvs=%u cli=%u pend=%u exp=%u dms=%u ep=%u wds=%u bsp=%u rfs=%u ssr=%u",
+		    "ok=%u mode=%u pub=%u svcs=%u dt=%u/%u srvs=%u open=0x%x sah=%u cli=%u qtx=%u qrx=%u pend=%u exp=%u dms=%u bsp=%u rfs=%u ssr=%u",
 		    ok ? 1u : 0u, snap.mode, snap.published ? 1u : 0u, snap.servicesPublished,
-		    snap.serversKnown, snap.activeClients, snap.pendingCount, snap.pendingExpired,
-		    snap.dmsRewrites, snap.endpointFixes, snap.wdsGated, snap.bspActivations,
-		    snap.rfsSyncs, snap.ssrResets);
+		    snap.dtProps, snap.dtConfigPresent ? 1u : 0u, snap.serversKnown, snap.openMask,
+		    snap.saharaState, snap.activeClients, snap.qmuxTx, snap.qmuxRx, snap.pendingCount,
+		    snap.pendingExpired, snap.dmsRewrites, snap.bspActivations, snap.rfsSyncs,
+		    snap.ssrResets);
 		bb->release();
 	}
 	return sysctl_io_string(req, out, sizeof(out), 0, NULL);
@@ -600,6 +602,27 @@ SYSCTL_PROC(_debug, OID_AUTO, sweet_bb_selftest,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, sweet_bb_selftest_sysctl, "A",
     "Run/report B1 IOQcomBaseband kernel control-plane bridge self-test");
+
+static int
+sweet_bb_qmi_sysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+	char *out = (char *)IOMallocData(512u);
+	if (!out) return ENOMEM;
+	out[0] = '\0';
+	IOQcomBaseband *bb = IOQcomBaseband::copyController();
+	if (bb) {
+		bb->copyQmiErrSummary(out, 512u);
+		bb->release();
+	}
+	int err = SYSCTL_OUT(req, out, strlen(out) + 1u);
+	IOFreeData(out, 512u);
+	return err;
+}
+
+SYSCTL_PROC(_debug, OID_AUTO, sweet_bb_qmi,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sweet_bb_qmi_sysctl, "A",
+    "Report recent non-zero QMI errors delivered to CommCenter");
 #endif /* !SWEET_BB_HOST_TEST */
 
 /* ---------------- IOQcomBaseband Singleton & Lifecycle ---------------- */
@@ -702,9 +725,21 @@ IOQcomBaseband::init(OSDictionary *dictionary)
 	fDmsRewrites       = 0u;
 	fEndpointFixes     = 0u;
 	fWdsGated          = 0u;
+	fWdsBindLocalOk    = 0u;
 	fBspActivations    = 0u;
 	fRfsSyncs          = 0u;
 	fSsrResets         = 0u;
+	fPostRegClamped    = false;
+	fLastClampMs       = 0u;
+	fClampAttempts     = 0u;
+	fNasSigIndCount    = 0u;
+	fTlvsStripped      = 0u;
+	fNas03LocalOk      = 0u;
+	fDtProps           = 0u;
+	fDtConfigPresent   = false;
+	fMilestoneLogged   = 0u;
+	fQmuxTxCount       = 0u;
+	fQmuxRxCount       = 0u;
 	ioQcomBbCtrlInit(&fControl);
 	return true;
 }
@@ -763,6 +798,8 @@ IOQcomBaseband::publishChildServices(IOService *provider)
 			while (OSSymbol *k = keys ? OSDynamicCast(OSSymbol, keys->getNextObject()) : NULL) {
 				ab->setProperty(k, props->getObject(k));
 			}
+			fDtProps = props ? (uint32_t)props->getCount() : 0u;
+			fDtConfigPresent = (props != NULL && props->getObject("config") != NULL);
 			ab->setName(dt ? dt->getName() : "baseband");
 			OSSafeReleaseNULL(keys);
 			OSSafeReleaseNULL(props);
@@ -848,8 +885,8 @@ IOQcomBaseband::start(IOService *provider)
 	fPublished = allPub;
 	IOLockUnlock(fLock);
 
-	SWEET_LOG_INFO("SWEET BB: planID=B1 phase=publish mode=%u services=%u/22 order=ipapp,pdp,ctrl,18ch,bb\n",
-	    fMode, fServicesPublished);
+	SWEET_LOG_INFO("SWEET BB: planID=B1 phase=publish mode=%u services=%u/22 dt=%u cfg=%u order=ipapp,pdp,ctrl,18ch,bb\n",
+	    fMode, fServicesPublished, fDtProps, fDtConfigPresent ? 1u : 0u);
 
 	/* Bind asynchronously to IOQcomQRTR (replays existing MPSS services immediately). */
 	IOQcomQRTR *qrtr = IOQcomQRTR::copyController();
@@ -1095,6 +1132,7 @@ IOQcomBaseband::handleQrtrPacket(uint32_t localPort, uint32_t srcNode, uint32_t 
 	/* 1. Upstream NAS mux port (0x4210 + sub) */
 	if (localPort >= kIOQcomNasMuxPortBase &&
 	    localPort < kIOQcomNasMuxPortBase + kIOQcomNasMuxSubs) {
+		bool triggerBandClamp = false;
 		const uint8_t sub = (uint8_t)(localPort - kIOQcomNasMuxPortBase);
 		const IOQcomQmuxServer *nasSrv = ioQcomQmuxServerFind(fQmux, kIOQcomQmuxSvcNas);
 		if (nasSrv && nasSrv->node == srcNode && nasSrv->port == srcPort &&
@@ -1103,12 +1141,100 @@ IOQcomBaseband::handleQrtrPacket(uint32_t localPort, uint32_t srcNode, uint32_t 
 				memcpy(fFixScratch, data, len);
 				uint8_t ch = 0u, cid = 0u;
 				if (ioQcomNasMuxMatchResponse(fQmux, sub, fFixScratch, len, &ch, &cid)) {
+					recordQmiResponseErrLocked(kIOQcomQmuxSvcNas, fFixScratch, len);
 					ioQcomQmuxWriteHeader(fOutScratch, len, kIOQcomQmuxSvcNas, cid);
 					memcpy(fOutScratch + kIOQcomQmuxHdrLen, fFixScratch, len);
 					const uint32_t chIdx = (ch == 0u) ? kIOQcomBbChQmux1 : kIOQcomBbChQmux2;
 					pushChannelFrameLocked(chIdx, fOutScratch, kIOQcomQmuxHdrLen + len);
+					fQmuxRxCount++;
 				}
 			} else if (data[0] == kIOQcomQmuxTypeIndication) {
+				const uint16_t indMsg = ioQcomQmuxRd16(data + 3u);
+				const uint32_t now = nowMs();
+				if (indMsg == 0x0051u) {
+					fNasSigIndCount++;
+				} else if (indMsg == 0x0068u) {
+					uint32_t l1 = 0u, l2 = 0u, l3 = 0u;
+					const uint8_t *v1 = ioQcomDataFindTlv(data, len, 0x01u, &l1);
+					const uint8_t *v2 = ioQcomDataFindTlv(data, len, 0x02u, &l2);
+					const uint8_t *v3 = ioQcomDataFindTlv(data, len, 0x03u, &l3);
+					SWEET_LOG_INFO("SWEET BB: planID=B2 phase=nas-rej rif=%u dom=%u cause=%u\n",
+					    (v1 && l1 >= 1u) ? (unsigned)v1[0] : 255u,
+					    (v2 && l2 >= 1u) ? (unsigned)v2[0] : 255u,
+					    (v3 && l3 >= 1u) ? (unsigned)v3[0] : 255u);
+				}
+				/*
+				 * Event-driven, zero-race band + PS_ONLY + DATA_CENTRIC enforcement:
+				 * Whenever policyman announces SYS_SEL_PREF_IND (0x0034) with uncalibrated LTE bands
+				 * outside LM-G850UM att_home_rf_bands (checking both 8B TLV 0x15 and 32B extended
+				 * TLV 0x23), or reverts srv_domain != PS_ONLY or usage != DATA_CENTRIC, trigger
+				 * power-cycle-only NAS 0x0033 clamp (rate-limited >= 2s, capped at 4 attempts per
+				 * LPM/SSR cycle to prevent any 0x0033<->0x0034 ping-pong).
+				 */
+				if (indMsg == 0x0034u) {
+					constexpr uint64_t kAttHomeLteMaskLo = 0x000020003000285eULL;
+					constexpr uint64_t kAttHomeLteMaskHi = 0x0000000000000002ULL;
+					bool needClamp = false;
+					uint32_t vlen = 0u;
+					const uint8_t *v15 = ioQcomDataFindTlv(data, len, 0x15u, &vlen);
+					if (v15 && vlen == 8u) {
+						uint64_t bands = 0ULL;
+						memcpy(&bands, v15, 8u);
+						if ((bands & ~kAttHomeLteMaskLo) != 0ULL) needClamp = true;
+					}
+					const uint8_t *v23 = ioQcomDataFindTlv(data, len, 0x23u, &vlen);
+					if (v23 && vlen == 32u) {
+						uint64_t lo = 0ULL, hi = 0ULL, w2 = 0ULL, w3 = 0ULL;
+						memcpy(&lo, v23 + 0u, 8u);
+						memcpy(&hi, v23 + 8u, 8u);
+						memcpy(&w2, v23 + 16u, 8u);
+						memcpy(&w3, v23 + 24u, 8u);
+						if ((lo & ~kAttHomeLteMaskLo) != 0ULL ||
+						    (hi & ~kAttHomeLteMaskHi) != 0ULL ||
+						    w2 != 0ULL || w3 != 0ULL) {
+							needClamp = true;
+						}
+					}
+					const uint8_t *v18 = ioQcomDataFindTlv(data, len, 0x18u, &vlen);
+					if (v18 && vlen == 4u) {
+						uint32_t srvDom = 0u;
+						memcpy(&srvDom, v18, 4u);
+						if (srvDom != 1u) needClamp = true;
+					}
+					const uint8_t *v1f = ioQcomDataFindTlv(data, len, 0x1fu, &vlen);
+					if (v1f && vlen == 4u) {
+						uint32_t usage = 0u;
+						memcpy(&usage, v1f, 4u);
+						if (usage != 2u) needClamp = true;
+					}
+					if (needClamp && fClampAttempts < 4u &&
+					    (fLastClampMs == 0u || (now - fLastClampMs) >= 2000u)) {
+						fLastClampMs = now;
+						fClampAttempts++;
+						fPostRegClamped = true;
+						triggerBandClamp = true;
+					}
+				} else if (!fPostRegClamped && fClampAttempts < 4u) {
+					if (indMsg == 0x0024u) {
+						uint32_t svl = 0u;
+						const uint8_t *sv = ioQcomDataFindTlv(data, len, 0x01u, &svl);
+						if (sv && svl >= 1u && sv[0] == 1u) {
+							fLastClampMs = now;
+							fClampAttempts++;
+							fPostRegClamped = true;
+							triggerBandClamp = true;
+						}
+					} else if (indMsg == 0x004eu) {
+						uint32_t lvl = 0u;
+						const uint8_t *lv = ioQcomDataFindTlv(data, len, 0x14u, &lvl);
+						if (lv && lvl >= 1u && lv[0] == 2u) {
+							fLastClampMs = now;
+							fClampAttempts++;
+							fPostRegClamped = true;
+							triggerBandClamp = true;
+						}
+					}
+				}
 				/* Broadcast NAS indication to all active NAS clients bound to `sub`. */
 				for (uint32_t i = 0u; i < kIOQcomQmuxMaxClients; ++i) {
 					const IOQcomQmuxClient &c = fQmux->client[i];
@@ -1120,10 +1246,22 @@ IOQcomBaseband::handleQrtrPacket(uint32_t localPort, uint32_t srcNode, uint32_t 
 					memcpy(fOutScratch + kIOQcomQmuxHdrLen, data, len);
 					const uint32_t chIdx = (c.channel == 0u) ? kIOQcomBbChQmux1 : kIOQcomBbChQmux2;
 					pushChannelFrameLocked(chIdx, fOutScratch, kIOQcomQmuxHdrLen + len);
+					fQmuxRxCount++;
 				}
 			}
 		}
 		IOLockUnlock(fLock);
+#if !defined(SWEET_BB_HOST_TEST)
+		if (triggerBandClamp) {
+			IOQcomPIL *pil = IOQcomPIL::copyController();
+			if (pil) {
+				pil->requestPostOnlineBandClamp();
+				pil->release();
+			}
+		}
+#else
+		(void)triggerBandClamp;
+#endif
 		return;
 	}
 
@@ -1134,7 +1272,9 @@ IOQcomBaseband::handleQrtrPacket(uint32_t localPort, uint32_t srcNode, uint32_t 
 		const uint32_t chIdx = (r.channel == 0u) ? kIOQcomBbChQmux1 : kIOQcomBbChQmux2;
 		/* Push modem frame from fOutScratch FIRST before any helper reuses fOutScratch! */
 		pushChannelFrameLocked(chIdx, fOutScratch, r.len);
+		fQmuxRxCount++;
 		if (data[0] == kIOQcomQmuxTypeResponse && len >= kIOQcomQmuxSduHdrLen) {
+			recordQmiResponseErrLocked(r.service, data, len);
 			const uint16_t txn = ioQcomQmuxRd16(data + 1);
 			(void)ioQcomBbPendAnswer(fPending, localPort, txn, NULL);
 			if (r.service == kIOQcomQmuxSvcUim) {
@@ -1363,16 +1503,28 @@ IOQcomBaseband::handleChannelOpen(uint32_t chIdx, void *owner)
 	IOLockLock(fLock);
 	ChannelState &ch = fChannels[chIdx];
 	const bool ok = (ch.owner == NULL || ch.owner == owner);
+	bool logOpen = false;
+	bool logHold = false;
 	if (ok) {
 		ch.owner = owner;
-		ch.opens++;
+		if (ch.opens++ == 0u) logOpen = true;
 		if (chIdx == kIOQcomBbChSahara && fBootImageSent) {
 			fBootImageSent = false;
 			if (fModemReady) restartSaharaLocked();
-			else fHelloWanted = true;
+			else {
+				fHelloWanted = true;
+				logHold = true;
+			}
 		}
 	}
 	IOLockUnlock(fLock);
+	if (logOpen) {
+		SWEET_LOG_INFO("SWEET BB: planID=B2 phase=ch-open ch=%s idx=%u ready=%u\n",
+		    kIOQcomBbChannels[chIdx].protocol, chIdx, fModemReady ? 1u : 0u);
+	}
+	if (logHold) {
+		SWEET_LOG_INFO("SWEET BB: planID=B2 phase=sahara-hold reason=modem-not-ready\n");
+	}
 	return ok ? kIOReturnSuccess : kIOReturnExclusiveAccess;
 }
 
@@ -1389,14 +1541,23 @@ IOQcomBaseband::handleChannelClose(uint32_t chIdx, void *owner)
 }
 
 void
-IOQcomBaseband::handleChannelSendImage(uint32_t chIdx, uint64_t)
+IOQcomBaseband::handleChannelSendImage(uint32_t chIdx, uint64_t bytes)
 {
 	if (!fLock || chIdx >= kIOQcomBbChannelCount) return;
+	bool logImg = false;
 	IOLockLock(fLock);
 	if (chIdx == kIOQcomBbChPbl) {
 		fBootImageSent = true;
+		if ((fMilestoneLogged & 1u) == 0u) {
+			fMilestoneLogged |= 1u;
+			logImg = true;
+		}
 	}
 	IOLockUnlock(fLock);
+	if (logImg) {
+		SWEET_LOG_INFO("SWEET BB: planID=B2 phase=bhi-image ch=%s bytes=%llu\n",
+		    kIOQcomBbChannels[chIdx].protocol, (unsigned long long)bytes);
+	}
 }
 
 IOReturn
@@ -1600,6 +1761,51 @@ IOQcomBaseband::handlePrivateServiceLocked(uint32_t chIdx, const IOQcomQmuxResul
 }
 
 void
+IOQcomBaseband::recordQmiResponseErrLocked(uint8_t svc, const uint8_t *sdu, uint32_t len)
+{
+	if (!sdu || len < kIOQcomQmuxSduHdrLen + 7u || sdu[0] != kIOQcomQmuxTypeResponse) return;
+	uint32_t rlen = 0u;
+	const uint8_t *rv = ioQcomDataFindTlv(sdu, len, 0x02u, &rlen);
+	if (!rv || rlen < 4u) return;
+	const uint16_t res = ioQcomQmuxRd16(rv);
+	const uint16_t err = ioQcomQmuxRd16(rv + 2u);
+	if (res == 0u && err == 0u) return;
+	const uint16_t msg = ioQcomQmuxRd16(sdu + 3u);
+	fQmiErrTotal++;
+	for (uint32_t i = 0u; i < fQmiErrUnique && i < kQmiErrRingCap; ++i) {
+		if (fQmiErrRing[i].svc == svc && fQmiErrRing[i].msg == msg && fQmiErrRing[i].err == err) {
+			if (fQmiErrRing[i].count < 65535u) fQmiErrRing[i].count++;
+			return;
+		}
+	}
+	if (fQmiErrUnique < kQmiErrRingCap) {
+		fQmiErrRing[fQmiErrUnique++] = { svc, msg, err, 1u };
+	}
+}
+
+void
+IOQcomBaseband::copyQmiErrSummary(char *out, uint32_t cap)
+{
+	if (!out || cap == 0u) return;
+	out[0] = '\0';
+	if (!fLock) return;
+	IOLockLock(fLock);
+	uint32_t pos = 0u;
+	int n = snprintf(out, cap, "sigInd=%u strip=%u n03ok=%u wdsG=%u bindOk=%u tot=%u uniq=%u ",
+	    fNasSigIndCount, fTlvsStripped, fNas03LocalOk, fWdsGated, fWdsBindLocalOk, fQmiErrTotal, fQmiErrUnique);
+	if (n > 0 && (uint32_t)n < cap) pos = (uint32_t)n;
+	const uint32_t cnt = (fQmiErrUnique < kQmiErrRingCap) ? fQmiErrUnique : kQmiErrRingCap;
+	for (uint32_t i = 0u; i < cnt && pos + 20u < cap; ++i) {
+		const QmiErrEntry &e = fQmiErrRing[i];
+		n = snprintf(out + pos, cap - pos, "%s%x:%x=%u(%u)",
+		    (i == 0u) ? "" : ",", (unsigned)e.svc, (unsigned)e.msg,
+		    (unsigned)e.err, (unsigned)e.count);
+		if (n > 0 && pos + (uint32_t)n < cap) pos += (uint32_t)n;
+	}
+	IOLockUnlock(fLock);
+}
+
+void
 IOQcomBaseband::handleUimSniffRequestLocked(uint32_t localPort, uint16_t txn,
     const uint8_t *sdu, uint32_t len)
 {
@@ -1679,6 +1885,7 @@ IOQcomBaseband::handleChannelWrite(uint32_t chIdx, const uint8_t *data, uint32_t
 
 	/* 1. Fake Sahara channel */
 	if (chIdx == kIOQcomBbChSahara) {
+		const IOQcomSaharaState prevSt = fSahara->state;
 		for (uint32_t at = 0u; at < len && fSahara->state != kIOQcomSaharaFailed;) {
 			IOQcomSaharaOut o;
 			memset(&o, 0, sizeof(o));
@@ -1689,7 +1896,13 @@ IOQcomBaseband::handleChannelWrite(uint32_t chIdx, const uint8_t *data, uint32_t
 			if (used == 0u) break;
 			at += used;
 		}
+		const IOQcomSaharaState newSt = fSahara->state;
+		bool logSah = (prevSt != newSt && (newSt == kIOQcomSaharaFinished || newSt == kIOQcomSaharaFailed));
 		IOLockUnlock(fLock);
+		if (logSah) {
+			SWEET_LOG_INFO("SWEET BB: planID=B2 phase=sahara-done state=%u imgs=%u\n",
+			    (uint32_t)newSt, fSahara->imageIndex);
+		}
 		return;
 	}
 
@@ -1706,16 +1919,39 @@ IOQcomBaseband::handleChannelWrite(uint32_t chIdx, const uint8_t *data, uint32_t
 	}
 
 	const uint32_t qmuxCh = (chIdx == kIOQcomBbChQmux1) ? 0u : 1u;
+	fQmuxTxCount++;
+	bool logMilestone = false;
+	uint32_t milestoneKind = 0u;
+	uint32_t milestoneVal = 0u;
+	bool logDmsOp = false;
+	uint32_t dmsReqMode = 0u, dmsSentMode = 0u;
 	const IOQcomQmuxResult r = ioQcomQmuxFromHost(fQmux, qmuxCh, data, len,
 	    fOutScratch, kIOQcomBbFrameMax);
 
 	switch (r.kind) {
 	case kIOQcomQmuxToHost:
 		if (r.len > 0u) pushChannelFrameLocked(chIdx, fOutScratch, r.len);
+		if ((fMilestoneLogged & 2u) == 0u && len >= 10u && data[4] == 0u) {
+			fMilestoneLogged |= 2u;
+			logMilestone = true;
+			milestoneKind = 1u;
+			milestoneVal = ioQcomQmuxRd16(data + 8);
+		}
 		break;
 
 	case kIOQcomQmuxPrivate:
 		handlePrivateServiceLocked(chIdx, r, data + kIOQcomQmuxHdrLen);
+		if ((fMilestoneLogged & 4u) == 0u && r.service == kIOQcomQmuxSvcBsp) {
+			fMilestoneLogged |= 4u;
+			logMilestone = true;
+			milestoneKind = 2u;
+			milestoneVal = ioQcomQmuxRd16(data + kIOQcomQmuxHdrLen + 3u);
+		} else if ((fMilestoneLogged & 8u) == 0u && r.service == kIOQcomQmuxSvcRfs) {
+			fMilestoneLogged |= 8u;
+			logMilestone = true;
+			milestoneKind = 3u;
+			milestoneVal = ioQcomQmuxRd16(data + kIOQcomQmuxHdrLen + 3u);
+		}
 		break;
 
 	case kIOQcomQmuxToModem: {
@@ -1745,16 +1981,59 @@ IOQcomBaseband::handleChannelWrite(uint32_t chIdx, const uint8_t *data, uint32_t
 			}
 			break;
 		}
-		/* SIM-only mode (sweetbb==2, before B3/B4 IPA): gate WDS Start Network cleanly. */
-		if (fMode < kIOQcomBbModeFullData && r.service == kIOQcomQmuxSvcWds && msg == kIOQcomWdsStartNetwork) {
-			fWdsGated++;
-			const uint32_t m = ioQcomQmuxAnswerRequest(sdu, r.service, r.cid,
-			    kIOQcomQmuxErrNotSupported, NULL, 0u, fOutScratch, kIOQcomBbFrameMax);
-			if (m > 0u) pushChannelFrameLocked(chIdx, fOutScratch, m);
-			break;
+		/* SIM/control-only mode (sweetbb==2, before B3/B4 IPA):
+		 * 1) WDA 0x0020 (SetDataFormat), WDS 0x00a2 (BindMuxDataPort), QOS 0x002b (BindDataPort):
+		 *    answer locally with SUCCESS so CommCenter finishes data-mux setup without arming an
+		 *    uninitialized Embedded IPA {4, 1} DL path on MPSS (prevents ipa_dl_opt_lte.c:550 SSR)
+		 *    and without spin-retrying on NOT_SUPPORTED.
+		 * 2) WDS 0x0020 (StartNetwork): answer with QMI_ERR_CALL_FAILED (0x000e) + permanent 3GPP
+		 *    ESM #33 (REQUESTED_SERVICE_OPTION_NOT_SUBSCRIBED) + WDS 0x0022 DISCONNECTED indication
+		 *    so CommCenter backs off cleanly instead of spin-retrying 250x/s! */
+		if (fMode < kIOQcomBbModeFullData) {
+			if (r.service == kIOQcomQmuxSvcWda && msg == kIOQcomWdaSetDataFormat) {
+				fWdsBindLocalOk++;
+				const uint8_t wdaOkTlvs[] = {
+					0x11u, 4u, 0u, 2u, 0u, 0u, 0u, /* link_prot = IP (2) */
+					0x12u, 4u, 0u, 0u, 0u, 0u, 0u, /* ul_data_aggregation_protocol = disabled */
+					0x13u, 4u, 0u, 0u, 0u, 0u, 0u, /* dl_data_aggregation_protocol = disabled */
+				};
+				const uint32_t m = ioQcomQmuxAnswerRequest(sdu, r.service, r.cid, 0u,
+				    wdaOkTlvs, (uint32_t)sizeof(wdaOkTlvs), fOutScratch, kIOQcomBbFrameMax);
+				if (m > 0u) pushChannelFrameLocked(chIdx, fOutScratch, m);
+				break;
+			}
+			if ((r.service == kIOQcomQmuxSvcWds && msg == kIOQcomWdsBindMuxDataPort) ||
+			    (r.service == kIOQcomQmuxSvcQos && msg == kIOQcomQosBindDataPort)) {
+				fWdsBindLocalOk++;
+				const uint32_t m = ioQcomQmuxAnswerRequest(sdu, r.service, r.cid, 0u,
+				    NULL, 0u, fOutScratch, kIOQcomBbFrameMax);
+				if (m > 0u) pushChannelFrameLocked(chIdx, fOutScratch, m);
+				break;
+			}
+			if (r.service == kIOQcomQmuxSvcWds && msg == kIOQcomWdsStartNetwork) {
+				fWdsGated++;
+				const uint8_t callFailTlvs[] = {
+					0x10u, 2u, 0u, 0x01u, 0x00u,               /* call_end_reason = UNSPECIFIED */
+					0x11u, 4u, 0u, 0x06u, 0x00u, 0x21u, 0x00u, /* verbose: 3GPP(6), ESM #33 NOT_SUBSCRIBED */
+				};
+				const uint32_t m = ioQcomQmuxAnswerRequest(sdu, r.service, r.cid,
+				    0x000eu /* QMI_ERR_CALL_FAILED */,
+				    callFailTlvs, (uint32_t)sizeof(callFailTlvs), fOutScratch, kIOQcomBbFrameMax);
+				if (m > 0u) pushChannelFrameLocked(chIdx, fOutScratch, m);
+				const uint8_t indTlvs[] = {
+					0x01u, 2u, 0u, 0x01u, 0x00u,               /* status = DISCONNECTED, reconfig = 0 */
+					0x10u, 2u, 0u, 0x01u, 0x00u,               /* call_end_reason = UNSPECIFIED */
+					0x11u, 4u, 0u, 0x06u, 0x00u, 0x21u, 0x00u, /* verbose: 3GPP(6), ESM #33 */
+				};
+				const uint32_t mi = ioQcomQmuxBuildIndication(kIOQcomWdsPacketSvcStatus,
+				    kIOQcomQmuxSvcWds, r.cid, indTlvs, (uint32_t)sizeof(indTlvs),
+				    fOutScratch, kIOQcomBbFrameMax);
+				if (mi > 0u) pushChannelFrameLocked(chIdx, fOutScratch, mi);
+				break;
+			}
 		}
 
-		/* NAS (0x03) multiplexer onto <= 2 upstream QRTR ports + local 0x55xx reject. */
+		/* NAS (0x03) multiplexer onto <= 2 upstream QRTR ports + Apple TLV strip + 0x55xx reject. */
 		if (r.service == kIOQcomQmuxSvcNas) {
 			if (msg >= 0x5500u && msg <= 0x55ffu) {
 				const uint32_t m = ioQcomQmuxAnswerRequest(sdu, r.service, r.cid,
@@ -1763,37 +2042,83 @@ IOQcomBaseband::handleChannelWrite(uint32_t chIdx, const uint8_t *data, uint32_t
 				break;
 			}
 			bool cachedSub = false;
+			uint32_t cleanLen = 0u;
+			uint32_t stripped = 0u;
 			const uint32_t slot = r.localPort - kIOQcomQmuxPortBase;
 			const uint32_t muxPort = ioQcomNasMuxPrepareTx(fQmux, slot, qmuxCh, r.cid,
-			    sdu, slen, now, fFixScratch, kIOQcomBbFixScratchSize, &cachedSub);
+			    sdu, slen, now, fFixScratch, kIOQcomBbFixScratchSize,
+			    &cachedSub, &cleanLen, &stripped);
+			fTlvsStripped += stripped;
 			if (cachedSub) {
+				if (msg == 0x0003u) fNas03LocalOk++;
 				const uint32_t m = ioQcomQmuxAnswerRequest(sdu, r.service, r.cid, 0u,
 				    NULL, 0u, fOutScratch, kIOQcomBbFrameMax);
 				if (m > 0u) pushChannelFrameLocked(chIdx, fOutScratch, m);
 				break;
 			}
-			if (muxPort != 0u) {
-				uint8_t *buf = (uint8_t *)IOMallocData(slen);
+			if (muxPort != 0u && cleanLen >= kIOQcomQmuxSduHdrLen) {
+				uint8_t *buf = (uint8_t *)IOMallocData(cleanLen);
 				if (buf) {
-					memcpy(buf, fFixScratch, slen);
-					tx = { true, muxPort, r.node, r.port, slen, buf };
+					memcpy(buf, fFixScratch, cleanLen);
+					tx = { true, muxPort, r.node, r.port, cleanLen, buf };
 				}
 			}
 			break;
 		}
 
-		/* SM8150 Embedded IPA {4, 1} endpoint rewrite (WDS 0xa2 / QOS 0x2b / WDA 0x20/0x21). */
-		const IOQcomEndpointFixResult efix = ioQcomBbRewriteEndpoint(r.service, sdu, slen,
-		    fFixScratch, kIOQcomBbFixScratchSize);
-		if (efix.len > 0u) {
-			sdu = fFixScratch;
-			slen = efix.len;
-			fEndpointFixes++;
+		/* Outbound Apple >=0x80 TLV strip on WDS (independent pre-step so B3/B4 sweetbb=3
+		 * endpoint rewriting on WDS 0x00a2 also sees cleaned TLVs!), then SM8150 Embedded IPA
+		 * {4, 1} endpoint rewrite, then DMS RESET/OFFLINE -> LPM rewrite. */
+		if (r.service == kIOQcomQmuxSvcWds && slen <= kIOQcomBbFixScratchSize) {
+			uint32_t stripped = 0u;
+			const uint32_t wlen = ioQcomBbStripAppleTlvs(kIOQcomQmuxSvcWds, sdu, slen,
+			    fFixScratch, kIOQcomBbFixScratchSize, &stripped);
+			if (wlen >= kIOQcomQmuxSduHdrLen && stripped > 0u) {
+				sdu = fFixScratch;
+				slen = wlen;
+				fTlvsStripped += stripped;
+			}
+		}
+		if (r.service == kIOQcomQmuxSvcWds || r.service == kIOQcomQmuxSvcQos ||
+		    r.service == kIOQcomQmuxSvcWda) {
+			/* Use fOutScratch as temporary destination when sdu already aliases fFixScratch. */
+			uint8_t *epDst = (sdu == fFixScratch) ? fOutScratch : fFixScratch;
+			const uint32_t epCap = (sdu == fFixScratch) ? kIOQcomBbFrameMax : kIOQcomBbFixScratchSize;
+			const IOQcomEndpointFixResult efix = ioQcomBbRewriteEndpoint(r.service, sdu, slen,
+			    epDst, epCap);
+			if (efix.len > 0u) {
+				if (epDst != fFixScratch && efix.len <= kIOQcomBbFixScratchSize) {
+					memcpy(fFixScratch, epDst, efix.len);
+				}
+				sdu = fFixScratch;
+				slen = efix.len;
+				fEndpointFixes++;
+			}
 		} else if (slen <= kIOQcomBbFixScratchSize) {
 			memcpy(fFixScratch, sdu, slen);
-			if (ioQcomBbRewriteDmsResetMode(r.service, fFixScratch, slen) != 0u) {
+			const uint32_t origMode = ioQcomBbRewriteDmsResetMode(r.service, fFixScratch, slen);
+			if (origMode != 0u) {
 				sdu = fFixScratch;
 				fDmsRewrites++;
+				logDmsOp = true;
+				dmsReqMode = origMode;
+				dmsSentMode = kIOQcomDmsModeLowPower;
+				fPostRegClamped = false;
+				fLastClampMs = 0u;
+				fClampAttempts = 0u;
+			} else if (r.service == kIOQcomQmuxSvcDms && msg == kIOQcomDmsSetOpMode) {
+				uint32_t mlen = 0u;
+				const uint8_t *mv = ioQcomDataFindTlv(fFixScratch, slen, 0x01u, &mlen);
+				if (mv && mlen == 1u) {
+					logDmsOp = true;
+					dmsReqMode = mv[0];
+					dmsSentMode = mv[0];
+					if (mv[0] == kIOQcomDmsModeLowPower) {
+						fPostRegClamped = false;
+						fLastClampMs = 0u;
+						fClampAttempts = 0u;
+					}
+				}
 			}
 		}
 
@@ -1825,10 +2150,28 @@ IOQcomBaseband::handleChannelWrite(uint32_t chIdx, const uint8_t *data, uint32_t
 	}
 	IOLockUnlock(fLock);
 
+	if (logMilestone) {
+		SWEET_LOG_INFO("SWEET BB: planID=B2 phase=qmux-first kind=%u msg=0x%x ch=%u\n",
+		    milestoneKind, milestoneVal, qmuxCh);
+	}
+	if (logDmsOp) {
+		SWEET_LOG_INFO("SWEET BB: planID=B2 phase=dms-opmode req=%u sent=%u\n",
+		    dmsReqMode, dmsSentMode);
+	}
+
 	/* Perform QRTR port open + send strictly OUTSIDE fLock! */
 	if (tx.valid) {
 		sendPendingTxUnlocked(&tx);
 	}
+#if !defined(SWEET_BB_HOST_TEST)
+	if (logDmsOp && dmsSentMode == kIOQcomDmsModeLowPower) {
+		IOQcomPIL *pil = IOQcomPIL::copyController();
+		if (pil) {
+			pil->requestPostOnlineBandClamp(300u);
+			pil->release();
+		}
+	}
+#endif
 }
 
 void
@@ -1839,6 +2182,9 @@ IOQcomBaseband::onModemSsrBeforeShutdown(void)
 	fTransportLost = true;
 	fModemReady = false;
 	fSsrResets++;
+	fPostRegClamped = false;
+	fLastClampMs = 0u;
+	fClampAttempts = 0u;
 	ioQcomQmuxClearNodeServers(fQmux, 0u);
 	(void)ioQcomQmuxResetHostClients(fQmux);
 	ioQcomBbPendInit(fPending);
@@ -1892,6 +2238,18 @@ IOQcomBaseband::copySnapshot(IOQcomBasebandSnapshot *out)
 	out->bspActivations = fBspActivations;
 	out->rfsSyncs       = fRfsSyncs;
 	out->ssrResets      = fSsrResets;
+	out->dtProps        = fDtProps;
+	out->dtConfigPresent = fDtConfigPresent;
+	out->qmuxTx         = fQmuxTxCount;
+	out->qmuxRx         = fQmuxRxCount;
+	out->saharaState    = fSahara ? (uint32_t)fSahara->state : 0u;
+	if (fChannels) {
+		uint32_t mask = 0u;
+		for (uint32_t i = 0u; i < kIOQcomBbChannelCount; ++i) {
+			if (fChannels[i].owner != NULL) mask |= (1u << i);
+		}
+		out->openMask = mask;
+	}
 	IOLockUnlock(fLock);
 	return kIOReturnSuccess;
 }

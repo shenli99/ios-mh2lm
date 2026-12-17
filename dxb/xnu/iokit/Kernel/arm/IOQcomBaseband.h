@@ -68,6 +68,12 @@ struct IOQcomBasebandSnapshot {
 	uint32_t bspActivations;
 	uint32_t rfsSyncs;
 	uint32_t ssrResets;
+	uint32_t openMask;
+	uint32_t saharaState;
+	uint32_t qmuxTx;
+	uint32_t qmuxRx;
+	uint32_t dtProps;
+	bool     dtConfigPresent;
 };
 
 class AppleBaseband;
@@ -100,6 +106,7 @@ public:
 
 	/* Snapshot state for diagnostics & host tests. */
 	IOReturn copySnapshot(IOQcomBasebandSnapshot *out);
+	void     copyQmiErrSummary(char *out, uint32_t cap);
 
 	/* Internal hooks used by AppleBaseband* UserClients & host tests. */
 	int32_t handleBoardControlCall(uint32_t selector, const uint64_t *in, uint32_t nin,
@@ -181,6 +188,7 @@ protected:
 	void handlePrivateServiceLocked(uint32_t chIdx, const IOQcomQmuxResult &r, const uint8_t *sdu);
 	void handleUimSniffRequestLocked(uint32_t localPort, uint16_t txn, const uint8_t *sdu, uint32_t len);
 	void handleUimSniffResponseLocked(uint32_t localPort, uint16_t txn, const uint8_t *sdu, uint32_t len);
+	void recordQmiResponseErrLocked(uint8_t svc, const uint8_t *sdu, uint32_t len);
 	void sendBspActivationIndLocked(void);
 	uint32_t nowMs(void);
 
@@ -250,9 +258,31 @@ protected:
 	uint32_t                fDmsRewrites;
 	uint32_t                fEndpointFixes;
 	uint32_t                fWdsGated;
+	uint32_t                fWdsBindLocalOk;
 	uint32_t                fBspActivations;
 	uint32_t                fRfsSyncs;
 	uint32_t                fSsrResets;
+	bool                    fPostRegClamped;
+	uint32_t                fLastClampMs;
+	uint32_t                fClampAttempts;
+	uint32_t                fNasSigIndCount;
+	uint32_t                fTlvsStripped;
+	uint32_t                fNas03LocalOk;
+	uint32_t                fDtProps;
+	bool                    fDtConfigPresent;
+	uint32_t                fMilestoneLogged;
+	uint32_t                fQmuxTxCount;
+	uint32_t                fQmuxRxCount;
+	struct QmiErrEntry {
+		uint8_t  svc;
+		uint16_t msg;
+		uint16_t err;
+		uint16_t count;
+	};
+	static constexpr uint32_t kQmiErrRingCap = 24u;
+	QmiErrEntry             fQmiErrRing[kQmiErrRingCap];
+	uint32_t                fQmiErrUnique;
+	uint32_t                fQmiErrTotal;
 
 	static IOQcomSingletonSlot<IOQcomBaseband> sSlot;
 };

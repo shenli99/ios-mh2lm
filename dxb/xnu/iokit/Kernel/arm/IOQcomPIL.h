@@ -222,6 +222,7 @@ class IOQcomPIL : public IOService
 public:
 	static IOQcomPIL *copyController(void);
 	static const IOQcomPilSubsysConfig *subsysConfig(uint32_t subsysIdx);
+	void requestPostOnlineBandClamp(uint32_t delayMs = 0u);
 
 	bool init(OSDictionary *dictionary = NULL) override;
 	bool start(IOService *provider) override;
@@ -280,6 +281,8 @@ protected:
 	static void ufsReadyTrampoline(void *ctx);
 	static void dryRunWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 	static void bbProbeDelayedTrampoline(thread_call_param_t p0, thread_call_param_t p1);
+	static void bandClampTrampoline(thread_call_param_t p0, thread_call_param_t p1);
+	void        applyCalibratedLteBandClamp(const char *tag);
 	static void modemSsrTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 	static void modemSmp2pTrampoline(void *ctx, uint32_t edgeIdx, const char *entryName,
 	    uint32_t oldVal, uint32_t newVal);
@@ -305,6 +308,7 @@ protected:
 	bool                  fP3Enabled;
 	thread_call_t         fDryRunCall;
 	thread_call_t         fBbProbeCall;
+	thread_call_t         fBandClampCall;
 	thread_call_t         fModemSsrCall;
 	IOQcomQmiClient      *fAdspSysmonCli;
 	IOSimpleLock         *fSysmonIndLock;

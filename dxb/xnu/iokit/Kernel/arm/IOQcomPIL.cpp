@@ -21,6 +21,8 @@
 #if !defined(SWEET_PIL_HOST_TEST)
 extern "C" void sweet_log_flush_now(void);
 #include <sys/sysctl.h>
+#include <sys/vnode.h>
+#include <sys/fcntl.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include "IOQcomAPCS.h"
@@ -896,6 +898,7 @@ IOQcomPIL::init(OSDictionary *dictionary)
 	fP3Enabled = true;
 	fDryRunCall = NULL;
 	fBbProbeCall = NULL;
+	fBandClampCall = NULL;
 	fModemSsrCall = NULL;
 	fAdspSysmonCli = NULL;
 	fSysmonIndLock = NULL;
@@ -1330,6 +1333,24 @@ IOQcomPIL::dumpCrashReason(uint32_t subsysIdx)
 	SWEET_LOG_ERROR(
 	    "SWEET PIL: planID=P1 phase=fatal subsys=%s smem=%u rc=%d msg=\"%s\"\n",
 	    cfg.name, cfg.crashSmemItem, rc, msg[0] ? msg : "(empty)");
+	if (rc == kIOReturnSuccess && ptr && sz > 127u) {
+		const uint8_t *src = (const uint8_t *)ptr;
+		size_t totalLen = 0u;
+		while (totalLen < sz && src[totalLen] != 0u) ++totalLen;
+		if (totalLen > 127u) {
+			char msg2[128];
+			size_t out2 = 0u;
+			for (size_t i = 127u; i < totalLen && out2 + 1u < sizeof(msg2); ++i) {
+				uint8_t c = src[i];
+				if (c == '\r' || c == '\n' || c == '\t') msg2[out2++] = ' ';
+				else if (c >= 0x20u && c <= 0x7eu) msg2[out2++] = (char)c;
+			}
+			msg2[out2] = '\0';
+			SWEET_LOG_ERROR(
+			    "SWEET PIL: planID=P1 phase=fatal2 subsys=%s len=%zu tail=\"%s\"\n",
+			    cfg.name, totalLen, msg2);
+		}
+	}
 
 	if (subsysIdx == kIOQcomPilSubsysModem) {
 		IOQcomSMEM *msmem = IOQcomSMEM::copyController();
@@ -1341,18 +1362,19 @@ IOQcomPIL::dumpCrashReason(uint32_t subsysIdx)
 				mrc = msmem->getItem(kIOQcomSmemGlobalHost, kIOQcomPilSmemMicrodumpModem, &mptr, &msz, true);
 			}
 			if (mrc == kIOReturnSuccess && mptr && msz > 0u) {
-				char hex[132];
-				size_t pos = 0u;
-				hex[0] = '\0';
-				size_t take = (msz > 40u) ? 40u : msz;
 				const uint8_t *b = (const uint8_t *)mptr;
-				for (size_t i = 0u; i < take && pos + 3u < sizeof(hex); ++i) {
-					int n = snprintf(hex + pos, sizeof(hex) - pos, "%02x", b[i]);
-					if (n > 0) pos += (size_t)n;
+				/* Emit concise single-line printable failure summary from smem=611 microdump. */
+				char head[128];
+				size_t hl = 0u;
+				for (size_t i = 0u; i < msz && b[i] != 0u && hl + 1u < sizeof(head); ++i) {
+					uint8_t c = b[i];
+					if (c == '\r' || c == '\n' || c == '\t') head[hl++] = ' ';
+					else if (c >= 0x20u && c <= 0x7eu) head[hl++] = (char)c;
 				}
+				head[hl] = '\0';
 				SWEET_LOG_ERROR(
-				    "SWEET PIL: planID=P4 phase=microdump subsys=modem smem=611 sz=%zu head=%s\n",
-				    msz, hex);
+				    "SWEET PIL: planID=P4 phase=microdump subsys=%s smem=611 sz=%u txt=\"%s\"\n",
+				    cfg.name, (unsigned)msz, head);
 			}
 			msmem->release();
 		}
@@ -1772,6 +1794,25 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort, const char *
 				(void)omRd.readU8(0x11u, &hwCtrl);
 			}
 		}
+		/* B2: SM8150 MPSS boots into DMS mode 5 (SHUTTING_DOWN boot window).
+		 * Under native CommCenter mode (fBbMode >= 2), mirror Android qcril and
+		 * transition 5 -> 1 (LOW_POWER, still zero RF) so CommCenter sees LPM
+		 * instead of SHUTTING_DOWN and brings the radio ONLINE automatically. */
+		if (orc == kIOReturnSuccess && opMode == 5u && fBbMode >= kIOQcomBbModeControl) {
+			uint8_t lpBuf[8];
+			IOQcomQmiTlvWriter lpw(lpBuf, sizeof(lpBuf));
+			(void)lpw.putU8(0x01u, 1u); /* LOW_POWER (RF OFF) */
+			uint32_t lplen = 0u;
+			IOReturn lprc = dmsCli.sendRequestSync(dmsNode, dmsPort, 0x002eu,
+			    lpw.data(), lpw.length(), resp, kRespCap, &lplen, 3000u);
+			uint16_t lpres = 1u, lperr = 0u;
+			if (lprc == kIOReturnSuccess) {
+				(void)IOQcomQmiTlvReader(resp, lplen).readResult(&lpres, &lperr);
+				if (lpres == 0u) opMode = 1u;
+			}
+			SWEET_LOG_INFO("SWEET BB: planID=B2 phase=dms-exit5 tag=%s rc=%d res=%u err=%u\n",
+			    tag, lprc, (unsigned)lpres, (unsigned)lperr);
+		}
 		dmsCli.close();
 		char mImei[16], mMeid[16];
 		ioQcomBbMaskId(ser.imei, mImei, sizeof(mImei));
@@ -1781,6 +1822,32 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort, const char *
 		    tag, qrc, (unsigned)opMode, (unsigned)offReason, (unsigned)hwCtrl,
 		    mImei, (unsigned)strlen(ser.imei), ser.svn[0] ? ser.svn : "-",
 		    ser.esn[0] ? ser.esn : "-", tlvTypes[0] ? tlvTypes : "-");
+	}
+
+	/* 1b) LG QMI_VSS_COMMON (svc=800) SERVER_CONNECT_CB (0x0602): on MH2LM
+	 *     MPSS, simlock_task waits for APPS RIL to connect to vss_common before
+	 *     finishing USIM personalization check (app_state 1 -> 4 -> 7 READY). */
+	if (fBbMode >= kIOQcomBbModeControl && strcmp(tag, "boot") == 0) {
+		uint32_t vssNode = 0u, vssPort = 0u;
+		IOReturn vf = qrtr->findService(800u, 0u, 0u, &vssNode, &vssPort, NULL);
+		if (vf == kIOReturnSuccess) {
+			IOQcomQmiClient vssCli;
+			if (vssCli.open(qrtr) == kIOReturnSuccess) {
+				uint8_t vReq[16];
+				IOQcomQmiTlvWriter vw(vReq, sizeof(vReq));
+				(void)vw.putU32(0x01u, 0u);
+				uint32_t vlen = 0u;
+				IOReturn vrc = vssCli.sendRequestSync(vssNode, vssPort, 0x0602u,
+				    vw.data(), vw.length(), resp, kRespCap, &vlen, 2000u);
+				uint16_t vres = 0xffffu, verr = 0xffffu;
+				if (vrc == kIOReturnSuccess) {
+					(void)IOQcomQmiTlvReader(resp, vlen).readResult(&vres, &verr);
+				}
+				vssCli.close();
+				SWEET_LOG_INFO("SWEET BB: planID=B2 phase=vss-connect tag=%s node=%u:%u rc=%d res=%u err=%u\n",
+				    tag, vssNode, vssPort, vrc, (unsigned)vres, (unsigned)verr);
+			}
+		}
 	}
 
 	/* 2) UIM (11:1) GET_SLOT_STATUS (0x0047), GET_CARD_STATUS (0x002f),
@@ -1810,6 +1877,40 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort, const char *
 		          NULL, 0u, resp, kRespCap, &rlen, 3000u)
 		    : orc;
 		if (csRc == kIOReturnSuccess) (void)ioQcomBbDecodeUimCardStatus(resp, rlen, &cs);
+
+		/* B2: If USIM is still in DETECTED (1) rather than READY (7) under native
+		 * CommCenter mode, explicitly send QMI_UIM_CHANGE_PROVISIONING_SESSION (0x0038)
+		 * to activate PRIMARY_GW on the USIM AID (matching qcril / hakios-thyme). */
+		if (orc == kIOReturnSuccess && fBbMode >= kIOQcomBbModeControl &&
+		    cs.hasUsimApp && cs.usimAppState != 7u && cs.usimAidLen > 0u && cs.usimAidLen <= 16u) {
+			uint8_t provBuf[48];
+			IOQcomQmiTlvWriter pw(provBuf, sizeof(provBuf));
+			const uint8_t sessChange[2] = { 0x00u /* PRIMARY_GW */, 0x01u /* ACTIVATE */ };
+			uint8_t appInfo[2u + 16u];
+			appInfo[0] = (uint8_t)(cs.usimSlot + 1u);
+			appInfo[1] = cs.usimAidLen;
+			memcpy(appInfo + 2u, cs.usimAid, cs.usimAidLen);
+			if (pw.putBytes(0x01u, sessChange, 2u) &&
+			    pw.putBytes(0x10u, appInfo, (uint16_t)(2u + cs.usimAidLen))) {
+				uint32_t plen = 0u;
+				IOReturn prc = uimCli.sendRequestSync(uimNode, uimPort, 0x0038u,
+				    pw.data(), pw.length(), resp, kRespCap, &plen, 3000u);
+				uint16_t pres = 1u, perr = 0u;
+				if (prc == kIOReturnSuccess) {
+					(void)IOQcomQmiTlvReader(resp, plen).readResult(&pres, &perr);
+				}
+				SWEET_LOG_INFO(
+				    "SWEET BB: planID=B2 phase=uim-prov tag=%s slot=%u aid=%u rc=%d res=%u err=%u\n",
+				    tag, (unsigned)(cs.usimSlot + 1u), (unsigned)cs.usimAidLen,
+				    prc, (unsigned)pres, (unsigned)perr);
+				/* Re-read card status after provisioning activation. */
+				rlen = 0u;
+				if (uimCli.sendRequestSync(uimNode, uimPort, kIOQcomUimGetCardStatus,
+				        NULL, 0u, resp, kRespCap, &rlen, 3000u) == kIOReturnSuccess) {
+					(void)ioQcomBbDecodeUimCardStatus(resp, rlen, &cs);
+				}
+			}
+		}
 
 		SWEET_LOG_INFO(
 		    "SWEET BB: planID=B0 phase=uim-status tag=%s sl-rc=%d pslots=%u pcard=%u/%u pst=%u/%u cs-rc=%d slots=%u cst=%u/%u cerr=%u/%u pres=%#x pgw=%#x app=%u/%u\n",
@@ -1982,6 +2083,31 @@ IOQcomPIL::probeModemBasebandB0(uint32_t dmsNode, uint32_t dmsPort, const char *
 		          NULL, 0u, resp, kRespCap, &rlen, 3000u)
 		    : orc;
 		if (nrc == kIOReturnSuccess) (void)ioQcomBbDecodeNasServingSystem(resp, rlen, &nas);
+		/* B2: Before CommCenter brings radio ONLINE (opmode 1->0), set power-cycle-only
+		 * PS_ONLY (TLV 0x18=1) + DATA_CENTRIC (TLV 0x21=2, fallback 0x20=2) so LTE-only
+		 * networks (e.g. China Telecom 460-11 without CSFB/IMS) perform EPS-only attach
+		 * instead of receiving EMM #18 (CS domain not available) and detaching. */
+		if (orc == kIOReturnSuccess && fBbMode >= kIOQcomBbModeControl && strcmp(tag, "boot") == 0) {
+			uint8_t pReq[48];
+			uint16_t pres = 0xffffu, perr = 0xffffu;
+			uint8_t usedTag = 0x21u;
+			IOReturn prc = kIOReturnError;
+			for (uint32_t attempt = 0u; attempt < 2u; ++attempt) {
+				usedTag = (attempt == 0u) ? 0x21u : 0x20u;
+				IOQcomQmiTlvWriter pw(pReq, sizeof(pReq));
+				(void)pw.putU8(0x17u, 0x00u);    /* power-cycle only, zero EFS writes */
+				(void)pw.putU32(0x18u, 1u);      /* PS_ONLY */
+				(void)pw.putU32(usedTag, 2u);    /* DATA_CENTRIC */
+				uint32_t plen = 0u;
+				prc = nasCli.sendRequestSync(nasNode, nasPort, 0x0033u,
+				    pw.data(), pw.length(), resp, kRespCap, &plen, 2000u);
+				pres = 0xffffu; perr = 0xffffu;
+				if (prc == kIOReturnSuccess) (void)IOQcomQmiTlvReader(resp, plen).readResult(&pres, &perr);
+				if (prc == kIOReturnSuccess && pres == 0u && perr == 0u) break;
+			}
+			SWEET_LOG_INFO("SWEET BB: planID=B2 phase=nas-data-centric tag=%s tlv=%#x rc=%d res=%u err=%u\n",
+			    tag, (unsigned)usedTag, prc, (unsigned)pres, (unsigned)perr);
+		}
 		nasCli.close();
 		SWEET_LOG_INFO(
 		    "SWEET BB: planID=B0 phase=nas-serving tag=%s rc=%d ok=%u err=%u reg=%u cs=%u ps=%u rif=%u\n",
@@ -2167,6 +2293,76 @@ IOQcomPIL::bbProbeDelayedTrampoline(thread_call_param_t p0, thread_call_param_t 
 }
 
 void
+IOQcomPIL::requestPostOnlineBandClamp(uint32_t delayMs)
+{
+#if !defined(SWEET_PIL_HOST_TEST)
+	if (fStopping || !fBandClampCall) return;
+	if (fBbMode < kIOQcomBbModeControl) return;
+	if (delayMs > 0u) {
+		uint64_t deadline = 0ULL;
+		clock_interval_to_deadline(delayMs, kMillisecondScale, &deadline);
+		thread_call_enter_delayed(fBandClampCall, deadline);
+	} else {
+		thread_call_enter(fBandClampCall);
+	}
+#else
+	(void)delayMs;
+#endif
+}
+
+void
+IOQcomPIL::bandClampTrampoline(thread_call_param_t p0, thread_call_param_t p1)
+{
+	(void)p1;
+	IOQcomPIL *self = (IOQcomPIL *)p0;
+	if (!self || self->fStopping) return;
+	self->applyCalibratedLteBandClamp("post-reg");
+}
+
+void
+IOQcomPIL::applyCalibratedLteBandClamp(const char *tag)
+{
+#if !defined(SWEET_PIL_HOST_TEST)
+	if (!tag) tag = "post-reg";
+	IOQcomQRTR *qrtr = IOQcomQRTR::copyController();
+	if (!qrtr) return;
+	uint32_t nasNode = 0u, nasPort = 0u;
+	if (qrtr->findService(kIOQcomBbSvcNas, 0u, 0u, &nasNode, &nasPort, NULL) == kIOReturnSuccess) {
+		IOQcomQmiClient nasCli;
+		if (nasCli.open(qrtr) == kIOReturnSuccess) {
+			uint8_t bReq[64];
+			uint8_t resp[128];
+			uint8_t ext[32];
+			memset(ext, 0, sizeof(ext));
+			/* Full LM-G850UM AT&T hardware-calibrated LTE bands (att_home_rf_bands):
+			 * B2, B3, B4, B5, B7, B12, B14, B29, B30, B46 (lo) + B66 (hi).
+			 * Avoids uncalibrated roaming bands that assert rflte_dm_rx.c:7331 sig path 165. */
+			const uint64_t lo = 0x000020003000285eULL;
+			const uint64_t hi = 0x0000000000000002ULL;
+			memcpy(ext + 0u, &lo, 8u);
+			memcpy(ext + 8u, &hi, 8u);
+			IOQcomQmiTlvWriter bw(bReq, sizeof(bReq));
+			(void)bw.putU8(0x17u, 0x00u); /* change_duration=0: power-cycle only, zero EFS writes */
+			(void)bw.putU32(0x18u, 1u);   /* keep PS_ONLY across post-reg clamp */
+			(void)bw.putU32(0x21u, 2u);   /* keep DATA_CENTRIC across post-reg clamp */
+			(void)bw.putBytes(0x24u, ext, 32u);
+			uint32_t blen = 0u;
+			IOReturn brc = nasCli.sendRequestSync(nasNode, nasPort, 0x0033u,
+			    bw.data(), bw.length(), resp, sizeof(resp), &blen, 2000u);
+			uint16_t bres = 0xffffu, berr = 0xffffu;
+			if (brc == kIOReturnSuccess) (void)IOQcomQmiTlvReader(resp, blen).readResult(&bres, &berr);
+			nasCli.close();
+			SWEET_LOG_INFO("SWEET BB: planID=B2 phase=lte-band-clamp tag=%s rc=%d res=%u err=%u\n",
+			    tag, brc, (unsigned)bres, (unsigned)berr);
+		}
+	}
+	qrtr->release();
+#else
+	(void)tag;
+#endif
+}
+
+void
 IOQcomPIL::modemSmp2pTrampoline(void *ctx, uint32_t edgeIdx, const char *entryName,
     uint32_t oldVal, uint32_t newVal)
 {
@@ -2277,6 +2473,9 @@ IOQcomPIL::runModemSsrWork(void)
 
 	if (fBbProbeCall) {
 		thread_call_cancel_wait(fBbProbeCall);
+	}
+	if (fBandClampCall) {
+		thread_call_cancel_wait(fBandClampCall);
 	}
 
 	/* Notify ADSP (QMI SSCTL 0x2b:0x0023 on node 5) using ONE persistent QMI client
@@ -3336,7 +3535,9 @@ void
 IOQcomPIL::shutdownAllBooted(uint32_t stopTimeoutMs)
 {
 	if (!fLock) return;
-	for (uint32_t i = 0u; i < kIOQcomPilSubsysCount; ++i) {
+	/* Shut down in reverse order (modem before adsp) so MPSS stops before ADSP. */
+	for (int32_t idx = (int32_t)kIOQcomPilSubsysCount - 1; idx >= 0; --idx) {
+		const uint32_t i = (uint32_t)idx;
 		IOLockLock(fLock);
 		bool isUp = fStates[i].booted;
 		IOLockUnlock(fLock);
@@ -3448,6 +3649,149 @@ SYSCTL_PROC(_debug, OID_AUTO, sweet_uim_probe,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     0, 0, sysctl_sweet_uim_probe, "A",
     "MH2LM on-demand read-only UIM1 TLMM and QMI probe");
+
+static int
+sysctl_sweet_bb_live SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	char out[240];
+	out[0] = '\0';
+
+	uint8_t opMode = 0xffu, hwCtrl = 0u;
+	uint16_t offReason = 0u;
+	uint32_t imeiLen = 0u;
+	uint16_t pgw = 0xffffu;
+	char appDump[48];
+	appDump[0] = '-'; appDump[1] = '\0';
+	uint8_t reg = 0xffu, cs = 0xffu, ps = 0xffu, rif = 0xffu;
+	uint16_t mcc = 0u, mnc = 0u, tac = 0u;
+	uint8_t lteSrv = 0xffu, lteDom = 0xffu, lteCap = 0xffu, lteRoam = 0xffu;
+	uint8_t simRejDom = 0xffu, simRejCause = 0xffu;
+	int8_t lteRssi = 0;
+	int16_t lteRsrp = 0, lteSnr = 0;
+	uint16_t modePref = 0u;
+	uint8_t netSel = 0xffu;
+
+	IOQcomQRTR *qrtr = IOQcomQRTR::copyController();
+	uint8_t *resp = qrtr ? (uint8_t *)IOMallocData(1024u) : NULL;
+	if (qrtr && resp) {
+		uint32_t node = 0u, port = 0u, rlen = 0u;
+		if (qrtr->findService(kIOQcomBbSvcDms, 0u, 0u, &node, &port, NULL) == kIOReturnSuccess) {
+			IOQcomQmiClient dms;
+			if (dms.open(qrtr) == kIOReturnSuccess) {
+				if (dms.sendRequestSync(node, port, 0x002du, NULL, 0u, resp, 1024u, &rlen, 2000u) == kIOReturnSuccess) {
+					IOQcomQmiTlvReader rd(resp, rlen);
+					uint16_t r = 1u, e = 0u;
+					if (rd.readResult(&r, &e) && r == 0u) {
+						(void)rd.readU8(0x01u, &opMode);
+						(void)rd.readU16(0x10u, &offReason);
+						(void)rd.readU8(0x11u, &hwCtrl);
+					}
+				}
+				if (dms.sendRequestSync(node, port, 0x0025u, NULL, 0u, resp, 1024u, &rlen, 2000u) == kIOReturnSuccess) {
+					IOQcomBbDmsSerials ser;
+					memset(&ser, 0, sizeof(ser));
+					if (ioQcomBbDecodeDmsSerials(resp, rlen, &ser)) {
+						imeiLen = (uint32_t)strlen(ser.imei);
+					}
+				}
+				dms.close();
+			}
+		}
+		if (qrtr->findService(kIOQcomBbSvcUim, 0u, 0u, &node, &port, NULL) == kIOReturnSuccess) {
+			IOQcomQmiClient uim;
+			if (uim.open(qrtr) == kIOReturnSuccess) {
+				if (uim.sendRequestSync(node, port, kIOQcomUimGetCardStatus, NULL, 0u, resp, 1024u, &rlen, 2000u) == kIOReturnSuccess) {
+					const uint8_t *cv = NULL; uint16_t cl = 0u;
+					if (IOQcomQmiTlvReader(resp, rlen).find(0x10u, &cv, &cl) && cv && cl >= 15u) {
+						pgw = (uint16_t)((uint16_t)cv[0] | ((uint16_t)cv[1] << 8));
+						uint8_t nSlots = cv[8];
+						uint32_t at = 9u;
+						uint32_t pos = 0u;
+						if (nSlots >= 1u && at + 6u <= cl) {
+							uint8_t nApps = cv[at + 5u];
+							at += 6u;
+							for (uint8_t a = 0u; a < nApps && at + 14u <= cl; ++a) {
+								uint8_t aidLen = cv[at + 6u];
+								if ((uint32_t)aidLen > (uint32_t)cl - at - 14u) break;
+								uint8_t pin1St = cv[at + 7u + aidLen + 1u];
+								int n = snprintf(appDump + pos, sizeof(appDump) - pos, "%s%u:%u/%u/%u/%u",
+								    pos ? "," : "", (unsigned)a, (unsigned)cv[at],
+								    (unsigned)cv[at + 1u], (unsigned)cv[at + 2u], (unsigned)pin1St);
+								if (n > 0 && pos + (uint32_t)n < sizeof(appDump)) pos += (uint32_t)n;
+								at += 14u + (uint32_t)aidLen;
+							}
+						}
+					}
+				}
+				uim.close();
+			}
+		}
+		if (qrtr->findService(kIOQcomBbSvcNas, 0u, 0u, &node, &port, NULL) == kIOReturnSuccess) {
+			IOQcomQmiClient nas;
+			if (nas.open(qrtr) == kIOReturnSuccess) {
+				if (nas.sendRequestSync(node, port, kIOQcomNasGetServingSystem, NULL, 0u, resp, 1024u, &rlen, 2000u) == kIOReturnSuccess) {
+					IOQcomBbNasServing ns;
+					memset(&ns, 0, sizeof(ns));
+					if (ioQcomBbDecodeNasServingSystem(resp, rlen, &ns) && ns.ok) {
+						reg = ns.regState; cs = ns.csAttach; ps = ns.psAttach; rif = ns.radioIf;
+					}
+					const uint8_t *pv = NULL; uint16_t pl = 0u;
+					if (IOQcomQmiTlvReader(resp, rlen).find(0x12u, &pv, &pl) && pv && pl >= 4u) {
+						mcc = (uint16_t)pv[0] | ((uint16_t)pv[1] << 8);
+						mnc = (uint16_t)pv[2] | ((uint16_t)pv[3] << 8);
+					}
+				}
+				if (nas.sendRequestSync(node, port, 0x004du, NULL, 0u, resp, 1024u, &rlen, 2000u) == kIOReturnSuccess) {
+					IOQcomQmiTlvReader rd(resp, rlen);
+					const uint8_t *v = NULL; uint16_t l = 0u;
+					if (rd.find(0x14u, &v, &l) && v && l >= 2u) { lteSrv = v[0]; lteDom = v[1]; }
+					if (rd.find(0x19u, &v, &l) && v && l >= 16u) {
+						/* lte_sys_info: [0]=dom_valid,[1]=dom,[2]=cap_valid,[3]=cap,[4]=roam_valid,[5]=roam,... */
+						if (v[2]) lteCap = v[3];
+						if (v[4]) lteRoam = v[5];
+						if (l >= 29u && v[26]) tac = (uint16_t)v[27] | ((uint16_t)v[28] << 8);
+					}
+					if (rd.find(0x25u, &v, &l) && v && l >= 8u) { simRejDom = v[0]; simRejCause = v[4]; }
+				}
+				if (nas.sendRequestSync(node, port, 0x004fu, NULL, 0u, resp, 1024u, &rlen, 2000u) == kIOReturnSuccess) {
+					IOQcomQmiTlvReader rd(resp, rlen);
+					const uint8_t *v = NULL; uint16_t l = 0u;
+					if (rd.find(0x14u, &v, &l) && v && l >= 6u) {
+						lteRssi = (int8_t)v[0];
+						lteRsrp = (int16_t)((uint16_t)v[2] | ((uint16_t)v[3] << 8));
+						lteSnr  = (int16_t)((uint16_t)v[4] | ((uint16_t)v[5] << 8));
+					}
+				}
+				if (nas.sendRequestSync(node, port, 0x0034u, NULL, 0u, resp, 1024u, &rlen, 2000u) == kIOReturnSuccess) {
+					IOQcomQmiTlvReader rd(resp, rlen);
+					(void)rd.readU16(0x11u, &modePref);
+					const uint8_t *v = NULL; uint16_t l = 0u;
+					if (rd.find(0x14u, &v, &l) && v && l >= 1u) netSel = v[0];
+				}
+				nas.close();
+			}
+		}
+	}
+	if (resp) IOFreeData(resp, 1024u);
+	if (qrtr) qrtr->release();
+
+	snprintf(out, sizeof(out),
+	    "op=%u imei=%u pgw=%#x apps=[%s] reg=%u cs=%u ps=%u rif=%u plmn=%u-%u lte=%u/%u/%u/%u tac=%#x rej=%u/%u sig=%d/%d/%d pref=%#x/%u",
+	    (unsigned)opMode, imeiLen, (unsigned)pgw, appDump,
+	    (unsigned)reg, (unsigned)cs, (unsigned)ps, (unsigned)rif,
+	    (unsigned)mcc, (unsigned)mnc, (unsigned)lteSrv, (unsigned)lteDom,
+	    (unsigned)lteCap, (unsigned)lteRoam, (unsigned)tac,
+	    (unsigned)simRejDom, (unsigned)simRejCause,
+	    (int)lteRssi, (int)lteRsrp, (int)lteSnr,
+	    (unsigned)modePref, (unsigned)netSel);
+	return SYSCTL_OUT(req, out, strlen(out) + 1u);
+}
+
+SYSCTL_PROC(_debug, OID_AUTO, sweet_bb_live,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_sweet_bb_live, "A",
+    "MH2LM on-demand read-only DMS/NAS RF and registration probe");
 #endif
 
 /* ---- IOService Lifecycle ---- */
@@ -3488,8 +3832,9 @@ IOQcomPIL::start(IOService *provider)
 	fSysmonIndLock = IOSimpleLockAlloc();
 	fDryRunCall = thread_call_allocate(&IOQcomPIL::dryRunWorkTrampoline, (thread_call_param_t)this);
 	fBbProbeCall = thread_call_allocate(&IOQcomPIL::bbProbeDelayedTrampoline, (thread_call_param_t)this);
+	fBandClampCall = thread_call_allocate(&IOQcomPIL::bandClampTrampoline, (thread_call_param_t)this);
 	fModemSsrCall = thread_call_allocate(&IOQcomPIL::modemSsrTrampoline, (thread_call_param_t)this);
-	if (!fLock || !fSysmonIndLock || !fDryRunCall || !fBbProbeCall || !fModemSsrCall) {
+	if (!fLock || !fSysmonIndLock || !fDryRunCall || !fBbProbeCall || !fBandClampCall || !fModemSsrCall) {
 		releaseResources();
 		IOService::stop(provider);
 		fSuperStarted = false;
@@ -3574,6 +3919,9 @@ IOQcomPIL::shutdown(void)
 	if (fBbProbeCall) {
 		thread_call_cancel_wait(fBbProbeCall);
 	}
+	if (fBandClampCall) {
+		thread_call_cancel_wait(fBandClampCall);
+	}
 #if !defined(SWEET_PIL_HOST_TEST)
 	if (fSysmonIndLock) {
 		IOInterruptState saved = IOSimpleLockLockDisableInterrupt(fSysmonIndLock);
@@ -3611,6 +3959,11 @@ IOQcomPIL::releaseResources(void)
 		thread_call_cancel_wait(fBbProbeCall);
 		thread_call_free(fBbProbeCall);
 		fBbProbeCall = NULL;
+	}
+	if (fBandClampCall) {
+		thread_call_cancel_wait(fBandClampCall);
+		thread_call_free(fBandClampCall);
+		fBandClampCall = NULL;
 	}
 	if (fModemSsrCall) {
 		thread_call_cancel_wait(fModemSsrCall);

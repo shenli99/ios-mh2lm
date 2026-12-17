@@ -42,6 +42,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 if len(sys.argv) < 2:
@@ -1238,18 +1239,16 @@ int main(void) {
         qrtr->injectIndication(42u, qrtr->lastWlfwClientPort, 0x0021u, nullptr, 0u);
         assert(icnss->copySnapshot(&snap) == kIOReturnSuccess && snap.indCount == 2u && snap.fwReadyInd);
 
-        /* Clean symmetric teardown via sweet_icnss_shutdown()! */
+        /* Clean system-shutdown teardown via sweet_icnss_shutdown(): QDSS=0 + 4x VRM off,
+         * MUST NOT revoke MSA or unbind SMMU while MPSS is still live (LG icnss.c invariant). */
         icnss->trace.clear();
         sweet_icnss_shutdown();
-        assert(icnss->trace.size() == 8u);
+        assert(icnss->trace.size() == 5u);
         assert(icnss->trace[0] == "QDSS:0");
         assert(icnss->trace[1] == "VRM:off:ldoc11:3312:7");
         assert(icnss->trace[2] == "VRM:off:ldoc2:1304:7");
         assert(icnss->trace[3] == "VRM:off:ldoa7:1800:7");
         assert(icnss->trace[4] == "VRM:off:ldoa1:752:7");
-        assert(icnss->trace[5] == "SCM:8bc00000:100000:3008000->8:p7");
-        assert(icnss->trace[6] == "SCM:8bd00000:80000:1008000->8:p7");
-        assert(icnss->trace[7] == "SMMU:unbind");
 
         icnss->stop(prov); icnss->release(); prov->release();
         qrtr->stop(qprov); qrtr->release(); qprov->release();
@@ -1357,12 +1356,12 @@ int main(void) {
         assert(snap.bdfLoaded && snap.bdfFromVendor && snap.bdfSize == 26328u && snap.bdfSegs == 5u && snap.bdfDownloaded);
         assert(snap.calReportOk && snap.fwReadyInd && snap.macAddrSent);
 
-        /* Symmetric teardown via sweet_icnss_shutdown() */
+        /* System-shutdown teardown via sweet_icnss_shutdown() (keeps MSA/SMMU while MPSS live) */
         icnss->trace.clear();
         sweet_icnss_shutdown();
-        assert(icnss->trace.size() == 8u);
+        assert(icnss->trace.size() == 5u);
         assert(icnss->trace[0] == "QDSS:0");
-        assert(icnss->trace[7] == "SMMU:unbind");
+        assert(icnss->trace[4] == "VRM:off:ldoa1:752:7");
 
         icnss->stop(prov); icnss->release(); prov->release();
         qrtr->stop(qprov); qrtr->release(); qprov->release();
@@ -1527,7 +1526,7 @@ int main(void) {
         for (int i = 0; i < 12; ++i) assert(!icnss->hwIrqReg[i]);
         assert(icnss->trace[0] == "MMIO:unmap");
         assert(icnss->trace[1] == "QDSS:0");
-        assert(icnss->trace.back() == "SMMU:unbind");
+        assert(icnss->trace.back() == "VRM:off:ldoa1:752:7");
 
         icnss->stop(prov); icnss->release(); prov->release();
         qrtr->stop(qprov); qrtr->release(); qprov->release();
@@ -1671,9 +1670,9 @@ int main(void) {
         drainThreadCalls();
         assert(icnss->copySnapshot(&snap) == kIOReturnSuccess && snap.w3aReady);
 
-        /* 7. PM shutdown event triggers clean shutdown() */
+        /* 7. PM shutdown event triggers clean shutdown(true) WITHOUT revoking MSA while MPSS is alive! */
         icnss->handleSleepWakeEvent(IOQcomICNSS::kIOQcomIcnssPmEvShutdown);
-        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess && !snap.w3aReady && !snap.mmioMapped);
+        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess && !snap.w3aReady && !snap.mmioMapped && snap.msaAssigned);
 
         icnss->stop(prov); icnss->release(); prov->release();
         qrtr->stop(qprov); qrtr->release(); qprov->release();
@@ -1837,14 +1836,22 @@ with tempfile.TemporaryDirectory(prefix="w1-icnss-") as tmp:
          icnss_h,
          icnss_cpp.replace("\tif (wlanLive) {\n\t\ttriggerFirmwareCrashRecovery(\"pil-ssr\", 0u);\n\t}",
                            "\tif (false && wlanLive) {}")),
+        ("M25_revoke_msa_on_pm_shutdown",
+         icnss_h,
+         icnss_cpp.replace("\tif (!fromPowerNotice) {\n\t\tif (fMsaAssigned) {",
+                           "\tif (true) {\n\t\tif (fMsaAssigned) {")),
     ]
-    for entry in mutations:
+    def _run_mut(entry):
         name = entry[0]
         mh, mc = entry[1], entry[2]
         me = entry[3] if len(entry) > 3 else ext4_cpp
         assert mh != icnss_h or mc != icnss_cpp or me != ext4_cpp, f"Mutation {name} did not apply!"
         mrc = build_and_run(td / name, mh, mc, name, me)
-        assert mrc != 0, f"SURVIVED mutation: {name}"
-        print(f"KILLED mutation: {name} (rc={mrc})")
+        return name, mrc
+
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        for name, mrc in ex.map(_run_mut, mutations):
+            assert mrc != 0, f"SURVIVED mutation: {name}"
+            print(f"KILLED mutation: {name} (rc={mrc})")
 
 print(f"ALL W0+W1+W2+W3a+W6 IOQcomICNSS tests + {len(mutations)}/{len(mutations)} mutations PASSED!")

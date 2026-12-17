@@ -52,6 +52,7 @@ enum : uint32_t {
 	kIOQcomNasMuxPendMax  = 64u,
 
 	/* Local/Apple private services. */
+	kIOQcomQmuxSvcWds  = 0x01u,
 	kIOQcomQmuxSvcNas  = 0x03u,
 	kIOQcomQmuxSvcRfs  = 0x2cu,
 	kIOQcomQmuxSvcBsp  = 0xe2u,
@@ -96,7 +97,7 @@ struct IOQcomQmuxBridge {
 
 	/* NAS multiplexer state (all host NAS clients -> 2 upstream QRTR ports). */
 	uint8_t  nasSub[kIOQcomQmuxMaxClients];
-	uint8_t  nasIndOn[kIOQcomNasMuxSubs][0x40];
+	uint8_t  nasIndOn[kIOQcomNasMuxSubs][0x80];
 	uint8_t  nasMuxBound[kIOQcomNasMuxSubs];
 	uint16_t nasMuxNextTxn;
 	IOQcomNasMuxPending nasPend[kIOQcomNasMuxPendMax];
@@ -604,17 +605,98 @@ ioQcomQmuxBuildIndication(uint32_t msgId, uint32_t service, uint32_t cid,
 }
 
 /*
- * NAS Multiplexer: multiplex all host NAS (0x03) clients onto at most 2 upstream
- * QRTR ports (kIOQcomNasMuxPortBase + sub, sub in {0, 1}).
- * Returns upstream port (>0) and rewrites sdu[1..2] with muxTxn in `outBuf`.
- * Sets *localSuccessOut = true when BIND_SUBSCRIPTION (0x0045) is already cached.
+ * Strip Apple vendor TLVs (>= 0x80) from outbound NAS (0x03) and WDS (0x01) QMI SDUs
+ * so Qualcomm MPSS does not reject NAS_INDICATION_REGISTER (0x0003) with QMI_ERR_MISSING_ARG (17)
+ * or reject WDS profile/attach requests with unknown Apple TLV tags.
+ * Returns the cleaned SDU byte length (0 only on malformed input/overflow).
+ */
+static inline bool
+ioQcomBbIsAppleVendorTlv(uint32_t service, uint16_t msgId, uint8_t tlvType)
+{
+	if (tlvType < 0x80u) return false;
+	if (service == kIOQcomQmuxSvcNas) {
+		/* On NAS_INDICATION_REGISTER (0x0003), any >=0x80 TLV is an Apple extension that
+		 * causes MPSS to reject with QMI_ERR_MISSING_ARG (17). On other NAS messages, strip
+		 * only the known Apple >=0x80 vendor TLV whitelist so standard QMI extensions pass. */
+		if (msgId == 0x0003u) return true;
+		switch (tlvType) {
+		case 0xa0u: case 0xa1u: case 0xa2u: case 0xa3u:
+		case 0xa4u: case 0xa6u: case 0xafu: case 0xb0u:
+		case 0xb2u: case 0xc0u: case 0xd1u: case 0xe0u:
+			return true;
+		default:
+			return false;
+		}
+	}
+	if (service == kIOQcomQmuxSvcWds) {
+		switch (tlvType) {
+		case 0x90u: case 0x91u: case 0x9bu: case 0x9cu:
+		case 0xa1u: case 0xa2u: case 0xaau: case 0xaeu:
+		case 0xafu: case 0xbdu: case 0xc1u: case 0xc2u:
+		case 0xd0u: case 0xd1u: case 0xddu:
+			return true;
+		default:
+			return false;
+		}
+	}
+	return false;
+}
+
+static inline uint32_t
+ioQcomBbStripAppleTlvs(uint32_t service, const uint8_t *sdu, uint32_t n,
+    uint8_t *outBuf, uint32_t outCap, uint32_t *strippedCountOut = nullptr)
+{
+	if (strippedCountOut) *strippedCountOut = 0u;
+	if (!sdu || !outBuf || n < kIOQcomQmuxSduHdrLen || n > outCap) return 0u;
+	const uint16_t msgId = ioQcomQmuxRd16(sdu + 3u);
+	const uint16_t inTlvLen = ioQcomQmuxRd16(sdu + 5u);
+	if (kIOQcomQmuxSduHdrLen + (uint32_t)inTlvLen > n) {
+		memcpy(outBuf, sdu, n);
+		return n;
+	}
+	memcpy(outBuf, sdu, kIOQcomQmuxSduHdrLen);
+	uint32_t w = kIOQcomQmuxSduHdrLen;
+	uint32_t off = kIOQcomQmuxSduHdrLen;
+	const uint32_t end = kIOQcomQmuxSduHdrLen + (uint32_t)inTlvLen;
+	uint32_t stripped = 0u;
+	while (off + 3u <= end) {
+		const uint8_t t = sdu[off];
+		const uint16_t l = ioQcomQmuxRd16(sdu + off + 1u);
+		if (off + 3u + (uint32_t)l > end) {
+			/* Malformed TLV stream: fall back to verbatim copy. */
+			memcpy(outBuf, sdu, n);
+			if (strippedCountOut) *strippedCountOut = 0u;
+			return n;
+		}
+		if (ioQcomBbIsAppleVendorTlv(service, msgId, t)) {
+			stripped++;
+		} else {
+			if (w + 3u + (uint32_t)l > outCap) return 0u;
+			memcpy(outBuf + w, sdu + off, 3u + (uint32_t)l);
+			w += 3u + (uint32_t)l;
+		}
+		off += 3u + (uint32_t)l;
+	}
+	ioQcomQmuxWr16(outBuf + 5u, w - kIOQcomQmuxSduHdrLen);
+	if (strippedCountOut) *strippedCountOut = stripped;
+	return w;
+}
+
+/*
+ * Prepare an outbound NAS request from host client `clientSlot` for multiplexed TX.
+ * Strips Apple >=0x80 vendor TLVs, returns the cleaned SDU length in *outLenOut,
+ * and returns the upstream QRTR local port (kIOQcomNasMuxPortBase + sub) or 0 on drop/local reply.
+ * Sets *localSuccessOut = true when BIND_SUBSCRIPTION (0x0045) is already cached or when
+ * NAS_INDICATION_REGISTER (0x0003) contains only stripped Apple vendor TLVs.
  */
 static inline uint32_t
 ioQcomNasMuxPrepareTx(IOQcomQmuxBridge *b, uint32_t clientSlot, uint32_t channel, uint32_t cid,
     const uint8_t *sdu, uint32_t n, uint32_t nowMs, uint8_t *outBuf, uint32_t outCap,
-    bool *localSuccessOut)
+    bool *localSuccessOut, uint32_t *outLenOut = nullptr, uint32_t *strippedCountOut = nullptr)
 {
 	if (localSuccessOut) *localSuccessOut = false;
+	if (outLenOut) *outLenOut = 0u;
+	if (strippedCountOut) *strippedCountOut = 0u;
 	if (!b || !sdu || !outBuf || n < kIOQcomQmuxSduHdrLen || n > outCap ||
 	    clientSlot >= kIOQcomQmuxMaxClients) {
 		return 0u;
@@ -637,17 +719,26 @@ ioQcomNasMuxPrepareTx(IOQcomQmuxBridge *b, uint32_t clientSlot, uint32_t channel
 	}
 
 	const uint8_t sub = (b->nasSub[clientSlot] < kIOQcomNasMuxSubs) ? b->nasSub[clientSlot] : 0u;
-	memcpy(outBuf, sdu, n);
+	uint32_t stripped = 0u;
+	const uint32_t cleanLen = ioQcomBbStripAppleTlvs(kIOQcomQmuxSvcNas, sdu, n, outBuf, outCap, &stripped);
+	if (cleanLen < kIOQcomQmuxSduHdrLen) return 0u;
+	if (strippedCountOut) *strippedCountOut = stripped;
 
-	/* NAS_INDICATION_REGISTER (0x0003): keep union of enabled indications across clients! */
-	if (msgId == 0x0003u && n > kIOQcomQmuxSduHdrLen) {
+	/* NAS_INDICATION_REGISTER (0x0003): if emptied by Apple TLV strip -> local SUCCESS;
+	 * otherwise keep monotonic OR-union of standard 1-byte indication flags (< 0x80). */
+	if (msgId == 0x0003u) {
+		const uint16_t ctlen = ioQcomQmuxRd16(outBuf + 5u);
+		if (ctlen == 0u && stripped > 0u) {
+			if (localSuccessOut) *localSuccessOut = true;
+			return 0u;
+		}
 		uint32_t off = kIOQcomQmuxSduHdrLen;
-		const uint32_t end = kIOQcomQmuxSduHdrLen + (uint32_t)ioQcomQmuxRd16(outBuf + 5);
-		while (off + 3u <= end && off + 3u <= n) {
+		const uint32_t end = kIOQcomQmuxSduHdrLen + (uint32_t)ctlen;
+		while (off + 3u <= end && off + 3u <= cleanLen) {
 			const uint8_t t = outBuf[off];
 			const uint16_t l = ioQcomQmuxRd16(outBuf + off + 1u);
-			if (off + 3u + l > end || off + 3u + l > n) break;
-			if (l == 1u && t >= 0x10u && t < 0x40u) {
+			if (off + 3u + l > end || off + 3u + l > cleanLen) break;
+			if (l == 1u && t >= 0x10u && t < 0x80u) {
 				if (outBuf[off + 3u] != 0u) b->nasIndOn[sub][t] = 1u;
 				else if (b->nasIndOn[sub][t] != 0u) outBuf[off + 3u] = 1u;
 			}
@@ -675,6 +766,7 @@ ioQcomNasMuxPrepareTx(IOQcomQmuxBridge *b, uint32_t clientSlot, uint32_t channel
 	b->nasPend[pi].origTxn = origTxn;
 	b->nasPend[pi].msgId   = msgId;
 	b->nasPend[pi].sentMs  = nowMs;
+	if (outLenOut) *outLenOut = cleanLen;
 	return kIOQcomNasMuxPortBase + (uint32_t)sub;
 }
 

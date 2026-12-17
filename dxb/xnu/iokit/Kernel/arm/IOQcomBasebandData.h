@@ -16,7 +16,6 @@
 #include "IOQcomBasebandSahara.h"
 
 enum : uint32_t {
-	kIOQcomQmuxSvcWds = 0x01u,
 	kIOQcomQmuxSvcDms = 0x02u,
 	kIOQcomQmuxSvcQos = 0x04u,
 	kIOQcomQmuxSvcUim = 0x0bu,

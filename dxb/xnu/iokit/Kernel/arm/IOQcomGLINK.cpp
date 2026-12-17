@@ -1461,7 +1461,7 @@ IOQcomGLINK::send(uint32_t edgeIdx, const char *name, const void *data, uint32_t
 				if (ch->riids[i].active) {
 					activeRiids++;
 					if (ch->riids[i].size > maxRiidSz) maxRiidSz = ch->riids[i].size;
-					if (ch->riids[i].size >= len) fits = true;
+					if (!ch->riids[i].inUse && ch->riids[i].size >= len) fits = true;
 				}
 			}
 			RemoteIntent *ri = claimRemoteIntentLocked(ch, len);

@@ -474,7 +474,7 @@ protected:
 	void     teardownCeInterrupts(void);
 	IOReturn powerRailsAndQdss(bool enable);
 	void     revokeMsaRegions(void);
-	void     shutdown(void);
+	void     shutdown(bool fromPowerNotice = false);
 	void     releaseResources(void);
 
 	IOLock         *fLock;

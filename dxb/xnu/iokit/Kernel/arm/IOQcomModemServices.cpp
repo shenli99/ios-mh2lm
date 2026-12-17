@@ -1095,12 +1095,17 @@ IOQcomModemServices::startRmtfs(void)
 		uint32_t h0 = (fRmtfsFiles[0].data && fRmtfsFiles[0].size >= 4u) ? p3Le32(fRmtfsFiles[0].data) : 0u;
 		uint32_t h1 = (fRmtfsFiles[1].data && fRmtfsFiles[1].size >= 4u) ? p3Le32(fRmtfsFiles[1].data) : 0u;
 		uint32_t h2 = (fRmtfsFiles[2].data && fRmtfsFiles[2].size >= 4u) ? p3Le32(fRmtfsFiles[2].data) : 0u;
+		uint32_t m0 = (fRmtfsFiles[0].data && fRmtfsFiles[0].size >= 0x38u) ? p3Le32(fRmtfsFiles[0].data + 0x2cu) : 0u;
+		uint32_t m1 = (fRmtfsFiles[1].data && fRmtfsFiles[1].size >= 0x38u) ? p3Le32(fRmtfsFiles[1].data + 0x2cu) : 0u;
+		uint32_t s1_0 = (fRmtfsFiles[0].data && fRmtfsFiles[0].size >= 0x208u) ? p3Le32(fRmtfsFiles[0].data + 0x200u) : 0u;
 		SWEET_LOG_INFO(
-		    "SWEET P3: planID=B0 phase=rmtfs-head fs1=%#x(%u) fs2=%#x(%u) fsg=%#x(%u)\n",
-		    h0, fRmtfsFiles[0].size, h1, fRmtfsFiles[1].size, h2, fRmtfsFiles[2].size);
+		    "SWEET P3: planID=B0 phase=rmtfs-head fs1=%#x(%u,m=%#x,s1=%#x) fs2=%#x(%u,m=%#x) fsg=%#x(%u)\n",
+		    h0, fRmtfsFiles[0].size, m0, s1_0, h1, fRmtfsFiles[1].size, m1, h2, fRmtfsFiles[2].size);
 	}
 	return kIOReturnSuccess;
 }
+
+static uint32_t sRmtfsIoLogs = 0u;
 
 void
 IOQcomModemServices::handleRmtfsRequest(uint32_t srcNode, uint32_t srcPort,
@@ -1220,12 +1225,18 @@ IOQcomModemServices::handleRmtfsRequest(uint32_t srcNode, uint32_t srcPort,
 								memcpy(shared, snap, nBytes);
 								fRmtfsReads += nSectors;
 							}
-							static uint32_t sRmtfsIoLogs = 0u;
 							uint32_t li = __atomic_fetch_add(&sRmtfsIoLogs, 1u, __ATOMIC_RELAXED);
 							if (li < 10u) {
-								SWEET_LOG_INFO(
-								    "SWEET P3: planID=B0 phase=rmtfs-io idx=%u id=%u dir=%u sec=%u cnt=%u\n",
-								    li + 1u, callerId, isWrite ? 1u : 0u, sector, nSectors);
+								if (isWrite && sector == 0u && nBytes >= 0x38u) {
+									SWEET_LOG_INFO(
+									    "SWEET P3: planID=B0 phase=rmtfs-io idx=%u id=%u dir=1 sec=%u cnt=%u h0=%#x m=%#x ver=%#x\n",
+									    li + 1u, callerId, sector, nSectors,
+									    p3Le32(snap), p3Le32(snap + 0x2cu), p3Le32(snap + 0x30u));
+								} else {
+									SWEET_LOG_INFO(
+									    "SWEET P3: planID=B0 phase=rmtfs-io idx=%u id=%u dir=%u sec=%u cnt=%u\n",
+									    li + 1u, callerId, isWrite ? 1u : 0u, sector, nSectors);
+								}
 							}
 						}
 						memoryBarrier();
@@ -1942,6 +1953,8 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 
 	/* Close any prior transfer from the same (peerNode, peerPort) and pick a free slot. */
 	uint32_t slotIdx = kIOQcomTftpMaxSessions;
+	uint32_t oldestRrq = kIOQcomTftpMaxSessions;
+	uint64_t oldestDeadline = ~0ULL;
 	for (uint32_t i = 0u; i < kIOQcomTftpMaxSessions; ++i) {
 		if (fTftpSessions[i].active &&
 		    fTftpSessions[i].peerNode == srcNode &&
@@ -1952,7 +1965,20 @@ IOQcomModemServices::handleTftpRequest(uint32_t srcNode, uint32_t srcPort,
 		}
 		if (!fTftpSessions[i].active && slotIdx == kIOQcomTftpMaxSessions) {
 			slotIdx = i;
+		} else if (fTftpSessions[i].active && !fTftpSessions[i].writing &&
+		           fTftpSessions[i].deadlineUs < oldestDeadline) {
+			oldestDeadline = fTftpSessions[i].deadlineUs;
+			oldestRrq = i;
 		}
+	}
+	/* Under display-sleep SSR bursts, MPSS retries wlanmdsp.mbn on new ports before 10s expiry:
+	 * evict the oldest idle RRQ (>= 4s without ACK) rather than stalling wlan_process into dog timeout. */
+	if (slotIdx >= kIOQcomTftpMaxSessions && oldestRrq < kIOQcomTftpMaxSessions &&
+	    oldestDeadline <= now + (kIOQcomTftpSessionTimeoutUs - kIOQcomTftpEvictIdleUs)) {
+		TftpDetachedSession d;
+		detachTftpSessionLocked(oldestRrq, &d);
+		if (detachedCount < kIOQcomTftpMaxSessions) detached[detachedCount++] = d;
+		slotIdx = oldestRrq;
 	}
 	if (slotIdx >= kIOQcomTftpMaxSessions || (writing && scratch && scratch->writing)) {
 		fTftpErrors++;
