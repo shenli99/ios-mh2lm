@@ -20,7 +20,9 @@
 #include "IOQcomSMP2P.h"
 #include "IOQcomQRTR.h"
 #include "IOQcomQMP.h"
+#include "IOQcomIpaQmap.h"
 #include "SweetRPMh.h"
+#include "../../../bsd/dev/sweet_pdp_net.h"
 
 #define SWEET_LOG_SINK IOLog
 #include "../../../bsd/dev/sweet_log_level.h"
@@ -83,8 +85,9 @@ ipaMmioWrite32(vm_offset_t base, uint32_t off, uint32_t val)
 static uint32_t
 ipaReadBootMode(void)
 {
-	/* Default to 1 (B3 foundation) when /arm-io/ipa is present in ADT; opt out via sweetipa=0. */
-	uint32_t mode = 1u;
+	/* Default to 2 (B4 full GSI TX/RX + pdp_ip0..3) when /arm-io/ipa is present in ADT;
+	 * opt down to 1 (B3 drain only) or 0 (disable) via sweetipa=0/1. */
+	uint32_t mode = 2u;
 	(void)PE_parse_boot_argn("sweetipa", &mode, sizeof(mode));
 	return mode;
 }
@@ -103,18 +106,18 @@ sysctl_sweet_ipa_handler(struct sysctl_oid *oidp, void *arg1, int arg2, struct s
 	ipa->copySnapshot(&s);
 	ipa->release();
 	int n = snprintf(buf, sizeof(buf),
-	    "m=%u hw=%u qmi=%u uc=%u pc=%u ver=%#x sram=%#x/%#x gsi=%#x ch=%#x imm=%u "
-	    "cb=%u flt=%u/%u s2p=%#x/%#x i20=%u i21=%u i22=%u i35=%u i23=%u/%u dpm=%u wda=%u "
-	    "irq=%u/%u rx=%u err=%u/%d\n",
+	    "m=%u hw=%u qmi=%u uc=%u pc=%u ver=%#x gsi=%#x ch=%#x imm=%u cb=%u flt=%u/%u "
+	    "i20=%u i21=%u i22=%u i23=%u/%u dpm=%u wda=%u irq=%u/%u "
+	    "tx=%llu/%llu rx=%llu/%u err=%u/%d\n",
 	    s.mode, s.hwReady ? 1u : 0u, s.qmiReady ? 1u : 0u, s.ucReady ? 1u : 0u,
-	    s.ipaPcSent ? 1u : 0u, s.ipaVersion, s.smemSize, s.smemRestrBytes,
-	    s.gsiStatus, s.chStartedMask, s.immCmdsOk,
+	    s.ipaPcSent ? 1u : 0u, s.ipaVersion, s.gsiStatus, s.chStartedMask, s.immCmdsOk,
 	    s.smmuCb, s.smmuGlobalFaults, s.smmuCbFaults,
-	    s.smp2pInBits, s.smp2pOutBits,
-	    s.qmiIndReg, s.qmiInitDriverOk, s.qmiInitCompleteInd, s.qmiModemCmplt,
+	    s.qmiIndReg, s.qmiInitDriverOk, s.qmiInitCompleteInd,
 	    s.qmiFilterReqs, s.qmiFilterRules,
 	    s.dpmOpenOk ? 1u : 0u, s.wdaFmtOk ? 1u : 0u,
-	    s.ipaIrqCount, s.gsiIrqCount, s.rxDrainPkts, s.errCount, (int)s.lastError);
+	    s.ipaIrqCount, s.gsiIrqCount,
+	    (unsigned long long)s.txDataPkts, (unsigned long long)s.txDataDrops,
+	    (unsigned long long)s.rxDataPkts, s.rxBadFrames, s.errCount, (int)s.lastError);
 	if (n < 0) n = 0;
 	if ((size_t)n >= sizeof(buf)) n = (int)(sizeof(buf) - 1u);
 	return SYSCTL_OUT(req, buf, (size_t)n);
@@ -183,6 +186,7 @@ IOQcomIPA::init(OSDictionary *dictionary)
 	if (!super::init(dictionary)) return false;
 	fProvider         = NULL;
 	fLock             = NULL;
+	fTxLock           = NULL;
 	fWaitLock         = NULL;
 	fMode             = 0u;
 	fReady            = false;
@@ -238,6 +242,12 @@ IOQcomIPA::init(OSDictionary *dictionary)
 	fGsiMaxEv         = 0u;
 	fImmCmdsOk        = 0u;
 	fRxDrainPkts      = 0u;
+	fTxDataPkts       = 0ULL;
+	fTxDataBytes      = 0ULL;
+	fTxDataDrops      = 0ULL;
+	fRxDataPkts       = 0ULL;
+	fRxDataBytes      = 0ULL;
+	fRxBadFrames      = 0u;
 	fErrCount         = 0u;
 	fLastError        = kIOReturnSuccess;
 	memset(fChans, 0, sizeof(fChans));
@@ -246,6 +256,8 @@ IOQcomIPA::init(OSDictionary *dictionary)
 	memset(&fCmdScratch, 0, sizeof(fCmdScratch));
 	memset(fLanRxBufs, 0, sizeof(fLanRxBufs));
 	memset(fModemRxBufs, 0, sizeof(fModemRxBufs));
+	memset(fModemTxPages, 0, sizeof(fModemTxPages));
+	fPdpTxRegistered   = false;
 	fIpaServerUp       = false;
 	fWatchIdIpaQ6      = 0u;
 	fWatchIdDpm        = 0u;
@@ -286,11 +298,12 @@ IOQcomIPA::start(IOService *provider)
 	}
 
 	fLock = IOLockAlloc();
+	fTxLock = IOLockAlloc();
 	fWaitLock = IOSimpleLockAlloc();
 	fHandshakeCall = thread_call_allocate(&IOQcomIPA::handshakeWorkTrampoline, (thread_call_param_t)this);
 	fRxDrainCall   = thread_call_allocate(&IOQcomIPA::rxDrainWorkTrampoline,   (thread_call_param_t)this);
 	fUcWorkCall    = thread_call_allocate(&IOQcomIPA::ucWorkTrampoline,        (thread_call_param_t)this);
-	if (!fLock || !fWaitLock || !fHandshakeCall || !fRxDrainCall || !fUcWorkCall) {
+	if (!fLock || !fTxLock || !fWaitLock || !fHandshakeCall || !fRxDrainCall || !fUcWorkCall) {
 		SWEET_LOG_ERROR("SWEET IPA: planID=B3 phase=start result=%d detail=alloc-failed\n",
 		    kIOReturnNoMemory);
 		return false;
@@ -812,9 +825,14 @@ IOQcomIPA::teardownSmmu(void)
 void
 IOQcomIPA::releaseDmaBuffers(void)
 {
-	for (uint32_t i = 0u; i < kRxDrainSlotsPerChan; ++i) {
+	for (uint32_t i = 0u; i < kLanRxSlots; ++i) {
 		freeAndUnmapDma(&fLanRxBufs[i]);
+	}
+	for (uint32_t i = 0u; i < kModemRxSlots; ++i) {
 		freeAndUnmapDma(&fModemRxBufs[i]);
+	}
+	for (uint32_t i = 0u; i < kModemTxPages; ++i) {
+		freeAndUnmapDma(&fModemTxPages[i]);
 	}
 	freeAndUnmapDma(&fCmdScratch);
 	freeAndUnmapDma(&fZeroBuf);
@@ -1040,26 +1058,26 @@ IOQcomIPA::programEndpoint(uint32_t idx)
 		ipaWrite32(ioQcomIpaEndpReg(kIOQcomIpaEndpInitModeBase, ep),
 		    3u | (kIOQcomIpaEpApLanRx << 4));
 	} else if (ep == kIOQcomIpaEpApLanRx) {
-		/* Exception RX: 4B pad align + status enabled (aggr disabled for clean single-pkt RX). */
+		/* Exception RX: no status packets, aggr disabled for clean exception drain. */
 		ipaWrite32(ioQcomIpaEndpReg(kIOQcomIpaEndpInitHdrExtBase, ep), (2u << 10));
-		ipaWrite32(ioQcomIpaEndpReg(kIOQcomIpaEndpStatusBase, ep), 1u);
+		ipaWrite32(ioQcomIpaEndpReg(kIOQcomIpaEndpStatusBase, ep), 0u);
 	} else if (ep == kIOQcomIpaEpApModemTx) {
-		/* BASIC mode, SEQ=0x0804 (2_PASS_SKIP_LAST_UC + DMA_PARSER), QMAP v1 4B BE header. */
+		/* BASIC mode, SEQ=0x0804 (2_PASS_SKIP_LAST_UC + DMA_PARSER), QMAP v1 4B BE header, no status. */
 		ipaWrite32(ioQcomIpaEndpReg(kIOQcomIpaEndpInitSeqBase, ep), 0x0804u);
 		ipaWrite32(ioQcomIpaEndpReg(kIOQcomIpaEndpInitHdrBase, ep), 4u | (1u << 6));
 		ipaWrite32(ioQcomIpaEndpReg(kIOQcomIpaEndpInitHdrExtBase, ep), 1u);
 		ipaWrite32(ioQcomIpaEndpReg(kIOQcomIpaEndpInitAggrBase, ep), 2u | (6u << 2));
-		ipaWrite32(ioQcomIpaEndpReg(kIOQcomIpaEndpStatusBase, ep),
-		    1u | (kIOQcomIpaEpModemApRx << 1));
+		ipaWrite32(ioQcomIpaEndpReg(kIOQcomIpaEndpStatusBase, ep), 0u);
 	} else if (ep == kIOQcomIpaEpApModemRx) {
-		/* QMAP v1 4B BE header + GENERIC 4KB/500us aggr + SW_EOF_ACTIVE (bit 21 on v4.1!). */
+		/* QMAP v1 4B BE header + GENERIC 8KB/500us aggr (fits 16 KiB RX pages) + SW_EOF_ACTIVE (bit 21 on v4.1!). */
 		ipaWrite32(ioQcomIpaEndpReg(kIOQcomIpaEndpInitHdrBase, ep),
 		    4u | (1u << 6) | (1u << 7) | (1u << 19) | (2u << 20));
 		ipaWrite32(ioQcomIpaEndpReg(kIOQcomIpaEndpInitHdrExtBase, ep),
 		    1u | (1u << 1) | (1u << 3));
 		ipaWrite32(ioQcomIpaEndpReg(kIOQcomIpaEndpInitHdrMdMaskBase, ep), 0xff000000u);
 		ipaWrite32(ioQcomIpaEndpReg(kIOQcomIpaEndpInitAggrBase, ep),
-		    1u | (4u << 2) | (4u << 5) | (1u << 10) | (1u << 21));
+		    1u | (4u << 2) | (8u << 5) | (5u << 10) | (1u << 21));
+		ipaWrite32(ioQcomIpaEndpReg(kIOQcomIpaEndpStatusBase, ep), 0u);
 	}
 }
 
@@ -1167,14 +1185,16 @@ IOQcomIPA::postRxDrainBuffers(uint32_t idx)
 {
 	IOQcomIpaChanState &cs = fChans[idx];
 	if (cs.spec.towardIpa || !cs.chStarted) return kIOReturnSuccess;
-	IOQcomIpaDmaBuf *pool = (cs.spec.epId == kIOQcomIpaEpApLanRx) ? fLanRxBufs : fModemRxBufs;
+	const bool isLan = (cs.spec.epId == kIOQcomIpaEpApLanRx);
+	IOQcomIpaDmaBuf *pool = isLan ? fLanRxBufs : fModemRxBufs;
+	const uint32_t poolCount = isLan ? kLanRxSlots : kModemRxSlots;
 
-	for (uint32_t i = 0u; i < kRxDrainSlotsPerChan; ++i) {
-		IOReturn rc = allocAndMapDma(kRxDrainBufSize, &pool[i]);
+	for (uint32_t i = 0u; i < poolCount; ++i) {
+		IOReturn rc = allocAndMapDma(kRxDataBufSize, &pool[i]);
 		if (rc != kIOReturnSuccess) return rc;
 		uint32_t slot = cs.treNext % cs.spec.treCount;
 		uint8_t *tre = (uint8_t *)cs.treRing.buf.va + slot * kIOQcomGsiElemSize;
-		ioQcomGsiEncodeTre(tre, pool[i].buf.iova, (uint16_t)kRxDrainBufSize,
+		ioQcomGsiEncodeTre(tre, pool[i].buf.iova, (uint16_t)kRxDataBufSize,
 		    kIOQcomGsiTreFlagIeot, kIOQcomGsiReTypeXfer);
 		cleanDmaRange(tre, kIOQcomGsiElemSize);
 		cs.treNext++;
@@ -1182,6 +1202,114 @@ IOQcomIPA::postRxDrainBuffers(uint32_t idx)
 	uint32_t wpSlot = cs.treNext % cs.spec.treCount;
 	ringChDoorbell(cs.spec.chId, cs.treRing.buf.iova + (uint64_t)wpSlot * kIOQcomGsiElemSize);
 	return kIOReturnSuccess;
+}
+
+IOReturn
+IOQcomIPA::allocModemTxPool(void)
+{
+	for (uint32_t i = 0u; i < kModemTxPages; ++i) {
+		IOReturn rc = allocAndMapDma(kRxDataBufSize, &fModemTxPages[i]);
+		if (rc != kIOReturnSuccess) return rc;
+	}
+	return kIOReturnSuccess;
+}
+
+void
+IOQcomIPA::reclaimModemTxLocked(void)
+{
+	IOQcomIpaChanState &cs = fChans[2]; /* AP_MODEM_TX (ep 2 / ch 3 / ev 2) */
+	if (!cs.chStarted) return;
+	uint32_t rpLo = gsiRead32(ioQcomGsiEvCntxtReg(cs.spec.evId, 4u));
+	uint64_t evBaseLo = cs.evRing.buf.iova & 0xffffffffULL;
+	uint32_t evBytes  = (uint32_t)cs.spec.evCount * kIOQcomGsiElemSize;
+	if (rpLo < evBaseLo || (rpLo - evBaseLo) >= evBytes) return;
+	uint32_t hwIdx = (uint32_t)((rpLo - evBaseLo) / kIOQcomGsiElemSize);
+
+	uint32_t reclaimed = 0u;
+	while ((cs.evNext % cs.spec.evCount) != hwIdx && reclaimed < cs.spec.evCount) {
+		cs.evNext++;
+		cs.treDone++;
+		reclaimed++;
+	}
+	if (reclaimed > 0u) {
+		uint32_t evDbSlot = (cs.evNext + cs.spec.evCount - 1u) % cs.spec.evCount;
+		ringEvDoorbell(cs.spec.evId, cs.evRing.buf.iova + (uint64_t)evDbSlot * kIOQcomGsiElemSize);
+	}
+}
+
+bool
+IOQcomIPA::isDataPlaneReady(void) const
+{
+	return fMode >= 2u && fHwReady && fQmiReady && fDpmOpenOk && fWdaFmtOk &&
+	       !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE);
+}
+
+IOReturn
+IOQcomIPA::transmitPacket(uint8_t muxId, const uint8_t *ipPkt, uint32_t ipLen)
+{
+	if (!fTxLock || !isDataPlaneReady() || !ipPkt || ipLen == 0u || ipLen > kIOQcomQmapMaxMtu) {
+		__atomic_fetch_add(&fTxDataDrops, 1ULL, __ATOMIC_RELAXED);
+		return kIOReturnNotReady;
+	}
+
+	IOLockLock(fTxLock);
+	IOQcomIpaChanState &cs = fChans[2]; /* AP_MODEM_TX (ep 2 / ch 3 / ev 2) */
+	if (!cs.chStarted || !fModemTxPages[0].mapped || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		IOLockUnlock(fTxLock);
+		__atomic_fetch_add(&fTxDataDrops, 1ULL, __ATOMIC_RELAXED);
+		return kIOReturnNotReady;
+	}
+
+	reclaimModemTxLocked();
+	if ((cs.treNext - cs.treDone) >= (kModemTxSlots - 1u)) {
+		IOLockUnlock(fTxLock);
+		__atomic_fetch_add(&fTxDataDrops, 1ULL, __ATOMIC_RELAXED);
+		return kIOReturnNoSpace;
+	}
+
+	const uint32_t bufSlot = cs.treNext % kModemTxSlots;
+	const uint32_t pageIdx = bufSlot / (kRxDataBufSize / kModemTxSlotBytes);
+	const uint32_t pageOff = (bufSlot % (kRxDataBufSize / kModemTxSlotBytes)) * kModemTxSlotBytes;
+	uint8_t *bufVa = (uint8_t *)fModemTxPages[pageIdx].buf.va + pageOff;
+	const uint64_t bufIova = fModemTxPages[pageIdx].buf.iova + (uint64_t)pageOff;
+
+	const uint32_t frameLen = ioQcomQmapEncode(muxId, ipPkt, ipLen, bufVa, kModemTxSlotBytes);
+	if (frameLen == 0u) {
+		IOLockUnlock(fTxLock);
+		__atomic_fetch_add(&fTxDataDrops, 1ULL, __ATOMIC_RELAXED);
+		return kIOReturnBadArgument;
+	}
+	cleanDmaRange(bufVa, frameLen);
+
+	const uint32_t treSlot = cs.treNext % cs.spec.treCount;
+	uint8_t *tre = (uint8_t *)cs.treRing.buf.va + treSlot * kIOQcomGsiElemSize;
+	ioQcomGsiEncodeTre(tre, bufIova, (uint16_t)frameLen,
+	    kIOQcomGsiTreFlagIeot | kIOQcomGsiTreFlagBei, kIOQcomGsiReTypeXfer);
+	cleanDmaRange(tre, kIOQcomGsiElemSize);
+
+	cs.treNext++;
+	const uint32_t wpSlot = cs.treNext % cs.spec.treCount;
+	ringChDoorbell(cs.spec.chId, cs.treRing.buf.iova + (uint64_t)wpSlot * kIOQcomGsiElemSize);
+	IOLockUnlock(fTxLock);
+
+	__atomic_fetch_add(&fTxDataPkts, 1ULL, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&fTxDataBytes, (uint64_t)ipLen, __ATOMIC_RELAXED);
+	return kIOReturnSuccess;
+}
+
+int
+IOQcomIPA::pdpTxTrampoline(void *ctx, uint8_t muxId, const uint8_t *ipPkt, uint32_t ipLen)
+{
+	IOQcomIPA *self = (IOQcomIPA *)ctx;
+	if (!self) return ENXIO;
+	return (self->transmitPacket(muxId, ipPkt, ipLen) == kIOReturnSuccess) ? 0 : ENOBUFS;
+}
+
+void
+IOQcomIPA::qmapRxTrampoline(void *ctx, uint8_t muxId, const uint8_t *ipPkt, uint32_t ipLen)
+{
+	(void)ctx;
+	(void)sweet_pdp_net_input(muxId, ipPkt, ipLen);
 }
 
 IOReturn
@@ -1466,8 +1594,13 @@ IOQcomIPA::prepareBeforeModemBoot(IOQcomPIL *pil)
 	}
 	if (rc == kIOReturnSuccess) { rc = initEmptyTables(); if (rc != kIOReturnSuccess) failStage = "imm-tbl"; }
 	if (rc == kIOReturnSuccess) {
-		(void)postRxDrainBuffers(1u); /* AP_LAN_RX (ep 10 / ch 5) */
-		(void)postRxDrainBuffers(3u); /* AP_MODEM_RX (ep 11 / ch 6) */
+		rc = allocModemTxPool();
+		if (rc != kIOReturnSuccess) failStage = "tx-pool";
+	}
+	if (rc == kIOReturnSuccess) {
+		rc = postRxDrainBuffers(1u); /* AP_LAN_RX (ep 10 / ch 5) */
+		if (rc == kIOReturnSuccess) rc = postRxDrainBuffers(3u); /* AP_MODEM_RX (ep 11 / ch 6) */
+		if (rc != kIOReturnSuccess) failStage = "rx-pool";
 	}
 	if (rc == kIOReturnSuccess) { rc = setupSmp2pIpa(); if (rc != kIOReturnSuccess) failStage = "smp2p"; }
 	if (rc == kIOReturnSuccess) { rc = startQmiServices(); if (rc != kIOReturnSuccess) failStage = "qmi-srv"; }
@@ -1483,6 +1616,11 @@ IOQcomIPA::prepareBeforeModemBoot(IOQcomPIL *pil)
 		fErrCount++;
 	}
 	IOLockUnlock(fLock);
+
+	if (rc == kIOReturnSuccess && fMode >= 2u && !fPdpTxRegistered) {
+		sweet_pdp_net_register_tx_cb(&IOQcomIPA::pdpTxTrampoline, this);
+		fPdpTxRegistered = true;
+	}
 
 	SWEET_LOG_INFO(
 	    "SWEET IPA: planID=B3 phase=prepare-done result=%d fail=%s ver=%#x gsi=%#x imm=%u flt=%u/%u\n",
@@ -1904,8 +2042,13 @@ IOQcomIPA::runRxDrain(void)
 	if (!fHwReady || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
 	static const uint32_t kRxIdx[2] = { 1u, 3u }; /* AP_LAN_RX & AP_MODEM_RX */
 	for (uint32_t k = 0u; k < 2u; ++k) {
-		IOQcomIpaChanState &cs = fChans[kRxIdx[k]];
+		const uint32_t chIdx = kRxIdx[k];
+		IOQcomIpaChanState &cs = fChans[chIdx];
 		if (!cs.chStarted) continue;
+		const bool isModemRx = (chIdx == 3u);
+		IOQcomIpaDmaBuf *pool = isModemRx ? fModemRxBufs : fLanRxBufs;
+		const uint32_t poolCount = isModemRx ? kModemRxSlots : kLanRxSlots;
+
 		uint32_t rpLo = gsiRead32(ioQcomGsiEvCntxtReg(cs.spec.evId, 4u));
 		uint64_t evBaseLo = cs.evRing.buf.iova & 0xffffffffULL;
 		uint32_t evBytes  = (uint32_t)cs.spec.evCount * kIOQcomGsiElemSize;
@@ -1921,16 +2064,41 @@ IOQcomIPA::runRxDrain(void)
 			ioQcomGsiDecodeEvent(evPtr, &ev);
 			cs.evNext++;
 
-			/* Recycle the completed TRE buffer back onto the RX ring (B3 drain). */
 			if (ev.xferPtr >= cs.treRing.buf.iova) {
 				uint64_t delta = ev.xferPtr - cs.treRing.buf.iova;
 				uint32_t oldSlot = (uint32_t)(delta / kIOQcomGsiElemSize);
 				if (oldSlot < cs.spec.treCount) {
 					const uint8_t *oldTre = (const uint8_t *)cs.treRing.buf.va + oldSlot * kIOQcomGsiElemSize;
 					uint64_t bufIova = ioQcomIpaGetLe64(oldTre);
+
+					/* Deliver QMAP v1 aggregated RX packets from AP_MODEM_RX into BSD pdp_ip0..3. */
+					if (isModemRx && fMode >= 2u && ev.len >= kIOQcomQmapHdrLen && ev.len <= kRxDataBufSize) {
+						void *bufVa = NULL;
+						for (uint32_t b = 0u; b < poolCount; ++b) {
+							if (pool[b].mapped && pool[b].buf.iova == bufIova) {
+								bufVa = pool[b].buf.va;
+								break;
+							}
+						}
+						if (bufVa) {
+							cleanDmaRange(bufVa, ev.len);
+							IOQcomQmapDemuxStats st = {};
+							(void)ioQcomQmapDemuxBatch((const uint8_t *)bufVa, (uint32_t)ev.len,
+							    &IOQcomIPA::qmapRxTrampoline, this, &st);
+							if (st.dataPkts > 0u) {
+								__atomic_fetch_add(&fRxDataPkts, (uint64_t)st.dataPkts, __ATOMIC_RELAXED);
+								__atomic_fetch_add(&fRxDataBytes, (uint64_t)st.bytesDelivered, __ATOMIC_RELAXED);
+							}
+							if (st.badFrames > 0u) {
+								__atomic_fetch_add(&fRxBadFrames, st.badFrames, __ATOMIC_RELAXED);
+							}
+						}
+					}
+
+					/* Recycle the completed buffer back onto the RX ring. */
 					uint32_t newSlot = cs.treNext % cs.spec.treCount;
 					uint8_t *newTre  = (uint8_t *)cs.treRing.buf.va + newSlot * kIOQcomGsiElemSize;
-					ioQcomGsiEncodeTre(newTre, bufIova, (uint16_t)kRxDrainBufSize,
+					ioQcomGsiEncodeTre(newTre, bufIova, (uint16_t)kRxDataBufSize,
 					    kIOQcomGsiTreFlagIeot, kIOQcomGsiReTypeXfer);
 					cleanDmaRange(newTre, kIOQcomGsiElemSize);
 					cs.treNext++;
@@ -1986,6 +2154,12 @@ IOQcomIPA::copySnapshot(IOQcomIpaSnapshot *out)
 	out->ipaIrqCount        = __atomic_load_n(&fIpaIrqCount, __ATOMIC_RELAXED);
 	out->gsiIrqCount        = __atomic_load_n(&fGsiIrqCount, __ATOMIC_RELAXED);
 	out->rxDrainPkts        = __atomic_load_n(&fRxDrainPkts, __ATOMIC_RELAXED);
+	out->txDataPkts         = __atomic_load_n(&fTxDataPkts, __ATOMIC_RELAXED);
+	out->txDataBytes        = __atomic_load_n(&fTxDataBytes, __ATOMIC_RELAXED);
+	out->txDataDrops        = __atomic_load_n(&fTxDataDrops, __ATOMIC_RELAXED);
+	out->rxDataPkts         = __atomic_load_n(&fRxDataPkts, __ATOMIC_RELAXED);
+	out->rxDataBytes        = __atomic_load_n(&fRxDataBytes, __ATOMIC_RELAXED);
+	out->rxBadFrames        = __atomic_load_n(&fRxBadFrames, __ATOMIC_RELAXED);
 	out->errCount           = fErrCount;
 	out->qmiIndReg          = fServerState.indRegCount;
 	out->qmiInitDriverOk    = fServerState.driverInitSentOk ? 1u : 0u;
@@ -2009,6 +2183,15 @@ void
 IOQcomIPA::stop(IOService *provider)
 {
 	__atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
+	if (fPdpTxRegistered) {
+		sweet_pdp_net_register_tx_cb(NULL, NULL);
+		fPdpTxRegistered = false;
+	}
+	if (fTxLock) {
+		/* Wait for any in-flight transmitPacket() to exit before freeing DMA. */
+		IOLockLock(fTxLock);
+		IOLockUnlock(fTxLock);
+	}
 	if (fHandshakeCall) thread_call_cancel_wait(fHandshakeCall);
 	if (fRxDrainCall)   thread_call_cancel_wait(fRxDrainCall);
 	if (fUcWorkCall)    thread_call_cancel_wait(fUcWorkCall);
@@ -2045,6 +2228,7 @@ IOQcomIPA::free(void)
 	if (fRxDrainCall)   { thread_call_free(fRxDrainCall);   fRxDrainCall   = NULL; }
 	if (fUcWorkCall)    { thread_call_free(fUcWorkCall);    fUcWorkCall    = NULL; }
 	if (fWaitLock)      { IOSimpleLockFree(fWaitLock); fWaitLock = NULL; }
+	if (fTxLock)        { IOLockFree(fTxLock); fTxLock = NULL; }
 	if (fLock)          { IOLockFree(fLock); fLock = NULL; }
 	super::free();
 }

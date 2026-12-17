@@ -373,10 +373,10 @@ struct IOQcomIpaApChanSpec {
 };
 
 static const IOQcomIpaApChanSpec kIOQcomIpaApChans[kIOQcomIpaApChanCount] = {
-	{ "ap-cmd-tx",   kIOQcomIpaEpApCmdTx,   kIOQcomIpaChApCmdTx,   0u, true,  64u,  64u,  1u },
-	{ "ap-lan-rx",   kIOQcomIpaEpApLanRx,   kIOQcomIpaChApLanRx,   1u, false, 64u,  64u,  1u },
-	{ "ap-modem-tx", kIOQcomIpaEpApModemTx, kIOQcomIpaChApModemTx, 2u, true,  128u, 128u, 1u },
-	{ "ap-modem-rx", kIOQcomIpaEpApModemRx, kIOQcomIpaChApModemRx, 3u, false, 128u, 128u, 1u },
+	{ "ap-cmd-tx",   kIOQcomIpaEpApCmdTx,   kIOQcomIpaChApCmdTx,   0u, true,  64u,  64u,  0u },
+	{ "ap-lan-rx",   kIOQcomIpaEpApLanRx,   kIOQcomIpaChApLanRx,   1u, false, 64u,  64u,  0u },
+	{ "ap-modem-tx", kIOQcomIpaEpApModemTx, kIOQcomIpaChApModemTx, 2u, true,  128u, 128u, 0u },
+	{ "ap-modem-rx", kIOQcomIpaEpApModemRx, kIOQcomIpaChApModemRx, 3u, false, 128u, 128u, 0u },
 };
 
 /* Pure LE helpers (no unaligned / packed UB). */

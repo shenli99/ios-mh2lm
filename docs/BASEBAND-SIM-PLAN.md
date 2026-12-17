@@ -1,8 +1,8 @@
 # MH2LM 原生基带与 SIM 卡（SM8150 MPSS X24 / `IOQcomBaseband` / 原版 iOS 16 `CommCenter` / IPA v4.1 + GSI v2.0）总计划
 
-> **状态**：🚀 **`B0` / `B1` / `B2` / `B3` 全部实机闭环（`0396` 实机验证 `IOQcomIPA` SM8150 IPA v4.1 + GSI v2.0 + `ipa_fws PAS 15` + 双向 QMI `IPA/DPM/WDA` + 原版 `CommCenter` + 中国电信 `460-11` 4G LTE 自动驻网），下一活跃阶段：`B4`（GSI v2.0 硬件环 + QMAP + BSD `pdp_ip0..3` 4G LTE 上网）**
-> **更新日期**：2026-12-17（v4 实机同步：记录 `B3` SM8150 IPA v4.1 + GSI v2.0 底座 `0396` 实机闭环实证）
-> **当前基线**：`0396`（在 `0390` `B0–B2` 闭环之上完成 `B3` `IOQcomIPA` 原生驱动、`ipa_fws PAS 15`、4 条 AP GSI 通道、5 条空表立即命令、`apps_smmu 0x520/0x522` 与双向 QMI `IPA (0x31)`/`DPM (0x2F)`/`WDA (0x1A)` 全链路闭环）。`sweet-commcenter-stub` 已正式退役，现由 **100% 原生 iOS 16.7.16 `CommCenter`** 经 `IOQcomBaseband` 直驱 SM8150 MPSS 与 `IOQcomIPA` 协同在线；后续推进 **`B4` GSI v2.0 / QMAP / BSD `pdp_ip0..3` 蜂窝数据面、`B5` SMS/息屏/SSR 与 `B6` VoLTE/通话信令闭环**。
+> **状态**：🚀 **`B0` / `B1` / `B2` / `B3` / `B4` 全部实机闭环（`0398–0399` 实机验证 GSI v2.0 硬件 TX/RX 环 + QMAP v1 + 原生 BSD `pdp_ip0..3` 双栈 4G LTE 上网，Safari 实测中国电信 4G LTE 下载均速 `57.79 Mbps`、`118,666` 帧 `0` 丢包 / `0` SMMU fault / `0` 错误，并通过 `net_init_add()` 实现 `bsd_init.c` 零侵入），下一活跃阶段：`B5`（SMS 短信 + 息屏功耗闭环 + MPSS SSR 自愈）或驱动标准化清理**
+> **更新日期**：2026-12-17（v5 实机同步：记录 `B4` 4G LTE 数据面 `0398–0399` 实机闭环与开机/SSR 提速实证）
+> **当前基线**：`0399`（在 `0396` `B3` 底座之上完成 `B4` 完整 4G LTE 蜂窝数据面：`IOQcomIpaQmap.h` QMAP v1 封装/聚合解复、`IOQcomBasebandPdp.h` WDS 双栈 PDP 生命周期与 WDA 端点/长度清理、`sweet_pdp_net.{h,c}` 原生 `pdp_ip0..3`（经 XNU 标准 `net_init_add()` 挂载，零侵入 `bsd_init.c`）、`IOQcomIPA` GSI v2.0 活态 TX/RX 硬件环与 `IOQcomPIL` 开机/SSR 快速路径优化）。`sweet-commcenter-stub` 已正式退役，现由 **100% 原生 iOS 16.7.16 `CommCenter`** + `IOQcomBaseband` + `IOQcomIPA` 直驱 SM8150 MPSS 与 4G LTE 双栈上网；后续推进 **驱动标准化清理（消除旧 `bsd_init`/轮询 `IOSleep`）** 以及 **`B5` SMS/息屏/SSR 与 `B6` VoLTE/通话信令闭环**。
 > **硬件与软件参考**：LG G8X 原厂 `sm8150-mh2lm_common.dtsi` / `sm8150.dtsi` / `pinctrl-sm8150.c`、本机 `lgg8x_backup/{modem_a,fsg,modemst1,modemst2}.bin`、已验证的 `iPhone10,3` (`D22AP` / `Mav17`) 原版 `CommCenter` 二进制、以及四仓实证工程经验：`ref/hotdog-linux-bringup`（同平台 **SM8150** 实机验证 IPA v4.1 / GSI v2.0 硬件映射与 PDC/MCFG `RFLM` 避坑）、`ref/OneiOS`（`AppleBaseband*` + `QMUX↔QRTR` + `0xe2`/`0x2c` + SMS 通知修复）、`ref/hakios-thyme` & `ref/hakios-alioth`（原版 iOS 16.5 `iPhone10,3` `CommCenter` 全套 IOKit / `coachz_bb_*` / `umi_bb_pending` / BlastDoor Sandbox / `Mav17` 固件布局 / 国内运营商与 VoLTE 经验）。
 
 ---
@@ -207,12 +207,17 @@
    - 双向 QMI `IPA (0x31:0x101 ↔ 0x31:0x201)`、`DPM (0x2F:0x20)`（`{4,1,cons=2,prod=11}`）与 `WDA (0x1A:0x20)`（Raw IP + QMAP v1）在冷启动与 2 次 MCFG SSR 期间 100% 自动重协商成功，**`0` SMMU fault、`0` 错误、`0` 杂散中断、`0` `ipa_dl_opt` 崩溃**；
    - `debug.sweet_bb_live`: 中国电信 `460-11` 4G LTE `reg=1 cs=2 ps=1 rif=8 tac=0x9c72`，Wi-Fi / 充电 / 无看门狗重启均零回退；`tools/tests/test-mh2lm-ipa-b3.py`（ASan/UBSan + `14/14` 变异全杀）及全套 10 组宿主机回归全绿。
 
-#### `B4`：GSI v2.0 硬件环 + QMAPv4 + BSD `pdp_ip0..3` 4G LTE 蜂窝上网
-1. **GSI v2.0 驱动**（`IOQcomIpaGsi.{h,cpp}`）：Event Ring 初始 doorbell = `base + (slots - 1) * 16`、RX Channel 预填 `slots - 1` TRE、全部 DMA 走 `ipa_smmu_ap` Stage-1 IOVA 池、SPI `432` 真中断收割、`1 s` `GSI_CMD_TIMEOUT` 防 SSR 死锁。
-2. **QMAPv4 与 `pdp_ip0..3`**（`IOQcomIpaQmap.h` + `dxb/xnu/bsd/dev/sweet_pdp_net.c` + `IOQcomBasebandPdp.h`）：
-   - 注册 `PF_INET` 与 `PF_INET6` 双 `IFNET_FAMILY_CELLULAR` protocol plumber，创建 `pdp_ip0..3`（`IFT_CELLULAR`、`IFF_POINTOPOINT|IFF_MULTICAST`、Raw IP `pdp_demux`、`SIOCGIFMEDIA` 返回 `EOPNOTSUPP`）；
-   - 放开 `B1` WDS 门控（`sweetbb=3`, `sweetipa=2`），改写 `WDS 0xa2` / `QOS 0x2b` / `WDA 0x20/0x21` 为 `{4, 1}`，独立追踪每个 `mux_id (1..4)` 的 IPv4 与 IPv6 WDS 客户端，驱动 `IFF_RUNNING` 与 MTU。
-3. **实机验收**：关 Wi-Fi 走中国移动 4G LTE 打开 Safari 网页（IPv4/IPv6 + DNS）、Wi-Fi ↔ 4G 自动无缝切换、10,000+ 帧 0 SMMU fault / 0 DMA 泄漏。
+#### `B4`：GSI v2.0 硬件环 + QMAP v1 + BSD `pdp_ip0..3` 4G LTE 蜂窝上网（`0398–0399` ✅ 实机闭环）
+1. **GSI v2.0 活态 TX/RX 硬件环**（`IOQcomIPA.{h,cpp}` + `IOQcomIpaRegs.h` + `IOQcomIpaQmap.h`）：
+   - `AP_MODEM_TX`（`ep 2 / ch 3 / ev 2 / rsrcGrp=0`，64 × 2 KiB 槽位，延迟收割 + D-cache clean + MSB-then-LSB 门铃）与 `AP_MODEM_RX`（`ep 11 / ch 6 / ev 3 / rsrcGrp=0`，32 × 16 KiB 页，8 KiB / 500 us 聚合 + `SW_EOF_ACTIVE` bit 21，GICv3 SPI 432 事件驱动 QMAP v1 聚合解复），`sweetipa` 默认值升至 `2`（无需修改 `unixnu.toml`）。
+2. **原生 BSD `pdp_ip0..3` 与 WDS/WDA 双栈控制面联动**（`dxb/xnu/bsd/dev/sweet_pdp_net.{h,c}` + `IOQcomBasebandPdp.h` + `IOQcomBaseband.{h,cpp}`）：
+   - 经 XNU 标准 BSD KPI **`net_init_add(sweet_pdp_net_do_init)`** 自动在 `dlil_init()`/`ether_family_init()` 后挂载 `pdp_ip0..3`（`IFNET_FAMILY_CELLULAR`、`IFT_CELLULAR`、`IFF_POINTOPOINT | IFF_MULTICAST`、`PF_INET` + `PF_INET6` plumber、`SIOCGIFMEDIA -> EOPNOTSUPP`），**对 `bsd_init.c` 零侵入**；
+   - `IOQcomBaseband` 在 `IOQcomIPA::bootMode() >= 2` 时放开 `WDS`/`WDA`/`QOS` 门控，清理 `CommCenter` 出向 `WDA_SET_DATA_FORMAT`（`{3,4}->{4,1}`、Raw IP + QMAP v1、DL 最大聚合 `<= 16384 B`），独立追踪每个 `mux_id (1..4)` 的 IPv4/IPv6 上下文并驱动 `IFF_RUNNING`，接入 `AppleIPAppenderUserClient` selector `16`（block/unblock）及 SSR 全接口复位；
+   - 同步在 `IOQcomPIL` 消除 `sweetbb >= 2` 下的 `post-mcfg` 探针 SSR #2 阻塞与开机冗余诊断探针，内核启动至 Wi-Fi 稳态耗时由 `~55–65 s` 降至 `~38 s`。
+3. **`0398–0399` 实机验收实证**：
+   - `SWEET PDP: planID=B4 phase=init attached=4/4 plumb=0/0`，`CommCenter` + `configd` 自动建立中国电信 `460-11` IPv4 + IPv6 双栈上下文（`fam=0->1->3`，真实地址 `10.199.52.155` + 默认路由），经历 MCFG SSR #2 自动断开并重建；
+   - **纯 4G LTE 上网与 Safari 测速（关闭 Wi-Fi）**：Safari 网页浏览正常，下载均速实测 **`57.79 Mbps`**；`debug.sweet_ipa` 返回 **`tx=56451/0 rx=62215/0 irq=1/6381 flt=0/0 err=0/0`**，`debug.sweet_pdp` 返回 **`p0=3/0:56451/62215/215`**（整场 `118,666` 帧实测 **0 丢包、0 QMAP 坏帧、0 SMMU fault、0 硬件错误**），电池温度 `29.5 °C` / `+312 mA` 充电正常，Wi-Fi ↔ 4G 无感切换；
+   - **`0399`（纯 `net_init_add()` 标准化版）** 再次实机验证 `p0=3/0:1480/2037/287`、`flt=0/0`、`err=0/0`；新增 `tools/tests/test-mh2lm-ipa-b4.py`（ASan/UBSan + `12/12` 变异全杀）及全套 11 组宿主机回归全绿。
 
 #### `B5`：SMS 短信 + 息屏功耗闭环 + MPSS SSR 自愈 + EFS 评估
 1. **SMS 闭环两项必改**：

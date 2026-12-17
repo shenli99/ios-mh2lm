@@ -23,6 +23,8 @@
 #include <kern/clock.h>
 #include <sys/sysctl.h>
 #include "IOQcomPIL.h"
+#include "IOQcomIPA.h"
+#include "../../../bsd/dev/sweet_pdp_net.h"
 #else
 extern "C" uint32_t sweet_bb_host_now_ms(void);
 #endif
@@ -127,8 +129,10 @@ public:
 	    IOExternalMethodDispatch *, OSObject *, void *) override
 	{
 		if (!args) return kIOReturnBadArgument;
-		if (selector == 16u && args->scalarInputCount != 2u) {
-			return kIOReturnBadArgument;
+		if (selector == 16u) {
+			if (args->scalarInputCount != 2u) return kIOReturnBadArgument;
+			return (sweet_pdp_net_set_blocked((uint32_t)args->scalarInput[0],
+			    args->scalarInput[1] != 0ULL) == 0) ? kIOReturnSuccess : kIOReturnBadArgument;
 		}
 		for (uint32_t i = 0u; i < args->scalarOutputCount; ++i) {
 			args->scalarOutput[i] = 0ULL;
@@ -714,6 +718,7 @@ IOQcomBaseband::init(OSDictionary *dictionary)
 	fOutScratch        = NULL;
 	fFixScratch        = NULL;
 	fPortCtxs          = NULL;
+	fPdpClients        = NULL;
 	fBspActRegistered  = false;
 	fBspActChannel     = 0u;
 	fBspActCid         = 0u;
@@ -843,8 +848,9 @@ IOQcomBaseband::start(IOService *provider)
 	fOutScratch    = (uint8_t *)IOMallocData(kIOQcomBbFrameMax);
 	fFixScratch    = (uint8_t *)IOMallocData(kIOQcomBbFixScratchSize);
 	fPortCtxs      = IONewZero(PortCtx, kIOQcomBbPortCtxCount);
+	fPdpClients    = IONewZero(IOQcomBbPdpClient, kIOQcomQmuxMaxClients);
 	if (!fLock || !fChannels || !fChannelFrames || !fQmux || !fSahara || !fPending ||
-	    !fOutScratch || !fFixScratch || !fPortCtxs) {
+	    !fOutScratch || !fFixScratch || !fPortCtxs || !fPdpClients) {
 		return false;
 	}
 	for (uint32_t c = 0u; c < kIOQcomBbChannelCount; ++c) {
@@ -879,6 +885,13 @@ IOQcomBaseband::start(IOService *provider)
 	if (!sSlot.publish(this)) {
 		return false;
 	}
+
+#if !defined(SWEET_BB_HOST_TEST)
+	/* Attach BSD pdp_ip0..3 BEFORE publishing AppleBaseband so CommCenter/configd find them immediately. */
+	if (isFullDataEnabled()) {
+		sweet_pdp_net_init();
+	}
+#endif
 
 	bool allPub = publishChildServices(provider);
 	IOLockLock(fLock);
@@ -962,6 +975,7 @@ IOQcomBaseband::free(void)
 	if (fSelfTestCall) { thread_call_free(fSelfTestCall); fSelfTestCall = NULL; }
 	OSSafeReleaseNULL(fPendingTimer);
 	OSSafeReleaseNULL(fWorkLoop);
+	if (fPdpClients) { IODelete(fPdpClients, IOQcomBbPdpClient, kIOQcomQmuxMaxClients); fPdpClients = NULL; }
 	if (fPortCtxs)   { IODelete(fPortCtxs, PortCtx, kIOQcomBbPortCtxCount); fPortCtxs = NULL; }
 	if (fFixScratch) { IOFreeData(fFixScratch, kIOQcomBbFixScratchSize); fFixScratch = NULL; }
 	if (fOutScratch) { IOFreeData(fOutScratch, kIOQcomBbFrameMax); fOutScratch = NULL; }
@@ -1266,6 +1280,10 @@ IOQcomBaseband::handleQrtrPacket(uint32_t localPort, uint32_t srcNode, uint32_t 
 	}
 
 	/* 2. Standard per-client QRTR port (0x4100 + slot) */
+	bool needPdpUpdate = false;
+	bool logWdaResp = false;
+	bool wdaQmapOk = false;
+	uint32_t wdaDlMax = 0u;
 	const IOQcomQmuxResult r = ioQcomQmuxFromModem(fQmux, localPort, srcNode, srcPort,
 	    data, len, fOutScratch, kIOQcomBbFrameMax);
 	if (r.kind == kIOQcomQmuxToHost) {
@@ -1280,6 +1298,14 @@ IOQcomBaseband::handleQrtrPacket(uint32_t localPort, uint32_t srcNode, uint32_t 
 			if (r.service == kIOQcomQmuxSvcUim) {
 				handleUimSniffResponseLocked(localPort, txn, data, len);
 			}
+			if (r.service == kIOQcomQmuxSvcWda &&
+			    ioQcomQmuxRd16(data + 3u) == kIOQcomWdaSetDataFormat) {
+				logWdaResp = true;
+				wdaQmapOk = ioQcomBbWdaRespIsQmapV1(data, len, &wdaDlMax);
+			}
+		}
+		if (r.service == kIOQcomQmuxSvcWds && isFullDataEnabled()) {
+			observeWdsLocked(localPort, r.channel, r.cid, data, len, &needPdpUpdate);
 		}
 
 		/* WDS Start Network (0x0020) 3GPP/MobileIP failure -> synthesize WDS 0x0022 indication! */
@@ -1295,6 +1321,14 @@ IOQcomBaseband::handleQrtrPacket(uint32_t localPort, uint32_t srcNode, uint32_t 
 		}
 	}
 	IOLockUnlock(fLock);
+
+	if (logWdaResp) {
+		SWEET_LOG_INFO("SWEET BB: planID=B4 phase=wda-resp qmap=%u dlMax=%u\n",
+		    wdaQmapOk ? 1u : 0u, wdaDlMax);
+	}
+	if (needPdpUpdate) {
+		updatePdpInterfaces();
+	}
 }
 
 /* ---------------- Channel Queues & Lock-Free Async Completion ---------------- */
@@ -1478,6 +1512,7 @@ IOQcomBaseband::handleBoardControlCall(uint32_t selector, const uint64_t *in, ui
 	if (!fLock || !fQmux || !fPending) return kIOQcomBbCtrlBadArg;
 	IOLockLock(fLock);
 	int32_t rc = ioQcomBbCtrlCall(&fControl, selector, in, nin, out, nout);
+	bool resetPdp = false;
 	if (rc == kIOQcomBbCtrlOk && ioQcomBbCtrlIsModemRestartTrigger(selector, in, nin)) {
 		fBootImageSent = false;
 		fHelloWanted = false;
@@ -1490,9 +1525,18 @@ IOQcomBaseband::handleBoardControlCall(uint32_t selector, const uint64_t *in, ui
 				ioQcomBbPendForgetPort(fPending, kIOQcomQmuxPortBase + i);
 			}
 		}
+		if (fPdpClients) {
+			memset(fPdpClients, 0, kIOQcomQmuxMaxClients * sizeof(IOQcomBbPdpClient));
+			resetPdp = true;
+		}
 		(void)ioQcomQmuxResetHostClients(fQmux);
 	}
 	IOLockUnlock(fLock);
+#if !defined(SWEET_BB_HOST_TEST)
+	if (resetPdp) sweet_pdp_net_reset_all();
+#else
+	(void)resetPdp;
+#endif
 	return rc;
 }
 
@@ -1664,6 +1708,57 @@ IOQcomBaseband::handleChannelAbort(uint32_t chIdx, void *owner, IOReturn reason)
 		(void)reason;
 #endif
 	}
+}
+
+bool
+IOQcomBaseband::isFullDataEnabled(void) const
+{
+#if defined(SWEET_BB_HOST_TEST)
+	return (fMode >= kIOQcomBbModeFullData);
+#else
+	return (fMode >= kIOQcomBbModeFullData) ||
+	       (fMode >= kIOQcomBbModeControl && IOQcomIPA::bootMode() >= 2u);
+#endif
+}
+
+void
+IOQcomBaseband::observeWdsLocked(uint32_t localPort, uint8_t qmuxCh, uint8_t cid,
+    const uint8_t *sdu, uint32_t len, bool *changedOut)
+{
+	if (!fPdpClients || localPort < kIOQcomQmuxPortBase) return;
+	const uint32_t slot = localPort - kIOQcomQmuxPortBase;
+	if (slot >= kIOQcomQmuxMaxClients) return;
+	const uint32_t ownerTag = 1u + (uint32_t)cid + ((uint32_t)qmuxCh << 8);
+	if (fPdpClients[slot].ownerTag != ownerTag) {
+		ioQcomBbPdpClientReset(&fPdpClients[slot], ownerTag);
+	}
+	if (ioQcomBbPdpObserveWds(&fPdpClients[slot], sdu, len) && changedOut) {
+		*changedOut = true;
+	}
+}
+
+void
+IOQcomBaseband::updatePdpInterfaces(void)
+{
+#if !defined(SWEET_BB_HOST_TEST)
+	if (!fLock || !fPdpClients || !fQmux) return;
+	uint32_t active[kIOQcomBbPdpMaxIfaces] = {};
+	IOLockLock(fLock);
+	for (uint32_t i = 0u; i < kIOQcomQmuxMaxClients; ++i) {
+		const IOQcomQmuxClient &qc = fQmux->client[i];
+		const uint32_t tag = 1u + (uint32_t)qc.cid + ((uint32_t)qc.channel << 8);
+		if (!qc.used || qc.service != kIOQcomQmuxSvcWds || fPdpClients[i].ownerTag != tag) {
+			ioQcomBbPdpClientReset(&fPdpClients[i], 0u);
+		}
+	}
+	for (uint32_t m = 0u; m < kIOQcomBbPdpMaxIfaces; ++m) {
+		active[m] = ioQcomBbPdpActiveFamilies(fPdpClients, kIOQcomQmuxMaxClients, m + 1u);
+	}
+	IOLockUnlock(fLock);
+	for (uint32_t m = 0u; m < kIOQcomBbPdpMaxIfaces; ++m) {
+		sweet_pdp_net_set_families(m, active[m]);
+	}
+#endif
 }
 
 void
@@ -1989,7 +2084,7 @@ IOQcomBaseband::handleChannelWrite(uint32_t chIdx, const uint8_t *data, uint32_t
 		 * 2) WDS 0x0020 (StartNetwork): answer with QMI_ERR_CALL_FAILED (0x000e) + permanent 3GPP
 		 *    ESM #33 (REQUESTED_SERVICE_OPTION_NOT_SUBSCRIBED) + WDS 0x0022 DISCONNECTED indication
 		 *    so CommCenter backs off cleanly instead of spin-retrying 250x/s! */
-		if (fMode < kIOQcomBbModeFullData) {
+		if (!isFullDataEnabled()) {
 			if (r.service == kIOQcomQmuxSvcWda && msg == kIOQcomWdaSetDataFormat) {
 				fWdsBindLocalOk++;
 				const uint8_t wdaOkTlvs[] = {
@@ -2079,7 +2174,20 @@ IOQcomBaseband::handleChannelWrite(uint32_t chIdx, const uint8_t *data, uint32_t
 				fTlvsStripped += stripped;
 			}
 		}
-		if (r.service == kIOQcomQmuxSvcWds || r.service == kIOQcomQmuxSvcQos ||
+		if (r.service == kIOQcomQmuxSvcWda && msg == kIOQcomWdaSetDataFormat) {
+			uint8_t *wdaDst = (sdu == fFixScratch) ? fOutScratch : fFixScratch;
+			const uint32_t wdaCap = (sdu == fFixScratch) ? kIOQcomBbFrameMax : kIOQcomBbFixScratchSize;
+			const uint32_t wlen = ioQcomBbSanitizeWdaSetDataFormat(r.service, sdu, slen,
+			    wdaDst, wdaCap);
+			if (wlen > 0u) {
+				if (wdaDst != fFixScratch && wlen <= kIOQcomBbFixScratchSize) {
+					memcpy(fFixScratch, wdaDst, wlen);
+				}
+				sdu = fFixScratch;
+				slen = wlen;
+				fEndpointFixes++;
+			}
+		} else if (r.service == kIOQcomQmuxSvcWds || r.service == kIOQcomQmuxSvcQos ||
 		    r.service == kIOQcomQmuxSvcWda) {
 			/* Use fOutScratch as temporary destination when sdu already aliases fFixScratch. */
 			uint8_t *epDst = (sdu == fFixScratch) ? fOutScratch : fFixScratch;
@@ -2124,6 +2232,8 @@ IOQcomBaseband::handleChannelWrite(uint32_t chIdx, const uint8_t *data, uint32_t
 
 		if (r.service == kIOQcomQmuxSvcUim) {
 			handleUimSniffRequestLocked(r.localPort, ioQcomQmuxRd16(sdu + 1), sdu, slen);
+		} else if (r.service == kIOQcomQmuxSvcWds && isFullDataEnabled()) {
+			observeWdsLocked(r.localPort, (uint8_t)qmuxCh, r.cid, sdu, slen, NULL);
 		}
 
 		/* Track in 8s pending guard; if table full, answer immediately with QMI_ERR_INTERNAL. */
@@ -2185,12 +2295,18 @@ IOQcomBaseband::onModemSsrBeforeShutdown(void)
 	fPostRegClamped = false;
 	fLastClampMs = 0u;
 	fClampAttempts = 0u;
+	if (fPdpClients) {
+		memset(fPdpClients, 0, kIOQcomQmuxMaxClients * sizeof(IOQcomBbPdpClient));
+	}
 	ioQcomQmuxClearNodeServers(fQmux, 0u);
 	(void)ioQcomQmuxResetHostClients(fQmux);
 	ioQcomBbPendInit(fPending);
 	flushChannelLocked(kIOQcomBbChQmux1);
 	flushChannelLocked(kIOQcomBbChQmux2);
 	IOLockUnlock(fLock);
+#if !defined(SWEET_BB_HOST_TEST)
+	sweet_pdp_net_reset_all();
+#endif
 	SWEET_LOG_INFO("SWEET BB: planID=B1 phase=ssr-sync stage=before-shut resets=%u\n", fSsrResets);
 }
 

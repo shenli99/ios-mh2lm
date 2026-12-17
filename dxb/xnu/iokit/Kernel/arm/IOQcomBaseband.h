@@ -37,6 +37,7 @@
 #include "IOQcomBasebandSahara.h"
 #include "IOQcomBasebandQmux.h"
 #include "IOQcomBasebandData.h"
+#include "IOQcomBasebandPdp.h"
 #include "IOQcomBasebandPending.h"
 
 enum : uint32_t {
@@ -190,6 +191,10 @@ protected:
 	void handleUimSniffResponseLocked(uint32_t localPort, uint16_t txn, const uint8_t *sdu, uint32_t len);
 	void recordQmiResponseErrLocked(uint8_t svc, const uint8_t *sdu, uint32_t len);
 	void sendBspActivationIndLocked(void);
+	bool isFullDataEnabled(void) const;
+	void observeWdsLocked(uint32_t localPort, uint8_t qmuxCh, uint8_t cid,
+	         const uint8_t *sdu, uint32_t len, bool *changedOut);
+	void updatePdpInterfaces(void);
 	uint32_t nowMs(void);
 
 	static bool qrtrReadyCb(void *ctx, IOQcomQRTR *qrtr);
@@ -235,6 +240,7 @@ protected:
 	uint8_t                *fOutScratch; /* kIOQcomBbFrameMax, guarded by fLock */
 	uint8_t                *fFixScratch; /* 2048 B, guarded by fLock */
 	PortCtx                *fPortCtxs;   /* kIOQcomQmuxMaxClients + kIOQcomNasMuxSubs */
+	IOQcomBbPdpClient      *fPdpClients; /* kIOQcomQmuxMaxClients, guarded by fLock */
 
 	IOQcomBbControlState    fControl;
 

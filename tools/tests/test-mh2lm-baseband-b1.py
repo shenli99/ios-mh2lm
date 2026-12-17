@@ -848,7 +848,8 @@ def build_and_run(td: Path, overrides: dict, tag: str) -> int:
     for fn in ("IOQcomServiceReady.h", "IOQcomQRTR.h", "IOQcomQRTR.cpp",
                "IOQcomBasebandControl.h", "IOQcomBasebandSahara.h",
                "IOQcomBasebandQmux.h", "IOQcomBasebandData.h",
-               "IOQcomBasebandPending.h", "IOQcomBaseband.h", "IOQcomBaseband.cpp"):
+               "IOQcomBasebandPdp.h", "IOQcomBasebandPending.h",
+               "IOQcomBaseband.h", "IOQcomBaseband.cpp"):
         (sarm / fn).write_text(overrides.get(fn, (arm / fn).read_text()))
     (td / "harness.cpp").write_text(HARNESS)
     exe = td / f"test_{tag}"
@@ -903,8 +904,8 @@ with tempfile.TemporaryDirectory(prefix="bb-b1-") as tmp:
          {"IOQcomBasebandData.h": data_h.replace("tlvType = 0x10u; allowInsert = true;", "tlvType = 0x10u; allowInsert = false;", 1)}),
         ("M12_skip_wds_sweetbb2_gate",
          {"IOQcomBaseband.cpp": bb_cpp.replace(
-             "if (fMode < kIOQcomBbModeFullData) {",
-             "if (false && fMode < kIOQcomBbModeFullData) {")}),
+             "if (!isFullDataEnabled()) {",
+             "if (false && !isFullDataEnabled()) {")}),
         ("M13_skip_apple_tlv_strip",
          {"IOQcomBasebandQmux.h": qmux_h.replace("if (ioQcomBbIsAppleVendorTlv(service, msgId, t)) {", "if (false && ioQcomBbIsAppleVendorTlv(service, msgId, t)) {")}),
         ("M14_skip_empty_nas03_local_ok",

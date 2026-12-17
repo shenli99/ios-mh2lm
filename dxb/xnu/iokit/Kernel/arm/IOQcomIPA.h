@@ -96,6 +96,12 @@ struct IOQcomIpaSnapshot {
 	uint32_t ipaIrqCount;
 	uint32_t gsiIrqCount;
 	uint32_t rxDrainPkts;
+	uint64_t txDataPkts;
+	uint64_t txDataBytes;
+	uint64_t txDataDrops;
+	uint64_t rxDataPkts;
+	uint64_t rxDataBytes;
+	uint32_t rxBadFrames;
 	uint32_t errCount;
 	uint32_t qmiIndReg;
 	uint32_t qmiInitDriverOk;
@@ -132,15 +138,24 @@ public:
 	/* Called on MPSS SSR or platform shutdown after MPSS stops. */
 	void     notifyModemStopped(bool ssr);
 
+	/* B4 cellular data plane (QMAP v1 over GSI v2.0 AP_MODEM_TX/RX). */
+	bool     isDataPlaneReady(void) const;
+	IOReturn transmitPacket(uint8_t muxId, const uint8_t *ipPkt, uint32_t ipLen);
+
 	void     copySnapshot(IOQcomIpaSnapshot *out);
 
 private:
-	static constexpr uint32_t kRxDrainSlotsPerChan = 16u;
-	static constexpr uint32_t kRxDrainBufSize      = 4096u;
+	static constexpr uint32_t kLanRxSlots          = 8u;
+	static constexpr uint32_t kModemRxSlots        = 32u;
+	static constexpr uint32_t kRxDataBufSize       = 16384u; /* 16 KiB = 1 XNU page for QMAP DL aggr */
+	static constexpr uint32_t kModemTxPages        = 8u;     /* 8 * 16 KiB = 64 * 2 KiB TX slots */
+	static constexpr uint32_t kModemTxSlotBytes    = 2048u;
+	static constexpr uint32_t kModemTxSlots        = 64u;
 	static constexpr uint32_t kQmiScratchBytes     = 1024u;
 
 	IOService          *fProvider;
 	IOLock             *fLock;
+	IOLock             *fTxLock;
 	IOSimpleLock       *fWaitLock;
 	uint32_t            fMode;
 	bool                fReady;
@@ -209,6 +224,12 @@ private:
 	uint32_t            fGsiMaxEv;
 	uint32_t            fImmCmdsOk;
 	uint32_t            fRxDrainPkts;
+	uint64_t            fTxDataPkts;
+	uint64_t            fTxDataBytes;
+	uint64_t            fTxDataDrops;
+	uint64_t            fRxDataPkts;
+	uint64_t            fRxDataBytes;
+	uint32_t            fRxBadFrames;
 	uint32_t            fErrCount;
 	IOReturn            fLastError;
 
@@ -216,8 +237,10 @@ private:
 	IOQcomIpaDmaBuf     fTableBuf;     /* 4 KiB: zero rule + bitmap + 15 route ptrs */
 	IOQcomIpaDmaBuf     fZeroBuf;      /* 4 KiB: zero buffer for HDR_INIT_LOCAL */
 	IOQcomIpaDmaBuf     fCmdScratch;   /* 4 KiB: immediate command payload staging */
-	IOQcomIpaDmaBuf     fLanRxBufs[kRxDrainSlotsPerChan];
-	IOQcomIpaDmaBuf     fModemRxBufs[kRxDrainSlotsPerChan];
+	IOQcomIpaDmaBuf     fLanRxBufs[kLanRxSlots];
+	IOQcomIpaDmaBuf     fModemRxBufs[kModemRxSlots];
+	IOQcomIpaDmaBuf     fModemTxPages[kModemTxPages];
+	bool                fPdpTxRegistered;
 
 	/* Bidirectional QMI IPA (0x31:0x0101 <-> 0x31:0x0201), DPM (0x2F), WDA (0x1A). */
 	IOQcomQmiServer     fIpaServer;
@@ -276,6 +299,8 @@ private:
 	IOReturn startApChannel(uint32_t idx);
 	void     programEndpoint(uint32_t idx);
 	IOReturn postRxDrainBuffers(uint32_t idx);
+	IOReturn allocModemTxPool(void);
+	void     reclaimModemTxLocked(void);
 	IOReturn waitGsiChIrq(uint32_t chId, uint32_t timeoutMs);
 	IOReturn waitGsiEvIrq(uint32_t evId, uint32_t timeoutMs);
 	IOReturn submitImmediateCmd(const char *tag, uint16_t opcode,
@@ -302,6 +327,8 @@ private:
 	static void handshakeWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 	static void rxDrainWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 	static void ucWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
+	static void qmapRxTrampoline(void *ctx, uint8_t muxId, const uint8_t *ipPkt, uint32_t ipLen);
+	static int  pdpTxTrampoline(void *ctx, uint8_t muxId, const uint8_t *ipPkt, uint32_t ipLen);
 
 	void     runQmiHandshake(void);
 	void     runRxDrain(void);
