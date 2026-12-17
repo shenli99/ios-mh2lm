@@ -238,6 +238,9 @@ public:
 	    uint32_t readyTimeoutMs = kIOQcomPilDefaultReadyMs,
 	    bool allowSsrOverride = false);
 
+	/* B3: Dry-run & authenticate SM8150 ipa_fws (PAS 15 @ LG G8X 0x99900000/64 KiB). */
+	IOReturn bootIpaFirmware(void);
+
 	/* Clean PAS shutdown (enforces mandatory SMP2P DSP_STOP -> STOP_ACK fence unless alreadyCrashed). */
 	IOReturn shutdownSubsystem(uint32_t subsysIdx,
 	    uint32_t stopTimeoutMs = kIOQcomPilDefaultStopMs,

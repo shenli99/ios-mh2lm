@@ -66,7 +66,7 @@ struct RPMhRequest {
 };
 enum { Attach, Detach, Info, Vote, Query, Shutdown, DisplayInfo, DisplayVote, DisplayQuery,
  BCMInfo, RegisterVote, RegisterQuery, PanelVote, PanelCancel, Cancel, Withdraw,
- ClockResource, ClockVote, ClockQuery, ClockWithdraw, ClockInvalidate, CxFloorVote, ArcNamedFloor, VrmNamedRail, ArcTable, BcmMeta, BcmMetaByName };
+ ClockResource, ClockVote, ClockQuery, ClockWithdraw, ClockInvalidate, CxFloorVote, ArcNamedFloor, VrmNamedRail, BcmNamedVote, ArcTable, BcmMeta, BcmMetaByName };
 
 /* C3-06: the request names where a withdrawal reports what it did. */
 
@@ -1330,9 +1330,17 @@ SweetRPMh::validate(const SweetAppsRequest &request)
  case SweetAppsRequestArcNamedFloor: {
   uint32_t address=(uint32_t)request.param[0];
   unsigned level=(unsigned)request.param[1];
-  if (!address || (address>>16)!=3u) return kIOReturnBadArgument;
-  if (level>=16u) return kIOReturnBadArgument;
-  return kIOReturnSuccess; }
+  unsigned slave=(address >> 16);
+  if (!address) return kIOReturnBadArgument;
+  if (slave==3u) {
+   if (level>=16u) return kIOReturnBadArgument;
+   return kIOReturnSuccess;
+  }
+  if (slave==5u) {
+   if ((address & 3u)!=0u || (level & 0x80000000u)!=0u) return kIOReturnBadArgument;
+   return kIOReturnSuccess;
+  }
+  return kIOReturnBadArgument; }
  case SweetAppsRequestVrmNamedRail: {
   uint32_t address=(uint32_t)request.param[0];
   uint64_t packed=request.param[1];
@@ -3633,6 +3641,49 @@ IOReturn SweetRPMh::action(OSObject *owner,void *arg,void *,void *,void *)
    if (result==kIOReturnSuccess) *r.idOut=self->fClients[i].clockStatus.token;
    return result;
   }
+  if (r.op==BcmNamedVote) {
+   static const char *const kAllowedIpaBcm[] = {
+    "IP0","SH5","SH2","SN15","SN3","SN11","SN1","SN0","SH0","MC0","ACV"
+   };
+   const char *name=r.clockName;
+   if (!name || !*name) return kIOReturnBadArgument;
+   bool allowed=false;
+   for (unsigned k=0;k<11u;++k) {
+    if (strcmp(name,kAllowedIpaBcm[k])==0) { allowed=true; break; }
+   }
+   if (!allowed) return kIOReturnNotPermitted;
+   if (!self->fDB) return kIOReturnNotReady;
+   uint32_t key[2]={0,0};
+   unsigned len=0;
+   while (name[len] && len<8u) {
+    key[len/4u]|=(uint32_t)(uint8_t)name[len] << (8u*(len%4u));
+    ++len;
+   }
+   uint32_t foundAddr=0; unsigned matches=0;
+   for (unsigned s=0;s<8u;++s) {
+    uint32_t h=8u+16u*s; unsigned slave=self->db16(h);
+    if (!slave) break;
+    uint32_t entries=DBHeader+self->db16(h+2u), aux=DBHeader+self->db16(h+4u);
+    unsigned count=self->db16(h+6u);
+    if (slave<3u || slave>5u || (entries&3u) || !self->range(entries,count*DBEntry) || !self->range(aux,0))
+     return kIOReturnNotReady;
+    for (unsigned j=0;j<count;++j) {
+     uint32_t e=entries+j*DBEntry;
+     if (self->read(self->fDB,e)!=key[0] || self->read(self->fDB,e+4u)!=key[1]) continue;
+     uint32_t address=self->read(self->fDB,e+16u);
+     if (slave!=5u || (address>>16)!=5u || (address&3u)) return kIOReturnUnsupported;
+     foundAddr=address; ++matches;
+    }
+   }
+   if (matches!=1u || !foundAddr) return matches ? kIOReturnNotReady : kIOReturnNotFound;
+   uint32_t voteX=(r.clockValue >> 14) & 0x3fffu;
+   uint32_t voteY=r.clockValue & 0x3fffu;
+   bool en=(r.clockClass!=0u);
+   uint32_t data=(1u << 30) | ((en ? 1u : 0u) << 29) | (voteX << 14) | voteY;
+   IOReturn result=self->beginArcNamedFloor(i,foundAddr,data);
+   if (result==kIOReturnSuccess) *r.idOut=self->fClients[i].clockStatus.token;
+   return result;
+  }
   if (r.op==RegisterQuery) {
    if (!r.token || self->fClients[i].registerStatus.token!=r.token) return kIOReturnNotFound;
    *r.registerStatus=self->fClients[i].registerStatus; return kIOReturnSuccess;
@@ -3731,6 +3782,8 @@ IOReturn SweetRPMh::requestArcFloorByName(uint64_t id,const char *name,unsigned 
 { if (!name || !*name || !token) return kIOReturnBadArgument; *token=0; if (cached) *cached=false; RPMhRequest r={}; r.op=ArcNamedFloor; r.client=id; r.clockName=name; r.clockValue=minRawLevel; r.idOut=token; r.cachedOut=cached; return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
 IOReturn SweetRPMh::requestVrmRailByName(uint64_t id,const char *name,unsigned voltageMv,unsigned mode,bool enable,uint64_t *token)
 { if (!name || !*name || !token) return kIOReturnBadArgument; *token=0; RPMhRequest r={}; r.op=VrmNamedRail; r.client=id; r.clockName=name; r.clockValue=(voltageMv & 0xffffu)|((mode & 0xffu)<<16); r.clockClass=enable ? 1u : 0u; r.idOut=token; return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
+IOReturn SweetRPMh::requestBcmVoteByName(uint64_t id,const char *name,uint32_t voteX,uint32_t voteY,bool enable,uint64_t *token)
+{ if (!name || !*name || !token) return kIOReturnBadArgument; *token=0; RPMhRequest r={}; r.op=BcmNamedVote; r.client=id; r.clockName=name; r.clockValue=((voteX & 0x3fffu) << 14) | (voteY & 0x3fffu); r.clockClass=enable ? 1u : 0u; r.idOut=token; return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
 IOReturn SweetRPMh::copyDisplayPowerStatus(uint64_t id,uint64_t token,SweetDisplayPowerStatus *status)
 { if (!status) return kIOReturnBadArgument; RPMhRequest r={}; r.op=DisplayQuery; r.client=id; r.token=token; r.displayStatus=status; return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
 IOReturn SweetRPMh::copyBCMInfo(SweetDisplayBCM bcm,SweetBCMInfo *info)

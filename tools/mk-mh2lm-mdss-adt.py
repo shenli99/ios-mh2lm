@@ -46,7 +46,7 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
             rpmh_queue_selftest=False, rpmh_queue_cancel=False,
             rpmh_transaction_query=False, rpmh_command_group=False,
             rpmhcc=False, display_rsc_channel=False,
-            display_rsc_executor=False, qupv3_2=False, baseband=False):
+            display_rsc_executor=False, qupv3_2=False, baseband=False, ipa=False):
     # C6-01 names the same physical page the display node already reaches. A page
     # described as 0x3000 in one node and 0x20000 in the other would make the two
     # descriptions of one block disagree, so the wider extent is requested too -
@@ -769,6 +769,41 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
             root.children.append(make_bb_node())
         if not any(n.name == 'baseband' for n in arm.children):
             arm.children.append(make_bb_node())
+    if ipa:
+        # B3: SM8150 IPA v4.1 + GSI v2.0 node with LG G8X (mh2lm) exact regions:
+        #   reg[0] ipa-reg    = 0x01E40000 / 0x7000
+        #   reg[1] ipa-shared = 0x01E47000 / 0x4000 (HW reports 0x2800 = 10 KiB)
+        #   reg[2] gsi        = 0x01E04000 / 0x28000 (EE=0 at +0x1C000..0x1FFFF)
+        #   interrupts        = INTID 343 (SPI 311, EDGE_RISING), INTID 464 (SPI 432, LEVEL_HIGH)
+        #   LG G8X carveouts  = ipa_fws 0x99900000/0x10000, ipa_gsi 0x99910000/0x5000,
+        #                       imem 0x146BD000/0x2000, apps_smmu SIDs 0x520 (AP) / 0x522 (uC)
+        # Opt-in under --ipa so ADT_DISPCC stays bit-exact.
+        if not any(n.name == 'ipa' for n in arm.children):
+            ipa_node = adt.Node()
+            ipa_node.props = [
+                ('name', 0, b'ipa\0'),
+                ('compatible', 0, b'qcom,sm8150-ipa\0'),
+                ('reg', 0, encode((
+                    (0x01e40000, 0x00007000),
+                    (0x01e47000, 0x00004000),
+                    (0x01e04000, 0x00028000),
+                ))),
+                ('ipa-fw-region', 0, struct.pack('<2Q', 0x99900000, 0x00010000)),
+                ('ipa-gsi-region', 0, struct.pack('<2Q', 0x99910000, 0x00005000)),
+                ('ipa-imem-region', 0, struct.pack('<2Q', 0x146bd000, 0x00002000)),
+                ('ipa-smmu-sids', 0, struct.pack('<2I', 0x520, 0x522)),
+                ('ipa-iova-range', 0, struct.pack('<2Q', 0x20000000, 0x40000000)),
+                ('sweet,ipa-abi', 0, struct.pack('<I', 1)),
+            ]
+            ph = gic_phandle()
+            if ph:
+                ipa_node.props.extend([
+                    ('interrupt-parent', 0, struct.pack('<I', ph)),
+                    ('interrupts', 0, struct.pack('<6I',
+                                                  343, 0, 1,
+                                                  464, 0, 4)),
+                ])
+            arm.children.append(ipa_node)
     return adt.serialize(root)
 
 
@@ -805,6 +840,7 @@ if __name__ == '__main__':
     parser.add_argument('--display-rsc-executor', action='store_true', help='C6-13: hand display RSC/TCS/wrapper & INTID 161 execution ownership to display-rsc-channel (4th GIC range, sweet,rsc-executor=1) and set sweet,display-noc-delegated=1 on mdss; requires --display-rsc-channel and --display-noc')
     parser.add_argument('--qupv3-2', action='store_true', help='Q2/Q3: append /arm-io/qupv3-2 wrapper (0x00cc0000) and child se17-i2c (0x00c80000, 400 kHz, gpio55/56 func=1, GPII 1)')
     parser.add_argument('--baseband', action='store_true', help='B2: append /baseband and /arm-io/baseband (baseband,n41, class=3, D22AP config) for stock CommCenter')
+    parser.add_argument('--ipa', action='store_true', help='B3: append /arm-io/ipa (qcom,sm8150-ipa) with LG G8X IPA v4.1 / GSI v2.0 regions, SPIs 311/432, and SMMU SIDs 0x520/0x522')
     parser.add_argument('source', type=Path)
     parser.add_argument('destination', type=Path)
     args = parser.parse_args()
@@ -818,4 +854,4 @@ if __name__ == '__main__':
                       args.rpmh_queue_selftest, args.rpmh_queue_cancel,
                       args.rpmh_transaction_query, args.rpmh_command_group,
                       args.rpmhcc, args.display_rsc_channel,
-                      args.display_rsc_executor, args.qupv3_2, args.baseband))
+                      args.display_rsc_executor, args.qupv3_2, args.baseband, args.ipa))

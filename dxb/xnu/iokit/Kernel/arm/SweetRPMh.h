@@ -689,6 +689,10 @@ public:
   * ldoa1/ldoa7/ldoc2/ldoc11; ldoc10 and display rails are explicitly refused). */
  IOReturn requestVrmRailByName(uint64_t id,const char *name,unsigned voltageMv,
      unsigned mode,bool enable,uint64_t *token);
+ /* Single-writer named BCM vote for SM8150 IPA v4.1 (strictly allowlisted to
+  * IP0/SH5/SH2/SN15/SN3/SN11/SN1/SN0/SH0/MC0/ACV; CN0 uses requestRegisterBandwidth). */
+ IOReturn requestBcmVoteByName(uint64_t id,const char *name,uint32_t voteX,
+     uint32_t voteY,bool enable,uint64_t *token);
  /* CN0 config path uses apps RSC; pixel data must use display RSC instead.
   * Same client/gate/completion engine. Bytes/sec, no raw BCM bitfields. */
  IOReturn requestRegisterBandwidth(uint64_t,uint64_t,uint64_t *);

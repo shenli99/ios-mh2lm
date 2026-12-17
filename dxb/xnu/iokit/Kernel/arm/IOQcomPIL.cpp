@@ -30,6 +30,7 @@ extern "C" void sweet_log_flush_now(void);
 #include "IOQcomICNSS.h"
 #include "IOQcomBasebandProbe.h"
 #include "IOQcomBaseband.h"
+#include "IOQcomIPA.h"
 #include "IOQcomModemServices.h"
 #include "TLMMGPIOController.h"
 #include "../../../bsd/dev/sweet_spmi.h"
@@ -2588,6 +2589,10 @@ IOQcomPIL::runModemSsrWork(void)
 		(void)ms->onModemSsrReset(0u);
 		ms->release();
 	}
+	if (IOQcomIPA *ipa = IOQcomIPA::copyController()) {
+		ipa->notifyModemStopped(true);
+		ipa->release();
+	}
 #endif
 
 	sendAdspSysmon(3u /* AFTER_SHUTDOWN */, "after-shut");
@@ -3510,6 +3515,17 @@ IOQcomPIL::runDryRunWork(void)
 #endif
 				if (p3Up && waitForBootDeps(kIOQcomPilSubsysModem) &&
 				    !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+#if !defined(SWEET_PIL_HOST_TEST)
+					if (IOQcomIPA::bootMode() >= 1u) {
+						IOQcomIPA *ipa = IOQcomIPA::copyController();
+						if (ipa) {
+							IOReturn iparc = ipa->prepareBeforeModemBoot(this);
+							SWEET_LOG_INFO(
+							    "SWEET PIL: planID=B3 phase=pre-modem-ipa result=%d\n", iparc);
+							ipa->release();
+						}
+					}
+#endif
 					IOReturn mrc = bootSubsystem(kIOQcomPilSubsysModem, kIOQcomPilMpssReadyMs);
 					SWEET_LOG_INFO(
 					    "SWEET PIL: planID=P4 phase=ready subsys=modem result=%d mode=%u\n",
@@ -3531,13 +3547,41 @@ IOQcomPIL::runDryRunWork(void)
 	}
 }
 
+IOReturn
+IOQcomPIL::bootIpaFirmware(void)
+{
+	IOQcomPilDryRunReport rep = {};
+	IOReturn drc = dryRunSubsystem(kIOQcomPilSubsysIpaFws, &rep);
+	SWEET_LOG_INFO(
+	    "SWEET PIL: planID=B3 phase=ipa-dryrun pas=%u elf=%u rel=%u segs=%u(%u) span=%#llx carve=%#llx/%#llx ok=%u rc=%d\n",
+	    kIOQcomPasIpa, (unsigned)rep.elfClass, (unsigned)rep.relocatable,
+	    rep.loadSegCount, rep.segFilesChecked,
+	    (unsigned long long)rep.memSpan,
+	    (unsigned long long)kPilSubsysTable[kIOQcomPilSubsysIpaFws].carveBase,
+	    (unsigned long long)kPilSubsysTable[kIOQcomPilSubsysIpaFws].carveSize,
+	    rep.ok ? 1u : 0u, drc);
+	if (drc != kIOReturnSuccess || !rep.ok) {
+		return (drc == kIOReturnSuccess) ? kIOReturnIOError : drc;
+	}
+	return bootSubsystem(kIOQcomPilSubsysIpaFws, 0u, false);
+}
+
 void
 IOQcomPIL::shutdownAllBooted(uint32_t stopTimeoutMs)
 {
 	if (!fLock) return;
-	/* Shut down in reverse order (modem before adsp) so MPSS stops before ADSP. */
-	for (int32_t idx = (int32_t)kIOQcomPilSubsysCount - 1; idx >= 0; --idx) {
-		const uint32_t i = (uint32_t)idx;
+	/* Explicit reverse dependency order: stop modem (PAS 4) BEFORE ipa_fws (PAS 15)
+	 * and adsp (PAS 1) so MPSS never accesses unauthenticated IPA/GSI or dead ADSP. */
+	static const uint32_t kShutdownOrder[kIOQcomPilSubsysCount] = {
+		kIOQcomPilSubsysCdsp,
+		kIOQcomPilSubsysSlpi,
+		kIOQcomPilSubsysModem,
+		kIOQcomPilSubsysVenus,
+		kIOQcomPilSubsysIpaFws,
+		kIOQcomPilSubsysAdsp,
+	};
+	for (uint32_t ord = 0u; ord < kIOQcomPilSubsysCount; ++ord) {
+		const uint32_t i = kShutdownOrder[ord];
 		IOLockLock(fLock);
 		bool isUp = fStates[i].booted;
 		IOLockUnlock(fLock);

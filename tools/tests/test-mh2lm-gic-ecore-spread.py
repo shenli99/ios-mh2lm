@@ -78,6 +78,17 @@ static void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *l, IOInterruptState 
 static IOLock *IOLockAlloc() { return new IOLock(); }
 static void IOLockFree(IOLock *l) { delete l; }
 
+struct thread_call { void (*fn)(void *, void *); void *p0; };
+using thread_call_t = struct thread_call *;
+using thread_call_param_t = void *;
+using thread_call_func_t = void (*)(void *, void *);
+static thread_call_t thread_call_allocate(thread_call_func_t fn, thread_call_param_t p0) {
+    auto *c = new thread_call(); c->fn = fn; c->p0 = p0; return c;
+}
+static void thread_call_enter(thread_call_t c) { if (c && c->fn) c->fn(c->p0, nullptr); }
+static void thread_call_cancel_wait(thread_call_t) {}
+static void thread_call_free(thread_call_t c) { delete c; }
+
 #define IONewZero(T, N) (new T[N]())
 #define IODelete(P, T, N) (delete[] (P))
 
@@ -341,6 +352,7 @@ private:
         '#include "GenericInterruptController.h"',
         "#include <IOKit/IOLib.h>",
         "#include <kern/cpu_number.h>",
+        "#include <kern/thread_call.h>",
         "#include <mach/vm_param.h>",
         "#include <machine/machine_routines.h>",
         "#include <pexpert/pexpert.h>",

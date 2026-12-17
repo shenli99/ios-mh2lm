@@ -199,6 +199,7 @@ private:
 	void maskSPI(int intid);
 	void unmaskSPI(int intid);
 	void straySPI(int intid);
+	static void strayLogWork(void *p0, void *p1);
 
 	vm_offset_t           fGICD;
 	vm_size_t             fGICDSize;
@@ -222,6 +223,9 @@ private:
 	uint8_t              *fIntidTarget;
 	uint64_t              fCpuHits[8];
 	Statistics            fStats;
+	struct thread_call   *fStrayLogCall;
+	int                   fStrayLogIntid;
+	uint32_t              fStrayLogCount;
 
 	static GenericInterruptController *sInstance;
 };

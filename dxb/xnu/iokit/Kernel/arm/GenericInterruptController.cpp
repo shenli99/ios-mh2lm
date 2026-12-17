@@ -50,6 +50,7 @@
 
 #include <IOKit/IOLib.h>
 #include <kern/cpu_number.h>
+#include <kern/thread_call.h>
 #include <mach/vm_param.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
@@ -572,6 +573,22 @@ GenericInterruptController::programSpec(int intid, const SourceSpec *spec)
  * that simply has not migrated yet.
  */
 void
+GenericInterruptController::strayLogWork(void *p0, void *p1)
+{
+	(void)p1;
+	GenericInterruptController *self = (GenericInterruptController *)p0;
+	if (!self) {
+		return;
+	}
+	int intid = __atomic_exchange_n(&self->fStrayLogIntid, 0, __ATOMIC_ACQ_REL);
+	uint32_t seen = __atomic_load_n(&self->fStrayLogCount, __ATOMIC_ACQUIRE);
+	if (intid >= GIC_INTID_SPI_FIRST) {
+		SWEET_LOG_ERROR("SWEET GIC: intid %d has no handler (%u)%s\n",
+		    intid, seen, self->fMaskStraySPIs ? "; masked" : "");
+	}
+}
+
+void
 GenericInterruptController::straySPI(int intid)
 {
 	uint32_t seen;
@@ -582,17 +599,18 @@ GenericInterruptController::straySPI(int intid)
 
 	seen = (uint32_t)__atomic_add_fetch(&fStray[intid], 1u, __ATOMIC_RELAXED);
 
-	/*
-	 * One line per stray INTID, then every 1024th: this runs in interrupt
-	 * context and a console write costs milliseconds.
-	 */
-	if (seen == 1u || (seen % 1024u) == 0u) {
-		SWEET_LOG_ERROR("SWEET GIC: intid %d has no handler (%u)%s\n",
-		    intid, seen, fMaskStraySPIs ? "; masked" : "");
-	}
-
 	if (fMaskStraySPIs) {
 		maskSPI(intid);
+	}
+
+	/*
+	 * Defer console logging to thread context: XNU DEVELOPMENT panics on
+	 * console I/O from interrupt-disabled context (@serial_console.c:160).
+	 */
+	if ((seen == 1u || (seen % 1024u) == 0u) && fStrayLogCall) {
+		__atomic_store_n(&fStrayLogCount, seen, __ATOMIC_RELEASE);
+		__atomic_store_n(&fStrayLogIntid, intid, __ATOMIC_RELEASE);
+		thread_call_enter(fStrayLogCall);
 	}
 }
 
@@ -1175,6 +1193,9 @@ GenericInterruptController::allocateTables(void)
 	fStats.handled = 0;
 	fStats.spurious = 0;
 	fStats.stray = 0;
+	fStrayLogCall = NULL;
+	fStrayLogIntid = 0;
+	fStrayLogCount = 0;
 	for (unsigned int i = 0; i < 8u; i++) {
 		fCpuHits[i] = 0ULL;
 	}
@@ -1192,8 +1213,10 @@ GenericInterruptController::allocateTables(void)
 	fStray = IONewZero(uint32_t, GIC_VECTOR_COUNT);
 	fIntidTarget = IONewZero(uint8_t, GIC_VECTOR_COUNT);
 	controllerLock = IOSimpleLockAlloc();
+	fStrayLogCall = thread_call_allocate(&GenericInterruptController::strayLogWork,
+	    (thread_call_param_t)this);
 	if (!vectors || !fSpecData || !fSpecNub || !fHits || !fStray ||
-	    !fIntidTarget || !controllerLock) {
+	    !fIntidTarget || !controllerLock || !fStrayLogCall) {
 		return false;
 	}
 	SWEET_LOG_INFO("SWEET GIC: controller lock %p\n", controllerLock);
@@ -1246,6 +1269,11 @@ GenericInterruptController::free(void)
 	if (controllerLock) {
 		IOSimpleLockFree(controllerLock);
 		controllerLock = NULL;
+	}
+	if (fStrayLogCall) {
+		thread_call_cancel_wait(fStrayLogCall);
+		thread_call_free(fStrayLogCall);
+		fStrayLogCall = NULL;
 	}
 
 	super::free();
