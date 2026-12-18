@@ -52,10 +52,14 @@ enum : uint32_t {
 	kIOQcomNasMuxPendMax  = 64u,
 
 	/* Local/Apple private services. */
-	kIOQcomQmuxSvcWds  = 0x01u,
-	kIOQcomQmuxSvcNas  = 0x03u,
-	kIOQcomQmuxSvcRfs  = 0x2cu,
-	kIOQcomQmuxSvcBsp  = 0xe2u,
+	kIOQcomQmuxSvcWds    = 0x01u,
+	kIOQcomQmuxSvcNas    = 0x03u,
+	kIOQcomQmuxSvcWms    = 0x05u,
+	kIOQcomQmuxSvcVoice  = 0x09u,
+	kIOQcomQmuxSvcImsRtp = 0x28u,
+	kIOQcomQmuxSvcRfs    = 0x2cu,
+	kIOQcomQmuxSvcAudio  = 0xe1u,
+	kIOQcomQmuxSvcBsp    = 0xe2u,
 };
 
 struct IOQcomQmuxServer {
@@ -94,6 +98,7 @@ struct IOQcomQmuxBridge {
 	uint32_t ctlOther;
 	uint32_t dropped;
 	uint32_t nextSlot;
+	uint8_t  imsRtpEnabled; /* B6: expose IMSRTP (0x28) as local private service when != 0 */
 
 	/* NAS multiplexer state (all host NAS clients -> 2 upstream QRTR ports). */
 	uint8_t  nasSub[kIOQcomQmuxMaxClients];
@@ -148,6 +153,13 @@ ioQcomQmuxIsPrivateService(uint32_t service)
 {
 	/* Apple private services (AUDIO 0xe1..SFT 0xea) + Apple AP RFS (0x2c). */
 	return (service >= 0xe1u && service <= 0xeau) || (service == kIOQcomQmuxSvcRfs);
+}
+
+static inline bool
+ioQcomQmuxIsPrivateForBridge(const IOQcomQmuxBridge *b, uint32_t service)
+{
+	return ioQcomQmuxIsPrivateService(service) ||
+	    (b != nullptr && b->imsRtpEnabled != 0u && service == kIOQcomQmuxSvcImsRtp);
 }
 
 static inline bool
@@ -231,7 +243,7 @@ ioQcomQmuxClientAlloc(IOQcomQmuxBridge *b, uint32_t channel, uint32_t service)
 {
 	if (!b || channel > kIOQcomQmuxInternal || service == 0u || service > 0xffu) return -1;
 	int32_t slot = -1;
-	const bool isPriv = ioQcomQmuxIsPrivateService(service);
+	const bool isPriv = ioQcomQmuxIsPrivateForBridge(b, service);
 
 	/* Reuse a pooled QRTR port of the same service first to avoid exhausting modem clients. */
 	if (!isPriv && channel != kIOQcomQmuxInternal) {
@@ -390,7 +402,7 @@ ioQcomQmuxHandleCtl(IOQcomQmuxBridge *b, uint32_t channel, const uint8_t *s, uin
 			break;
 		}
 		const uint32_t svc = v[0];
-		if (svc == 0u || (!ioQcomQmuxIsPrivateService(svc) && !ioQcomQmuxServerFind(b, svc))) {
+		if (svc == 0u || (!ioQcomQmuxIsPrivateForBridge(b, svc) && !ioQcomQmuxServerFind(b, svc))) {
 			r.len = ioQcomQmuxBuildCtlAnswer(out, room, txn, id, kIOQcomQmuxErrInvalidService, nullptr, 0u);
 			break;
 		}
@@ -454,6 +466,12 @@ ioQcomQmuxHandleCtl(IOQcomQmuxBridge *b, uint32_t channel, const uint8_t *s, uin
 		if (count < 47u && !ioQcomQmuxServerFind(b, kIOQcomQmuxSvcRfs)) {
 			uint8_t *e = list + 1u + 5u * count++;
 			e[0] = (uint8_t)kIOQcomQmuxSvcRfs;
+			ioQcomQmuxWr16(e + 1, 1u);
+			ioQcomQmuxWr16(e + 3, 0u);
+		}
+		if (b->imsRtpEnabled != 0u && count < 48u && !ioQcomQmuxServerFind(b, kIOQcomQmuxSvcImsRtp)) {
+			uint8_t *e = list + 1u + 5u * count++;
+			e[0] = (uint8_t)kIOQcomQmuxSvcImsRtp;
 			ioQcomQmuxWr16(e + 1, 1u);
 			ioQcomQmuxWr16(e + 3, 0u);
 		}

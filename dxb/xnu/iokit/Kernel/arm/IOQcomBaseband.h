@@ -39,6 +39,7 @@
 #include "IOQcomBasebandData.h"
 #include "IOQcomBasebandPdp.h"
 #include "IOQcomBasebandPending.h"
+#include "IOQcomBasebandIms.h"
 
 enum : uint32_t {
 	kIOQcomBbFrameMax      = 65536u,
@@ -176,6 +177,22 @@ protected:
 		bool            opened;
 	};
 
+	struct ImsTripSlot {
+		uint32_t chIdx;
+		uint32_t len;
+		uint8_t  frame[72];
+	};
+	static constexpr uint32_t kImsTripSlots = 16u;
+
+	struct ImsPrivLog {
+		bool     log;
+		uint8_t  kind;   /* 1 = audio-e1, 2 = imsrtp */
+		uint16_t msgId;
+		uint16_t err;
+		uint8_t  a;      /* audio event or rtp sendInd */
+		uint8_t  b;      /* audio session or rtp cid */
+	};
+
 	bool publishChildServices(IOService *provider);
 	bool bindQrtrLocked(IOQcomQRTR *qrtr);
 	void attachToQrtr(IOQcomQRTR *qrtr);
@@ -186,7 +203,12 @@ protected:
 	void flushChannelLocked(uint32_t chIdx);
 	void armPendingTimerLocked(void);
 	void restartSaharaLocked(void);
-	void handlePrivateServiceLocked(uint32_t chIdx, const IOQcomQmuxResult &r, const uint8_t *sdu);
+	void handlePrivateServiceLocked(uint32_t chIdx, const IOQcomQmuxResult &r, const uint8_t *sdu,
+	         ImsPrivLog *logOut = nullptr);
+	void queueImsTripLocked(uint32_t chIdx, const uint8_t *frame, uint32_t len);
+	void flushImsTripsLocked(void);
+	void drainImsTrips(void);
+	void runImsDadTimer(void);
 	void handleUimSniffRequestLocked(uint32_t localPort, uint16_t txn, const uint8_t *sdu, uint32_t len);
 	void handleUimSniffResponseLocked(uint32_t localPort, uint16_t txn, const uint8_t *sdu, uint32_t len);
 	void recordQmiResponseErrLocked(uint8_t svc, const uint8_t *sdu, uint32_t len);
@@ -205,6 +227,8 @@ protected:
 	static void completeThreadCall(thread_call_param_t p0, thread_call_param_t p1);
 	static void pendingTimerAction(OSObject *owner, IOTimerEventSource *sender);
 	static void selfTestThreadCall(thread_call_param_t p0, thread_call_param_t p1);
+	static void imsTripThreadCall(thread_call_param_t p0, thread_call_param_t p1);
+	static void imsDadThreadCall(thread_call_param_t p0, thread_call_param_t p1);
 
 	void drainAsyncCompletions(void);
 
@@ -215,6 +239,8 @@ protected:
 	bool                    fPendingTimerArmed;
 	thread_call_t           fCompleteCall;
 	thread_call_t           fSelfTestCall;
+	thread_call_t           fImsTripCall;
+	thread_call_t           fImsDadCall;
 	IONotifier             *fQrtrNotifier;
 	IOQcomQRTR             *fQrtr;
 	uint32_t                fQrtrWatchId;
@@ -241,6 +267,23 @@ protected:
 	uint8_t                *fFixScratch; /* 2048 B, guarded by fLock */
 	PortCtx                *fPortCtxs;   /* kIOQcomQmuxMaxClients + kIOQcomNasMuxSubs */
 	IOQcomBbPdpClient      *fPdpClients; /* kIOQcomQmuxMaxClients, guarded by fLock */
+	IOQcomBbDadState       *fDadStates;  /* kIOQcomQmuxMaxClients, guarded by fLock */
+	ImsTripSlot            *fImsTrips;   /* kImsTripSlots, guarded by fLock */
+	uint8_t                *fImsRtpSessions; /* kIOQcomQmuxMaxClients, guarded by fLock */
+	uint32_t                fImsTripHead;
+	uint32_t                fImsTripCount;
+	bool                    fImsEnabled;
+	bool                    fImsVopsLogged;
+	bool                    fImsDmsLogged;
+	uint16_t                fImsDadTxn;
+	uint16_t                fImsAudioSeenMask;
+	uint64_t                fImsRtpSeenMask[2];
+	uint32_t                fImsVopsFlips;
+	uint32_t                fImsWdsV6Rewrites;
+	uint32_t                fImsDadSent;
+	uint32_t                fImsRtpOk;
+	uint32_t                fImsAudioOk;
+	uint32_t                fImsDmsFallbacks;
 
 	IOQcomBbControlState    fControl;
 

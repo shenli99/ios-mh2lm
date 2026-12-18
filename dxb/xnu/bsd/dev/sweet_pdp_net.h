@@ -34,6 +34,10 @@ int  sweet_pdp_net_input(uint8_t mux_id, const uint8_t *ip_pkt, uint32_t ip_len)
 /* Tear down all pdp_ip0..3 IFF_RUNNING state (called on MPSS SSR / shutdown). */
 void sweet_pdp_net_reset_all(void);
 
+/* Snapshot up to max_out global IPv6 addresses (16B addr + 1B prefix) on pdp_ip<unit>.
+ * MUST be called outside caller's locks (uses Z_WAITOK ifnet_get_address_list_family). */
+uint32_t sweet_pdp_net_copy_v6_addrs(uint32_t unit, uint8_t out[][17], uint32_t max_out);
+
 #ifdef __cplusplus
 }
 #endif

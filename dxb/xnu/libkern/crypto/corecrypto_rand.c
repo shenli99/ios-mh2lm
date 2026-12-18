@@ -30,6 +30,16 @@
 #include <corecrypto/ccrng.h>
 #include <libkern/crypto/rand.h>
 
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+/*
+ * SWEET has no corecrypto kext (g_crypto_funcs stays NULL), but prng_random.c
+ * installs a built-in HMAC-SHA256 DRBG behind read_random(). Fall back to it
+ * so IPsec SPI/IV generation (key_randomfill), NECP, and VM compressor keys
+ * receive cryptographic randomness instead of uninitialized/zero stack bytes.
+ */
+extern void read_random(void *buffer, unsigned int numbytes);
+#endif
+
 int
 cc_rand_generate(void *out, size_t outlen)
 {
@@ -42,6 +52,19 @@ cc_rand_generate(void *out, size_t outlen)
 			error = ccrng_generate(rng_state, outlen, out);
 		}
 	}
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	else if (out != NULL) {
+		unsigned char *p = (unsigned char *)out;
+		size_t rem = outlen;
+		while (rem > 0) {
+			unsigned int chunk = (rem > (size_t)0x7fffffffu) ? 0x7fffffffu : (unsigned int)rem;
+			read_random(p, chunk);
+			p += chunk;
+			rem -= chunk;
+		}
+		error = 0;
+	}
+#endif
 
 	return error;
 }

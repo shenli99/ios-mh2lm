@@ -1,8 +1,8 @@
 # MH2LM 原生基带与 SIM 卡（SM8150 MPSS X24 / `IOQcomBaseband` / 原版 iOS 16 `CommCenter` / IPA v4.1 + GSI v2.0）总计划
 
-> **状态**：🚀 **`B0`–`B5` 实机推进收官（`0400–0401` 完成驱动标准化清理 + `B5` BlastDoor 沙盒追踪/`op 5/6` 扩展签发/`imdsmsrecordstore` + 4G 在线息屏 `PSCI-2b` C4 `97.9%–98.9%` / `21.0 °C` / `+368 mA` + 联合 SSR），下一活跃阶段：`B6`（VoLTE / IMS 注册、纯 LTE 满格信号恢复、电信 SMS-over-IP 短信与通话信令）**
-> **更新日期**：2026-12-18（v6 实机同步：记录驱动标准化清理与 `B5` `0400–0401` 实机闭环实证）
-> **当前基线**：`0401`（在 `0399` `B4` 4G LTE `57.79 Mbps` 之上完成：**① 驱动标准化清理** — 清零 `bsd_init.c` 全部 Wi-Fi/PDP 手动钩子、静态 ADT `--wlan`、补齐 `SweetAppsDoor`/`SweetRPMh` 事件等待消除 11 处 `IOSleep` 轮询、`IOQcomClockProvider`/`IOQcomRPMhCC` 标准 `registerService()`、`IOQcomPIL` QRTR `addServiceWatcher` 事件驱动；**② `B5` 闭环** — `sweet_sandbox_state.h` + `sweet_amfi.c` 进程沙盒追踪与 `op 5/6` 扩展签发、`com.apple.imdsmsrecordstore.plist` 部署、4G 在线三轮息屏实测 `97.9%–98.9%` C4 / `21.0 °C` / `+368 mA` 及联合 SSR）。后续推进 **`B6` VoLTE / IMS（电信 SMS-over-IP + 通话信令 + 满格信号）**。
+> **状态**：🎉 **`B0`–`B6` 全主线 100% 实机闭环收官！（`0402–0406` 完成 VoLTE / IMS 全链路：IPsec-AKA `SIP/2.0 200 OK`、`active (sms,voice)` + `+g.3gpp.smsip`、中国电信 `460-11` 双向 VoLTE 呼出/来电与双向短信收发全通、状态栏恢复 3 格实心信号与设置本机号码显示，`LUN 4/5 disk-writes=0`）**
+> **更新日期**：2026-12-18（v7 终版实机收官：记录 `B6` `0402–0406` VoLTE / IMS 语音信令与 SMS-over-IP 实机全通实证）
+> **当前基线**：`0406`（在 `0401` `B0–B5` + 驱动标准化底座之上完成 **`B6` VoLTE / IMS 闭环**：① `IOQcomBasebandIms.h` 六大纯逻辑垫片 — `NAS 0x004D/0x004E` LTE VoPS (`TLV 0x21 0→1`)、`NAS 0x0074/0x0073` IMS 业务掩码 SMS-over-IMS 位 (`0x1→0x3`)、`WDS 0x0020` `"ims"` APN `IPv4v6→IPv6`、`AUDIO (0xe1) 0x0033` + `IMSRTP (0x28)` 5 ms 往返响应、`WDS 0x5561` IPv6 DAD 合成、无 `TLV 0x11` 开发板内存级 `DMS 0x0025` 全零回退与 `DMS 0x0024` 空 MDN `QMI_ERR_NOT_PROVISIONED (0x0010)` 归一化；② `sweet_pdp_net.{h,c}` 补齐 IPv6 地址 ioctl (`SIOCSIFADDR_IN6`..`SIOCDIFADDR_IN6`) 与 `sweet_pdp_net_copy_v6_addrs()`；③ 修复 `libkern/crypto/corecrypto_rand.c` 在 SWEET 无 `corecrypto` kext 下 `cc_rand_generate()` 回退至 `read_random()`，根治 IPsec `key_do_getnewspi()` SPI 碰撞 (`256==256`)。`0406` 实机一次跑通中国电信 `460-11` IPsec-AKA `SIP/2.0 200 OK`、`active (sms,voice)`、双向 VoLTE 通话信令、双向短信收发与 3 格实心信号；后续主线衔接 ADSP 音频子系统以打通通话语音媒体通路）。
 > **硬件与软件参考**：LG G8X 原厂 `sm8150-mh2lm_common.dtsi` / `sm8150.dtsi` / `pinctrl-sm8150.c`、本机 `lgg8x_backup/{modem_a,fsg,modemst1,modemst2}.bin`、已验证的 `iPhone10,3` (`D22AP` / `Mav17`) 原版 `CommCenter` 二进制、以及四仓实证工程经验：`ref/hotdog-linux-bringup`（同平台 **SM8150** 实机验证 IPA v4.1 / GSI v2.0 硬件映射与 PDC/MCFG `RFLM` 避坑）、`ref/OneiOS`（`AppleBaseband*` + `QMUX↔QRTR` + `0xe2`/`0x2c` + SMS 通知修复）、`ref/hakios-thyme` & `ref/hakios-alioth`（原版 iOS 16.5 `iPhone10,3` `CommCenter` 全套 IOKit / `coachz_bb_*` / `umi_bb_pending` / BlastDoor Sandbox / `Mav17` 固件布局 / 国内运营商与 VoLTE 经验）。
 
 ---
@@ -233,11 +233,20 @@
    - `IOQcomPIL::runModemSsrWork()` 严格协调 `IOQcomICNSS` + `IOQcomBaseband`（`sweet_pdp_net_reset_all`）+ `IOQcomModemServices` + `IOQcomIPA::notifyModemStopped(true)`，2 次 MCFG SSR 100% 自动恢复且 `LUN 5 disk-writes=0`（纯 RAM 只读即可稳定跨重启，无需写盘）；
    - `0401` 实机 `debug.sweet_ipa`: `flt=0/0 tx=233/0 rx=169/0 err=0/0`、`debug.sweet_pdp`: `p0=3/0:233/169/286`、`assetsd crashes: 0`；新增 `tools/tests/test-mh2lm-b5-sandbox-std.py`（ASan/UBSan + `12/12` 变异全杀）及全套 12 组宿主机回归全绿。
 
-#### `B6`：语音通话信令验收（衔接后续 ADSP 音频子系统）
-- 实机测试中国移动「电话」App 拨号与来电：
-  - 若当地仍有 CSFB，直接验收 `QMI VOICE (9:2)` 呼出/振铃/接通/挂断信令；
-  - 若当地已退网仅支持 **VoLTE / IMS**，按 `alioth`/`thyme` 实证补齐 IMS `pdp_ip` IPv6 DAD 合成（`WDS 0x5561`）、`IMSRTP 0x28`/`AUDIO 0xe1` 5 ms 延迟应答、`umi_vops=1` 与 `VOICE DialCall` IP 呼叫属性（`TLV 0x10/0x18/0x19`），先实现 VoLTE 信令接通/振铃/挂断闭环；
-  - 实际通话语音媒体流（ADSP Slimbus / WCD9341 或 `volte_rtp` 桥接）直接作为后续 **ADSP 音频子系统计划** 的上层对接项。
+#### `B6`：VoLTE / IMS 注册、双向 SMS-over-IP 短信、通话信令与满格信号恢复（`0402–0406` ✅ 实机闭环）
+1. **AP 侧 iOS 16 `CommCenter`（`Bambi` / `SipStack`）完整 QMI / IPv6 / IPsec 协议支撑**（`IOQcomBasebandIms.h` + `IOQcomBasebandQmux.h` + `IOQcomBaseband.{h,cpp}` + `sweet_pdp_net.{h,c}` + `corecrypto_rand.c`，默认在 `isFullDataEnabled()` 时启用 `sweetims=1`，保留 `sweetims=0` 开关，零 `unixnu.toml` 改动，零 `IOSleep()`）：
+   - **IPv6 PDP 地址管理**（`dxb/xnu/bsd/dev/sweet_pdp_net.{h,c}`）：补齐 `SIOCSIFADDR_IN6` / `SIOCAIFADDR_IN6` / `SIOCDIFADDR_IN6` 与 `sweet_pdp_net_copy_v6_addrs()`，确保 `pdp_ip0` / `pdp_ip1` 获取运营商全球单播 IPv6 与 P-CSCF 地址；
+   - **LTE VoPS 与 SMS-over-IMS 业务掩码**（`IOQcomBasebandIms.h`）：① 在 LTE 驻网时（`TLV 0x14/0x19`）将 `NAS 0x004D/0x004E` `TLV 0x21`（VoPS）原位翻为 `1`；② 在 `NAS 0x0074`（`IMS_PREF_IND` `TLV 0x01`, 9 B）与 `NAS 0x0073`（`TLV 0x10`, 9 B）中当基带已开启 VoLTE 语音位（`bit 0 = 1`）时原位补齐 SMS-over-IMS 位（`bit 1 = 1`，`0x1 → 0x3`），避免 `CommCenter` 仅注册 `voice` 而对下行 SIP `MESSAGE` 回 `488`；
+   - **IMS APN 与 DAD / 媒体控制垫片**：① 出向 `WDS 0x0020`（APN `"ims"`）将 `TLV 0x19` 由 `IPv4v6 (3)` 改写为纯 `IPv6 (6)`；② 捕获 `WDS 0x002D`（`TLV 0x25/0x27/0x28` + `TLV 0x2E` P-CSCF 判别器），1 s 定时事件触发合成 `WDS 0x5561` DAD 完成指示（17 B 去重）；③ 经 5 ms `thread_call` 异步响应 `AUDIO (0xe1) 0x0033` VoIP ARI 呼叫事件（拒绝 `kEmergency=9`）与 `IMSRTP (0x28)` 会话控制（严格不对 `0x002A/0x002B` 链路监测发指示）；
+   - **`DMS 0x0024` 空 MDN 归一化与 `DMS 0x0025` 缺 IMEI 开发板内存回退**：
+     - **空 MDN 归一化（`ioQcomBbImsFixDmsVoiceNumber`）**：USIM+CSIM 卡在无 CDMA MDN 时基带返回 `DMS 0x0024` SUCCESS 空串或 `err=37`，原版 `CommCenter` 会丢弃且不标记 `QMICDMASettingsHandler` 就绪，导致 `DeviceInfo::isValid() == false` → `SimFiles[0]` 永久阻塞 `pdp_ip1`。将其归一化为规范的 7 字节 `TLV 0x02 = { FAILURE(1), QMI_ERR_NOT_PROVISIONED(0x0010) }`（已有真实非空号码时严格零改动透传）即可同时点亮 `SimFiles[1]` 与 `MSISDNPresent[1]`；
+     - **缺 IMEI 开发板指南与临时回退解释（`ioQcomBbImsPatchDmsDeviceIds`）**：正常原厂 EFS/IMEI 完好的机器基带会在 `DMS 0x0025` 中返回真实 `TLV 0x11`，本函数检测到 `TLV 0x11` 存在时**严格不做任何修改（100% 原样透传）**；对于跨刷或 `ftm` 置零、基带省略 `TLV 0x11` 的开发板，若无 `TLV 0x11` 会导致 `CommCenter` 停留在 `DeviceID[0]` 无法拉起 IMS。本方案严禁硬编码或克隆其他设备 IMEI，仅在**纯内存响应包**中回退填入本机 `ftm` 自身的 15 位全零占位符 `"000000000000000"`（零 EFS/UFS 写入），实测已同时被 iOS `CommCenter`（`DeviceID[1]`）与中国电信 IMS 核心网（`SIP/2.0 200 OK`）接受；
+   - **修复 SWEET 内核 IPsec PRNG（`dxb/xnu/libkern/crypto/corecrypto_rand.c`）**：因 SWEET 无 `corecrypto` kext（`g_crypto_funcs == NULL`），原 `cc_rand_generate()` 直接返回 `-1` 未写缓冲区，导致 `key_random()` 恒返 `0`、`key_do_getnewspi()` 为 `ipsec0` 与 `ipsec1` 分配相同 `SPI = 256` 触发 `NEIPSecDB` `UpdateSA failed`。在 `#if defined(ARM64_BOARD_CONFIG_SWEET)` 下回退至已由 `prng_random.c` 初始化的 HMAC-SHA256 DRBG `read_random()`，一并修复 IPsec SPI/IV、NECP 与 VM 压缩密钥随机源。
+2. **`0405–0406` 实机验收全绿（中国电信 `460-11` 真网）**：
+   - **`0405` VoLTE 语音信令闭环**：`RegMasks` 全部 16/16 位为 `1`（`0xffff`），`pdp_ip1` 激活，经 `ipsec0`/`ipsec1` 唯一随机 SPI 建立 3GPP IPsec-AKA ESP 隧道，`REGISTER` → `401 Unauthorized (AKAv1-MD5)` → SIM 算密钥 → 加密 `REGISTER` → **`SIP/2.0 200 OK`** + `SUBSCRIBE 200 OK` + `NOTIFY 200 OK`；实机拨出电话与接听来电全部打通（`INVITE`/`100`/`183`/`PRACK`/`UPDATE`/`180`/`200 OK`/`BYE`/`CANCEL`，`pdp_ip1` 实收 `846` 个远端 RTP 包），状态栏恢复 **3 格实心信号**，设置内本机号码与运营商正常显示；
+   - **`0406` SMS-over-IMS 双向短信闭环**：`SWEET BB: planID=B6 phase=ims-pref-sms msg=0x0074 mode=8 0x1->0x3` → `CommCenter` 上报 `SMS over IMS is supported and set by baseband`、`Services Mask: voice,sms`，`REGISTER Contact` 携带 `+g.3gpp.icsi-ref="...mmtel"` 与 **`+g.3gpp.smsip`** → **`SIP/2.0 200 OK`** → **`active (sms,voice)`**（`kRegServicesMask: 5`）；实机发送短信与接收外部短信**双向 100% 正常**，且 `LUN 4/5 disk-writes=0`；
+   - **宿主机验证**：新增 `tools/tests/test-mh2lm-b6-ims.py`（ASan/UBSan + **`23/23` 变异全杀**）与全套宿主机回归全绿；
+   - **已知后续对接项**：通话语音媒体流（听筒/麦克风/早媒体语音提示播放）待后续 **ADSP 音频子系统计划**（Slimbus / WCD9341 / TFA9872 + `volte_rtp`/声道桥接）完成对接；开机后若极偶发撞上 carrier-bundle 刷新导致的 `SIM NotReady` 与 `Own Phone Numbers` 读卡竞态（导致 `SimFiles[0]`），重启一次即可恢复正常，后续可进一步消除。
 
 ---
 

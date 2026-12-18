@@ -849,6 +849,7 @@ def build_and_run(td: Path, overrides: dict, tag: str) -> int:
                "IOQcomBasebandControl.h", "IOQcomBasebandSahara.h",
                "IOQcomBasebandQmux.h", "IOQcomBasebandData.h",
                "IOQcomBasebandPdp.h", "IOQcomBasebandPending.h",
+               "IOQcomBasebandIms.h",
                "IOQcomBaseband.h", "IOQcomBaseband.cpp"):
         (sarm / fn).write_text(overrides.get(fn, (arm / fn).read_text()))
     (td / "harness.cpp").write_text(HARNESS)

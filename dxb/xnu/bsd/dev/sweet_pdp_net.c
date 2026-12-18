@@ -19,6 +19,7 @@
 #include <net/kpi_interface.h>
 #include <net/kpi_protocol.h>
 #include <netinet/in.h>
+#include <netinet6/in6_var.h>
 #include <sys/errno.h>
 #include <sys/kpi_mbuf.h>
 #include <sys/sockio.h>
@@ -149,6 +150,11 @@ sweet_pdp_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
 	case SIOCSIFADDR:
 	case SIOCSIFDSTADDR:
 	case SIOCAIFADDR:
+	case SIOCSIFADDR_IN6:
+	case SIOCSIFDSTADDR_IN6:
+	case SIOCSIFNETMASK_IN6:
+	case SIOCAIFADDR_IN6:
+	case SIOCDIFADDR_IN6:
 	case SIOCADDMULTI:
 	case SIOCDELMULTI:
 		return 0;
@@ -366,6 +372,65 @@ sweet_pdp_net_reset_all(void)
 	for (uint32_t i = 0u; i < SWEET_PDP_IFACE_COUNT; ++i) {
 		sweet_pdp_net_set_families(i, 0u);
 	}
+}
+
+static bool
+pdp_v6_is_global(const uint8_t addr[16])
+{
+	bool all_zero = true;
+	for (uint32_t i = 0u; i < 16u; ++i) {
+		if (addr[i] != 0u) { all_zero = false; break; }
+	}
+	if (all_zero) return false;
+	bool is_loop = (addr[15] == 1u);
+	for (uint32_t i = 0u; i < 15u && is_loop; ++i) {
+		if (addr[i] != 0u) is_loop = false;
+	}
+	if (is_loop) return false;
+	if (addr[0] == 0xffu) return false;
+	if (addr[0] == 0xfeu && (addr[1] & 0xc0u) == 0x80u) return false;
+	return true;
+}
+
+uint32_t
+sweet_pdp_net_copy_v6_addrs(uint32_t unit, uint8_t out[][17], uint32_t max_out)
+{
+	if (unit >= SWEET_PDP_IFACE_COUNT || !out || max_out == 0u) return 0u;
+	lck_mtx_lock(&g_pdp_state_lock);
+	ifnet_t ifp = g_pdp_ifaces[unit].ifp;
+	lck_mtx_unlock(&g_pdp_state_lock);
+	if (!ifp) return 0u;
+
+	ifaddr_t *list = NULL;
+	if (ifnet_get_address_list_family(ifp, &list, AF_INET6) != 0 || !list) {
+		return 0u;
+	}
+	uint32_t got = 0u;
+	for (uint32_t i = 0u; list[i] != NULL && got < max_out; ++i) {
+		struct sockaddr_in6 sin6, mask;
+		bzero(&sin6, sizeof(sin6));
+		bzero(&mask, sizeof(mask));
+		if (ifaddr_address(list[i], (struct sockaddr *)&sin6, sizeof(sin6)) != 0 ||
+		    sin6.sin6_family != AF_INET6) {
+			continue;
+		}
+		if (!pdp_v6_is_global(sin6.sin6_addr.s6_addr)) continue;
+		uint8_t prefix = 64u;
+		if (ifaddr_netmask(list[i], (struct sockaddr *)&mask, sizeof(mask)) == 0 &&
+		    mask.sin6_family == AF_INET6) {
+			prefix = 0u;
+			for (uint32_t k = 0u; k < 16u; ++k) {
+				for (uint8_t bit = 0x80u; bit != 0u && (mask.sin6_addr.s6_addr[k] & bit); bit >>= 1) {
+					prefix++;
+				}
+			}
+		}
+		memcpy(out[got], sin6.sin6_addr.s6_addr, 16u);
+		out[got][16] = prefix;
+		got++;
+	}
+	ifnet_free_address_list(list);
+	return got;
 }
 
 int
