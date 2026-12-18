@@ -57,12 +57,6 @@ static const IOQcomIcnssVrmRailSpec kMh2lmVrmRails[kIOQcomIcnssVrmRailCount] = {
 	{ "ldoc11", 3312u, 7u }, /* pm8150l_l11 vdd-3.3-ch0 (3312 mV, HPM) */
 };
 
-static inline uint16_t
-icnssLe16(const uint8_t *p)
-{
-	return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
-}
-
 static inline uint32_t
 icnssLe32(const uint8_t *p)
 {
@@ -741,6 +735,8 @@ IOQcomICNSS::init(OSDictionary *dictionary)
 	fPmJoined            = false;
 	fPmRegistered        = false;
 	fPmStopping          = false;
+	fDisplaySleeping     = false;
+	fPmSystemSleeping    = false;
 	fSystemSleeping      = false;
 	fPmWorkPending       = false;
 	fPmWantSleep         = false;
@@ -2186,7 +2182,7 @@ IOQcomICNSS::onModemSsrAfterShutdown(void)
 }
 
 void
-IOQcomICNSS::handleSleepWakeEvent(uint32_t pmEvent)
+IOQcomICNSS::handleSleepWakeEvent(uint32_t pmEvent, bool fromDisplay)
 {
 	if (!fPmLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
 	if (pmEvent == kIOQcomIcnssPmEvShutdown) {
@@ -2199,27 +2195,41 @@ IOQcomICNSS::handleSleepWakeEvent(uint32_t pmEvent)
 	if (pmEvent != kIOQcomIcnssPmEvSleep && pmEvent != kIOQcomIcnssPmEvWake) {
 		return;
 	}
-	bool wantSleep = (pmEvent == kIOQcomIcnssPmEvSleep);
+	const bool reqSleep = (pmEvent == kIOQcomIcnssPmEvSleep);
+	bool mergedSleep = false;
+	bool dispSlp = false;
+	bool pmSlp = false;
 	bool schedule = false;
 	bool changed = false;
 	uint32_t sCnt = 0u, wCnt = 0u;
 	IOLockLock(fPmLock);
-	if (!fPmStopping && fSystemSleeping != wantSleep) {
-		changed = true;
-		fSystemSleeping = wantSleep;
-		fPmWantSleep    = wantSleep;
-		if (wantSleep) fSleepCount++; else fWakeCount++;
-		sCnt = fSleepCount;
-		wCnt = fWakeCount;
-		if (!fPmWorkPending && fPmWorkCall != NULL) {
-			fPmWorkPending = true;
-			schedule = true;
+	if (!fPmStopping) {
+		if (fromDisplay) {
+			fDisplaySleeping = reqSleep;
+		} else {
+			fPmSystemSleeping = reqSleep;
+		}
+		dispSlp = fDisplaySleeping;
+		pmSlp = fPmSystemSleeping;
+		mergedSleep = dispSlp || pmSlp;
+		if (fSystemSleeping != mergedSleep) {
+			changed = true;
+			fSystemSleeping = mergedSleep;
+			fPmWantSleep    = mergedSleep;
+			if (mergedSleep) fSleepCount++; else fWakeCount++;
+			sCnt = fSleepCount;
+			wCnt = fWakeCount;
+			if (!fPmWorkPending && fPmWorkCall != NULL) {
+				fPmWorkPending = true;
+				schedule = true;
+			}
 		}
 	}
 	IOLockUnlock(fPmLock);
 	if (!changed) return;
-	SWEET_LOG_INFO("SWEET ICNSS: planID=W6 phase=pm-%s sleep=%u wake=%u\n",
-	    wantSleep ? "sleep" : "wake", sCnt, wCnt);
+	SWEET_LOG_INFO("SWEET ICNSS: planID=W6 phase=pm-%s src=%s disp=%u pm=%u sleep=%u wake=%u\n",
+	    mergedSleep ? "sleep" : "wake", fromDisplay ? "disp" : "pm",
+	    dispSlp ? 1u : 0u, pmSlp ? 1u : 0u, sCnt, wCnt);
 	if (schedule) {
 		thread_call_enter(fPmWorkCall);
 	}
@@ -3646,10 +3656,12 @@ IOQcomICNSS::copySnapshot(IOQcomIcnssSnapshot *out)
 	IOLockUnlock(fLock);
 	if (fPmLock) {
 		IOLockLock(fPmLock);
-		out->pmAttached     = fPmRegistered && !fPmStopping;
-		out->systemSleeping = fSystemSleeping;
-		out->sleepCount     = fSleepCount;
-		out->wakeCount      = fWakeCount;
+		out->pmAttached       = fPmRegistered && !fPmStopping;
+		out->displaySleeping  = fDisplaySleeping;
+		out->pmSystemSleeping = fPmSystemSleeping;
+		out->systemSleeping   = fSystemSleeping;
+		out->sleepCount       = fSleepCount;
+		out->wakeCount        = fWakeCount;
 		IOLockUnlock(fPmLock);
 	}
 	return kIOReturnSuccess;
@@ -3839,7 +3851,7 @@ IOQcomICNSS::notifyDisplaySleep(bool sleeping)
 	if (!ctrl) return;
 	ctrl->handleSleepWakeEvent(sleeping
 	    ? IOQcomICNSS::kIOQcomIcnssPmEvSleep
-	    : IOQcomICNSS::kIOQcomIcnssPmEvWake);
+	    : IOQcomICNSS::kIOQcomIcnssPmEvWake, true);
 	ctrl->release();
 }
 

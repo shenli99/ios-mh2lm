@@ -582,11 +582,14 @@ static void runT1Codecs(void)
 	const uint8_t b1[6] = { 0xaa, 0xbb, 0xcc, 0x11, 0x22, 0x33 };
 	WcnScanBss bss;
 
-	/* Open */
-	auto fOpen = make80211Frame(0x80, b1, 0x0401, "CafeOpen", 1, {});
+	/* Open + TIM IE 5 (DTIM period parsing: valid 3, invalid 0/20 ignored) */
+	auto fOpen = make80211Frame(0x80, b1, 0x0401, "CafeOpen", 1, { 5, 4, 0, 3, 0, 0 });
 	assert(ioQcomWcnParseBeaconOrProbe(fOpen.data(), (uint32_t)fOpen.size(), 2412, -55, &bss));
 	assert(bss.security == kWcnSecOpen && strcmp(ioQcomWcnSecurityName(bss.security), "OPEN") == 0);
-	assert(strcmp(bss.ssid, "CafeOpen") == 0 && bss.channel == 1 && bss.rssiDbm == -55);
+	assert(strcmp(bss.ssid, "CafeOpen") == 0 && bss.channel == 1 && bss.rssiDbm == -55 && bss.dtimPeriod == 3u);
+	auto fBadDtim = make80211Frame(0x80, b1, 0x0401, "CafeOpen", 1, { 5, 4, 0, 20, 0, 0 });
+	assert(ioQcomWcnParseBeaconOrProbe(fBadDtim.data(), (uint32_t)fBadDtim.size(), 2412, -55, &bss));
+	assert(bss.dtimPeriod == 0u);
 
 	/* WEP */
 	auto fWep = make80211Frame(0x80, b1, 0x0411, "OldWEP", 6, {});
@@ -1791,7 +1794,7 @@ static void runT2EndToEndScan(void)
 	assert(drv.sawInit && drv.initChunkCount == 2u);
 	assert(drv.sawHttVerReq && drv.sawHttFragCfg && drv.sawHttRxCfg && drv.sawHttAggrCfg);
 	assert(drv.pdevParamCount == 9u && drv.sawTxChainMask == 0x3u && drv.sawRxChainMask == 0x3u && drv.sawPdevRd);
-	assert(drv.sawVdevCreate && drv.vdevParamCount == 3u && drv.staPsCount == 3u);
+	assert(drv.sawVdevCreate && drv.vdevParamCount == 3u && drv.staPsCount == 4u);
 	assert(drv.sawScanChanList && drv.sawStartScan && drv.sawReqStats && drv.sawVdevDelete);
 	assert(icnss->dstWrWrites[8u] >= 1u && icnss->dstWrWrites[9u] >= 1u && icnss->dstWrWrites[10u] >= 1u && icnss->dstWrWrites[11u] >= 1u);
 
@@ -2054,7 +2057,7 @@ _DEEP_ARM.mkdir(parents=True, exist_ok=True)
 _DEEP_BSD.mkdir(parents=True, exist_ok=True)
 (_DEEP_BSD / "sweet_log_level.h").write_text(MOCK_HEADERS["bsd/dev/sweet_log_level.h"])
 for _name in ("IOQcomQRTR.h", "IOQcomQRTR.cpp", "IOQcomQMI.h", "IOQcomQMI.cpp",
-              "IOQcomICNSS.h", "IOQcomICNSS.cpp", "IOQcomServiceReady.h",
+              "IOQcomExt4.h", "IOQcomICNSS.h", "IOQcomICNSS.cpp", "IOQcomServiceReady.h",
               "IOQcomWpaCrypto.h", "IOQcomWpaCrypto.cpp",
               "IOQcomSaeCrypto.h", "IOQcomSaeCrypto.cpp",
               "IOQcomWcn3990.h", "IOQcomWcn3990Internal.h", *WCN_UNIT_NAMES):

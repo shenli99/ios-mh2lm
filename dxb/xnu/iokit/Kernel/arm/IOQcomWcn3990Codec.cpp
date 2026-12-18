@@ -105,6 +105,10 @@ ioQcomWcnParseBeaconOrProbe(const uint8_t *frame, uint32_t frameLen,
 				out->channel = val[0];
 				out->freqMhz = ioQcomWcnChannelToFreq(val[0]);
 			}
+		} else if (ieId == 5u && ieLen >= 4u) { /* TIM (Traffic Indication Map) */
+			if (val[1u] >= 1u && val[1u] <= 16u) {
+				out->dtimPeriod = val[1u];
+			}
 		} else if (ieId == 45u && ieLen >= 26u) { /* HT Capabilities (802.11n) */
 			out->hasHt = true;
 			out->htCapInfo = wcnLe16(val + 0u);

@@ -40,6 +40,7 @@
 #include "IOQcomBasebandPdp.h"
 #include "IOQcomBasebandPending.h"
 #include "IOQcomBasebandIms.h"
+#include "IOQcomBasebandPolicy.h"
 
 enum : uint32_t {
 	kIOQcomBbFrameMax      = 65536u,
@@ -91,12 +92,18 @@ class IOQcomBaseband : public IOService
 
 public:
 	static IOQcomBaseband *copyController(void);
-	static bool ensurePublished(uint32_t bbMode);
 
 	bool init(OSDictionary *dictionary = NULL) override;
+	IOService *probe(IOService *provider, SInt32 *score) override;
 	bool start(IOService *provider) override;
 	void stop(IOService *provider) override;
 	void free(void) override;
+#if !defined(SWEET_BB_HOST_TEST)
+	IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override;
+#endif
+
+	/* AppleBaseband setProperties("StartDevice"/"StopDevice") handler. */
+	void handleDevicePowerToggle(bool start);
 
 	/* SSR coordination called by IOQcomPIL around MPSS shutdown/restart. */
 	void onModemSsrBeforeShutdown(void);
@@ -109,6 +116,7 @@ public:
 	/* Snapshot state for diagnostics & host tests. */
 	IOReturn copySnapshot(IOQcomBasebandSnapshot *out);
 	void     copyQmiErrSummary(char *out, uint32_t cap);
+	void     copyBoardPolicy(IOQcomBbBoardPolicy *out);
 
 	/* Internal hooks used by AppleBaseband* UserClients & host tests. */
 	int32_t handleBoardControlCall(uint32_t selector, const uint64_t *in, uint32_t nin,
@@ -193,7 +201,10 @@ protected:
 		uint8_t  b;      /* audio session or rtp cid */
 	};
 
+	static constexpr uint32_t kMaxChildServices = 4u + kIOQcomBbChannelCount;
+
 	bool publishChildServices(IOService *provider);
+	void unpublishChildServices(void);
 	bool bindQrtrLocked(IOQcomQRTR *qrtr);
 	void attachToQrtr(IOQcomQRTR *qrtr);
 	bool ensureQrtrPortOpen(uint32_t localPort);
@@ -201,11 +212,11 @@ protected:
 	void pushChannelFrameLocked(uint32_t chIdx, const uint8_t *data, uint32_t len);
 	bool popChannelFrameLocked(uint32_t chIdx, FrameSlot *out);
 	void flushChannelLocked(uint32_t chIdx);
-	void armPendingTimerLocked(void);
+	bool armPendingTimerLocked(void);
 	void restartSaharaLocked(void);
 	void handlePrivateServiceLocked(uint32_t chIdx, const IOQcomQmuxResult &r, const uint8_t *sdu,
-	         ImsPrivLog *logOut = nullptr);
-	void queueImsTripLocked(uint32_t chIdx, const uint8_t *frame, uint32_t len);
+	         ImsPrivLog *logOut = nullptr, bool *armTripOut = nullptr);
+	void queueImsTripLocked(uint32_t chIdx, const uint8_t *frame, uint32_t len, bool *armTripOut);
 	void flushImsTripsLocked(void);
 	void drainImsTrips(void);
 	void runImsDadTimer(void);
@@ -227,8 +238,8 @@ protected:
 	static void completeThreadCall(thread_call_param_t p0, thread_call_param_t p1);
 	static void pendingTimerAction(OSObject *owner, IOTimerEventSource *sender);
 	static void selfTestThreadCall(thread_call_param_t p0, thread_call_param_t p1);
-	static void imsTripThreadCall(thread_call_param_t p0, thread_call_param_t p1);
-	static void imsDadThreadCall(thread_call_param_t p0, thread_call_param_t p1);
+	static void imsTripTimerAction(OSObject *owner, IOTimerEventSource *sender);
+	static void imsDadTimerAction(OSObject *owner, IOTimerEventSource *sender);
 
 	void drainAsyncCompletions(void);
 
@@ -237,10 +248,12 @@ protected:
 	IOTimerEventSource     *fPendingTimer;
 	bool                    fPendingTimerAdded;
 	bool                    fPendingTimerArmed;
+	IOTimerEventSource     *fImsTripTimer;
+	bool                    fImsTripTimerAdded;
+	IOTimerEventSource     *fImsDadTimer;
+	bool                    fImsDadTimerAdded;
 	thread_call_t           fCompleteCall;
 	thread_call_t           fSelfTestCall;
-	thread_call_t           fImsTripCall;
-	thread_call_t           fImsDadCall;
 	IONotifier             *fQrtrNotifier;
 	IOQcomQRTR             *fQrtr;
 	uint32_t                fQrtrWatchId;
@@ -255,7 +268,12 @@ protected:
 	bool                    fSelfTestRan;
 	bool                    fSelfTestPassed;
 	bool                    fSelfTestScheduled;
+	bool                    fPdpNetStarted;
+	bool                    fPmInitialized;
+	uint32_t                fPmPowerState;
 	uint32_t                fServicesPublished;
+	IOService              *fChildServices[kMaxChildServices];
+	uint32_t                fChildCount;
 
 	/* Heap-allocated large tables (keeps sizeof(IOQcomBaseband) small). */
 	ChannelState           *fChannels;
@@ -286,6 +304,7 @@ protected:
 	uint32_t                fImsDmsFallbacks;
 
 	IOQcomBbControlState    fControl;
+	IOQcomBbBoardPolicy     fPolicy;
 
 	/* BSP activation tracking & UIM ICCID/IMSI snooping. */
 	bool                    fBspActRegistered;

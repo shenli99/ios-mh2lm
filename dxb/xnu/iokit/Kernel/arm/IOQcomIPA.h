@@ -37,6 +37,9 @@
 
 #include <IOKit/IOService.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOCommandGate.h>
+#include <IOKit/IOFilterInterruptEventSource.h>
 #include <kern/thread_call.h>
 #include "IOQcomIpaRegs.h"
 #include "IOQcomIpaProtocol.h"
@@ -126,6 +129,7 @@ public:
 	bool willTerminate(IOService *provider, IOOptionBits options) APPLE_KEXT_OVERRIDE;
 	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
 	void free(void) APPLE_KEXT_OVERRIDE;
+	IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 
 	/*
 	 * Called by IOQcomPIL strictly BEFORE releasing MPSS (PAS 4) from reset.
@@ -157,13 +161,34 @@ private:
 	IOLock             *fLock;
 	IOLock             *fTxLock;
 	IOSimpleLock       *fWaitLock;
+	IOWorkLoop         *fWorkLoop;
+	IOCommandGate      *fCmdGate;
+	bool                fCmdGateAdded;
 	uint32_t            fMode;
 	bool                fReady;
 	bool                fStopping;
 	bool                fPublished;
 	bool                fSuperStarted;
+	bool                fPmInitialized;
+	uint32_t            fPmPowerState;
+	bool                fModemActive;
+	bool                fBcmSuspended;
 
-	/* MMIO mappings (16 KiB-aligned: 0x01E40000/0x10000 covers reg + sram@+0x7000; gsi 0x01E04000/0x28000). */
+	/* ADT-driven IPA/GSI regions & SMMU parameters (defaults from IOQcomIpaRegs.h). */
+	uint64_t            fIpaRegPa;
+	uint64_t            fIpaRegSize;
+	uint64_t            fIpaSramPa;
+	uint64_t            fIpaSramWinSize;
+	uint64_t            fGsiPa;
+	uint64_t            fGsiWinSize;
+	uint64_t            fImemPa;
+	uint64_t            fImemSize;
+	uint64_t            fIovaBase;
+	uint64_t            fIovaSize;
+	uint32_t            fSmmuSidAp;
+	uint32_t            fSmmuSidUc;
+
+	/* MMIO mappings (16 KiB-aligned: reg + sram combined window, plus gsi window). */
 	vm_offset_t         fIpaRegBase;
 	vm_size_t           fIpaRegMapSize;
 	vm_offset_t         fIpaSramBase;
@@ -171,11 +196,12 @@ private:
 	vm_offset_t         fGsiBase;
 	vm_size_t           fGsiSize;
 
-	/* GICv3 interrupts (index 0 = INTID 343 ipa-irq, index 1 = INTID 464 gsi-irq). */
-	bool                fIpaIrqRegistered;
-	bool                fGsiIrqRegistered;
+	/* GICv3 interrupts on fWorkLoop (index 0 = INTID 343 ipa-irq, index 1 = INTID 464 gsi-irq). */
+	IOFilterInterruptEventSource *fIpaIrqSource;
+	IOFilterInterruptEventSource *fGsiIrqSource;
+	bool                fIpaIrqAdded;
+	bool                fGsiIrqAdded;
 	bool                fHwIrqsEnabled;
-	uint32_t            fIpaIrqWaitChan;
 	uint32_t            fGsiWaitChan;
 	uint32_t            fGsiChIrqLatched;
 	uint32_t            fGsiEvIrqLatched;
@@ -263,8 +289,6 @@ private:
 	IOQcomIpaQmiServerState fServerState;
 
 	thread_call_t       fHandshakeCall;
-	thread_call_t       fRxDrainCall;
-	thread_call_t       fUcWorkCall;
 
 	/* MMIO helpers. */
 	uint32_t ipaRead32(uint32_t off) const;
@@ -278,6 +302,7 @@ private:
 	void     cleanDmaRange(const void *va, size_t len) const;
 
 	/* Resource & hardware bring-up stages. */
+	void     parseAdtConfig(IOService *provider);
 	IOReturn mapMmioRegions(void);
 	void     unmapMmioRegions(void);
 	IOReturn registerInterrupts(void);
@@ -311,13 +336,12 @@ private:
 	void     stopQmiServices(void);
 	void     checkSmmuFaults(uint32_t *gfsrOut, uint32_t *cbFsrOut);
 	void     releaseDmaBuffers(void);
-	void     sleepMsUnint(uint32_t ms);
 
-	/* IRQ, SMP2P, QRTR & QMI callbacks. */
-	static void ipaIrqHandler(OSObject *target, void *refCon,
-	                IOService *nub, int source);
-	static void gsiIrqHandler(OSObject *target, void *refCon,
-	                IOService *nub, int source);
+	/* IRQ (IOFilterInterruptEventSource), SMP2P, QRTR & QMI callbacks. */
+	static bool ipaIrqFilter(OSObject *owner, IOFilterInterruptEventSource *sender);
+	static void ipaIrqAction(OSObject *owner, IOInterruptEventSource *sender, int count);
+	static bool gsiIrqFilter(OSObject *owner, IOFilterInterruptEventSource *sender);
+	static void gsiIrqAction(OSObject *owner, IOInterruptEventSource *sender, int count);
 	static void smp2pCallback(void *ctx, uint32_t edgeIdx,
 	                const char *entryName, uint32_t oldVal, uint32_t newVal);
 	static void qrtrLookupCallback(void *ctx, bool arrived, uint32_t service,
@@ -325,8 +349,6 @@ private:
 	static void ipaQmiServerReqCallback(void *ctx, uint32_t srcNode, uint32_t srcPort,
 	                uint16_t txnId, uint16_t msgId, const uint8_t *tlvData, uint32_t tlvLen);
 	static void handshakeWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
-	static void rxDrainWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
-	static void ucWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 	static void qmapRxTrampoline(void *ctx, uint8_t muxId, const uint8_t *ipPkt, uint32_t ipLen);
 	static int  pdpTxTrampoline(void *ctx, uint8_t muxId, const uint8_t *ipPkt, uint32_t ipLen);
 

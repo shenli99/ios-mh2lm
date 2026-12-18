@@ -37,6 +37,7 @@
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 #include "../../../bsd/dev/sweet_batt_icl.h"
 #include "IOQcomDWC3.h"
+#include <sys/sysctl.h>
 #endif
 #include "../../../bsd/dev/sweet_pmic_power.h"
 #include "../../../bsd/dev/sweet_spmi_mux.h"
@@ -213,6 +214,43 @@ private:
 };
 OSDefineMetaClassAndStructors(SweetBattery, IOPMPowerSource);
 bool SweetBattery::sUiDiag;
+
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+struct SweetBattTelemetry {
+	uint32_t seq;
+	uint32_t pct;
+	uint32_t mv;
+	int32_t  ma;
+	int32_t  tempCenti;
+	uint32_t flags; /* bit0=ext, bit1=chg, bit2=full, bit3=meas, bit4=curV, bit5=tempV */
+};
+static SweetBattTelemetry gSweetBattTelem;
+
+static int
+sysctl_sweet_batt_handler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	char buf[200];
+	uint32_t seq = __atomic_load_n(&gSweetBattTelem.seq, __ATOMIC_ACQUIRE);
+	uint32_t pct = __atomic_load_n(&gSweetBattTelem.pct, __ATOMIC_RELAXED);
+	uint32_t mv  = __atomic_load_n(&gSweetBattTelem.mv, __ATOMIC_RELAXED);
+	int32_t  ma  = __atomic_load_n(&gSweetBattTelem.ma, __ATOMIC_RELAXED);
+	int32_t  tc  = __atomic_load_n(&gSweetBattTelem.tempCenti, __ATOMIC_RELAXED);
+	uint32_t fl  = __atomic_load_n(&gSweetBattTelem.flags, __ATOMIC_RELAXED);
+	int32_t  mw  = (int32_t)(((int64_t)mv * (int64_t)ma) / 1000LL);
+	int n = snprintf(buf, sizeof(buf),
+	    "pct=%u mv=%u ma=%d mw=%d temp=%d ext=%u chg=%u full=%u valid=%u/%u/%u seq=%u\n",
+	    pct, mv, ma, mw, tc,
+	    (fl & 1u) ? 1u : 0u, (fl & 2u) ? 1u : 0u, (fl & 4u) ? 1u : 0u,
+	    (fl & 8u) ? 1u : 0u, (fl & 16u) ? 1u : 0u, (fl & 32u) ? 1u : 0u, seq);
+	if (n < 0) n = 0;
+	if ((size_t)n >= sizeof(buf)) n = (int)(sizeof(buf) - 1u);
+	return SYSCTL_OUT(req, buf, (size_t)n);
+}
+
+SYSCTL_PROC(_debug, OID_AUTO, sweet_batt, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_sweet_batt_handler, "A", "MH2LM PM8150B battery voltage/current/power/temp telemetry");
+#endif
 
 /*
  * powerd accepts the generic source but also uses this exact iPhone-class
@@ -462,6 +500,20 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
 	putBool("SweetBatteryTemperatureEstimated", !fRuntimeMode || !fSnapshot.tempValid);
 	putBool("SweetBatteryFallback", !measured);
 	putNumber("SweetBatteryPercent", percent);
+#if defined(ARM64_BOARD_CONFIG_MH2LM)
+	{
+		const int32_t tc = (fRuntimeMode && fSnapshot.tempValid) ? (int32_t)fSnapshot.tempCenti : 2500;
+		const uint32_t fl = (external ? 1u : 0u) | (charging ? 2u : 0u) | (full ? 4u : 0u) |
+		    (measured ? 8u : 0u) | (currentValid ? 16u : 0u) |
+		    ((fRuntimeMode && fSnapshot.tempValid) ? 32u : 0u);
+		__atomic_store_n(&gSweetBattTelem.pct, (uint32_t)percent, __ATOMIC_RELAXED);
+		__atomic_store_n(&gSweetBattTelem.mv, (uint32_t)mv, __ATOMIC_RELAXED);
+		__atomic_store_n(&gSweetBattTelem.ma, (int32_t)ma, __ATOMIC_RELAXED);
+		__atomic_store_n(&gSweetBattTelem.tempCenti, tc, __ATOMIC_RELAXED);
+		__atomic_store_n(&gSweetBattTelem.flags, fl, __ATOMIC_RELAXED);
+		__atomic_add_fetch(&gSweetBattTelem.seq, 1u, __ATOMIC_RELEASE);
+	}
+#endif
 
 	/* IOPMCopyBatteryInfo's per-source compatibility dictionary. */
 	OSDictionary *legacy = OSDictionary::withCapacity(7);

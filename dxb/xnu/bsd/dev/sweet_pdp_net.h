@@ -19,6 +19,9 @@ typedef int (*sweet_pdp_tx_fn)(void *ctx, uint8_t mux_id, const uint8_t *ip_pkt,
 /* Register PF_INET/PF_INET6 cellular plumbers and attach pdp_ip0..3 (via standard XNU net_init_add). */
 void sweet_pdp_net_init(void);
 
+/* Symmetrically detach pdp_ip0..3 and unregister cellular plumbers (called on IOQcomBaseband::stop). */
+void sweet_pdp_net_detach(void);
+
 /* Register/clear IPA TX callback (invoked outside pdp state lock). */
 void sweet_pdp_net_register_tx_cb(sweet_pdp_tx_fn cb, void *ctx);
 

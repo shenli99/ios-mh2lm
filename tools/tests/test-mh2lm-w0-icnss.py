@@ -1590,7 +1590,27 @@ int main(void) {
         drainThreadCalls();
         assert(icnss->psEvents.size() == 2u && icnss->psEvents[1] == false);
         assert(icnss->copySnapshot(&snap) == kIOReturnSuccess);
-        assert(!snap.systemSleeping && snap.sleepCount == 1u && snap.wakeCount == 1u);
+        assert(!snap.systemSleeping && !snap.displaySleeping && !snap.pmSystemSleeping &&
+               snap.sleepCount == 1u && snap.wakeCount == 1u);
+
+        /* 1a. Split display vs PM sleep flags must not overwrite each other! */
+        IOQcomICNSS::notifyDisplaySleep(true);
+        icnss->handleSleepWakeEvent(IOQcomICNSS::kIOQcomIcnssPmEvSleep, false);
+        drainThreadCalls();
+        assert(icnss->psEvents.size() == 3u && icnss->psEvents[2] == true);
+        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess &&
+               snap.displaySleeping && snap.pmSystemSleeping && snap.systemSleeping);
+        IOQcomICNSS::notifyDisplaySleep(false); /* Display woke while PM still sleeping */
+        drainThreadCalls();
+        assert(icnss->psEvents.size() == 3u); /* Must stay sleeping until PM wakes too! */
+        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess &&
+               !snap.displaySleeping && snap.pmSystemSleeping && snap.systemSleeping);
+        icnss->handleSleepWakeEvent(IOQcomICNSS::kIOQcomIcnssPmEvWake, false);
+        drainThreadCalls();
+        assert(icnss->psEvents.size() == 4u && icnss->psEvents[3] == false);
+        assert(icnss->copySnapshot(&snap) == kIOReturnSuccess &&
+               !snap.displaySleeping && !snap.pmSystemSleeping && !snap.systemSleeping &&
+               snap.sleepCount == 2u && snap.wakeCount == 2u);
 
         /* 1b. W7b True Wi-Fi OFF (WLAN_MODE=OFF) -> ON resume (WLAN_CFG -> WLAN_MODE=MISSION) */
         qrtr->sawWlanCfg = false;

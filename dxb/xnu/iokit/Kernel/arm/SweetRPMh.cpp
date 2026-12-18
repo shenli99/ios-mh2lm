@@ -3870,6 +3870,36 @@ IOReturn SweetRPMh::waitForClockVote(uint64_t id, uint64_t token,
   IOLockUnlock(fWaitLock);
  }
 }
+IOReturn SweetRPMh::waitForRegisterBandwidth(uint64_t id, uint64_t token,
+    SweetRegisterBandwidthStatus *out, uint32_t timeoutMs, const volatile bool *stopping)
+{
+ if (!out) return kIOReturnBadArgument;
+ uint64_t dl = 0ULL;
+ clock_interval_to_deadline(timeoutMs, kMillisecondScale, &dl);
+ for (;;) {
+  uint32_t seq = 0u;
+  if (fWaitLock) {
+   IOLockLock(fWaitLock);
+   seq = fWaitSeq;
+   IOLockUnlock(fWaitLock);
+  }
+  IOReturn qrc = copyRegisterBandwidthStatus(id, token, out);
+  if (qrc != kIOReturnSuccess) return qrc;
+  if (out->state != SweetRPMhPending) return kIOReturnSuccess;
+  if (stopping && __atomic_load_n(stopping, __ATOMIC_ACQUIRE)) return kIOReturnAborted;
+  if (mach_absolute_time() >= dl) return kIOReturnSuccess;
+  if (!fWaitLock) return kIOReturnNotReady;
+  uint64_t stepDl = dl;
+  if (stopping) {
+   uint64_t slice = 0ULL;
+   clock_interval_to_deadline(250u, kMillisecondScale, &slice);
+   if (slice < stepDl) stepDl = slice;
+  }
+  IOLockLock(fWaitLock);
+  if (fWaitSeq == seq) IOLockSleepDeadline(fWaitLock, &fWaitSeq, stepDl, THREAD_ABORTSAFE);
+  IOLockUnlock(fWaitLock);
+ }
+}
 IOReturn SweetRPMh::requestCxFloor(uint64_t id,unsigned minRawLevel,uint64_t *token)
 { if (!token) return kIOReturnBadArgument; *token=0; RPMhRequest r={}; r.op=CxFloorVote; r.client=id; r.rail=minRawLevel; r.idOut=token; return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
 IOReturn SweetRPMh::requestArcFloorByName(uint64_t id,const char *name,unsigned minRawLevel,uint64_t *token,bool *cached)

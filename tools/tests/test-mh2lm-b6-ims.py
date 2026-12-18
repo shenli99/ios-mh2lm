@@ -47,8 +47,8 @@ for needle in (
     "ioQcomBbDadBuildInd",
     "queueImsTripLocked",
     "runImsDadTimer",
-    "fImsTripCall",
-    "fImsDadCall",
+    "fImsTripTimer",
+    "fImsDadTimer",
 ):
     assert needle in (bb_h + bb_cpp), f"Missing B6 wiring in IOQcomBaseband: {needle}"
 print("PASS: B6 static architectural invariants (IPv6 PDP ioctls/ifaddrs, 5ms trip, DAD timer, 0 IOSleep)")

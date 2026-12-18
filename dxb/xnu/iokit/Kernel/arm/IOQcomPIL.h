@@ -229,6 +229,9 @@ public:
 	bool willTerminate(IOService *provider, IOOptionBits options) override;
 	void stop(IOService *provider) override;
 	void free(void) override;
+#if !defined(SWEET_PIL_HOST_TEST)
+	IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override;
+#endif
 
 	/* Read-only dry-run audit of a subsystem's .mdt + all .bNN files in modem_a. */
 	IOReturn dryRunSubsystem(uint32_t subsysIdx, IOQcomPilDryRunReport *reportOut = NULL);
@@ -302,6 +305,7 @@ protected:
 	    uint32_t oldVal, uint32_t newVal);
 	void     shutdown(void);
 	void     releaseResources(void);
+	void     parseAdtCarveouts(IOService *provider);
 
 	IOLock               *fLock;
 	IOService            *fProvider;
@@ -337,11 +341,14 @@ protected:
 	bool                  fReady;
 	bool                  fStopping;
 	bool                  fSuperStarted;
+	bool                  fPmInitialized;
+	uint32_t              fPmPowerState;
 	bool                  fUfsCbRegistered;
 	bool                  fDryRunScheduled;
 	bool                  fDryRunComplete;
 	bool                  fWlanMacValid;
 	uint8_t               fWlanMac[6];
+	IOQcomPilSubsysConfig fSubsysCfg[kIOQcomPilSubsysCount];
 	IOQcomPilSubsysState  fStates[kIOQcomPilSubsysCount];
 
 private:

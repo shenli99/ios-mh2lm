@@ -5,6 +5,10 @@
 
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 
+#if !defined(SWEET_ICNSS_HOST_TEST)
+#include <sys/sysctl.h>
+#endif
+
 /* ---- IOQcomWcn3990 Driver Implementation ---- */
 
 IOQcomWcn3990::IOQcomWcn3990(void)
@@ -156,6 +160,7 @@ IOQcomWcn3990::IOQcomWcn3990(void)
       fJoinM1KeyVer(0u),
       fJoinKeyDescVer(kWpaKeyInfoVerHmacSha1),
       fKeysInstalled(false),
+      fWantPowerSave(false),
       fPowerSaveActive(false),
       fPsTransitions(0u),
       fLastRssiEvDbm(0),
@@ -367,6 +372,7 @@ IOQcomWcn3990::recordScanBss(const WcnScanBss &bss)
 			fBssList[i].lastSeenMs = nowMs;
 			if (bss.rssiDbm > fBssList[i].rssiDbm) fBssList[i].rssiDbm = bss.rssiDbm;
 			if (bss.fromProbeResp) fBssList[i].fromProbeResp = true;
+			if (bss.dtimPeriod >= 1u && bss.dtimPeriod <= 16u) fBssList[i].dtimPeriod = bss.dtimPeriod;
 			if (bss.ssidLen == 0u) fBssList[i].hiddenBeacon = true;
 			if (bss.hasHt && !fBssList[i].hasHt) {
 				fBssList[i].hasHt        = true;
@@ -1062,6 +1068,9 @@ IOQcomWcn3990::bringupCore(IOQcomICNSS *icnss)
 		if (ioQcomWcnEncodeWmiStaPsParam(0u, 2u /* PSPOLL_COUNT */, 0u, vp, (uint32_t)sizeof(vp), &vpl)) {
 			(void)wmiSendCmd(kWcnWmiCmdStaPsParam, vp, vpl);
 		}
+		if (ioQcomWcnEncodeWmiStaPsParam(0u, 3u /* INACTIVITY_TIME */, 200u, vp, (uint32_t)sizeof(vp), &vpl)) {
+			(void)wmiSendCmd(kWcnWmiCmdStaPsParam, vp, vpl);
+		}
 		if (ioQcomWcnEncodeWmiVdevSetParam(0u, kWcnWmiVdevParamRtsThresh, 0x92bu, vp, (uint32_t)sizeof(vp), &vpl)) {
 			(void)wmiSendCmd(kWcnWmiCmdVdevSetParam, vp, vpl);
 		}
@@ -1535,6 +1544,9 @@ IOQcomWcn3990::joinNetwork(const WcnJoinConfig &cfg)
 	fJoinedBss.negotiatedPhyMode  = chanSel.phyMode;
 	IOLockUnlock(fStateLock);
 
+	const uint8_t dtimPeriod = (target.dtimPeriod >= 1u && target.dtimPeriod <= 16u) ? target.dtimPeriod : 1u;
+	bool applyDeferredPs = false;
+
 	/* 1. WMI_PEER_CREATE for AP BSSID -> wait HTT PEER_MAP. */
 	if (!ioQcomWcnEncodeWmiPeerCreate(0u, target.bssid, 0u, tlv, tlvCap, &tlen) ||
 	    (rc = wmiSendCmd(kWcnWmiCmdPeerCreate, tlv, tlen)) != kIOReturnSuccess) {
@@ -1543,8 +1555,8 @@ IOQcomWcn3990::joinNetwork(const WcnJoinConfig &cfg)
 	fPeerCreated = true;
 	if (!waitFlag(&fPeerMapSeen, 2000u)) { rc = kIOReturnTimeout; goto fail; }
 
-	/* 2. WMI_VDEV_START_REQUEST on target channel (with 40/80 MHz centerFreq1, phyMode & PMF) -> wait RESP. */
-	if (!ioQcomWcnEncodeWmiVdevStart(0u, target.freqMhz, target.beaconInterval, 1u,
+	/* 2. WMI_VDEV_START_REQUEST on target channel (with 40/80 MHz centerFreq1, phyMode, real DTIM & PMF) -> wait RESP. */
+	if (!ioQcomWcnEncodeWmiVdevStart(0u, target.freqMhz, target.beaconInterval, dtimPeriod,
 	    target.ssidRaw, target.ssidLen, tlv, tlvCap, &tlen,
 	    chanSel.centerFreq1, chanSel.phyMode, chanSel.ht40Plus, usePmf) ||
 	    (rc = wmiSendCmd(kWcnWmiCmdVdevStartRequest, tlv, tlen)) != kIOReturnSuccess) {
@@ -1814,21 +1826,25 @@ IOQcomWcn3990::joinNetwork(const WcnJoinConfig &cfg)
 
 	IOLockLock(fStateLock);
 	fStaState = kWcnStaRun;
+	applyDeferredPs = fWantPowerSave && !fPowerSaveActive;
 	IOLockUnlock(fStateLock);
 
 	SWEET_LOG_INFO(
-	    "SWEET WIFI: planID=W4a phase=sta-join result=0 ch=%u(%uMHz/%uMHz m=%u %ux%u %uMbps) aid=%u peer=%u sec=%s sae=%u pmf=%u keys=%u m1=%u(%u) m2=%u m3=%u bssid=%02x:%02x:%02x:%02x:%02x:%02x\n",
+	    "SWEET WIFI: planID=W4a phase=sta-join result=0 ch=%u(%uMHz/%uMHz m=%u %ux%u %uMbps) aid=%u peer=%u sec=%s sae=%u pmf=%u keys=%u dtim=%u m1=%u(%u) m2=%u m3=%u bssid=%02x:%02x:%02x:%02x:%02x:%02x\n",
 	    (unsigned)target.channel, (unsigned)target.freqMhz, (unsigned)chanSel.bwMhz,
 	    (unsigned)chanSel.phyMode, (unsigned)chanSel.nss, (unsigned)chanSel.nss,
 	    (unsigned)chanSel.rateMbps, (unsigned)fAssocAid,
 	    (unsigned)fApPeerId, ioQcomWcnSecurityName(target.security),
-	    useSae ? 1u : 0u, usePmf ? 1u : 0u, fKeysInstalled ? 1u : 0u,
+	    useSae ? 1u : 0u, usePmf ? 1u : 0u, fKeysInstalled ? 1u : 0u, (unsigned)dtimPeriod,
 	    (unsigned)fJoinM1Rx, (unsigned)fJoinM1Deferred, (unsigned)fJoinM2Tx, (unsigned)fJoinM3Rx,
 	    target.bssid[0], target.bssid[1], target.bssid[2],
 	    target.bssid[3], target.bssid[4], target.bssid[5]);
 	memset(pmk, 0, sizeof(pmk));
 	emitLinkEvent(kWcnLinkEvAssocDone, 0);
 	emitLinkEvent(kWcnLinkEvLinkUp, 0);
+	if (applyDeferredPs) {
+		(void)setPowerSave(true);
+	}
 	return kIOReturnSuccess;
 
 fail:
@@ -2242,6 +2258,13 @@ IOQcomWcn3990::copySnapshot(Wcn3990Snapshot *out)
 	out->w3bReady      = fW3bReady;
 	out->runtimeActive = fRuntimeActive;
 	out->staState      = (uint8_t)fStaState;
+	out->wantPowerSave   = fWantPowerSave;
+	out->powerSaveActive = fPowerSaveActive;
+	out->psTransitions   = fPsTransitions;
+	out->joinedDtim      = fJoinedBss.dtimPeriod ? fJoinedBss.dtimPeriod : 1u;
+	out->joinedChannel   = fJoinedBss.channel;
+	out->joinedBwMhz     = fJoinedBss.negotiatedBwMhz;
+	out->joinedRssiDbm   = fJoinedBss.rssiDbm;
 	out->dataTxSubmitted = __atomic_load_n(&fDataTxSubmitted, __ATOMIC_RELAXED);
 	out->dataRxDelivered = __atomic_load_n(&fDataRxDelivered, __ATOMIC_RELAXED);
 	out->eapolRxCount    = __atomic_load_n(&fEapolRxCount, __ATOMIC_RELAXED);
@@ -2356,6 +2379,7 @@ IOQcomWcn3990::setPowerSave(bool enable)
 		cancelScan();
 	}
 	IOLockLock(fStateLock);
+	fWantPowerSave = enable;
 	bool live = fRuntimeActive && (fStaState == kWcnStaRun);
 	bool already = (fPowerSaveActive == enable);
 	IOLockUnlock(fStateLock);
@@ -2396,5 +2420,37 @@ IOQcomWcn3990::setPowerSave(bool enable)
 	}
 	return rc;
 }
+
+#if !defined(SWEET_ICNSS_HOST_TEST)
+static int
+sysctl_sweet_wifi_handler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	char buf[220];
+	IOQcomWcn3990 *wcn = sweet_wcn3990_get_active();
+	IOQcomICNSS *icnss = IOQcomICNSS::copyController();
+	Wcn3990Snapshot ws = {};
+	IOQcomIcnssSnapshot is = {};
+	if (wcn) wcn->copySnapshot(&ws);
+	if (icnss) {
+		(void)icnss->copySnapshot(&is);
+		icnss->release();
+	}
+	int n = snprintf(buf, sizeof(buf),
+	    "sta=%u ps=%u want_ps=%u ps_cnt=%u slp=%u disp=%u pm=%u sc=%u/%u ch=%u bw=%u rssi=%d dtim=%u tx=%u rx=%u irq=%u\n",
+	    (unsigned)ws.staState, ws.powerSaveActive ? 1u : 0u, ws.wantPowerSave ? 1u : 0u,
+	    ws.psTransitions, is.systemSleeping ? 1u : 0u,
+	    is.displaySleeping ? 1u : 0u, is.pmSystemSleeping ? 1u : 0u,
+	    is.sleepCount, is.wakeCount, (unsigned)ws.joinedChannel, (unsigned)ws.joinedBwMhz,
+	    (int)ws.joinedRssiDbm, (unsigned)ws.joinedDtim,
+	    ws.dataTxSubmitted, ws.dataRxDelivered, ws.ceIrqs);
+	if (n < 0) n = 0;
+	if ((size_t)n >= sizeof(buf)) n = (int)(sizeof(buf) - 1u);
+	return SYSCTL_OUT(req, buf, (size_t)n);
+}
+
+SYSCTL_PROC(_debug, OID_AUTO, sweet_wifi, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_sweet_wifi_handler, "A", "MH2LM WCN3990/ICNSS Wi-Fi STA power-save and traffic telemetry");
+#endif
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

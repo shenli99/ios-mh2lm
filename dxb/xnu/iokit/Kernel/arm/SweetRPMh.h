@@ -629,6 +629,9 @@ public:
      uint32_t timeoutMs, const volatile bool *stopping = NULL);
  IOReturn waitForClockVote(uint64_t id, uint64_t token, SweetClockVoteStatus *out,
      uint32_t timeoutMs, const volatile bool *stopping = NULL);
+ IOReturn waitForRegisterBandwidth(uint64_t id, uint64_t token,
+     SweetRegisterBandwidthStatus *out, uint32_t timeoutMs,
+     const volatile bool *stopping = NULL);
  void notifyWaiters(void);
  IOReturn requestDisplayPower(uint64_t,SweetDisplayCorner,uint64_t *);
  IOReturn requestCxFloor(uint64_t,unsigned,uint64_t *);

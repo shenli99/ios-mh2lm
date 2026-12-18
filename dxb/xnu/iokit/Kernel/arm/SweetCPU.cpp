@@ -25,6 +25,7 @@
 #include <pexpert/pexpert.h>
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 #include "GenericInterruptController.h"
+#include <sys/sysctl.h>
 #endif
 
 extern "C" void sweet_secondary_entry(void);
@@ -688,6 +689,48 @@ sweet_cpu_psci_log_stats(const char *reason)
 		gic_log_cpu_hits(why);
 	}
 }
+
+static int
+sysctl_sweet_cpu_idle_handler(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	char buf[220];
+	const ml_topology_info_t *topology = ml_get_topology_info();
+	uint32_t ncpus = topology ? topology->num_cpus : MAX_CPUS;
+	if (ncpus > MAX_CPUS) {
+		ncpus = MAX_CPUS;
+	}
+	uint64_t retTicks = 0ULL, d1Ticks = 0ULL, c4Ticks = 0ULL, clTicks = 0ULL;
+	uint64_t c4Ent = 0ULL, clEnt = 0ULL;
+	for (uint32_t i = 0u; i < ncpus; ++i) {
+		retTicks += __atomic_load_n(&gPsciCpuStats[i].resTicks, __ATOMIC_RELAXED);
+		d1Ticks  += __atomic_load_n(&gPsciCpuStats[i].d1ResTicks, __ATOMIC_RELAXED);
+		c4Ticks  += __atomic_load_n(&gPsciCpuStats[i].c4ResTicks, __ATOMIC_RELAXED);
+		clTicks  += __atomic_load_n(&gPsciCpuStats[i].c4ClusterResTicks, __ATOMIC_RELAXED);
+		c4Ent    += __atomic_load_n(&gPsciCpuStats[i].c4Entries, __ATOMIC_RELAXED);
+		clEnt    += __atomic_load_n(&gPsciCpuStats[i].c4ClusterEntries, __ATOMIC_RELAXED);
+	}
+	uint64_t freq = __builtin_arm_rsr64("CNTFRQ_EL0");
+	uint64_t ticksPerMs = (freq >= 1000ULL) ? (freq / 1000ULL) : 1ULL;
+	uint64_t nowNs = 0ULL;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+	int n = snprintf(buf, sizeof(buf),
+	    "up_ms=%llu cpus=%u ret_ms=%llu d1_ms=%llu c4_ms=%llu cl_ms=%llu c4_ent=%llu cl_ent=%llu bcast=%llu\n",
+	    (unsigned long long)(nowNs / 1000000ULL), ncpus,
+	    (unsigned long long)(retTicks / ticksPerMs),
+	    (unsigned long long)(d1Ticks / ticksPerMs),
+	    (unsigned long long)(c4Ticks / ticksPerMs),
+	    (unsigned long long)(clTicks / ticksPerMs),
+	    (unsigned long long)c4Ent,
+	    (unsigned long long)clEnt,
+	    (unsigned long long)__atomic_load_n(&gBcastIrqs, __ATOMIC_RELAXED));
+	if (n < 0) n = 0;
+	if ((size_t)n >= sizeof(buf)) n = (int)(sizeof(buf) - 1u);
+	return SYSCTL_OUT(req, buf, (size_t)n);
+}
+
+SYSCTL_PROC(_debug, OID_AUTO, sweet_cpu_idle, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, sysctl_sweet_cpu_idle_handler, "A", "MH2LM PSCI CPU C4 and Cluster D1+C4 idle telemetry");
 
 static uint64_t
 sweet_qtimer_read_cntpct(vm_offset_t frameBase)

@@ -53,10 +53,20 @@ struct sweet_pdp_iface {
 static struct sweet_pdp_iface g_pdp_ifaces[SWEET_PDP_IFACE_COUNT];
 static bool                   g_pdp_init_scheduled = false;
 static bool                   g_pdp_inited = false;
+static bool                   g_pdp_plumbers_v4 = false;
+static bool                   g_pdp_plumbers_v6 = false;
 static uint32_t               g_pdp_attached_cnt = 0u;
 static sweet_pdp_tx_fn        g_pdp_tx_cb = NULL;
 static void                  *g_pdp_tx_ctx = NULL;
 static uint8_t                g_pdp_tx_scratch[SWEET_PDP_TX_BUF_SIZE];
+
+static void
+sweet_pdp_if_detached(ifnet_t ifp)
+{
+	if (ifp) {
+		ifnet_release(ifp);
+	}
+}
 
 static inline uint32_t
 pdp_ip_family_bit(uint8_t first_byte)
@@ -230,7 +240,7 @@ static void
 sweet_pdp_net_do_init(void)
 {
 	lck_mtx_lock(&g_pdp_state_lock);
-	if (g_pdp_inited) {
+	if (g_pdp_inited || !g_pdp_init_scheduled) {
 		lck_mtx_unlock(&g_pdp_state_lock);
 		return;
 	}
@@ -239,6 +249,10 @@ sweet_pdp_net_do_init(void)
 
 	errno_t v4_rc = proto_register_plumber(PF_INET,  IFNET_FAMILY_CELLULAR, sweet_pdp_plumb, NULL);
 	errno_t v6_rc = proto_register_plumber(PF_INET6, IFNET_FAMILY_CELLULAR, sweet_pdp_plumb, NULL);
+	lck_mtx_lock(&g_pdp_state_lock);
+	g_pdp_plumbers_v4 = (v4_rc == 0);
+	g_pdp_plumbers_v6 = (v6_rc == 0);
+	lck_mtx_unlock(&g_pdp_state_lock);
 
 	uint32_t attached = 0u;
 	for (uint32_t i = 0u; i < SWEET_PDP_IFACE_COUNT; ++i) {
@@ -267,6 +281,7 @@ sweet_pdp_net_do_init(void)
 		init.add_proto = sweet_pdp_add_proto;
 		init.del_proto = sweet_pdp_del_proto;
 		init.ioctl     = sweet_pdp_ioctl;
+		init.detach    = sweet_pdp_if_detached;
 
 		ifnet_t ifp = NULL;
 		errno_t err = ifnet_allocate_extended(&init, &ifp);
@@ -320,6 +335,58 @@ sweet_pdp_net_init(void)
 	 */
 	if (net_init_add(sweet_pdp_net_do_init) == EALREADY) {
 		sweet_pdp_net_do_init();
+	}
+}
+
+void
+sweet_pdp_net_detach(void)
+{
+	ifnet_t ifps[SWEET_PDP_IFACE_COUNT];
+	bool unreg_v4 = false;
+	bool unreg_v6 = false;
+	bzero(ifps, sizeof(ifps));
+
+	lck_mtx_lock(&g_pdp_state_lock);
+	g_pdp_init_scheduled = false;
+	g_pdp_inited = false;
+	g_pdp_attached_cnt = 0u;
+	g_pdp_tx_cb = NULL;
+	g_pdp_tx_ctx = NULL;
+	unreg_v4 = g_pdp_plumbers_v4;
+	unreg_v6 = g_pdp_plumbers_v6;
+	g_pdp_plumbers_v4 = false;
+	g_pdp_plumbers_v6 = false;
+	for (uint32_t i = 0u; i < SWEET_PDP_IFACE_COUNT; ++i) {
+		ifps[i] = g_pdp_ifaces[i].ifp;
+		g_pdp_ifaces[i].ifp = NULL;
+		g_pdp_ifaces[i].families = 0u;
+		g_pdp_ifaces[i].blocked = false;
+	}
+	lck_mtx_unlock(&g_pdp_state_lock);
+
+	/* Serialize against any in-flight TX callback before detaching ifnets. */
+	lck_mtx_lock(&g_pdp_tx_lock);
+	lck_mtx_unlock(&g_pdp_tx_lock);
+
+	uint32_t detached = 0u;
+	for (uint32_t i = 0u; i < SWEET_PDP_IFACE_COUNT; ++i) {
+		if (ifps[i]) {
+			ifnet_set_flags(ifps[i], 0, IFF_UP | IFF_RUNNING);
+			if (ifnet_detach(ifps[i]) != 0) {
+				ifnet_release(ifps[i]);
+			}
+			detached++;
+		}
+	}
+	if (unreg_v4) {
+		proto_unregister_plumber(PF_INET, IFNET_FAMILY_CELLULAR);
+	}
+	if (unreg_v6) {
+		proto_unregister_plumber(PF_INET6, IFNET_FAMILY_CELLULAR);
+	}
+	if (detached > 0u) {
+		SWEET_LOG_INFO("SWEET PDP: planID=B7 phase=detach detached=%u/%u\n",
+		    detached, SWEET_PDP_IFACE_COUNT);
 	}
 }
 

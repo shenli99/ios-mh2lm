@@ -20,6 +20,8 @@
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/pwr_mgt/IOPM.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/clock.h>
 #include <sys/sysctl.h>
 #include "IOQcomPIL.h"
@@ -434,6 +436,10 @@ public:
 		    (unsigned long long)kIOQcomBbChannels[chIdx].unitId, 32u);
 		return ok1 && ok2;
 	}
+	void detachBridge(void)
+	{
+		OSSafeReleaseNULL(fBridge);
+	}
 	void free(void) override
 	{
 		OSSafeReleaseNULL(fBridge);
@@ -496,6 +502,10 @@ public:
 		fBridge = bridge;
 		if (fBridge) fBridge->retain();
 	}
+	void detachBridge(void)
+	{
+		OSSafeReleaseNULL(fBridge);
+	}
 	void free(void) override
 	{
 		OSSafeReleaseNULL(fBridge);
@@ -532,6 +542,10 @@ public:
 		fBridge = bridge;
 		if (fBridge) fBridge->retain();
 	}
+	void detachBridge(void)
+	{
+		OSSafeReleaseNULL(fBridge);
+	}
 	void free(void) override
 	{
 		OSSafeReleaseNULL(fBridge);
@@ -544,8 +558,13 @@ public:
 		IOReturn res = kIOReturnSuccess;
 		OSCollectionIterator *it = OSCollectionIterator::withCollection(dict);
 		while (OSSymbol *key = it ? OSDynamicCast(OSSymbol, it->getNextObject()) : NULL) {
-			const bool ok = key->isEqualTo("StartDevice") || key->isEqualTo("StopDevice");
-			if (!ok) res = kIOReturnUnsupported;
+			if (key->isEqualTo("StartDevice")) {
+				if (fBridge) fBridge->handleDevicePowerToggle(true);
+			} else if (key->isEqualTo("StopDevice")) {
+				if (fBridge) fBridge->handleDevicePowerToggle(false);
+			} else {
+				res = kIOReturnUnsupported;
+			}
 		}
 		OSSafeReleaseNULL(it);
 		return res;
@@ -637,39 +656,23 @@ IOQcomBaseband::copyController(void)
 	return sSlot.copy();
 }
 
-bool
-IOQcomBaseband::ensurePublished(uint32_t bbMode)
+IOService *
+IOQcomBaseband::probe(IOService *provider, SInt32 *score)
 {
-	if (bbMode < kIOQcomBbModeControl) return false;
-	IOQcomBaseband *existing = copyController();
-	if (existing) {
-		existing->release();
-		return true;
-	}
+	if (!provider || sSlot.isOwned()) return NULL;
+	uint32_t bbMode = kIOQcomBbModeControl;
+	(void)PE_parse_boot_argn("sweetbb", &bbMode, sizeof(bbMode));
+	if (bbMode < kIOQcomBbModeControl) return NULL;
 #if !defined(SWEET_BB_HOST_TEST)
-	IOService *res = IOService::getResourceService();
-	if (!res) return false;
-	IOQcomBaseband *bb = OSTypeAlloc(IOQcomBaseband);
-	if (!bb) return false;
-	if (!bb->init(NULL)) {
-		bb->release();
-		return false;
+	/* ADT emits both /baseband (for launchd/MobileGestalt) and /arm-io/baseband;
+	 * bind strictly to the /arm-io/baseband IOPlatformDevice nub. */
+	IORegistryEntry *dtParent = provider->getParentEntry(gIODTPlane);
+	const char *parentName = dtParent ? dtParent->getName(gIODTPlane) : NULL;
+	if (!parentName || strcmp(parentName, "arm-io") != 0) {
+		return NULL;
 	}
-	bb->fMode = bbMode;
-	if (!bb->attach(res)) {
-		bb->release();
-		return false;
-	}
-	if (!bb->start(res)) {
-		bb->detach(res);
-		bb->release();
-		return false;
-	}
-	bb->release();
-	return true;
-#else
-	return false;
 #endif
+	return super::probe(provider, score);
 }
 
 uint32_t
@@ -694,10 +697,12 @@ IOQcomBaseband::init(OSDictionary *dictionary)
 	fPendingTimer      = NULL;
 	fPendingTimerAdded = false;
 	fPendingTimerArmed = false;
+	fImsTripTimer      = NULL;
+	fImsTripTimerAdded = false;
+	fImsDadTimer       = NULL;
+	fImsDadTimerAdded  = false;
 	fCompleteCall      = NULL;
 	fSelfTestCall      = NULL;
-	fImsTripCall       = NULL;
-	fImsDadCall        = NULL;
 	fQrtrNotifier      = NULL;
 	fQrtr              = NULL;
 	fQrtrWatchId       = 0u;
@@ -711,7 +716,12 @@ IOQcomBaseband::init(OSDictionary *dictionary)
 	fSelfTestRan       = false;
 	fSelfTestPassed    = false;
 	fSelfTestScheduled = false;
+	fPdpNetStarted     = false;
+	fPmInitialized     = false;
+	fPmPowerState      = 1u;
 	fServicesPublished = 0u;
+	memset(fChildServices, 0, sizeof(fChildServices));
+	fChildCount        = 0u;
 	fChannels          = NULL;
 	fChannelFrames     = NULL;
 	fQmux              = NULL;
@@ -766,7 +776,31 @@ IOQcomBaseband::init(OSDictionary *dictionary)
 	fQmuxTxCount       = 0u;
 	fQmuxRxCount       = 0u;
 	ioQcomBbCtrlInit(&fControl);
+	ioQcomBbPolicyInitDefault(&fPolicy);
 	return true;
+}
+
+void
+IOQcomBaseband::unpublishChildServices(void)
+{
+#if !defined(SWEET_BB_HOST_TEST)
+	/* Tear down in strict reverse publication order (AppleBaseband first,
+	 * then 18x PCIInterface, PCIControl, MAVPDPManager, IPAppender). */
+	while (fChildCount > 0u) {
+		IOService *child = fChildServices[--fChildCount];
+		fChildServices[fChildCount] = NULL;
+		if (!child) continue;
+		child->terminate(kIOServiceRequired | kIOServiceSynchronous);
+		if (AppleBaseband *ab = OSDynamicCast(AppleBaseband, child)) {
+			ab->detachBridge();
+		} else if (AppleBasebandPCIInterface *ifc = OSDynamicCast(AppleBasebandPCIInterface, child)) {
+			ifc->detachBridge();
+		}
+		child->detach(this);
+		child->release();
+	}
+#endif
+	fServicesPublished = 0u;
 }
 
 bool
@@ -777,75 +811,113 @@ IOQcomBaseband::publishChildServices(IOService *provider)
 	uint32_t made = 0u;
 
 	auto publishSimple = [&](IOService *svc) -> bool {
-		if (!svc) return false;
-		bool ok = svc->init() && svc->attach(provider);
-		if (ok && !svc->start(provider)) {
-			svc->detach(provider);
+		if (!svc || fChildCount >= kMaxChildServices) {
+			OSSafeReleaseNULL(svc);
+			return false;
+		}
+		bool ok = svc->init() && svc->attach(this);
+		if (ok && !svc->start(this)) {
+			svc->detach(this);
 			ok = false;
 		}
-		if (ok) {
-			svc->registerService();
-			made++;
+		if (!ok) {
+			svc->release();
+			return false;
 		}
-		svc->release();
-		return ok;
+		fChildServices[fChildCount++] = svc; /* retains ownership until unpublishChildServices */
+		svc->registerService();
+		made++;
+		return true;
 	};
 
 	/* Strict order per BASEBAND-SIM-PLAN:
 	 * 1. AppleIPAppender + 2. AppleBasebandPCIMAVPDPManager BEFORE AppleBaseband! */
-	(void)publishSimple(OSTypeAlloc(AppleIPAppender));
-	(void)publishSimple(OSTypeAlloc(AppleBasebandPCIMAVPDPManager));
-	/* 3. AppleBasebandPCIControl */
-	(void)publishSimple(OSTypeAlloc(AppleBasebandPCIControl));
+	bool okAll = publishSimple(OSTypeAlloc(AppleIPAppender)) &&
+	    publishSimple(OSTypeAlloc(AppleBasebandPCIMAVPDPManager)) &&
+	    publishSimple(OSTypeAlloc(AppleBasebandPCIControl));
+
 	/* 4. All 18 AppleBasebandPCIInterface channels */
-	for (uint32_t c = 0u; c < kIOQcomBbChannelCount; ++c) {
+	for (uint32_t c = 0u; okAll && c < kIOQcomBbChannelCount; ++c) {
 		AppleBasebandPCIInterface *ifc = OSTypeAlloc(AppleBasebandPCIInterface);
-		if (!ifc) continue;
-		bool ok = ifc->init() && ifc->setupChannel(this, c) && ifc->attach(provider);
-		if (ok && !ifc->start(provider)) {
-			ifc->detach(provider);
+		if (!ifc || fChildCount >= kMaxChildServices) {
+			OSSafeReleaseNULL(ifc);
+			okAll = false;
+			break;
+		}
+		bool ok = ifc->init() && ifc->setupChannel(this, c) && ifc->attach(this);
+		if (ok && !ifc->start(this)) {
+			ifc->detachBridge();
+			ifc->detach(this);
 			ok = false;
 		}
-		if (ok) {
-			ifc->registerService();
-			made++;
+		if (!ok) {
+			ifc->detachBridge();
+			ifc->release();
+			okAll = false;
+			break;
 		}
-		ifc->release();
+		fChildServices[fChildCount++] = ifc;
+		ifc->registerService();
+		made++;
 	}
+
 	/* 5. AppleBaseband ("baseband") LAST so CommCenter never races missing channels/PDP! */
-	if (AppleBaseband *ab = OSTypeAlloc(AppleBaseband)) {
-		bool ok = ab->init();
-		if (ok) {
-			ab->configure(this);
-			IORegistryEntry *dt = IORegistryEntry::fromPath("/baseband", gIODTPlane);
-			OSDictionary *props = dt ? dt->dictionaryWithProperties() : NULL;
-			OSCollectionIterator *keys = props ? OSCollectionIterator::withCollection(props) : NULL;
-			while (OSSymbol *k = keys ? OSDynamicCast(OSSymbol, keys->getNextObject()) : NULL) {
-				ab->setProperty(k, props->getObject(k));
-			}
-			fDtProps = props ? (uint32_t)props->getCount() : 0u;
-			fDtConfigPresent = (props != NULL && props->getObject("config") != NULL);
-			ab->setName(dt ? dt->getName() : "baseband");
-			OSSafeReleaseNULL(keys);
-			OSSafeReleaseNULL(props);
-			OSSafeReleaseNULL(dt);
-			ok = ab->attach(provider);
-			if (ok && !ab->start(provider)) {
-				ab->detach(provider);
-				ok = false;
-			}
+	if (okAll) {
+		AppleBaseband *ab = OSTypeAlloc(AppleBaseband);
+		if (!ab || fChildCount >= kMaxChildServices) {
+			OSSafeReleaseNULL(ab);
+			okAll = false;
+		} else {
+			bool ok = ab->init();
 			if (ok) {
+				ab->configure(this);
+				IORegistryEntry *dt = NULL;
+				bool dtOwned = false;
+				if (provider->getProperty("config") != NULL) {
+					dt = provider;
+				} else {
+					dt = IORegistryEntry::fromPath("/baseband", gIODTPlane);
+					dtOwned = (dt != NULL);
+				}
+				OSDictionary *props = dt ? dt->dictionaryWithProperties() : NULL;
+				OSCollectionIterator *keys = props ? OSCollectionIterator::withCollection(props) : NULL;
+				while (OSSymbol *k = keys ? OSDynamicCast(OSSymbol, keys->getNextObject()) : NULL) {
+					ab->setProperty(k, props->getObject(k));
+				}
+				fDtProps = props ? (uint32_t)props->getCount() : 0u;
+				fDtConfigPresent = (props != NULL && props->getObject("config") != NULL);
+				ab->setName(dt ? dt->getName() : "baseband");
+				OSSafeReleaseNULL(keys);
+				OSSafeReleaseNULL(props);
+				if (dtOwned) OSSafeReleaseNULL(dt);
+				ok = ab->attach(this);
+				if (ok && !ab->start(this)) {
+					ab->detachBridge();
+					ab->detach(this);
+					ok = false;
+				}
+			}
+			if (!ok) {
+				ab->detachBridge();
+				ab->release();
+				okAll = false;
+			} else {
+				fChildServices[fChildCount++] = ab;
 				ab->registerService();
 				made++;
 			}
 		}
-		ab->release();
+	}
+
+	if (!okAll || made != kMaxChildServices) {
+		unpublishChildServices();
+		return false;
 	}
 	fServicesPublished = made;
-	return made == (4u + kIOQcomBbChannelCount);
+	return true;
 #else
 	(void)provider;
-	fServicesPublished = 4u + kIOQcomBbChannelCount;
+	fServicesPublished = kMaxChildServices;
 	return true;
 #endif
 }
@@ -857,7 +929,26 @@ IOQcomBaseband::start(IOService *provider)
 	uint32_t bbMode = fMode;
 	(void)PE_parse_boot_argn("sweetbb", &bbMode, sizeof(bbMode));
 	fMode = bbMode;
-	if (fMode < kIOQcomBbModeControl) return false;
+	if (fMode < kIOQcomBbModeControl) {
+		super::stop(provider);
+		return false;
+	}
+
+	/* Overlay optional ADT-driven board RF/quirk policy from /arm-io/baseband. */
+	ioQcomBbPolicyInitDefault(&fPolicy);
+#if !defined(SWEET_BB_HOST_TEST)
+	if (provider) {
+		OSData *bandData  = OSDynamicCast(OSData, provider->getProperty("calibrated-lte-bands"));
+		OSData *domData   = OSDynamicCast(OSData, provider->getProperty("srv-domain-pref"));
+		OSData *usageData = OSDynamicCast(OSData, provider->getProperty("usage-setting"));
+		OSData *quirkData = OSDynamicCast(OSData, provider->getProperty("baseband-quirks"));
+		ioQcomBbPolicyApplyAdtBlobs(&fPolicy,
+		    bandData  ? (const uint8_t *)bandData->getBytesNoCopy()  : NULL, bandData  ? bandData->getLength()  : 0u,
+		    domData   ? (const uint8_t *)domData->getBytesNoCopy()   : NULL, domData   ? domData->getLength()   : 0u,
+		    usageData ? (const uint8_t *)usageData->getBytesNoCopy() : NULL, usageData ? usageData->getLength() : 0u,
+		    quirkData ? (const uint8_t *)quirkData->getBytesNoCopy() : NULL, quirkData ? quirkData->getLength() : 0u);
+	}
+#endif
 
 	fLock          = IOLockAlloc();
 	fChannels      = IONewZero(ChannelState, kIOQcomBbChannelCount);
@@ -875,6 +966,7 @@ IOQcomBaseband::start(IOService *provider)
 	if (!fLock || !fChannels || !fChannelFrames || !fQmux || !fSahara || !fPending ||
 	    !fOutScratch || !fFixScratch || !fPortCtxs || !fPdpClients ||
 	    !fDadStates || !fImsTrips || !fImsRtpSessions) {
+		super::stop(provider);
 		return false;
 	}
 	for (uint32_t c = 0u; c < kIOQcomBbChannelCount; ++c) {
@@ -906,17 +998,43 @@ IOQcomBaseband::start(IOService *provider)
 
 	fCompleteCall = thread_call_allocate(&IOQcomBaseband::completeThreadCall, this);
 	fSelfTestCall = thread_call_allocate(&IOQcomBaseband::selfTestThreadCall, this);
-	fImsTripCall  = thread_call_allocate(&IOQcomBaseband::imsTripThreadCall, this);
-	fImsDadCall   = thread_call_allocate(&IOQcomBaseband::imsDadThreadCall, this);
 #if !defined(SWEET_BB_HOST_TEST)
 	fWorkLoop = IOWorkLoop::workLoop();
 	fPendingTimer = IOTimerEventSource::timerEventSource(this, &IOQcomBaseband::pendingTimerAction);
 	if (fWorkLoop && fPendingTimer && fWorkLoop->addEventSource(fPendingTimer) == kIOReturnSuccess) {
 		fPendingTimerAdded = true;
 	}
+	fImsTripTimer = IOTimerEventSource::timerEventSource(this, &IOQcomBaseband::imsTripTimerAction);
+	if (fWorkLoop && fImsTripTimer && fWorkLoop->addEventSource(fImsTripTimer) == kIOReturnSuccess) {
+		fImsTripTimerAdded = true;
+	}
+	fImsDadTimer = IOTimerEventSource::timerEventSource(this, &IOQcomBaseband::imsDadTimerAction);
+	if (fWorkLoop && fImsDadTimer && fWorkLoop->addEventSource(fImsDadTimer) == kIOReturnSuccess) {
+		fImsDadTimerAdded = true;
+	}
 #endif
 
+	auto detachTimers = [&]() {
+		if (fImsDadTimer && fImsDadTimerAdded && fWorkLoop) {
+			fImsDadTimer->cancelTimeout();
+			fWorkLoop->removeEventSource(fImsDadTimer);
+			fImsDadTimerAdded = false;
+		}
+		if (fImsTripTimer && fImsTripTimerAdded && fWorkLoop) {
+			fImsTripTimer->cancelTimeout();
+			fWorkLoop->removeEventSource(fImsTripTimer);
+			fImsTripTimerAdded = false;
+		}
+		if (fPendingTimer && fPendingTimerAdded && fWorkLoop) {
+			fPendingTimer->cancelTimeout();
+			fWorkLoop->removeEventSource(fPendingTimer);
+			fPendingTimerAdded = false;
+		}
+	};
+
 	if (!sSlot.publish(this)) {
+		detachTimers();
+		super::stop(provider);
 		return false;
 	}
 
@@ -924,10 +1042,23 @@ IOQcomBaseband::start(IOService *provider)
 	/* Attach BSD pdp_ip0..3 BEFORE publishing AppleBaseband so CommCenter/configd find them immediately. */
 	if (isFullDataEnabled()) {
 		sweet_pdp_net_init();
+		fPdpNetStarted = true;
 	}
 #endif
 
 	bool allPub = publishChildServices(provider);
+	if (!allPub) {
+#if !defined(SWEET_BB_HOST_TEST)
+		if (fPdpNetStarted) {
+			sweet_pdp_net_detach();
+			fPdpNetStarted = false;
+		}
+#endif
+		detachTimers();
+		sSlot.unpublish(this);
+		super::stop(provider);
+		return false;
+	}
 	IOLockLock(fLock);
 	fPublished = allPub;
 	IOLockUnlock(fLock);
@@ -944,8 +1075,69 @@ IOQcomBaseband::start(IOService *provider)
 		fQrtrNotifier = IOQcomQRTR::watchController(&IOQcomBaseband::qrtrReadyCb, this);
 	}
 
+#if !defined(SWEET_BB_HOST_TEST)
+	static IOPMPowerState kBbPowerStates[2] = {
+		{ kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+		{ kIOPMPowerStateVersion1, kIOPMPowerOn | kIOPMDeviceUsable,
+		  kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+	};
+	if (IOService *pmParent = (provider && provider->inPlane(gIOPowerPlane)) ? provider : getPMRootDomain()) {
+		PMinit();
+		pmParent->joinPMtree(this);
+		if (registerPowerDriver(this, kBbPowerStates, 2u) == kIOReturnSuccess) {
+			fPmInitialized = true;
+			fPmPowerState = 1u;
+		} else {
+			PMstop();
+		}
+	}
+#endif
+
 	registerService();
 	return true;
+}
+
+#if !defined(SWEET_BB_HOST_TEST)
+IOReturn
+IOQcomBaseband::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice)
+{
+	(void)whatDevice;
+	if (powerStateOrdinal >= 2u) return kIOPMNoSuchState;
+	if (fLock) {
+		IOLockLock(fLock);
+		fPmPowerState = (uint32_t)powerStateOrdinal;
+		IOLockUnlock(fLock);
+	}
+	return kIOPMAckImplied;
+}
+#endif
+
+void
+IOQcomBaseband::copyBoardPolicy(IOQcomBbBoardPolicy *out)
+{
+	if (!out) return;
+	if (!fLock) {
+		ioQcomBbPolicyInitDefault(out);
+		return;
+	}
+	IOLockLock(fLock);
+	*out = fPolicy;
+	IOLockUnlock(fLock);
+}
+
+void
+IOQcomBaseband::handleDevicePowerToggle(bool start)
+{
+	if (!fLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+	IOLockLock(fLock);
+	fControl.powered = start ? 1u : 0u;
+	IOLockUnlock(fLock);
+	if (!start && fChannels) {
+		for (uint32_t c = 0u; c < kIOQcomBbChannelCount; ++c) {
+			handleChannelAbort(c, NULL, kIOReturnAborted);
+		}
+	}
+	SWEET_LOG_INFO("SWEET BB: planID=B7 phase=power-toggle start=%u\n", start ? 1u : 0u);
 }
 
 void
@@ -956,6 +1148,16 @@ IOQcomBaseband::stop(IOService *provider)
 		fQrtrNotifier->remove();
 		fQrtrNotifier = NULL;
 	}
+	if (fImsDadTimer && fImsDadTimerAdded && fWorkLoop) {
+		fImsDadTimer->cancelTimeout();
+		fWorkLoop->removeEventSource(fImsDadTimer);
+		fImsDadTimerAdded = false;
+	}
+	if (fImsTripTimer && fImsTripTimerAdded && fWorkLoop) {
+		fImsTripTimer->cancelTimeout();
+		fWorkLoop->removeEventSource(fImsTripTimer);
+		fImsTripTimerAdded = false;
+	}
 	if (fPendingTimer && fPendingTimerAdded && fWorkLoop) {
 		fPendingTimer->cancelTimeout();
 		fWorkLoop->removeEventSource(fPendingTimer);
@@ -963,8 +1165,6 @@ IOQcomBaseband::stop(IOService *provider)
 	}
 	if (fCompleteCall) thread_call_cancel_wait(fCompleteCall);
 	if (fSelfTestCall) thread_call_cancel_wait(fSelfTestCall);
-	if (fImsTripCall)  thread_call_cancel_wait(fImsTripCall);
-	if (fImsDadCall)   thread_call_cancel_wait(fImsDadCall);
 
 	IOQcomQRTR *qrtr = NULL;
 	uint32_t watchId = 0u;
@@ -1000,6 +1200,17 @@ IOQcomBaseband::stop(IOService *provider)
 		IOLockUnlock(fLock);
 	}
 
+	unpublishChildServices();
+#if !defined(SWEET_BB_HOST_TEST)
+	if (fPmInitialized) {
+		fPmInitialized = false;
+		PMstop();
+	}
+	if (fPdpNetStarted) {
+		sweet_pdp_net_detach();
+		fPdpNetStarted = false;
+	}
+#endif
 	sSlot.unpublish(this);
 	super::stop(provider);
 }
@@ -1009,8 +1220,8 @@ IOQcomBaseband::free(void)
 {
 	if (fCompleteCall) { thread_call_free(fCompleteCall); fCompleteCall = NULL; }
 	if (fSelfTestCall) { thread_call_free(fSelfTestCall); fSelfTestCall = NULL; }
-	if (fImsTripCall)  { thread_call_free(fImsTripCall);  fImsTripCall  = NULL; }
-	if (fImsDadCall)   { thread_call_free(fImsDadCall);   fImsDadCall   = NULL; }
+	OSSafeReleaseNULL(fImsDadTimer);
+	OSSafeReleaseNULL(fImsTripTimer);
 	OSSafeReleaseNULL(fPendingTimer);
 	OSSafeReleaseNULL(fWorkLoop);
 	if (fImsRtpSessions) { IODelete(fImsRtpSessions, uint8_t, kIOQcomQmuxMaxClients); fImsRtpSessions = NULL; }
@@ -1243,41 +1454,13 @@ IOQcomBaseband::handleQrtrPacket(uint32_t localPort, uint32_t srcNode, uint32_t 
 				 * LPM/SSR cycle to prevent any 0x0033<->0x0034 ping-pong).
 				 */
 				if (indMsg == 0x0034u) {
-					constexpr uint64_t kAttHomeLteMaskLo = 0x000020003000285eULL;
-					constexpr uint64_t kAttHomeLteMaskHi = 0x0000000000000002ULL;
-					bool needClamp = false;
-					uint32_t vlen = 0u;
-					const uint8_t *v15 = ioQcomDataFindTlv(data, len, 0x15u, &vlen);
-					if (v15 && vlen == 8u) {
-						uint64_t bands = 0ULL;
-						memcpy(&bands, v15, 8u);
-						if ((bands & ~kAttHomeLteMaskLo) != 0ULL) needClamp = true;
-					}
-					const uint8_t *v23 = ioQcomDataFindTlv(data, len, 0x23u, &vlen);
-					if (v23 && vlen == 32u) {
-						uint64_t lo = 0ULL, hi = 0ULL, w2 = 0ULL, w3 = 0ULL;
-						memcpy(&lo, v23 + 0u, 8u);
-						memcpy(&hi, v23 + 8u, 8u);
-						memcpy(&w2, v23 + 16u, 8u);
-						memcpy(&w3, v23 + 24u, 8u);
-						if ((lo & ~kAttHomeLteMaskLo) != 0ULL ||
-						    (hi & ~kAttHomeLteMaskHi) != 0ULL ||
-						    w2 != 0ULL || w3 != 0ULL) {
-							needClamp = true;
-						}
-					}
-					const uint8_t *v18 = ioQcomDataFindTlv(data, len, 0x18u, &vlen);
-					if (v18 && vlen == 4u) {
-						uint32_t srvDom = 0u;
-						memcpy(&srvDom, v18, 4u);
-						if (srvDom != 1u) needClamp = true;
-					}
-					const uint8_t *v1f = ioQcomDataFindTlv(data, len, 0x1fu, &vlen);
-					if (v1f && vlen == 4u) {
-						uint32_t usage = 0u;
-						memcpy(&usage, v1f, 4u);
-						if (usage != 2u) needClamp = true;
-					}
+					uint32_t l15 = 0u, l23 = 0u, l18 = 0u, l1f = 0u;
+					const uint8_t *v15 = ioQcomDataFindTlv(data, len, 0x15u, &l15);
+					const uint8_t *v23 = ioQcomDataFindTlv(data, len, 0x23u, &l23);
+					const uint8_t *v18 = ioQcomDataFindTlv(data, len, 0x18u, &l18);
+					const uint8_t *v1f = ioQcomDataFindTlv(data, len, 0x1fu, &l1f);
+					const bool needClamp = ioQcomBbPolicyNeedsSysSelClamp(
+					    &fPolicy, v15, l15, v23, l23, v18, l18, v1f, l1f);
 					if (needClamp && fClampAttempts < 4u &&
 					    (fLastClampMs == 0u || (now - fLastClampMs) >= 2000u)) {
 						fLastClampMs = now;
@@ -1285,7 +1468,8 @@ IOQcomBaseband::handleQrtrPacket(uint32_t localPort, uint32_t srcNode, uint32_t 
 						fPostRegClamped = true;
 						triggerBandClamp = true;
 					}
-				} else if (!fPostRegClamped && fClampAttempts < 4u) {
+				} else if ((fPolicy.quirkFlags & kIOQcomBbQuirkLteBandClamp) != 0u &&
+				           !fPostRegClamped && fClampAttempts < 4u) {
 					if (indMsg == 0x0024u) {
 						uint32_t svl = 0u;
 						const uint8_t *sv = ioQcomDataFindTlv(data, len, 0x01u, &svl);
@@ -1383,8 +1567,11 @@ IOQcomBaseband::handleQrtrPacket(uint32_t localPort, uint32_t srcNode, uint32_t 
 		const uint32_t chIdx = (r.channel == 0u) ? kIOQcomBbChQmux1 : kIOQcomBbChQmux2;
 		uint32_t outLen = r.len;
 		if (fImsEnabled && r.service == kIOQcomQmuxSvcDms) {
-			const uint32_t patchedLen = ioQcomBbImsPatchDmsDeviceIds(
-			    fOutScratch, outLen, kIOQcomBbFrameMax, "000000000000000");
+			uint32_t patchedLen = outLen;
+			if ((fPolicy.quirkFlags & kIOQcomBbQuirkZeroImeiFallback) != 0u) {
+				patchedLen = ioQcomBbImsPatchDmsDeviceIds(
+				    fOutScratch, outLen, kIOQcomBbFrameMax, "000000000000000");
+			}
 			if (patchedLen > outLen) {
 				outLen = patchedLen;
 				fImsDmsFallbacks++;
@@ -1501,10 +1688,8 @@ IOQcomBaseband::handleQrtrPacket(uint32_t localPort, uint32_t srcNode, uint32_t 
 		updatePdpInterfaces();
 	}
 #if !defined(SWEET_BB_HOST_TEST)
-	if (armDadTimer && fImsDadCall && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
-		uint64_t dl = 0ULL;
-		clock_interval_to_deadline(kIOQcomImsDadDelayMs, kMillisecondScale, &dl);
-		thread_call_enter_delayed(fImsDadCall, dl);
+	if (armDadTimer && fImsDadTimer && fImsDadTimerAdded && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		fImsDadTimer->setTimeoutMS(kIOQcomImsDadDelayMs);
 	}
 #else
 	(void)armDadTimer;
@@ -1573,15 +1758,16 @@ IOQcomBaseband::flushChannelLocked(uint32_t chIdx)
 	}
 }
 
-void
+bool
 IOQcomBaseband::armPendingTimerLocked(void)
 {
 #if !defined(SWEET_BB_HOST_TEST)
 	if (fPendingTimer && fPendingTimerAdded && !fPendingTimerArmed && !fStopping) {
 		fPendingTimerArmed = true;
-		fPendingTimer->setTimeoutMS(1000u);
+		return true;
 	}
 #endif
+	return false;
 }
 
 void
@@ -1605,28 +1791,31 @@ IOQcomBaseband::completeThreadCall(thread_call_param_t p0, thread_call_param_t)
 }
 
 void
-IOQcomBaseband::imsTripThreadCall(thread_call_param_t p0, thread_call_param_t)
+IOQcomBaseband::imsTripTimerAction(OSObject *owner, IOTimerEventSource *sender)
 {
-	IOQcomBaseband *self = (IOQcomBaseband *)p0;
+	(void)sender;
+	IOQcomBaseband *self = (IOQcomBaseband *)owner;
 	if (self) self->drainImsTrips();
 }
 
 void
-IOQcomBaseband::imsDadThreadCall(thread_call_param_t p0, thread_call_param_t)
+IOQcomBaseband::imsDadTimerAction(OSObject *owner, IOTimerEventSource *sender)
 {
-	IOQcomBaseband *self = (IOQcomBaseband *)p0;
+	(void)sender;
+	IOQcomBaseband *self = (IOQcomBaseband *)owner;
 	if (self) self->runImsDadTimer();
 }
 
 void
-IOQcomBaseband::queueImsTripLocked(uint32_t chIdx, const uint8_t *frame, uint32_t len)
+IOQcomBaseband::queueImsTripLocked(uint32_t chIdx, const uint8_t *frame, uint32_t len, bool *armTripOut)
 {
 	if (!frame || len == 0u) return;
 #if defined(SWEET_BB_HOST_TEST)
+	(void)armTripOut;
 	pushChannelFrameLocked(chIdx, frame, len);
 	return;
 #else
-	if (!fImsTripCall || !fImsTrips || len > sizeof(fImsTrips[0].frame) ||
+	if (!fImsTripTimer || !fImsTripTimerAdded || !fImsTrips || len > sizeof(fImsTrips[0].frame) ||
 	    fImsTripCount >= kImsTripSlots || fStopping) {
 		pushChannelFrameLocked(chIdx, frame, len);
 		return;
@@ -1635,10 +1824,8 @@ IOQcomBaseband::queueImsTripLocked(uint32_t chIdx, const uint8_t *frame, uint32_
 	fImsTrips[tail].chIdx = chIdx;
 	fImsTrips[tail].len   = len;
 	memcpy(fImsTrips[tail].frame, frame, len);
-	if (fImsTripCount++ == 0u) {
-		uint64_t dl = 0ULL;
-		clock_interval_to_deadline(kIOQcomImsTripDelayMs, kMillisecondScale, &dl);
-		thread_call_enter_delayed(fImsTripCall, dl);
+	if (fImsTripCount++ == 0u && armTripOut) {
+		*armTripOut = true;
 	}
 #endif
 }
@@ -1743,10 +1930,8 @@ IOQcomBaseband::runImsDadTimer(void)
 		SWEET_LOG_INFO("SWEET BB: planID=B6 phase=ims-dad cid=%u mux=%u sent=%u ifv6=%u retry=%u txn=%u..%u\n",
 		    lastCid, lastMux, sentTotal, lastIfN, lastRetries, (unsigned)firstTxn, (unsigned)lastTxn);
 	}
-	if (rearm && fImsDadCall && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
-		uint64_t dl = 0ULL;
-		clock_interval_to_deadline(kIOQcomImsDadDelayMs, kMillisecondScale, &dl);
-		thread_call_enter_delayed(fImsDadCall, dl);
+	if (rearm && fImsDadTimer && fImsDadTimerAdded && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		fImsDadTimer->setTimeoutMS(kIOQcomImsDadDelayMs);
 	}
 #endif
 }
@@ -2115,7 +2300,7 @@ IOQcomBaseband::sendBspActivationIndLocked(void)
 
 void
 IOQcomBaseband::handlePrivateServiceLocked(uint32_t chIdx, const IOQcomQmuxResult &r,
-    const uint8_t *sdu, ImsPrivLog *logOut)
+    const uint8_t *sdu, ImsPrivLog *logOut, bool *armTripOut)
 {
 	const uint16_t msg = ioQcomQmuxRd16(sdu + 3);
 
@@ -2125,7 +2310,7 @@ IOQcomBaseband::handlePrivateServiceLocked(uint32_t chIdx, const IOQcomQmuxResul
 		if (ioQcomBbImsHandleAudio(sdu, r.len, &ev, &sess)) {
 			const uint32_t m = ioQcomQmuxAnswerRequest(sdu, r.service, r.cid, 0u,
 			    NULL, 0u, fOutScratch, kIOQcomBbFrameMax);
-			if (m > 0u) queueImsTripLocked(chIdx, fOutScratch, m);
+			if (m > 0u) queueImsTripLocked(chIdx, fOutScratch, m, armTripOut);
 			fImsAudioOk++;
 			if (logOut && ev < 16u && (fImsAudioSeenMask & (1u << ev)) == 0u) {
 				fImsAudioSeenMask |= (uint16_t)(1u << ev);
@@ -2147,11 +2332,11 @@ IOQcomBaseband::handlePrivateServiceLocked(uint32_t chIdx, const IOQcomQmuxResul
 		    &indLen, &sendInd);
 		const uint32_t m = ioQcomQmuxAnswerRequest(sdu, r.service, r.cid, qmiErr,
 		    NULL, 0u, fOutScratch, kIOQcomBbFrameMax);
-		if (m > 0u) queueImsTripLocked(chIdx, fOutScratch, m);
+		if (m > 0u) queueImsTripLocked(chIdx, fOutScratch, m, armTripOut);
 		if (sendInd && indLen > 0u) {
 			const uint32_t mi = ioQcomQmuxBuildIndication(msg, r.service, r.cid,
 			    indTlvs, indLen, fOutScratch, kIOQcomBbFrameMax);
-			if (mi > 0u) queueImsTripLocked(chIdx, fOutScratch, mi);
+			if (mi > 0u) queueImsTripLocked(chIdx, fOutScratch, mi, armTripOut);
 		}
 		if (qmiErr == 0u) fImsRtpOk++;
 		if (logOut && msg < 128u) {
@@ -2404,6 +2589,8 @@ IOQcomBaseband::handleChannelWrite(uint32_t chIdx, const uint8_t *data, uint32_t
 	bool logDmsOp = false;
 	uint32_t dmsReqMode = 0u, dmsSentMode = 0u;
 	ImsPrivLog privLog = {};
+	bool armPending = false;
+	bool armImsTrip = false;
 	bool logCallSmsTx = false;
 	uint8_t csTxSvc = 0u;
 	uint16_t csTxMsg = 0u;
@@ -2422,7 +2609,7 @@ IOQcomBaseband::handleChannelWrite(uint32_t chIdx, const uint8_t *data, uint32_t
 		break;
 
 	case kIOQcomQmuxPrivate:
-		handlePrivateServiceLocked(chIdx, r, data + kIOQcomQmuxHdrLen, &privLog);
+		handlePrivateServiceLocked(chIdx, r, data + kIOQcomQmuxHdrLen, &privLog, &armImsTrip);
 		if ((fMilestoneLogged & 4u) == 0u && r.service == kIOQcomQmuxSvcBsp) {
 			fMilestoneLogged |= 4u;
 			logMilestone = true;
@@ -2560,7 +2747,8 @@ IOQcomBaseband::handleChannelWrite(uint32_t chIdx, const uint8_t *data, uint32_t
 				slen = wlen;
 				fTlvsStripped += stripped;
 			}
-			if (fImsEnabled && msg == kIOQcomImsWdsStartNetwork && slen <= kIOQcomBbFixScratchSize) {
+			if (fImsEnabled && (fPolicy.quirkFlags & kIOQcomBbQuirkImsIpv6Only) != 0u &&
+			    msg == kIOQcomImsWdsStartNetwork && slen <= kIOQcomBbFixScratchSize) {
 				if (sdu != fFixScratch) memcpy(fFixScratch, sdu, slen);
 				if (ioQcomBbImsPrepareWdsStart(fFixScratch, slen)) {
 					sdu = fFixScratch;
@@ -2648,7 +2836,7 @@ IOQcomBaseband::handleChannelWrite(uint32_t chIdx, const uint8_t *data, uint32_t
 			if (m > 0u) pushChannelFrameLocked(chIdx, fOutScratch, m);
 			break;
 		}
-		armPendingTimerLocked();
+		if (armPendingTimerLocked()) armPending = true;
 
 		uint8_t *buf = (uint8_t *)IOMallocData(slen);
 		if (buf) {
@@ -2663,6 +2851,19 @@ IOQcomBaseband::handleChannelWrite(uint32_t chIdx, const uint8_t *data, uint32_t
 		break;
 	}
 	IOLockUnlock(fLock);
+
+#if !defined(SWEET_BB_HOST_TEST)
+	/* Arm IOTimerEventSources strictly OUTSIDE fLock to prevent workLoopGate <-> fLock inversion. */
+	if (armPending && fPendingTimer && fPendingTimerAdded && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		fPendingTimer->setTimeoutMS(1000u);
+	}
+	if (armImsTrip && fImsTripTimer && fImsTripTimerAdded && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		fImsTripTimer->setTimeoutMS(kIOQcomImsTripDelayMs);
+	}
+#else
+	(void)armPending;
+	(void)armImsTrip;
+#endif
 
 	if (logMilestone) {
 		SWEET_LOG_INFO("SWEET BB: planID=B2 phase=qmux-first kind=%u msg=0x%x ch=%u\n",

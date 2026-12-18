@@ -342,6 +342,7 @@ struct WcnScanBss {
 	char     ssid[33];
 	uint8_t  ssidRaw[32];
 	uint16_t beaconInterval;
+	uint8_t  dtimPeriod;      /* Parsed from TIM IE 5 (1..16); 0 = unknown (fallback 1) */
 	uint16_t capInfo;
 	uint16_t ieLen;
 	uint8_t  ies[512];
@@ -549,6 +550,13 @@ struct Wcn3990Snapshot {
 	bool     w3bReady;
 	bool     runtimeActive;
 	uint8_t  staState;
+	bool     wantPowerSave;
+	bool     powerSaveActive;
+	uint32_t psTransitions;
+	uint8_t  joinedDtim;
+	uint8_t  joinedChannel;
+	uint8_t  joinedBwMhz;
+	int16_t  joinedRssiDbm;
 	uint32_t dataTxSubmitted;
 	uint32_t dataTxCompleted;
 	uint32_t dataRxDelivered;
@@ -980,6 +988,7 @@ private:
 	uint16_t       fJoinM1KeyVer;
 	uint16_t       fJoinKeyDescVer;
 	bool           fKeysInstalled;
+	bool           fWantPowerSave;
 	bool           fPowerSaveActive;
 	uint32_t       fPsTransitions;
 	int16_t        fLastRssiEvDbm;

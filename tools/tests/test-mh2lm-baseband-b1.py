@@ -210,6 +210,7 @@ public:
     std::map<std::string, OSObject *> props;
     virtual ~IOService() { for (auto &kv : props) kv.second->release(); }
     virtual bool init(OSDictionary * = nullptr) { return true; }
+    virtual IOService *probe(IOService *, SInt32 *) { return this; }
     virtual bool start(IOService *) { return true; }
     virtual bool willTerminate(IOService *, IOOptionBits) { return true; }
     virtual void stop(IOService *) {}
@@ -849,7 +850,7 @@ def build_and_run(td: Path, overrides: dict, tag: str) -> int:
                "IOQcomBasebandControl.h", "IOQcomBasebandSahara.h",
                "IOQcomBasebandQmux.h", "IOQcomBasebandData.h",
                "IOQcomBasebandPdp.h", "IOQcomBasebandPending.h",
-               "IOQcomBasebandIms.h",
+               "IOQcomBasebandIms.h", "IOQcomBasebandPolicy.h",
                "IOQcomBaseband.h", "IOQcomBaseband.cpp"):
         (sarm / fn).write_text(overrides.get(fn, (arm / fn).read_text()))
     (td / "harness.cpp").write_text(HARNESS)

@@ -1125,6 +1125,23 @@ IOQcomGLINK::initEdgeSmemLocked(uint32_t edgeIdx)
 }
 
 IOReturn
+IOQcomGLINK::ensureEdgeReady(uint32_t edgeIdx)
+{
+	if (edgeIdx >= kIOQcomGlinkEdgeCount) return kIOReturnBadArgument;
+	EdgeState &e = fEdges[edgeIdx];
+	if (!e.lock) return kIOReturnNotReady;
+
+	IOLockLock(e.lock);
+	if (!fReady || fStopping) {
+		IOLockUnlock(e.lock);
+		return kIOReturnNotReady;
+	}
+	IOReturn rc = initEdgeSmemLocked(edgeIdx);
+	IOLockUnlock(e.lock);
+	return rc;
+}
+
+IOReturn
 IOQcomGLINK::prepareEdge(uint32_t edgeIdx)
 {
 	if (edgeIdx >= kIOQcomGlinkEdgeCount) return kIOReturnBadArgument;

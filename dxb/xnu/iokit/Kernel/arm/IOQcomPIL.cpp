@@ -10,6 +10,11 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
+#if !defined(SWEET_PIL_HOST_TEST)
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/pwr_mgt/IOPM.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+#endif
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <pexpert/pexpert.h>
@@ -30,6 +35,7 @@ extern "C" void sweet_log_flush_now(void);
 #include "IOQcomICNSS.h"
 #include "IOQcomBasebandProbe.h"
 #include "IOQcomBaseband.h"
+#include "IOQcomBasebandPolicy.h"
 #include "IOQcomIPA.h"
 #include "IOQcomModemServices.h"
 #include "TLMMGPIOController.h"
@@ -124,6 +130,25 @@ pilReadU32Prop(IOService *provider, const char *key, uint32_t *out)
 	OSData *d = OSDynamicCast(OSData, provider->getProperty(key));
 	if (!d || d->getLength() < sizeof(uint32_t) || !d->getBytesNoCopy()) return false;
 	memcpy(out, d->getBytesNoCopy(), sizeof(uint32_t));
+	return true;
+}
+
+template <typename EntryT>
+static bool
+pilReadRegionProp(EntryT *entry, const char *key, uint64_t *baseOut, uint64_t *sizeOut)
+{
+	if (!entry || !key || !baseOut || !sizeOut) return false;
+	OSData *d = OSDynamicCast(OSData, entry->getProperty(key));
+	if (!d || d->getLength() != 16u || !d->getBytesNoCopy()) return false;
+	uint64_t v[2] = {};
+	memcpy(v, d->getBytesNoCopy(), 16u);
+	if (v[0] == 0ULL || (v[0] & 0xfffULL) != 0ULL ||
+	    v[1] < 0x1000ULL || (v[1] & 0xfffULL) != 0ULL ||
+	    v[0] + v[1] <= v[0]) {
+		return false;
+	}
+	*baseOut = v[0];
+	*sizeOut = v[1];
 	return true;
 }
 
@@ -922,13 +947,51 @@ IOQcomPIL::init(OSDictionary *dictionary)
 	fReady = false;
 	fStopping = false;
 	fSuperStarted = false;
+	fPmInitialized = false;
+	fPmPowerState = 1u;
 	fUfsCbRegistered = false;
 	fDryRunScheduled = false;
 	fDryRunComplete = false;
 	fWlanMacValid = false;
 	memset(fWlanMac, 0, sizeof(fWlanMac));
+	memcpy(fSubsysCfg, kPilSubsysTable, sizeof(fSubsysCfg));
 	memset(fStates, 0, sizeof(fStates));
 	return true;
+}
+
+void
+IOQcomPIL::parseAdtCarveouts(IOService *provider)
+{
+	memcpy(fSubsysCfg, kPilSubsysTable, sizeof(fSubsysCfg));
+	if (!provider) return;
+	static const char *kRegionKeys[kIOQcomPilSubsysCount] = {
+		"adsp-region",
+		"modem-region",
+		"slpi-region",
+		"cdsp-region",
+		"venus-region",
+		"ipa-fw-region",
+	};
+	for (uint32_t i = 0u; i < kIOQcomPilSubsysCount; ++i) {
+		uint64_t b = 0ULL, s = 0ULL;
+		if (pilReadRegionProp(provider, kRegionKeys[i], &b, &s)) {
+			fSubsysCfg[i].carveBase = b;
+			fSubsysCfg[i].carveSize = s;
+		}
+	}
+#if !defined(SWEET_PIL_HOST_TEST)
+	/* If ipa-fw-region is not on /arm-io/qcom-pil, inherit from /arm-io/ipa ADT node. */
+	uint64_t ib = 0ULL, is = 0ULL;
+	if (!pilReadRegionProp(provider, "ipa-fw-region", &ib, &is)) {
+		if (IORegistryEntry *ipaDt = IORegistryEntry::fromPath("/arm-io/ipa", gIODTPlane)) {
+			if (pilReadRegionProp(ipaDt, "ipa-fw-region", &ib, &is)) {
+				fSubsysCfg[kIOQcomPilSubsysIpaFws].carveBase = ib;
+				fSubsysCfg[kIOQcomPilSubsysIpaFws].carveSize = is;
+			}
+			ipaDt->release();
+		}
+	}
+#endif
 }
 
 bool
@@ -1277,7 +1340,7 @@ void
 IOQcomPIL::dumpCrashReason(uint32_t subsysIdx)
 {
 	if (subsysIdx >= kIOQcomPilSubsysCount) return;
-	const IOQcomPilSubsysConfig &cfg = kPilSubsysTable[subsysIdx];
+	const IOQcomPilSubsysConfig &cfg = fSubsysCfg[subsysIdx];
 	if (cfg.crashSmemItem == 0u) return;
 
 	IOQcomSMEM *smem = IOQcomSMEM::copyController();
@@ -1362,7 +1425,7 @@ bool
 IOQcomPIL::waitForBootDeps(uint32_t subsysIdx)
 {
 	if (subsysIdx >= kIOQcomPilSubsysCount) return false;
-	const IOQcomPilSubsysConfig &cfg = kPilSubsysTable[subsysIdx];
+	const IOQcomPilSubsysConfig &cfg = fSubsysCfg[subsysIdx];
 	constexpr uint64_t kDepTimeoutNs = 10000000000ULL;
 
 	bool scmOk  = pilWaitForServiceClass("IOQcomSCM", kDepTimeoutNs);
@@ -1378,54 +1441,36 @@ IOQcomPIL::waitForBootDeps(uint32_t subsysIdx)
 		bool r2 = pilWaitForServiceClass("SweetRPMh", kDepTimeoutNs);
 		rpmhOk = r1 && r2;
 	}
-	/* Wait for async post-start readiness on QMP (AOP LIAM handshake), SMP2P
-	 * (SMEM outbound item), GLINK (SMEM TX FIFO), and QRTR so bootSubsystem()
-	 * never races kIOReturnNotReady right after IORegistry publication. */
+	/* Event-driven readiness on SMEM, QMP (AOP LIAM handshake), SMP2P
+	 * (SMEM outbound item), GLINK (SMEM TX FIFO), and QRTR (zero IOSleep polling). */
 	if (scmOk && qmpOk && smpOk && glOk && qrtrOk && rpmhOk) {
+		IOQcomSMEM *smem = IOQcomSMEM::waitForController(kDepTimeoutNs);
+		if (smem) smem->release();
+
 		IOQcomQMP   *qmp   = cfg.qmpName ? IOQcomQMP::copyController() : NULL;
 		IOQcomSMP2P *smp2p = (cfg.smp2pEdge != kIOQcomPilNoEdge) ? IOQcomSMP2P::copyController() : NULL;
 		IOQcomGLINK *glink = (cfg.glinkEdge != kIOQcomPilNoEdge) ? IOQcomGLINK::copyController() : NULL;
 		IOQcomQRTR  *qrtr  = (cfg.glinkEdge != kIOQcomPilNoEdge) ? IOQcomQRTR::copyController() : NULL;
+
 		bool qmpOpen = (qmp == NULL);
-		bool smpUp   = (smp2p == NULL);
-		bool glUp    = (glink == NULL);
-		bool qrtrUp  = (qrtr == NULL);
-		for (unsigned step = 0u; step < 250u; ++step) {
-			if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) break;
-			if (!qmpOpen && qmp) {
-				IOQcomQmpSnapshot qs;
-				memset(&qs, 0, sizeof(qs));
-				if (qmp->copySnapshot(&qs) == kIOReturnSuccess &&
-				    qs.ready && qs.state == kIOQcomQmpChannelConnected) {
-					qmpOpen = true;
-				}
-			}
-			if (!smpUp && smp2p) {
-				IOQcomSmp2pEdgeSnapshot ss;
-				memset(&ss, 0, sizeof(ss));
-				if (smp2p->copyEdgeSnapshot(cfg.smp2pEdge, &ss) == kIOReturnSuccess &&
-				    ss.outReady) {
-					smpUp = true;
-				}
-			}
-			if (!glUp && glink) {
-				IOQcomGlinkEdgeSnapshot gs;
-				memset(&gs, 0, sizeof(gs));
-				if (glink->copyEdgeSnapshot(cfg.glinkEdge, &gs) == kIOReturnSuccess &&
-				    gs.smemReady) {
-					glUp = true;
-				}
-			}
-			if (!qrtrUp && qrtr) {
-				IOQcomQrtrSnapshot qrs;
-				memset(&qrs, 0, sizeof(qrs));
-				if (qrtr->copySnapshot(&qrs) == kIOReturnSuccess && qrs.ready) {
-					qrtrUp = true;
-				}
-			}
-			if (qmpOpen && smpUp && glUp && qrtrUp) break;
-			IOSleep(20u);
+		if (qmp && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+			qmpOpen = (qmp->openChannel(5000u) == kIOReturnSuccess);
 		}
+		bool smpUp = (smp2p == NULL);
+		if (smp2p && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+			smpUp = (smp2p->ensureOutboundReady(cfg.smp2pEdge) == kIOReturnSuccess);
+		}
+		bool glUp = (glink == NULL);
+		if (glink && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+			glUp = (glink->ensureEdgeReady(cfg.glinkEdge) == kIOReturnSuccess);
+		}
+		bool qrtrUp = (qrtr == NULL);
+		if (qrtr && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+			IOQcomQrtrSnapshot qrs;
+			memset(&qrs, 0, sizeof(qrs));
+			qrtrUp = (qrtr->copySnapshot(&qrs) == kIOReturnSuccess && qrs.ready);
+		}
+
 		if (qmp)   qmp->release();
 		if (smp2p) smp2p->release();
 		if (glink) glink->release();
@@ -1446,7 +1491,7 @@ void
 IOQcomPIL::logPostBootDiscovery(uint32_t subsysIdx)
 {
 	if (subsysIdx >= kIOQcomPilSubsysCount) return;
-	const IOQcomPilSubsysConfig &cfg = kPilSubsysTable[subsysIdx];
+	const IOQcomPilSubsysConfig &cfg = fSubsysCfg[subsysIdx];
 	if (cfg.glinkEdge == kIOQcomPilNoEdge) return;
 
 	IOQcomGLINK *glink = IOQcomGLINK::copyController();
@@ -2391,6 +2436,14 @@ IOQcomPIL::applyCalibratedLteBandClamp(const char *tag)
 {
 #if !defined(SWEET_PIL_HOST_TEST)
 	if (!tag) tag = "post-reg";
+	IOQcomBbBoardPolicy pol;
+	ioQcomBbPolicyInitDefault(&pol);
+	if (IOQcomBaseband *bb = IOQcomBaseband::copyController()) {
+		bb->copyBoardPolicy(&pol);
+		bb->release();
+	}
+	if ((pol.quirkFlags & kIOQcomBbQuirkLteBandClamp) == 0u) return;
+
 	IOQcomQRTR *qrtr = IOQcomQRTR::copyController();
 	if (!qrtr) return;
 	uint32_t nasNode = 0u, nasPort = 0u;
@@ -2400,18 +2453,11 @@ IOQcomPIL::applyCalibratedLteBandClamp(const char *tag)
 			uint8_t bReq[64];
 			uint8_t resp[128];
 			uint8_t ext[32];
-			memset(ext, 0, sizeof(ext));
-			/* Full LM-G850UM AT&T hardware-calibrated LTE bands (att_home_rf_bands):
-			 * B2, B3, B4, B5, B7, B12, B14, B29, B30, B46 (lo) + B66 (hi).
-			 * Avoids uncalibrated roaming bands that assert rflte_dm_rx.c:7331 sig path 165. */
-			const uint64_t lo = 0x000020003000285eULL;
-			const uint64_t hi = 0x0000000000000002ULL;
-			memcpy(ext + 0u, &lo, 8u);
-			memcpy(ext + 8u, &hi, 8u);
+			ioQcomBbPolicyFillBandExt32(&pol, ext);
 			IOQcomQmiTlvWriter bw(bReq, sizeof(bReq));
 			(void)bw.putU8(0x17u, 0x00u); /* change_duration=0: power-cycle only, zero EFS writes */
-			(void)bw.putU32(0x18u, 1u);   /* keep PS_ONLY across post-reg clamp */
-			(void)bw.putU32(0x21u, 2u);   /* keep DATA_CENTRIC across post-reg clamp */
+			(void)bw.putU32(0x18u, pol.srvDomainPref);
+			(void)bw.putU32(0x21u, pol.usageSetting);
 			(void)bw.putBytes(0x24u, ext, 32u);
 			uint32_t blen = 0u;
 			IOReturn brc = nasCli.sendRequestSync(nasNode, nasPort, 0x0033u,
@@ -2838,7 +2884,7 @@ IOQcomPIL::dryRunSubsystem(uint32_t subsysIdx, IOQcomPilDryRunReport *reportOut)
 	if (subsysIdx >= kIOQcomPilSubsysCount) return kIOReturnBadArgument;
 	if (!fLock) return kIOReturnNotReady;
 
-	const IOQcomPilSubsysConfig &cfg = kPilSubsysTable[subsysIdx];
+	const IOQcomPilSubsysConfig &cfg = fSubsysCfg[subsysIdx];
 	IOQcomPilDryRunReport rep;
 	memset(&rep, 0, sizeof(rep));
 
@@ -2954,7 +3000,7 @@ IOQcomPIL::bootSubsystem(uint32_t subsysIdx, uint32_t readyTimeoutMs, bool allow
 	if (!fLock) return kIOReturnNotReady;
 	if (readyTimeoutMs == 0u) readyTimeoutMs = kIOQcomPilDefaultReadyMs;
 
-	const IOQcomPilSubsysConfig &cfg = kPilSubsysTable[subsysIdx];
+	const IOQcomPilSubsysConfig &cfg = fSubsysCfg[subsysIdx];
 
 	/* Step 1: Mandatory SMP2P reload safety fence BEFORE touching TZ or carveout! */
 	IOQcomSMP2P *smp2p = NULL;
@@ -3381,7 +3427,7 @@ IOQcomPIL::shutdownSubsystem(uint32_t subsysIdx, uint32_t stopTimeoutMs, bool al
 	if (!fLock) return kIOReturnNotReady;
 	if (stopTimeoutMs == 0u) stopTimeoutMs = kIOQcomPilDefaultStopMs;
 
-	const IOQcomPilSubsysConfig &cfg = kPilSubsysTable[subsysIdx];
+	const IOQcomPilSubsysConfig &cfg = fSubsysCfg[subsysIdx];
 
 	IOLockLock(fLock);
 	if (!fStates[subsysIdx].booted) {
@@ -3516,7 +3562,7 @@ IOQcomPIL::runDryRunWork(void)
 	/* Dry-run all 4 DSP/Modem subsystems strictly read-only against LG G8X +18 MiB table. */
 	for (uint32_t i = 0u; i < 4u; ++i) {
 		if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) break;
-		const IOQcomPilSubsysConfig &cfg = kPilSubsysTable[i];
+		const IOQcomPilSubsysConfig &cfg = fSubsysCfg[i];
 		IOQcomPilDryRunReport rep;
 		IOReturn rc = dryRunSubsystem(i, &rep);
 		if (rc == kIOReturnSuccess && rep.ok) okMask |= (1u << i);
@@ -3623,8 +3669,8 @@ IOQcomPIL::bootIpaFirmware(void)
 	    kIOQcomPasIpa, (unsigned)rep.elfClass, (unsigned)rep.relocatable,
 	    rep.loadSegCount, rep.segFilesChecked,
 	    (unsigned long long)rep.memSpan,
-	    (unsigned long long)kPilSubsysTable[kIOQcomPilSubsysIpaFws].carveBase,
-	    (unsigned long long)kPilSubsysTable[kIOQcomPilSubsysIpaFws].carveSize,
+	    (unsigned long long)fSubsysCfg[kIOQcomPilSubsysIpaFws].carveBase,
+	    (unsigned long long)fSubsysCfg[kIOQcomPilSubsysIpaFws].carveSize,
 	    rep.ok ? 1u : 0u, drc);
 	if (drc != kIOReturnSuccess || !rep.ok) {
 		return (drc == kIOReturnSuccess) ? kIOReturnIOError : drc;
@@ -3655,7 +3701,7 @@ IOQcomPIL::shutdownAllBooted(uint32_t stopTimeoutMs)
 		IOReturn rc = shutdownSubsystem(i, stopTimeoutMs);
 		SWEET_LOG_INFO(
 		    "SWEET PIL: planID=P1 phase=shutdown subsys=%s pas=%u result=%d\n",
-		    kPilSubsysTable[i].name, kPilSubsysTable[i].pasId, rc);
+		    fSubsysCfg[i].name, fSubsysCfg[i].pasId, rc);
 	}
 #if !defined(SWEET_PIL_HOST_TEST)
 	IOLockLock(fLock);
@@ -3970,6 +4016,7 @@ IOQcomPIL::start(IOService *provider)
 
 	provider->retain();
 	fProvider = provider;
+	parseAdtCarveouts(provider);
 
 	IOLockLock(fLock);
 	fReady = true;
@@ -3988,17 +4035,46 @@ IOQcomPIL::start(IOService *provider)
 	if (sweet_ufs_ctrl_register_ready_callback(&IOQcomPIL::ufsReadyTrampoline, this) == 0) {
 		fUfsCbRegistered = true;
 	}
-#if !defined(SWEET_PIL_HOST_TEST)
-	if (fBbMode >= kIOQcomBbModeControl) {
-		(void)IOQcomBaseband::ensurePublished(fBbMode);
-	}
-#endif
 
 	setProperty("SweetPilABI", (unsigned long long)kIOQcomPilAbiVersion, 32);
 	setProperty("SweetPilMode", (unsigned long long)fMode, 32);
+#if !defined(SWEET_PIL_HOST_TEST)
+	static IOPMPowerState kPilPowerStates[2] = {
+		{ kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+		{ kIOPMPowerStateVersion1, kIOPMPowerOn | kIOPMDeviceUsable,
+		  kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+	};
+	if (IOService *pmParent = provider->inPlane(gIOPowerPlane) ? provider : getPMRootDomain()) {
+		PMinit();
+		pmParent->joinPMtree(this);
+		if (registerPowerDriver(this, kPilPowerStates, 2u) == kIOReturnSuccess) {
+			fPmInitialized = true;
+			fPmPowerState = 1u;
+		} else {
+			PMstop();
+		}
+	}
+#endif
 	registerService();
 	return true;
 }
+
+#if !defined(SWEET_PIL_HOST_TEST)
+IOReturn
+IOQcomPIL::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice)
+{
+	(void)whatDevice;
+	if (powerStateOrdinal >= 2u) return kIOPMNoSuchState;
+	if (fLock) {
+		IOLockLock(fLock);
+		fPmPowerState = (uint32_t)powerStateOrdinal;
+		IOLockUnlock(fLock);
+	}
+	/* Keep DSP/MPSS alive during normal screen-off sleep for cellular/VoLTE paging;
+	 * platform halt/restart calls sweet_pil_shutdown_all() explicitly. */
+	return kIOPMAckImplied;
+}
+#endif
 
 void
 IOQcomPIL::shutdown(void)
@@ -4009,6 +4085,12 @@ IOQcomPIL::shutdown(void)
 		sweet_ufs_ctrl_unregister_ready_callback(&IOQcomPIL::ufsReadyTrampoline, this);
 		fUfsCbRegistered = false;
 	}
+#if !defined(SWEET_PIL_HOST_TEST)
+	if (fPmInitialized) {
+		fPmInitialized = false;
+		PMstop();
+	}
+#endif
 	if (fLock) {
 		IOLockLock(fLock);
 		fReady = false;
@@ -4060,6 +4142,12 @@ IOQcomPIL::releaseResources(void)
 		sweet_ufs_ctrl_unregister_ready_callback(&IOQcomPIL::ufsReadyTrampoline, this);
 		fUfsCbRegistered = false;
 	}
+#if !defined(SWEET_PIL_HOST_TEST)
+	if (fPmInitialized) {
+		fPmInitialized = false;
+		PMstop();
+	}
+#endif
 	if (fDryRunCall) {
 		thread_call_cancel_wait(fDryRunCall);
 		thread_call_free(fDryRunCall);

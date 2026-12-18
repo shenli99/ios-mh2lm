@@ -275,6 +275,8 @@ struct IOQcomIcnssSnapshot {
 	uint32_t smmuCbFsr;
 	bool     w3aReady;
 	bool     pmAttached;
+	bool     displaySleeping;
+	bool     pmSystemSleeping;
 	bool     systemSleeping;
 	bool     smp2pBound;
 	uint32_t sleepCount;
@@ -415,7 +417,7 @@ public:
 	void triggerFirmwareCrashRecovery(const char *reason, uint32_t detail);
 	void handleSmp2pInbound(uint32_t edgeIdx, const char *entryName,
 	    uint32_t oldVal, uint32_t newVal);
-	void handleSleepWakeEvent(uint32_t pmEvent);
+	void handleSleepWakeEvent(uint32_t pmEvent, bool fromDisplay = false);
 
 	/* Serialized PIL <-> ICNSS MPSS SSR hooks (prevents concurrent QDSS/VRM/MSA races). */
 	void onModemSsrBeforeShutdown(void);
@@ -515,6 +517,8 @@ protected:
 	bool            fPmJoined;
 	bool            fPmRegistered;
 	bool            fPmStopping;
+	bool            fDisplaySleeping;
+	bool            fPmSystemSleeping;
 	bool            fSystemSleeping;
 	bool            fPmWorkPending;
 	bool            fPmWantSleep;

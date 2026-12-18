@@ -7,6 +7,8 @@
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/pwr_mgt/IOPM.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
 #include <pexpert/pexpert.h>
@@ -170,16 +172,6 @@ IOQcomIPA::cleanDmaRange(const void *va, size_t len) const
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
-void
-IOQcomIPA::sleepMsUnint(uint32_t ms)
-{
-	if (ms == 0u) return;
-	uint64_t deadline = 0ULL;
-	clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
-	assert_wait_deadline((event_t)&fIpaIrqWaitChan, THREAD_UNINT, deadline);
-	thread_block(THREAD_CONTINUE_NULL);
-}
-
 bool
 IOQcomIPA::init(OSDictionary *dictionary)
 {
@@ -188,21 +180,41 @@ IOQcomIPA::init(OSDictionary *dictionary)
 	fLock             = NULL;
 	fTxLock           = NULL;
 	fWaitLock         = NULL;
+	fWorkLoop         = NULL;
+	fCmdGate          = NULL;
+	fCmdGateAdded     = false;
 	fMode             = 0u;
 	fReady            = false;
 	fStopping         = false;
 	fPublished        = false;
 	fSuperStarted     = false;
+	fPmInitialized    = false;
+	fPmPowerState     = 1u;
+	fModemActive      = false;
+	fBcmSuspended     = false;
+	fIpaRegPa         = kIOQcomIpaRegBasePa;
+	fIpaRegSize       = kIOQcomIpaRegSize;
+	fIpaSramPa        = kIOQcomIpaSramBasePa;
+	fIpaSramWinSize   = kIOQcomIpaSramWindowSize;
+	fGsiPa            = kIOQcomIpaGsiBasePa;
+	fGsiWinSize       = kIOQcomIpaGsiSize;
+	fImemPa           = kIOQcomIpaImemPa;
+	fImemSize         = kIOQcomIpaImemSize;
+	fIovaBase         = kIOQcomIpaIovaBase;
+	fIovaSize         = kIOQcomIpaIovaSize;
+	fSmmuSidAp        = kIOQcomIpaSmmuSidAp;
+	fSmmuSidUc        = kIOQcomIpaSmmuSidUc;
 	fIpaRegBase       = 0u;
 	fIpaRegMapSize    = 0u;
 	fIpaSramBase      = 0u;
 	fIpaSramSize      = 0u;
 	fGsiBase          = 0u;
 	fGsiSize          = 0u;
-	fIpaIrqRegistered = false;
-	fGsiIrqRegistered = false;
+	fIpaIrqSource     = NULL;
+	fGsiIrqSource     = NULL;
+	fIpaIrqAdded      = false;
+	fGsiIrqAdded      = false;
 	fHwIrqsEnabled    = false;
-	fIpaIrqWaitChan   = 0u;
 	fGsiWaitChan      = 0u;
 	fGsiChIrqLatched  = 0u;
 	fGsiEvIrqLatched  = 0u;
@@ -276,8 +288,6 @@ IOQcomIPA::init(OSDictionary *dictionary)
 	fWdaFmtOk          = false;
 	fServerState.reset();
 	fHandshakeCall     = NULL;
-	fRxDrainCall       = NULL;
-	fUcWorkCall        = NULL;
 	return true;
 }
 
@@ -289,6 +299,7 @@ IOQcomIPA::start(IOService *provider)
 	fSuperStarted = true;
 	fProvider     = provider;
 	fMode         = ipaReadBootMode();
+	parseAdtConfig(provider);
 
 	if (sSlot.isOwned()) {
 		SWEET_LOG_WARN("SWEET IPA: planID=B3 phase=start detail=duplicate-instance\n");
@@ -300,14 +311,18 @@ IOQcomIPA::start(IOService *provider)
 	fLock = IOLockAlloc();
 	fTxLock = IOLockAlloc();
 	fWaitLock = IOSimpleLockAlloc();
+	fWorkLoop = IOWorkLoop::workLoop();
+	fCmdGate = IOCommandGate::commandGate(this);
 	fHandshakeCall = thread_call_allocate(&IOQcomIPA::handshakeWorkTrampoline, (thread_call_param_t)this);
-	fRxDrainCall   = thread_call_allocate(&IOQcomIPA::rxDrainWorkTrampoline,   (thread_call_param_t)this);
-	fUcWorkCall    = thread_call_allocate(&IOQcomIPA::ucWorkTrampoline,        (thread_call_param_t)this);
-	if (!fLock || !fTxLock || !fWaitLock || !fHandshakeCall || !fRxDrainCall || !fUcWorkCall) {
+	if (!fLock || !fTxLock || !fWaitLock || !fWorkLoop || !fCmdGate || !fHandshakeCall ||
+	    fWorkLoop->addEventSource(fCmdGate) != kIOReturnSuccess) {
 		SWEET_LOG_ERROR("SWEET IPA: planID=B3 phase=start result=%d detail=alloc-failed\n",
 		    kIOReturnNoMemory);
+		super::stop(provider);
+		fSuperStarted = false;
 		return false;
 	}
+	fCmdGateAdded = true;
 
 	/* Static SYSCTL_PROC auto-registers via __sysctl_set during bsd_init;
 	 * never manually register it again (would create an SLIST cycle!). */
@@ -315,23 +330,101 @@ IOQcomIPA::start(IOService *provider)
 	/* Sanity-check static SM8150 v4.1 SRAM layout before touching hardware. */
 	if (!ioQcomIpaValidateSramTable((uint32_t)kIOQcomIpaSramHwSize)) {
 		SWEET_LOG_ERROR("SWEET IPA: planID=B3 phase=start detail=invalid-sram-table\n");
+		fWorkLoop->removeEventSource(fCmdGate);
+		fCmdGateAdded = false;
+		super::stop(provider);
+		fSuperStarted = false;
 		return false;
 	}
 
 	fReady = true;
 	if (!sSlot.publish(this)) {
 		SWEET_LOG_WARN("SWEET IPA: planID=B3 phase=start detail=publish-race\n");
+		fReady = false;
+		fWorkLoop->removeEventSource(fCmdGate);
+		fCmdGateAdded = false;
+		super::stop(provider);
+		fSuperStarted = false;
 		return false;
 	}
 	fPublished = true;
+	{
+		static IOPMPowerState kIpaPowerStates[2] = {
+			{ kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+			{ kIOPMPowerStateVersion1, kIOPMPowerOn | kIOPMDeviceUsable,
+			  kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+		};
+		if (IOService *pmParent = provider->inPlane(gIOPowerPlane) ? provider : getPMRootDomain()) {
+			PMinit();
+			pmParent->joinPMtree(this);
+			if (registerPowerDriver(this, kIpaPowerStates, 2u) == kIOReturnSuccess) {
+				fPmInitialized = true;
+				fPmPowerState = 1u;
+			} else {
+				PMstop();
+			}
+		}
+	}
 	registerService();
 	SWEET_LOG_INFO(
 	    "SWEET IPA: planID=B3 phase=ready result=0 mode=%u reg=%#llx sram=%#llx gsi=%#llx sids=%#x/%#x\n",
-	    fMode, (unsigned long long)kIOQcomIpaRegBasePa,
-	    (unsigned long long)kIOQcomIpaSramBasePa,
-	    (unsigned long long)kIOQcomIpaGsiBasePa,
-	    kIOQcomIpaSmmuSidAp, kIOQcomIpaSmmuSidUc);
+	    fMode, (unsigned long long)fIpaRegPa,
+	    (unsigned long long)fIpaSramPa,
+	    (unsigned long long)fGsiPa,
+	    fSmmuSidAp, fSmmuSidUc);
 	return true;
+}
+
+void
+IOQcomIPA::parseAdtConfig(IOService *provider)
+{
+	if (!provider) return;
+	if (IODeviceMemory *m0 = provider->getDeviceMemoryWithIndex(0)) {
+		fIpaRegPa   = (uint64_t)m0->getPhysicalAddress();
+		fIpaRegSize = (uint64_t)m0->getLength();
+	}
+	if (IODeviceMemory *m1 = provider->getDeviceMemoryWithIndex(1)) {
+		fIpaSramPa      = (uint64_t)m1->getPhysicalAddress();
+		fIpaSramWinSize = (uint64_t)m1->getLength();
+	}
+	if (IODeviceMemory *m2 = provider->getDeviceMemoryWithIndex(2)) {
+		fGsiPa      = (uint64_t)m2->getPhysicalAddress();
+		fGsiWinSize = (uint64_t)m2->getLength();
+	}
+	if (OSData *d = OSDynamicCast(OSData, provider->getProperty("ipa-imem-region"))) {
+		if (d->getLength() == 16u) {
+			uint64_t v[2] = {};
+			memcpy(v, d->getBytesNoCopy(), 16u);
+			if (v[0] != 0ULL && (v[0] & 0xfffULL) == 0ULL &&
+			    v[1] >= 0x1000ULL && (v[1] & 0xfffULL) == 0ULL) {
+				fImemPa   = v[0];
+				fImemSize = v[1];
+			}
+		}
+	}
+	if (OSData *d = OSDynamicCast(OSData, provider->getProperty("ipa-smmu-sids"))) {
+		if (d->getLength() == 8u) {
+			uint32_t s[2] = {};
+			memcpy(s, d->getBytesNoCopy(), 8u);
+			if (s[0] != s[1] && s[0] < 0x8000u && s[1] < 0x8000u) {
+				fSmmuSidAp = s[0];
+				fSmmuSidUc = s[1];
+			}
+		}
+	}
+	if (OSData *d = OSDynamicCast(OSData, provider->getProperty("ipa-iova-range"))) {
+		if (d->getLength() == 16u) {
+			uint64_t r[2] = {};
+			memcpy(r, d->getBytesNoCopy(), 16u);
+			if (r[0] != 0ULL && (r[0] & 0xfffULL) == 0ULL &&
+			    r[1] >= 0x100000ULL && (r[1] & 0xfffULL) == 0ULL &&
+			    r[0] + r[1] > r[0]) {
+				fIovaBase = r[0];
+				fIovaSize = r[1];
+			}
+		}
+	}
+	fNextIova = fIovaBase;
 }
 
 IOReturn
@@ -340,22 +433,14 @@ IOQcomIPA::mapMmioRegions(void)
 	if (fIpaRegBase != 0u && fIpaSramBase != 0u && fGsiBase != 0u) {
 		return kIOReturnSuccess;
 	}
-	uint64_t pa0 = kIOQcomIpaRegBasePa, sz0 = kIOQcomIpaRegSize;
-	uint64_t pa1 = kIOQcomIpaSramBasePa, sz1 = kIOQcomIpaSramWindowSize;
-	uint64_t pa2 = kIOQcomIpaGsiBasePa, sz2 = kIOQcomIpaGsiSize;
-
-	if (fProvider) {
-		IODeviceMemory *m0 = fProvider->getDeviceMemoryWithIndex(0);
-		IODeviceMemory *m1 = fProvider->getDeviceMemoryWithIndex(1);
-		IODeviceMemory *m2 = fProvider->getDeviceMemoryWithIndex(2);
-		if (m0 && m1 && m2) {
-			pa0 = (uint64_t)m0->getPhysicalAddress(); sz0 = (uint64_t)m0->getLength();
-			pa1 = (uint64_t)m1->getPhysicalAddress(); sz1 = (uint64_t)m1->getLength();
-			pa2 = (uint64_t)m2->getPhysicalAddress(); sz2 = (uint64_t)m2->getLength();
-		}
-	}
-	if (pa0 != kIOQcomIpaRegBasePa || pa1 != kIOQcomIpaSramBasePa || pa2 != kIOQcomIpaGsiBasePa ||
-	    sz0 < 0x4000u || sz1 < kIOQcomIpaSramHwSize || sz2 < 0x20000u) {
+	const uint64_t pa0 = fIpaRegPa,  sz0 = fIpaRegSize;
+	const uint64_t pa1 = fIpaSramPa, sz1 = fIpaSramWinSize;
+	const uint64_t pa2 = fGsiPa,     sz2 = fGsiWinSize;
+	/* Validate ADT-provided alignment & minimum register window sizes (data-driven, no fixed PA). */
+	if (pa0 == 0ULL || pa1 < pa0 || pa2 == 0ULL ||
+	    (pa0 & 0x3fffULL) != 0ULL || (pa2 & 0x3fffULL) != 0ULL ||
+	    sz0 < 0x4000u || sz1 < kIOQcomIpaSramHwSize || sz2 < 0x20000u ||
+	    (pa1 - pa0) + sz1 > 0x40000ULL) {
 		SWEET_LOG_ERROR("SWEET IPA: planID=B3 phase=mmio-bad reg=%#llx/%#llx sram=%#llx/%#llx gsi=%#llx/%#llx\n",
 		    (unsigned long long)pa0, (unsigned long long)sz0,
 		    (unsigned long long)pa1, (unsigned long long)sz1,
@@ -365,9 +450,9 @@ IOQcomIPA::mapMmioRegions(void)
 
 	/* XNU on mh2lm uses 16 KiB pages (0x4000): pmap_remove_options() panics if
 	 * ml_io_unmap() receives a non-16K-aligned base or size (e.g. 0x7000 or 0x01e47000).
-	 * Map one 16K-aligned 0x10000 window at 0x01E40000 covering both ipa-reg (+0x0000)
-	 * and ipa-shared (+0x7000..+0xB000), plus 16K-aligned gsi at 0x01E04000/0x28000. */
-	const vm_size_t ipaCombinedSz = 0x10000u;
+	 * Map one 16K-aligned window covering both ipa-reg and ipa-shared, plus 16K-aligned gsi. */
+	const uint64_t regEnd = (sz0 > (pa1 - pa0) + sz1) ? sz0 : ((pa1 - pa0) + sz1);
+	const vm_size_t ipaCombinedSz = (vm_size_t)((regEnd + 0x3fffULL) & ~0x3fffULL);
 	const vm_size_t gsiAlignedSz  = (vm_size_t)((sz2 + 0x3fffULL) & ~0x3fffULL);
 	fIpaRegBase = ml_io_map_unmappable((vm_offset_t)pa0, ipaCombinedSz, VM_WIMG_IO);
 	fGsiBase    = ml_io_map_unmappable((vm_offset_t)pa2, gsiAlignedSz, VM_WIMG_IO);
@@ -396,30 +481,34 @@ IOQcomIPA::unmapMmioRegions(void)
 IOReturn
 IOQcomIPA::registerInterrupts(void)
 {
-	if (!fProvider) return kIOReturnNotReady;
-	if (!fIpaIrqRegistered) {
-		IOReturn rc = fProvider->registerInterrupt(0, this,
-		    (IOInterruptAction)&IOQcomIPA::ipaIrqHandler, NULL);
-		if (rc != kIOReturnSuccess) return rc;
-		fIpaIrqRegistered = true;
-		rc = fProvider->enableInterrupt(0);
+	if (!fProvider || !fWorkLoop) return kIOReturnNotReady;
+	if (!fIpaIrqSource) {
+		fIpaIrqSource = IOFilterInterruptEventSource::filterInterruptEventSource(
+		    this, &IOQcomIPA::ipaIrqAction, &IOQcomIPA::ipaIrqFilter, fProvider, 0);
+		if (!fIpaIrqSource) return kIOReturnNoResources;
+		IOReturn rc = fWorkLoop->addEventSource(fIpaIrqSource);
 		if (rc != kIOReturnSuccess) {
-			(void)fProvider->unregisterInterrupt(0);
-			fIpaIrqRegistered = false;
+			OSSafeReleaseNULL(fIpaIrqSource);
 			return rc;
 		}
+		fIpaIrqAdded = true;
+		fIpaIrqSource->enable();
 	}
-	if (!fGsiIrqRegistered) {
-		IOReturn rc = fProvider->registerInterrupt(1, this,
-		    (IOInterruptAction)&IOQcomIPA::gsiIrqHandler, NULL);
-		if (rc != kIOReturnSuccess) return rc;
-		fGsiIrqRegistered = true;
-		rc = fProvider->enableInterrupt(1);
+	if (!fGsiIrqSource) {
+		fGsiIrqSource = IOFilterInterruptEventSource::filterInterruptEventSource(
+		    this, &IOQcomIPA::gsiIrqAction, &IOQcomIPA::gsiIrqFilter, fProvider, 1);
+		if (!fGsiIrqSource) {
+			teardownInterrupts();
+			return kIOReturnNoResources;
+		}
+		IOReturn rc = fWorkLoop->addEventSource(fGsiIrqSource);
 		if (rc != kIOReturnSuccess) {
-			(void)fProvider->unregisterInterrupt(1);
-			fGsiIrqRegistered = false;
+			OSSafeReleaseNULL(fGsiIrqSource);
+			teardownInterrupts();
 			return rc;
 		}
+		fGsiIrqAdded = true;
+		fGsiIrqSource->enable();
 	}
 	return kIOReturnSuccess;
 }
@@ -472,15 +561,21 @@ void
 IOQcomIPA::teardownInterrupts(void)
 {
 	maskHwInterrupts();
-	if (fGsiIrqRegistered && fProvider) {
-		(void)fProvider->disableInterrupt(1);
-		(void)fProvider->unregisterInterrupt(1);
-		fGsiIrqRegistered = false;
+	if (fGsiIrqSource) {
+		fGsiIrqSource->disable();
+		if (fGsiIrqAdded && fWorkLoop) {
+			fWorkLoop->removeEventSource(fGsiIrqSource);
+			fGsiIrqAdded = false;
+		}
+		OSSafeReleaseNULL(fGsiIrqSource);
 	}
-	if (fIpaIrqRegistered && fProvider) {
-		(void)fProvider->disableInterrupt(0);
-		(void)fProvider->unregisterInterrupt(0);
-		fIpaIrqRegistered = false;
+	if (fIpaIrqSource) {
+		fIpaIrqSource->disable();
+		if (fIpaIrqAdded && fWorkLoop) {
+			fWorkLoop->removeEventSource(fIpaIrqSource);
+			fIpaIrqAdded = false;
+		}
+		OSSafeReleaseNULL(fIpaIrqSource);
 	}
 }
 
@@ -526,22 +621,18 @@ IOQcomIPA::voteOneBcmSync(SweetRPMh *rpmh, const char *name,
 	for (uint32_t attempt = 0u; attempt < 25u; ++attempt) {
 		rc = rpmh->requestBcmVoteByName(fRpmhClientId, name, voteX, voteY, enable, &token);
 		if (rc != kIOReturnBusy && rc != kIOReturnNotReady) break;
-		sleepMsUnint(10u);
+		if (rpmh->waitForSlot(50u, &fStopping) == kIOReturnAborted) return kIOReturnAborted;
 	}
 	if (rc != kIOReturnSuccess || token == 0ULL) return rc;
 
 	SweetClockVoteStatus st = {};
-	rc = kIOReturnTimeout;
-	for (uint32_t step = 0u; step < 150u; ++step) {
-		IOReturn qrc = rpmh->copyClockVoteStatus(fRpmhClientId, token, &st);
-		if (qrc != kIOReturnSuccess) return qrc;
-		if (st.state == SweetRPMhComplete) return st.result;
-		if (st.state == SweetRPMhFailed) {
-			return (st.result != kIOReturnSuccess) ? st.result : kIOReturnIOError;
-		}
-		sleepMsUnint(2u);
+	IOReturn qrc = rpmh->waitForClockVote(fRpmhClientId, token, &st, 500u, &fStopping);
+	if (qrc != kIOReturnSuccess) return qrc;
+	if (st.state == SweetRPMhComplete) return st.result;
+	if (st.state == SweetRPMhFailed) {
+		return (st.result != kIOReturnSuccess) ? st.result : kIOReturnIOError;
 	}
-	return rc;
+	return kIOReturnTimeout;
 }
 
 IOReturn
@@ -556,10 +647,8 @@ IOQcomIPA::voteIpaClocksAndBcms(bool enable)
 		OSSafeReleaseNULL(matched);
 		return kIOReturnNotReady;
 	}
-	/* Wait briefly for delegated executor readiness. */
-	for (uint32_t i = 0u; i < 50u && !rpmh->isExecutorReady(); ++i) {
-		sleepMsUnint(20u);
-	}
+	/* Event-driven wait for delegated executor readiness (zero polling). */
+	(void)rpmh->waitForExecutorReady(1000u, &fStopping);
 	if (fRpmhClientId == 0ULL) {
 		IOReturn arc = rpmh->attachConsumer(&fRpmhClientId);
 		if (arc != kIOReturnSuccess || fRpmhClientId == 0ULL) {
@@ -575,27 +664,26 @@ IOQcomIPA::voteIpaClocksAndBcms(bool enable)
 		for (uint32_t a = 0u; a < 20u; ++a) {
 			crc = rpmh->requestRegisterBandwidth(fRpmhClientId, 40000000ULL, &tok);
 			if (crc != kIOReturnBusy && crc != kIOReturnNotReady) break;
-			sleepMsUnint(10u);
+			if (rpmh->waitForSlot(50u, &fStopping) == kIOReturnAborted) break;
 		}
 		if (crc == kIOReturnSuccess && tok != 0ULL) {
 			SweetRegisterBandwidthStatus rst = {};
-			for (uint32_t s = 0u; s < 100u; ++s) {
-				if (rpmh->copyRegisterBandwidthStatus(fRpmhClientId, tok, &rst) != kIOReturnSuccess) break;
-				if (rst.state == SweetRPMhComplete) { fRpmhCn0Voted = true; break; }
-				if (rst.state == SweetRPMhFailed) break;
-				sleepMsUnint(2u);
+			if (rpmh->waitForRegisterBandwidth(fRpmhClientId, tok, &rst, 500u, &fStopping) == kIOReturnSuccess &&
+			    rst.state == SweetRPMhComplete) {
+				fRpmhCn0Voted = true;
 			}
 		}
 	} else if (!enable && fRpmhCn0Voted) {
 		uint64_t tok = 0ULL;
-		(void)rpmh->requestRegisterBandwidth(fRpmhClientId, 0ULL, &tok);
-		if (tok != 0ULL) {
+		IOReturn crc = kIOReturnBusy;
+		for (uint32_t a = 0u; a < 10u; ++a) {
+			crc = rpmh->requestRegisterBandwidth(fRpmhClientId, 0ULL, &tok);
+			if (crc != kIOReturnBusy && crc != kIOReturnNotReady) break;
+			if (rpmh->waitForSlot(50u, &fStopping) == kIOReturnAborted) break;
+		}
+		if (crc == kIOReturnSuccess && tok != 0ULL) {
 			SweetRegisterBandwidthStatus rst = {};
-			for (uint32_t s = 0u; s < 50u; ++s) {
-				if (rpmh->copyRegisterBandwidthStatus(fRpmhClientId, tok, &rst) != kIOReturnSuccess) break;
-				if (rst.state == SweetRPMhComplete || rst.state == SweetRPMhFailed) break;
-				sleepMsUnint(2u);
-			}
+			(void)rpmh->waitForRegisterBandwidth(fRpmhClientId, tok, &rst, 300u, &fStopping);
 		}
 		fRpmhCn0Voted = false;
 	}
@@ -659,7 +747,7 @@ IOQcomIPA::allocAndMapDma(size_t size, IOQcomIpaDmaBuf *out)
 
 	uint64_t iova = fNextIova;
 	uint64_t alignedSize = (out->buf.size + 0xfffULL) & ~0xfffULL;
-	if (iova + alignedSize > kIOQcomIpaIovaBase + kIOQcomIpaIovaSize) {
+	if (iova + alignedSize > fIovaBase + fIovaSize) {
 		IOQcomSMMU::freeDmaBuffer(&out->buf);
 		out->allocated = false;
 		return kIOReturnNoSpace;
@@ -724,8 +812,8 @@ IOQcomIPA::setupSmmu(void)
 		if (rc != kIOReturnSuccess) break;
 		domInit = true;
 
-		/* 1:1 map LG G8X IMEM modem IPA tables (0x146BD000 / 0x2000, Device-nGnRnE). */
-		rc = fIommuDomain.map(kIOQcomIpaImemPa, kIOQcomIpaImemPa, kIOQcomIpaImemSize,
+		/* 1:1 map ADT-configured IMEM modem IPA tables (Device-nGnRnE). */
+		rc = fIommuDomain.map(fImemPa, fImemPa, fImemSize,
 		    kIOQcomIommuProtRead | kIOQcomIommuProtWrite | kIOQcomIommuMemDevice);
 		if (rc != kIOReturnSuccess) break;
 		fImemMapped = true;
@@ -752,14 +840,14 @@ IOQcomIPA::setupSmmu(void)
 		cbProg = true;
 
 		/* SM8150 HYP requires TWO separate mask=0 SMRs (merging with mask=0x2 fails!). */
-		rc = smmu->allocateSmr(kIOQcomIpaSmmuSidAp, 0u, cb, cbTok, "ipa-smmu-ap", &smrAp, &smrApTok);
+		rc = smmu->allocateSmr(fSmmuSidAp, 0u, cb, cbTok, "ipa-smmu-ap", &smrAp, &smrApTok);
 		if (rc != kIOReturnSuccess) break;
 		apAlloc = true;
 		rc = smmu->programSmr(smrAp, smrApTok);
 		if (rc != kIOReturnSuccess) break;
 		apProg = true;
 
-		rc = smmu->allocateSmr(kIOQcomIpaSmmuSidUc, 0u, cb, cbTok, "ipa-smmu-uc", &smrUc, &smrUcTok);
+		rc = smmu->allocateSmr(fSmmuSidUc, 0u, cb, cbTok, "ipa-smmu-uc", &smrUc, &smrUcTok);
 		if (rc != kIOReturnSuccess) break;
 		ucAlloc = true;
 		rc = smmu->programSmr(smrUc, smrUcTok);
@@ -774,13 +862,13 @@ IOQcomIPA::setupSmmu(void)
 		fSmmuSmrUc     = smrUc;
 		fSmmuSmrUcToken= smrUcTok;
 		fSmmuActive    = true;
-		fNextIova      = kIOQcomIpaIovaBase;
+		fNextIova      = fIovaBase;
 		smmu->release();
 
 		SWEET_LOG_INFO(
 		    "SWEET IPA: planID=B3 phase=smmu result=0 cb=%u smrAp=%u(%#x) smrUc=%u(%#x) imem=%#llx smem=%#llx\n",
-		    cb, smrAp, kIOQcomIpaSmmuSidAp, smrUc, kIOQcomIpaSmmuSidUc,
-		    (unsigned long long)kIOQcomIpaImemPa,
+		    cb, smrAp, fSmmuSidAp, smrUc, fSmmuSidUc,
+		    (unsigned long long)fImemPa,
 		    (unsigned long long)fSmemFilterMappedIova);
 		return kIOReturnSuccess;
 	} while (false);
@@ -943,10 +1031,11 @@ IOReturn
 IOQcomIPA::initGsiHardware(void)
 {
 	uint32_t st = 0u;
-	for (uint32_t i = 0u; i < 20u; ++i) {
+	/* Bounded HW status register wait (<= 20 ms, typically ready immediately after ipa_fws). */
+	for (uint32_t i = 0u; i < 200u; ++i) {
 		st = gsiRead32(kIOQcomGsiRegStatus);
 		if ((st & 1u) != 0u) break;
-		sleepMsUnint(5u);
+		IODelay(100u);
 	}
 	fGsiStatus = st;
 	if ((st & 1u) == 0u) {
@@ -1546,11 +1635,22 @@ IOQcomIPA::prepareBeforeModemBoot(IOQcomPIL *pil)
 	if (!pil) return kIOReturnBadArgument;
 
 	IOLockLock(fLock);
-	if (fHwReady) {
-		IOLockUnlock(fLock);
-		return kIOReturnSuccess;
-	}
+	const bool alreadyReady = fHwReady;
+	const bool wasSuspended = fBcmSuspended;
 	IOLockUnlock(fLock);
+	if (alreadyReady) {
+		IOReturn revoteRc = kIOReturnSuccess;
+		if (wasSuspended) {
+			revoteRc = voteIpaClocksAndBcms(true);
+		}
+		IOLockLock(fLock);
+		if (revoteRc == kIOReturnSuccess) {
+			fBcmSuspended = false;
+			fModemActive = true;
+		}
+		IOLockUnlock(fLock);
+		return revoteRc;
+	}
 
 	SWEET_LOG_INFO("SWEET IPA: planID=B3 phase=prepare-begin mode=%u\n", fMode);
 	sweet_log_flush_now();
@@ -1569,7 +1669,11 @@ IOQcomIPA::prepareBeforeModemBoot(IOQcomPIL *pil)
 		SWEET_LOG_INFO("SWEET IPA: planID=B3 phase=ipa-fws pas=15 result=%d\n", rc);
 	}
 	if (rc == kIOReturnSuccess) {
-		sleepMsUnint(20u); /* Brief settle for TZ GSI IRAM release */
+		/* Bounded HW readiness check after TZ GSI IRAM release (<= 20 ms, zero blocking sleep). */
+		for (uint32_t i = 0u; i < 200u; ++i) {
+			if (ipaRead32(kIOQcomIpaRegVersion) != 0u) break;
+			IODelay(100u);
+		}
 		rc = initIpaHardware();
 		if (rc != kIOReturnSuccess) failStage = "hw-init";
 	}
@@ -1612,6 +1716,8 @@ IOQcomIPA::prepareBeforeModemBoot(IOQcomPIL *pil)
 	fLastError = rc;
 	if (rc == kIOReturnSuccess) {
 		fHwReady = true;
+		fModemActive = true;
+		fBcmSuspended = false;
 	} else {
 		fErrCount++;
 	}
@@ -1643,7 +1749,9 @@ IOQcomIPA::prepareBeforeModemBoot(IOQcomPIL *pil)
 void
 IOQcomIPA::notifyModemStopped(bool ssr)
 {
+	bool releaseBcms = false;
 	IOLockLock(fLock);
+	fModemActive   = false;
 	fQmiIpaQ6Found = false;
 	fQmiDpmFound   = false;
 	fQmiWdaFound   = false;
@@ -1656,33 +1764,93 @@ IOQcomIPA::notifyModemStopped(bool ssr)
 	fServerState.indWanted           = false;
 	if (ssr && fHwReady) {
 		fIsSsrReload = true;
+	} else if (!ssr && fHwReady && !fBcmSuspended &&
+	    (fBcmVotedMask != 0u || fRpmhCn0Voted)) {
+		releaseBcms = true;
 	}
 	IOLockUnlock(fLock);
+
+	if (releaseBcms && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		(void)voteIpaClocksAndBcms(false);
+		IOLockLock(fLock);
+		fBcmSuspended = true;
+		IOLockUnlock(fLock);
+		SWEET_LOG_INFO("SWEET IPA: planID=B7 phase=bcm-gate active=0 suspended=1\n");
+	}
 }
 
-void
-IOQcomIPA::ipaIrqHandler(OSObject *target, void *refCon, IOService *nub, int source)
+IOReturn
+IOQcomIPA::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice)
 {
-	(void)refCon; (void)nub; (void)source;
-	IOQcomIPA *self = (IOQcomIPA *)target;
-	if (!self || !self->fIpaRegBase) return;
+	(void)whatDevice;
+	if (powerStateOrdinal >= 2u) return kIOPMNoSuchState;
+	if (!fLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
+		return kIOPMAckImplied;
+	}
+
+	bool doSuspend = false;
+	bool doResume = false;
+	IOLockLock(fLock);
+	fPmPowerState = (uint32_t)powerStateOrdinal;
+	if (powerStateOrdinal == 0u) {
+		/* Release IPA 11 BCM + CN0 votes ONLY when MPSS is inactive; while 4G/VoLTE
+		 * is live during screen-off sleep, QMP ipa_pc=1 handles autonomous HW collapse
+		 * without breaking incoming calls/SMS. */
+		if (!fModemActive && fHwReady && !fBcmSuspended &&
+		    (fBcmVotedMask != 0u || fRpmhCn0Voted)) {
+			doSuspend = true;
+		}
+	} else if (fHwReady && fBcmSuspended) {
+		doResume = true;
+	}
+	IOLockUnlock(fLock);
+
+	if (doSuspend) {
+		(void)voteIpaClocksAndBcms(false);
+		IOLockLock(fLock);
+		fBcmSuspended = true;
+		IOLockUnlock(fLock);
+		SWEET_LOG_INFO("SWEET IPA: planID=B7 phase=pm-state state=0 bcm=released\n");
+	} else if (doResume) {
+		if (voteIpaClocksAndBcms(true) == kIOReturnSuccess) {
+			IOLockLock(fLock);
+			fBcmSuspended = false;
+			IOLockUnlock(fLock);
+			SWEET_LOG_INFO("SWEET IPA: planID=B7 phase=pm-state state=1 bcm=restored\n");
+		}
+	}
+	return kIOPMAckImplied;
+}
+
+bool
+IOQcomIPA::ipaIrqFilter(OSObject *owner, IOFilterInterruptEventSource *sender)
+{
+	(void)sender;
+	IOQcomIPA *self = (IOQcomIPA *)owner;
+	if (!self || !self->fIpaRegBase) return false;
 
 	uint32_t stts = self->ipaRead32(kIOQcomIpaRegIrqSttsEe0);
 	if (stts != 0u) {
 		self->ipaWrite32(kIOQcomIpaRegIrqClrEe0, stts);
 	}
 	__atomic_fetch_add(&self->fIpaIrqCount, 1u, __ATOMIC_RELAXED);
-	if ((stts & (kIOQcomIpaIrqUc0 | kIOQcomIpaIrqUc1)) != 0u && self->fUcWorkCall) {
-		thread_call_enter(self->fUcWorkCall);
-	}
+	return (stts & (kIOQcomIpaIrqUc0 | kIOQcomIpaIrqUc1)) != 0u;
 }
 
 void
-IOQcomIPA::gsiIrqHandler(OSObject *target, void *refCon, IOService *nub, int source)
+IOQcomIPA::ipaIrqAction(OSObject *owner, IOInterruptEventSource *sender, int count)
 {
-	(void)refCon; (void)nub; (void)source;
-	IOQcomIPA *self = (IOQcomIPA *)target;
-	if (!self || !self->fGsiBase) return;
+	(void)sender; (void)count;
+	IOQcomIPA *self = (IOQcomIPA *)owner;
+	if (self) self->runUcWork();
+}
+
+bool
+IOQcomIPA::gsiIrqFilter(OSObject *owner, IOFilterInterruptEventSource *sender)
+{
+	(void)sender;
+	IOQcomIPA *self = (IOQcomIPA *)owner;
+	if (!self || !self->fGsiBase) return false;
 
 	uint32_t type = self->gsiRead32(kIOQcomGsiRegCntxtTypeIrq);
 	uint32_t chIrq = 0u, evIrq = 0u, ieob = 0u, glob = 0u, gsiErr = 0u;
@@ -1729,9 +1897,15 @@ IOQcomIPA::gsiIrqHandler(OSObject *target, void *refCon, IOService *nub, int sou
 		thread_wakeup((event_t)&self->fGsiWaitChan);
 	}
 	/* RX drain channels use evId 1 (AP_LAN_RX) and evId 3 (AP_MODEM_RX). */
-	if ((ieob & ((1u << 1) | (1u << 3))) != 0u && self->fRxDrainCall) {
-		thread_call_enter(self->fRxDrainCall);
-	}
+	return (ieob & ((1u << 1) | (1u << 3))) != 0u;
+}
+
+void
+IOQcomIPA::gsiIrqAction(OSObject *owner, IOInterruptEventSource *sender, int count)
+{
+	(void)sender; (void)count;
+	IOQcomIPA *self = (IOQcomIPA *)owner;
+	if (self) self->runRxDrain();
 }
 
 void
@@ -1999,14 +2173,6 @@ IOQcomIPA::runQmiHandshake(void)
 }
 
 void
-IOQcomIPA::ucWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1)
-{
-	(void)p1;
-	IOQcomIPA *self = (IOQcomIPA *)p0;
-	if (self) self->runUcWork();
-}
-
-void
 IOQcomIPA::runUcWork(void)
 {
 	if (!fIpaSramBase || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
@@ -2026,14 +2192,6 @@ IOQcomIPA::runUcWork(void)
 			SWEET_LOG_INFO("SWEET IPA: planID=B3 phase=qmp-ipa-pc result=%d\n", qrc);
 		}
 	}
-}
-
-void
-IOQcomIPA::rxDrainWorkTrampoline(thread_call_param_t p0, thread_call_param_t p1)
-{
-	(void)p1;
-	IOQcomIPA *self = (IOQcomIPA *)p0;
-	if (self) self->runRxDrain();
 }
 
 void
@@ -2193,10 +2351,12 @@ IOQcomIPA::stop(IOService *provider)
 		IOLockUnlock(fTxLock);
 	}
 	if (fHandshakeCall) thread_call_cancel_wait(fHandshakeCall);
-	if (fRxDrainCall)   thread_call_cancel_wait(fRxDrainCall);
-	if (fUcWorkCall)    thread_call_cancel_wait(fUcWorkCall);
 	stopQmiServices();
 	teardownInterrupts();
+	if (fCmdGate && fCmdGateAdded && fWorkLoop) {
+		fWorkLoop->removeEventSource(fCmdGate);
+		fCmdGateAdded = false;
+	}
 	teardownSmmu();
 	if (fBcmVotedMask != 0u || fRpmhCn0Voted || fRpmhClientId != 0ULL) {
 		(void)voteIpaClocksAndBcms(false);
@@ -2205,6 +2365,10 @@ IOQcomIPA::stop(IOService *provider)
 	if (fPublished) {
 		sSlot.unpublish(this);
 		fPublished = false;
+	}
+	if (fPmInitialized) {
+		fPmInitialized = false;
+		PMstop();
 	}
 	if (fSmp2pRegistered) {
 		IOQcomSMP2P *smp2p = IOQcomSMP2P::copyController();
@@ -2225,8 +2389,10 @@ void
 IOQcomIPA::free(void)
 {
 	if (fHandshakeCall) { thread_call_free(fHandshakeCall); fHandshakeCall = NULL; }
-	if (fRxDrainCall)   { thread_call_free(fRxDrainCall);   fRxDrainCall   = NULL; }
-	if (fUcWorkCall)    { thread_call_free(fUcWorkCall);    fUcWorkCall    = NULL; }
+	OSSafeReleaseNULL(fGsiIrqSource);
+	OSSafeReleaseNULL(fIpaIrqSource);
+	OSSafeReleaseNULL(fCmdGate);
+	OSSafeReleaseNULL(fWorkLoop);
 	if (fWaitLock)      { IOSimpleLockFree(fWaitLock); fWaitLock = NULL; }
 	if (fTxLock)        { IOLockFree(fTxLock); fTxLock = NULL; }
 	if (fLock)          { IOLockFree(fLock); fLock = NULL; }

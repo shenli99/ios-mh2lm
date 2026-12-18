@@ -179,6 +179,9 @@ public:
 	void stop(IOService *provider) override;
 	void free(void) override;
 
+	/* Ensure edge SMEM descriptor & TX FIFO are initialized (idempotent, zero polling). */
+	IOReturn ensureEdgeReady(uint32_t edgeIdx);
+
 	/* Prepare an edge before subsystem pasAuthAndReset (clears local FIFO pointers
 	 * and arms RX without sending VERSION or ringing APCS yet). */
 	IOReturn prepareEdge(uint32_t edgeIdx);
