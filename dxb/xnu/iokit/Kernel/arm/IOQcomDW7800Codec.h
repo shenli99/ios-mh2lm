@@ -44,7 +44,13 @@ enum : uint32_t {
 	kDw7800I2cMaxPayload    = 31u,   /* 32 B max I2C write minus 1 B reg addr */
 	kDw7800SampleRateHz     = 8000u,
 	kDw7800ResonantHz       = 150u,
+	kDw7800SinePeriod       = 53u,   /* 8000 / 53 = 150.94 Hz (mh2lm LRA resonance) */
+	kDw7800MaxAmplitude     = 127u,
+	kDw7800DefaultAmplitude = 94u,   /* stock ro.vendor.lge.vib_magnitude_index[5] */
 	kDw7800MaxBurstMs       = 60000u,
+	kDw7800MaxPulseTestMs   = 500u,
+	kDw7800MaxPatternSegs   = 32u,
+	kDw7800RampSamples      = 24u,   /* 3 ms soft attack/brake envelope */
 
 	/* Shared QUPv3_0 SE4 I2C Cirrus Logic CS35L41 read-only ID constants */
 	kCs35l41I2cAddrLeft     = 0x40u,
@@ -86,7 +92,214 @@ struct IOQcomDw7800ProbeSnapshot {
 	int32_t  csRightRc;
 	uint32_t csRightDevid;
 	uint32_t probeAttempts;
+	/* V1 runtime haptics telemetry */
+	uint32_t pulsesStarted;
+	uint32_t samplesSent;
+	uint32_t i2cWrites;
+	uint32_t writeErrors;
+	uint32_t maxFifoSeen;
+	uint32_t safetyStops;
+	bool     hwInitialized;
+	bool     busHeld;
+	bool     playing;
 };
+
+struct IOQcomDw7800Segment {
+	bool     active;
+	uint32_t durationMs;
+};
+
+struct IOQcomDw7800Pattern {
+	IOQcomDw7800Segment segs[kDw7800MaxPatternSegs];
+	uint32_t            segCount;
+	uint32_t            curSeg;
+	uint32_t            segSamplesDone;
+	uint32_t            segSamplesTotal;
+	uint32_t            totalSamplesDone;
+	uint32_t            maxTotalSamples;
+	uint8_t             amplitude;
+	bool                repeat;
+	bool                active;
+};
+
+/*
+ * 53-sample full sine period at 8 kHz (150.94 Hz, peak +-127) matching the
+ * stock LG G8X DW7800 LRA resonance (ImmVibeSPI.c moisture_data_buf).
+ */
+static const int8_t kDw7800Sine53[kDw7800SinePeriod] = {
+	   0,   15,   30,   44,   58,   71,   83,   94,  103,  111,
+	 118,  123,  126,  127,  126,  124,  120,  114,  107,   98,
+	  88,   77,   65,   51,   37,   22,    7,   -7,  -22,  -37,
+	 -51,  -65,  -77,  -88,  -98, -107, -114, -120, -124, -126,
+	-127, -126, -123, -118, -111, -103,  -94,  -83,  -71,  -58,
+	 -44,  -30,  -15
+};
+
+static inline uint32_t
+ioQcomDw7800ClampBurstMs(uint32_t requestedMs)
+{
+	if (requestedMs > kDw7800MaxBurstMs) return kDw7800MaxBurstMs;
+	return requestedMs;
+}
+
+static inline uint8_t
+ioQcomDw7800ClampAmplitude(uint32_t requested)
+{
+	if (requested > kDw7800MaxAmplitude) return (uint8_t)kDw7800MaxAmplitude;
+	return (uint8_t)requested;
+}
+
+static inline uint32_t
+ioQcomDw7800MsToSamples(uint32_t ms)
+{
+	uint32_t clamped = ioQcomDw7800ClampBurstMs(ms);
+	return clamped * (kDw7800SampleRateHz / 1000u);
+}
+
+static inline void
+ioQcomDw7800PatternReset(IOQcomDw7800Pattern *p)
+{
+	if (!p) return;
+	p->segCount = 0u;
+	p->curSeg = 0u;
+	p->segSamplesDone = 0u;
+	p->segSamplesTotal = 0u;
+	p->totalSamplesDone = 0u;
+	p->maxTotalSamples = ioQcomDw7800MsToSamples(kDw7800MaxBurstMs);
+	p->amplitude = (uint8_t)kDw7800DefaultAmplitude;
+	p->repeat = false;
+	p->active = false;
+}
+
+static inline bool
+ioQcomDw7800PatternInitPulse(IOQcomDw7800Pattern *p, uint32_t durationMs, uint8_t amplitude)
+{
+	if (!p || durationMs == 0u) return false;
+	ioQcomDw7800PatternReset(p);
+	uint32_t clampedMs = ioQcomDw7800ClampBurstMs(durationMs);
+	p->segs[0].active = true;
+	p->segs[0].durationMs = clampedMs;
+	p->segCount = 1u;
+	p->curSeg = 0u;
+	p->segSamplesDone = 0u;
+	p->segSamplesTotal = ioQcomDw7800MsToSamples(clampedMs);
+	p->amplitude = ioQcomDw7800ClampAmplitude(amplitude);
+	p->repeat = false;
+	p->active = (p->segSamplesTotal > 0u);
+	return p->active;
+}
+
+/*
+ * Synthesize signed 8-bit 150 Hz LRA PCM samples for an active segment, with
+ * 3 ms linear attack and release envelope so the LRA starts/stops crisply.
+ */
+static inline int8_t
+ioQcomDw7800SynthSample(uint32_t sampleIdx, uint32_t segTotal, uint8_t amplitude)
+{
+	if (amplitude == 0u || segTotal == 0u || sampleIdx >= segTotal) return 0;
+	int32_t raw = (int32_t)kDw7800Sine53[sampleIdx % kDw7800SinePeriod];
+	int32_t scaled = (raw * (int32_t)amplitude) / (int32_t)kDw7800MaxAmplitude;
+
+	uint32_t ramp = kDw7800RampSamples;
+	if (ramp * 2u > segTotal) ramp = segTotal / 2u;
+	if (ramp > 0u) {
+		if (sampleIdx < ramp) {
+			scaled = (scaled * (int32_t)(sampleIdx + 1u)) / (int32_t)ramp;
+		} else if (sampleIdx + ramp >= segTotal) {
+			uint32_t rem = segTotal - 1u - sampleIdx;
+			scaled = (scaled * (int32_t)rem) / (int32_t)ramp;
+		}
+	}
+	if (scaled > (int32_t)kDw7800MaxAmplitude) scaled = (int32_t)kDw7800MaxAmplitude;
+	if (scaled < -(int32_t)kDw7800MaxAmplitude) scaled = -(int32_t)kDw7800MaxAmplitude;
+	return (int8_t)scaled;
+}
+
+/*
+ * Pull up to maxSamples bytes from an active IOQcomDw7800Pattern into outBuf.
+ * Enforces hard kDw7800MaxBurstMs ceiling even when repeat=true.
+ * Returns number of bytes produced (0 means pattern finished or safety-stopped).
+ */
+static inline uint32_t
+ioQcomDw7800PatternFill(IOQcomDw7800Pattern *p, uint8_t *outBuf, uint32_t maxSamples,
+    bool *safetyCappedOut)
+{
+	if (safetyCappedOut) *safetyCappedOut = false;
+	if (!p || !outBuf || maxSamples == 0u || !p->active || p->segCount == 0u) return 0u;
+
+	uint32_t produced = 0u;
+	while (produced < maxSamples && p->active) {
+		if (p->totalSamplesDone >= p->maxTotalSamples) {
+			p->active = false;
+			if (safetyCappedOut) *safetyCappedOut = true;
+			break;
+		}
+		if (p->curSeg >= p->segCount) {
+			if (p->repeat) {
+				p->curSeg = 0u;
+				p->segSamplesDone = 0u;
+				p->segSamplesTotal = ioQcomDw7800MsToSamples(p->segs[0].durationMs);
+			} else {
+				p->active = false;
+				break;
+			}
+		}
+		if (p->segSamplesDone >= p->segSamplesTotal) {
+			p->curSeg++;
+			if (p->curSeg >= p->segCount) {
+				if (p->repeat) {
+					p->curSeg = 0u;
+				} else {
+					p->active = false;
+					break;
+				}
+			}
+			p->segSamplesDone = 0u;
+			p->segSamplesTotal = ioQcomDw7800MsToSamples(p->segs[p->curSeg].durationMs);
+			if (p->segSamplesTotal == 0u) {
+				/* Skip zero-duration segments safely (guard against all-zero infinite loop). */
+				bool anyNonZero = false;
+				for (uint32_t k = 0u; k < p->segCount; ++k) {
+					if (p->segs[k].durationMs > 0u) { anyNonZero = true; break; }
+				}
+				if (!anyNonZero) { p->active = false; break; }
+				continue;
+			}
+		}
+
+		int8_t s = p->segs[p->curSeg].active
+		    ? ioQcomDw7800SynthSample(p->segSamplesDone, p->segSamplesTotal, p->amplitude)
+		    : 0;
+		outBuf[produced++] = (uint8_t)s;
+		p->segSamplesDone++;
+		p->totalSamplesDone++;
+	}
+	return produced;
+}
+
+/*
+ * 48 kHz mono S16LE -> 8 kHz S8 (6:1 boxcar decimation + saturation) for
+ * D22AP closed-loop "Actuator" audio-driven haptics (V2 foundation).
+ */
+static inline uint32_t
+ioQcomDw7800Decimate48kTo8k(const int16_t *pcm48k, uint32_t frames48k,
+    uint8_t *out8k, uint32_t maxOut)
+{
+	if (!pcm48k || !out8k || frames48k < 6u || maxOut == 0u) return 0u;
+	uint32_t outFrames = frames48k / 6u;
+	if (outFrames > maxOut) outFrames = maxOut;
+	for (uint32_t i = 0u; i < outFrames; ++i) {
+		int32_t acc = 0;
+		const int16_t *src = pcm48k + i * 6u;
+		for (uint32_t k = 0u; k < 6u; ++k) acc += (int32_t)src[k];
+		int32_t avg = acc / 6;
+		int32_t s8 = avg >> 8;
+		if (s8 > (int32_t)kDw7800MaxAmplitude) s8 = (int32_t)kDw7800MaxAmplitude;
+		if (s8 < -(int32_t)kDw7800MaxAmplitude) s8 = -(int32_t)kDw7800MaxAmplitude;
+		out8k[i] = (uint8_t)(int8_t)s8;
+	}
+	return outFrames;
+}
 
 static inline bool
 ioQcomDw7800IsValidIcInfo(uint8_t val)
@@ -101,14 +314,6 @@ ioQcomDw7800ClampLdoLevel(uint8_t requested)
 	if (requested == 0u) return kDw7800Ldo2p6V;
 	if (requested > kDw7800Ldo2p8VMax) return kDw7800Ldo2p8VMax;
 	return requested;
-}
-
-/* Clamp requested continuous vibration duration to hard safety limit. */
-static inline uint32_t
-ioQcomDw7800ClampBurstMs(uint32_t requestedMs)
-{
-	if (requestedMs > kDw7800MaxBurstMs) return kDw7800MaxBurstMs;
-	return requestedMs;
 }
 
 /*
@@ -161,7 +366,8 @@ ioQcomDw7800FormatProbeSummary(const IOQcomDw7800ProbeSnapshot *s, char *buf, si
 	if (!s || !buf || bufLen == 0u) return 0u;
 	int n = snprintf(buf, bufLen,
 	    "probed=%u bus=%u rc=%d dw=%d/%#x(v=%#x,st=%#x,fifo=%u,ok=%u) "
-	    "se=%u/%u/fd=%#x g36=%u/%u/%u csL=%d/%#x csR=%d/%#x rest=%u/%u try=%u",
+	    "se=%u/%u/fd=%#x g36=%u/%u/%u csL=%d/%#x csR=%d/%#x rest=%u/%u try=%u "
+	    "v1=%u/%u/%u/%u/fm=%u/h=%u/p=%u",
 	    s->probed ? 1u : 0u,
 	    s->busOpened ? 1u : 0u,
 	    (int)s->openRc,
@@ -183,7 +389,14 @@ ioQcomDw7800FormatProbeSummary(const IOQcomDw7800ProbeSnapshot *s, char *buf, si
 	    (unsigned)(s->csRightDevid & kCs35l41DevidMask),
 	    s->clkRestored ? 1u : 0u,
 	    s->pinRestored ? 1u : 0u,
-	    (unsigned)s->probeAttempts);
+	    (unsigned)s->probeAttempts,
+	    (unsigned)s->pulsesStarted,
+	    (unsigned)s->samplesSent,
+	    (unsigned)s->i2cWrites,
+	    (unsigned)s->writeErrors,
+	    (unsigned)s->maxFifoSeen,
+	    s->busHeld ? 1u : 0u,
+	    s->playing ? 1u : 0u);
 	if (n < 0) {
 		buf[0] = '\0';
 		return 0u;

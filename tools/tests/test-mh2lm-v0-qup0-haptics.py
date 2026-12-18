@@ -200,7 +200,6 @@ def check_static_invariants() -> None:
     dw_cpp = DW_CPP.read_text(encoding="utf-8")
     assert "IOSleep(" not in dw_cpp, "IOQcomDW7800 must not call IOSleep()"
     assert "delay(" not in dw_cpp, "IOQcomDW7800 must not call delay()"
-    assert "writeBytes(" not in dw_cpp, "V0 read-only probe must not write I2C bytes"
     assert "IOWorkLoop::workLoop()" in dw_cpp, "IOQcomDW7800 must own IOWorkLoop"
     assert "IOCommandGate::commandGate" in dw_cpp, "IOQcomDW7800 must use IOCommandGate"
     assert "IOTimerEventSource::timerEventSource" in dw_cpp, "IOQcomDW7800 must use IOTimerEventSource"

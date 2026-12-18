@@ -408,6 +408,41 @@ IOQcomGeniI2C::start(IOService *provider)
 	fFifoMode   = nub->isFifoMode();
 	fTiming     = timing;
 
+	if (fFifoMode) {
+		if (!fWrapper || !fWrapper->platformProvider()) {
+			SWEET_LOG_ERROR("SWEET GENI-I2C: planID=Q3 phase=start result=%d detail=no-irq-provider\n",
+			    kIOReturnNotReady);
+			releaseResources();
+			IOService::stop(provider);
+			fSuperStarted = false;
+			return false;
+		}
+		fFifoWorkLoop = IOWorkLoop::workLoop();
+		fFifoGate = IOCommandGate::commandGate(this);
+		fFifoIrqSource = IOFilterInterruptEventSource::filterInterruptEventSource(
+		    this, &IOQcomGeniI2C::fifoIrqAction, &IOQcomGeniI2C::fifoIrqFilter,
+		    fWrapper->platformProvider(), (int)fIrqIndex);
+		if (!fFifoWorkLoop || !fFifoGate || !fFifoIrqSource ||
+		    fFifoWorkLoop->addEventSource(fFifoGate) != kIOReturnSuccess) {
+			fifoTeardownIrqLocked();
+			releaseResources();
+			IOService::stop(provider);
+			fSuperStarted = false;
+			return false;
+		}
+		fFifoGateAdded = true;
+		/* Keep IRQ disabled until openLocked() clocks & configures SE registers. */
+		fFifoIrqSource->disable();
+		if (fFifoWorkLoop->addEventSource(fFifoIrqSource) != kIOReturnSuccess) {
+			fifoTeardownIrqLocked();
+			releaseResources();
+			IOService::stop(provider);
+			fSuperStarted = false;
+			return false;
+		}
+		fFifoIrqAdded = true;
+	}
+
 	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
 	bool duplicate = false;
 	int slot = -1;
@@ -665,9 +700,12 @@ IOQcomGeniI2C::closeLocked(bool *clocksRestoredOut, bool *pinsRestoredOut)
 	if (clocksRestoredOut) *clocksRestoredOut = false;
 	if (pinsRestoredOut) *pinsRestoredOut = false;
 
-	/* 1) Tear down FIFO IRQ or GPI DMA before unmapping SE MMIO. */
+	/* 1) Disable FIFO IRQ (keeping persistent fFifoWorkLoop alive) or close GPI DMA. */
 	if (fFifoMode) {
-		fifoTeardownIrqLocked();
+		__atomic_store_n(&fFifoActive, false, __ATOMIC_RELEASE);
+		if (fFifoIrqSource) {
+			fFifoIrqSource->disable();
+		}
 		if (fSeBase) {
 			geniFifoWrite32(fSeBase, kGeniTxWatermarkRegOff, 0u);
 			geniFifoWrite32(fSeBase, kIOQcomGeniSeIrqEnOff, 0u);
@@ -853,23 +891,7 @@ IOQcomGeniI2C::fifoInitHwLocked(void)
 	geniFifoWrite32(fSeBase, kIOQcomGeniMIrqEnOff, kGeniMIrqI2cFifoMask);
 	geniFifoWrite32(fSeBase, kIOQcomGeniSeIrqEnOff, kGeniSeIrqEnFifo);
 
-	fFifoWorkLoop = IOWorkLoop::workLoop();
-	if (!fFifoWorkLoop) return kIOReturnNoMemory;
-	fFifoGate = IOCommandGate::commandGate(this);
-	if (!fFifoGate || fFifoWorkLoop->addEventSource(fFifoGate) != kIOReturnSuccess) {
-		fifoTeardownIrqLocked();
-		return kIOReturnNoResources;
-	}
-	fFifoGateAdded = true;
-
-	fFifoIrqSource = IOFilterInterruptEventSource::filterInterruptEventSource(
-	    this, &IOQcomGeniI2C::fifoIrqAction, &IOQcomGeniI2C::fifoIrqFilter,
-	    fWrapper->platformProvider(), (int)fIrqIndex);
-	if (!fFifoIrqSource || fFifoWorkLoop->addEventSource(fFifoIrqSource) != kIOReturnSuccess) {
-		fifoTeardownIrqLocked();
-		return kIOReturnNoResources;
-	}
-	fFifoIrqAdded = true;
+	if (!fFifoWorkLoop || !fFifoGate || !fFifoIrqSource) return kIOReturnNotReady;
 	fFifoIrqSource->enable();
 	return kIOReturnSuccess;
 }
@@ -1668,6 +1690,7 @@ IOQcomGeniI2C::shutdown(void)
 void
 IOQcomGeniI2C::releaseResources(void)
 {
+	fifoTeardownIrqLocked();
 	if (fLock) { IOLockFree(fLock); fLock = NULL; }
 	if (fPmLock) { IOLockFree(fPmLock); fPmLock = NULL; }
 }

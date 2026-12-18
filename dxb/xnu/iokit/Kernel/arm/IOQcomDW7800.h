@@ -1,10 +1,14 @@
 /*
- * Dongwoon Anatech DW7800 PCM-FIFO LRA Haptics driver (V0 read-only probe -> V1/V2).
+ * Dongwoon Anatech DW7800 PCM-FIFO LRA Haptics driver (V0 probe + V1 runtime).
  *
  * Standard C++ ADT IOService matching IOQcomGeniI2CDevice ("dongwoon,dw7800",
  * addr 0x59 on QUPv3_0 SE4 I2C). Uses IOWorkLoop + IOCommandGate +
  * IOTimerEventSource (zero IOSleep / zero hidden blocking polling) and 2-state
  * IOPMPowerState attached under IOPMrootDomain.
+ *
+ * Publishes two standard iOS child services with symmetric teardown:
+ *   - "vibrator" (SweetVibratorService): FigVibrator setProperties() ABI
+ *   - "AppleSPUHapticsAudioDriver": backboardd BKButtonHapticsController ABI
  */
 #ifndef IOQCOM_DW7800_H
 #define IOQCOM_DW7800_H
@@ -25,6 +29,17 @@
 template <typename T>
 struct IOQcomSingletonSlot;
 
+class SweetVibratorService;
+class AppleSPUHapticsAudioDriver;
+
+enum IOQcomDw7800StreamState : uint32_t {
+	kDwStateIdle       = 0u,
+	kDwStateResetWait  = 1u,
+	kDwStateEnableWait = 2u,
+	kDwStateStreaming  = 3u,
+	kDwStateIdleGrace  = 4u,
+};
+
 class IOQcomDW7800 : public IOService {
 	OSDeclareDefaultStructors(IOQcomDW7800);
 
@@ -40,30 +55,54 @@ public:
 	static IOQcomDW7800 *copyController(void);
 	void copyProbeSnapshot(IOQcomDw7800ProbeSnapshot *out) const;
 
-private:
-	IOQcomGeniI2CDevice      *fBus;
-	IOWorkLoop               *fWorkLoop;
-	IOCommandGate            *fGate;
-	IOTimerEventSource       *fProbeTimer;
-	IOLock                   *fSnapshotLock;
-	IOQcomDw7800ProbeSnapshot fSnapshot;
-	uint32_t                  fProbeRetryCount;
-	uint32_t                  fPowerState;
-	bool                      fReady;
-	bool                      fStopping;
-	bool                      fSuperStarted;
-	bool                      fPmInitialized;
-	bool                      fGateAdded;
-	bool                      fTimerAdded;
+	/* V1 public haptics control (non-blocking, serialized via IOCommandGate). */
+	IOReturn startPulse(uint32_t durationMs, uint8_t amplitude = kDw7800DefaultAmplitude);
+	IOReturn startPattern(const IOQcomDw7800Pattern &pattern);
+	IOReturn stopVibration(bool immediateBusRelease = false);
 
-	static void onProbeTimer(OSObject *owner, IOTimerEventSource *sender);
-	void        runReadOnlyProbeOnWorkLoop(void);
-	IOReturn    readDwReg(uint8_t reg, uint8_t *valOut);
-	IOReturn    readCs35l41Devid(uint8_t addr7, uint32_t *devidOut);
-	void        attachPowerPlane(IOService *provider);
-	void        detachPowerPlane(void);
-	void        shutdown(void);
-	void        releaseResources(void);
+private:
+	IOQcomGeniI2CDevice        *fBus;
+	IOWorkLoop                 *fWorkLoop;
+	IOCommandGate              *fGate;
+	IOTimerEventSource         *fProbeTimer;
+	IOTimerEventSource         *fFeedTimer;
+	IOLock                     *fSnapshotLock;
+	SweetVibratorService       *fVibratorChild;
+	AppleSPUHapticsAudioDriver *fSpuHapticsChild;
+	IOQcomDw7800ProbeSnapshot   fSnapshot;
+	IOQcomDw7800Pattern         fPattern;
+	uint32_t                    fStreamState;
+	uint32_t                    fProbeRetryCount;
+	uint32_t                    fPowerState;
+	bool                        fBusHeld;
+	bool                        fHwInitialized;
+	bool                        fReady;
+	bool                        fStopping;
+	bool                        fSuperStarted;
+	bool                        fPmInitialized;
+	bool                        fGateAdded;
+	bool                        fProbeTimerAdded;
+	bool                        fFeedTimerAdded;
+
+	static void     onProbeTimer(OSObject *owner, IOTimerEventSource *sender);
+	static void     onFeedTimer(OSObject *owner, IOTimerEventSource *sender);
+	static IOReturn gateStartPattern(OSObject *owner, void *arg0, void *arg1, void *arg2, void *arg3);
+	static IOReturn gateStopVibration(OSObject *owner, void *arg0, void *arg1, void *arg2, void *arg3);
+
+	void     runReadOnlyProbeOnWorkLoop(void);
+	void     stepStreamOnWorkLoop(void);
+	void     stopStreamOnWorkLoop(bool immediateBusRelease);
+	void     releaseBusOnWorkLoop(void);
+	void     publishSnapshotStats(void);
+	bool     publishChildServices(void);
+	void     detachChildServices(void);
+	IOReturn readDwReg(uint8_t reg, uint8_t *valOut);
+	IOReturn writeDwReg(uint8_t reg, uint8_t val);
+	IOReturn readCs35l41Devid(uint8_t addr7, uint32_t *devidOut);
+	void     attachPowerPlane(IOService *provider);
+	void     detachPowerPlane(void);
+	void     shutdown(void);
+	void     releaseResources(void);
 
 	static IOQcomSingletonSlot<IOQcomDW7800> sSlot;
 };
