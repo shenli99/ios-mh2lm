@@ -1,6 +1,6 @@
 # MH2LM 当前状态
 
-更新：2026-12-18。具体证据见版本记录，操作见[构建指南](BUILD-GUIDE.md)与[本地 Linux 编译](LOCAL-LINUX-BUILD.md)，交接见[NOTES](../NOTES.md)，已 100% 实机闭环的全部主线计划见[原生基带与 SIM 卡总计划](BASEBAND-SIM-PLAN.md)（`B0–B7` 已于 `0408` 实机全通并完成 IOKit 标准化与低功耗收口：4G LTE `57.79 Mbps` + VoLTE IMS `active (sms,voice)` 双向通话信令与双向短信收发 + 3 格实心信号 + `sweet-power-check.py` 功耗遥测）、[原生 GPU（Adreno 640 + Native Metal）总计划](GPU-ADRENO640-NATIVE-PLAN.md)、[原生 Wi-Fi（WCN3990）总计划](WIFI-WCN3990-PLAN.md)、[异核通信栈与 UFS 优化总计划](HETERO-IPC-AND-UFS-PLAN.md)、[平台低功耗与核心子系统演进计划](PLATFORM-POWER-AND-SUBSYSTEM-PLAN.md)与[显示重构计划](FRAMEBUFFER-PANEL-PLAN.md)（下一大主线：ADSP 音频子系统以接入通话语音与系统音频）。
+更新：2026-12-18。具体证据见版本记录，操作见[构建指南](BUILD-GUIDE.md)与[本地 Linux 编译](LOCAL-LINUX-BUILD.md)，交接见[NOTES](../NOTES.md)，下一大主线规划见**[原生音频子系统与震动驱动总计划](AUDIO-HAPTICS-PLAN.md)**（`V0–V2` `DW7800` 线性马达震动 + `A0–A6` ADSP APR / 双 `CS35L41` / `WCD934x` / VoLTE 语音媒体通路）；已 100% 实机闭环的全部主线计划见[原生基带与 SIM 卡总计划](BASEBAND-SIM-PLAN.md)（`B0–B7` 已于 `0408` 实机全通并完成 IOKit 标准化与低功耗收口：4G LTE `57.79 Mbps` + VoLTE IMS `active (sms,voice)` 双向通话信令与双向短信收发 + 3 格实心信号 + `sweet-power-check.py` 功耗遥测）、[原生 GPU（Adreno 640 + Native Metal）总计划](GPU-ADRENO640-NATIVE-PLAN.md)、[原生 Wi-Fi（WCN3990）总计划](WIFI-WCN3990-PLAN.md)、[异核通信栈与 UFS 优化总计划](HETERO-IPC-AND-UFS-PLAN.md)、[平台低功耗与核心子系统演进计划](PLATFORM-POWER-AND-SUBSYSTEM-PLAN.md)与[显示重构计划](FRAMEBUFFER-PANEL-PLAN.md)。
 
 ## 挂起
 

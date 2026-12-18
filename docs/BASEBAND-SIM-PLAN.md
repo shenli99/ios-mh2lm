@@ -246,7 +246,7 @@
    - **`0405` VoLTE 语音信令闭环**：`RegMasks` 全部 16/16 位为 `1`（`0xffff`），`pdp_ip1` 激活，经 `ipsec0`/`ipsec1` 唯一随机 SPI 建立 3GPP IPsec-AKA ESP 隧道，`REGISTER` → `401 Unauthorized (AKAv1-MD5)` → SIM 算密钥 → 加密 `REGISTER` → **`SIP/2.0 200 OK`** + `SUBSCRIBE 200 OK` + `NOTIFY 200 OK`；实机拨出电话与接听来电全部打通（`INVITE`/`100`/`183`/`PRACK`/`UPDATE`/`180`/`200 OK`/`BYE`/`CANCEL`，`pdp_ip1` 实收 `846` 个远端 RTP 包），状态栏恢复 **3 格实心信号**，设置内本机号码与运营商正常显示；
    - **`0406` SMS-over-IMS 双向短信闭环**：`SWEET BB: planID=B6 phase=ims-pref-sms msg=0x0074 mode=8 0x1->0x3` → `CommCenter` 上报 `SMS over IMS is supported and set by baseband`、`Services Mask: voice,sms`，`REGISTER Contact` 携带 `+g.3gpp.icsi-ref="...mmtel"` 与 **`+g.3gpp.smsip`** → **`SIP/2.0 200 OK`** → **`active (sms,voice)`**（`kRegServicesMask: 5`）；实机发送短信与接收外部短信**双向 100% 正常**，且 `LUN 4/5 disk-writes=0`；
    - **宿主机验证**：新增 `tools/tests/test-mh2lm-b6-ims.py`（ASan/UBSan + **`23/23` 变异全杀**）与全套宿主机回归全绿；
-   - **已知后续对接项**：通话语音媒体流（听筒/麦克风/早媒体语音提示播放）待后续 **ADSP 音频子系统计划**（Slimbus / WCD9341 / TFA9872 + `volte_rtp`/声道桥接）完成对接；开机后若极偶发撞上 carrier-bundle 刷新导致的 `SIM NotReady` 与 `Own Phone Numbers` 读卡竞态（导致 `SimFiles[0]`），重启一次即可恢复正常，后续可进一步消除。
+   - **已知后续对接项**：通话语音媒体流（听筒/麦克风/早媒体语音提示播放）待后续 **[音频与震动总计划](AUDIO-HAPTICS-PLAN.md)**（双 `CS35L41` `SEC_MI2S` + `WCD934x` SLIMbus + ADSP CVD/`volte_rtp` 声道桥接）完成对接；开机后若极偶发撞上 carrier-bundle 刷新导致的 `SIM NotReady` 与 `Own Phone Numbers` 读卡竞态（导致 `SimFiles[0]`），重启一次即可恢复正常，后续可进一步消除。
 
 ---
 
