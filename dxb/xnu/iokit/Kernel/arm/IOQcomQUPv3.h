@@ -122,7 +122,9 @@ public:
 	uint32_t     sclGpio(void) const { return fSclGpio; }
 	uint32_t     pinFunc(void) const { return fPinFunc; }
 	uint32_t     gpii(void) const { return fGpii; }
+	uint32_t     irqIndex(void) const { return fIrqIndex; }
 	bool         isGpiMode(void) const { return fGpiMode; }
+	bool         isFifoMode(void) const { return fFifoMode; }
 	bool         hasValidReg(void) const { return fSePhysBase != 0ULL && fSePhysSize >= 0x1000ULL; }
 
 	void clearWrapper(void) { fWrapper = NULL; }
@@ -139,7 +141,9 @@ private:
 	uint32_t     fSclGpio;
 	uint32_t     fPinFunc;
 	uint32_t     fGpii;
+	uint32_t     fIrqIndex;
 	bool         fGpiMode;
+	bool         fFifoMode;
 };
 
 /*
@@ -160,6 +164,7 @@ public:
 	IOReturn powerStateDidChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 
 	uint32_t wrapperId(void) const { return fWrapperId; }
+	IOService *platformProvider(void) const { return fPlatformProvider; }
 	uint64_t wrapperPhysBase(void) const { return fWrapPhysBase; }
 	uint64_t wrapperPhysSize(void) const { return fWrapPhysSize; }
 	uint32_t publishedChildCount(void) const { return fChildCount; }
@@ -185,6 +190,7 @@ private:
 	IOLock             *fLock;
 	IOLock             *fPmLock;
 	IOService          *fPmProvider;
+	IOService          *fPlatformProvider;
 	uint32_t            fWrapperId;
 	uint64_t            fWrapPhysBase;
 	uint64_t            fWrapPhysSize;

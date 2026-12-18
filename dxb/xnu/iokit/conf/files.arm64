@@ -105,3 +105,4 @@ iokit/Kernel/arm/IOQcomAdrenoCp.cpp                               optional iokit
 iokit/Kernel/arm/IOQcomAdrenoUserClient.cpp                       optional iokitcpp
 iokit/Kernel/arm/IOQcomAdreno640.cpp                              optional iokitcpp
 iokit/Kernel/arm/IOQcomCpuOsm.cpp                                 optional iokitcpp
+iokit/Kernel/arm/IOQcomDW7800.cpp                                 optional iokitcpp

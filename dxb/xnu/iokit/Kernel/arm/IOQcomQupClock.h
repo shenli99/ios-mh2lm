@@ -22,6 +22,22 @@
 #include <IOKit/IOLocks.h>
 
 enum : uint32_t {
+	kIOQcomQupMaxWrappers  = 3u,
+
+	/* QUPv3_0 GCC windows (wrap=0, SE4 I2C): 0x00117000 + vote0 0x0015200c */
+	kIOQcomQup0GccClkPa    = 0x00117000u,
+	kIOQcomQup0OffMAhbCbcr = 0x0004u,
+	kIOQcomQup0OffSAhbCbcr = 0x0008u,
+	kIOQcomQup0OffS4Cbcr   = 0x0604u,
+	kIOQcomQup0OffS4CmdRcg = 0x0608u,
+	kIOQcomQup0OffS4CfgRcg = 0x060cu,
+	kIOQcomQup0OffVote0    = 0x000cu,
+	kIOQcomQup0ClkMAhb     = (1u << 6),  /* gcc_qupv3_wrap_0_m_ahb_clk */
+	kIOQcomQup0ClkSAhb     = (1u << 7),  /* gcc_qupv3_wrap_0_s_ahb_clk (hwcg_bit=1) */
+	kIOQcomQup0ClkS4       = (1u << 14), /* gcc_qupv3_wrap0_s4_clk (SE4) */
+	kIOQcomQup0ClkAhbMask  = (kIOQcomQup0ClkMAhb | kIOQcomQup0ClkSAhb),
+	kIOQcomQup0ClkAllMask  = (kIOQcomQup0ClkMAhb | kIOQcomQup0ClkSAhb | kIOQcomQup0ClkS4),
+
 	kIOQcomQup2GccClkPa    = 0x0011e000u,
 	kIOQcomQup2GccVotePa   = 0x00152000u,
 	kIOQcomQup2PageSize    = 0x00001000u,
@@ -144,10 +160,14 @@ public:
 
 	/* Unified event-driven readiness waits. */
 	static IOQcomQupClock *copyController(void);
+	static IOQcomQupClock *copyControllerForWrapper(uint32_t wrapperId);
 	static IONotifier     *watchController(bool (*cb)(void *ctx, IOQcomQupClock *ctrl), void *ctx);
 	static IOQcomQupClock *waitForController(uint64_t timeoutNs = 5000000000ULL);
 
-	/* Refcounted single-writer QUPv3_2 clock control (0x52014). */
+	uint32_t wrapperId(void) const { return fWrapperId; }
+	uint32_t allClockMask(void) const { return fAllMask; }
+
+	/* Refcounted single-writer QUPv3 clock control (wrap0 0x5200c / wrap2 0x52014). */
 	IOReturn acquireClocks(uint32_t mask, const char *owner, IOQcomQup2ClkSnapshot *out = NULL);
 	IOReturn releaseClocks(uint32_t mask, const char *owner, IOQcomQup2ClkSnapshot *out = NULL);
 	IOReturn copySnapshot(IOQcomQup2ClkSnapshot *out);
@@ -161,6 +181,17 @@ private:
 	IOLock       *fLock;
 	IOLock       *fPmLock;
 	IOService    *fPmProvider;
+	uint32_t     fWrapperId;
+	uint32_t     fVoteOff;
+	uint32_t     fOffMAhbCbcr;
+	uint32_t     fOffSAhbCbcr;
+	uint32_t     fOffSeCbcr;
+	uint32_t     fOffSeCmdRcg;
+	uint32_t     fOffSeCfgRcg;
+	uint32_t     fBitMAhb;
+	uint32_t     fBitSAhb;
+	uint32_t     fBitSe;
+	uint32_t     fAllMask;
 	uint32_t     fRefMAhb;
 	uint32_t     fRefSAhb;
 	uint32_t     fRefS0;
@@ -194,6 +225,7 @@ private:
 	void     fillPowerPlaneState(IOQcomQupClkPowerPlaneState *out) const;
 
 	static IOQcomSingletonSlot<IOQcomQupClock> sSlot;
+	static IOQcomSingletonSlot<IOQcomQupClock> sWrapperSlots[kIOQcomQupMaxWrappers];
 };
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

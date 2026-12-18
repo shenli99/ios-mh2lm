@@ -128,7 +128,9 @@ IOQcomGeniSEDevice::initWithAdtNode(IOQcomQUPv3 *wrapper, IORegistryEntry *dtNod
 	fSclGpio    = 0u;
 	fPinFunc    = 0u;
 	fGpii       = 0u;
+	fIrqIndex   = 0u;
 	fGpiMode    = false;
+	fFifoMode   = false;
 
 	(void)qupReadReg64Pair(dtNode, &fSePhysBase, &fSePhysSize);
 	(void)qupReadU32Prop(dtNode, "qcom,se-id", &fSeId);
@@ -137,7 +139,9 @@ IOQcomGeniSEDevice::initWithAdtNode(IOQcomQUPv3 *wrapper, IORegistryEntry *dtNod
 	(void)qupReadU32Prop(dtNode, "qcom,scl-gpio", &fSclGpio);
 	(void)qupReadU32Prop(dtNode, "qcom,pin-func", &fPinFunc);
 	(void)qupReadU32Prop(dtNode, "qcom,gpii", &fGpii);
+	(void)qupReadU32Prop(dtNode, "qcom,irq-index", &fIrqIndex);
 	fGpiMode = qupPropEqualsCString(dtNode, "qcom,dma-mode", "gpi");
+	fFifoMode = qupPropEqualsCString(dtNode, "qcom,dma-mode", "fifo");
 	return true;
 }
 
@@ -167,6 +171,7 @@ IOQcomQUPv3::init(OSDictionary *dictionary)
 	fLock = NULL;
 	fPmLock = NULL;
 	fPmProvider = NULL;
+	fPlatformProvider = NULL;
 	fWrapperId = 0u;
 	fWrapPhysBase = 0ULL;
 	fWrapPhysSize = 0ULL;
@@ -229,6 +234,7 @@ IOQcomQUPv3::start(IOService *provider)
 
 	IOLockLock(fLock);
 	fWrapperId = wrapId;
+	fPlatformProvider = provider;
 	fWrapPhysBase = pa;
 	fWrapPhysSize = sz;
 	fReady = true;
@@ -309,15 +315,17 @@ IOQcomQUPv3::acquireSeClocks(uint32_t seId, const char *owner)
 		IOLockUnlock(fLock);
 		return kIOReturnNotReady;
 	}
-	if (fWrapperId != 2u || seId != 0u) {
+	bool supported = (fWrapperId == 2u && seId == 0u) || (fWrapperId == 0u && seId == 4u);
+	if (!supported) {
 		IOLockUnlock(fLock);
 		return kIOReturnUnsupported;
 	}
+	uint32_t wrapId = fWrapperId;
 	IOLockUnlock(fLock);
 
-	IOQcomQupClock *clk = IOQcomQupClock::copyController();
+	IOQcomQupClock *clk = IOQcomQupClock::copyControllerForWrapper(wrapId);
 	if (!clk) return kIOReturnNotReady;
-	IOReturn rc = clk->acquireClocks(kIOQcomQup2ClkAllMask, owner);
+	IOReturn rc = clk->acquireClocks(clk->allClockMask(), owner);
 	clk->release();
 	if (rc == kIOReturnSuccess) {
 		IOLockLock(fLock);
@@ -335,7 +343,8 @@ IOQcomQUPv3::releaseSeClocks(uint32_t seId, const char *owner, bool *restoredOut
 	if (!fLock) return kIOReturnNotReady;
 
 	IOLockLock(fLock);
-	if (fWrapperId != 2u || seId != 0u) {
+	bool supported = (fWrapperId == 2u && seId == 0u) || (fWrapperId == 0u && seId == 4u);
+	if (!supported) {
 		IOLockUnlock(fLock);
 		return kIOReturnUnsupported;
 	}
@@ -344,16 +353,18 @@ IOQcomQUPv3::releaseSeClocks(uint32_t seId, const char *owner, bool *restoredOut
 		return kIOReturnNotOpen;
 	}
 	fClockHoldCount--;
+	uint32_t wrapId = fWrapperId;
 	IOLockUnlock(fLock);
 
-	IOQcomQupClock *clk = IOQcomQupClock::copyController();
+	IOQcomQupClock *clk = IOQcomQupClock::copyControllerForWrapper(wrapId);
 	if (!clk) return kIOReturnNotReady;
+	uint32_t mask = clk->allClockMask();
 	IOQcomQup2ClkSnapshot snap;
 	memset(&snap, 0, sizeof(snap));
-	IOReturn rc = clk->releaseClocks(kIOQcomQup2ClkAllMask, owner, &snap);
+	IOReturn rc = clk->releaseClocks(mask, owner, &snap);
 	clk->release();
 	if (restoredOut) {
-		*restoredOut = (rc == kIOReturnSuccess && snap.vote2 == 0u);
+		*restoredOut = (rc == kIOReturnSuccess && (snap.vote2 & mask) == 0u);
 	}
 	return rc;
 }

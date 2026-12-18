@@ -39,6 +39,78 @@ TLMM_WINDOWS = ((0x03100000, 0x100000), (0x03500000, 0x100000),
                 (0x03900000, 0x100000), (0x03d00000, 0x100000))
 
 
+def append_qupv3_0_nodes(arm, encode, gic_ph=0):
+    # V0/A2: Shared audio/haptics QUPv3_0 bus (0x008c0000) + GCC wrap0 clock
+    # (0x00117000 + vote0 0x00152000+0x0c) + SE4 I2C (0x00890000, 400 kHz,
+    # gpio51/52 func=1, native GENI FIFO + GIC SPI 605 / INTID 637) with
+    # children dw7800@59, cs35l41-l@40, cs35l41-r@41.
+    if not any(n.name == 'qup0-clock' for n in arm.children):
+        qclk0 = adt.Node()
+        qclk0.props = [('name', 0, b'qup0-clock\0'),
+                       ('compatible', 0, b'qcom,sm8150-qup0-clock\0'),
+                       ('reg', 0, encode(((0x00117000, 0x1000),
+                                          (0x00152000, 0x1000)))),
+                       ('qcom,wrapper-id', 0, struct.pack('<I', 0)),
+                       ('sweet,qup-clock-abi', 0, struct.pack('<I', 1))]
+        arm.children.append(qclk0)
+    if not any(n.name == 'qupv3-0' for n in arm.children):
+        qup0 = adt.Node()
+        qup0.props = [('name', 0, b'qupv3-0\0'),
+                      ('compatible', 0, b'qcom,qupv3-geni-se\0'),
+                      ('reg', 0, encode(((0x008c0000, 0x6000),))),
+                      ('#address-cells', 0, struct.pack('<I', 2)),
+                      ('#size-cells', 0, struct.pack('<I', 2)),
+                      ('ranges', 0, b''),
+                      ('qcom,wrapper-id', 0, struct.pack('<I', 0)),
+                      ('sweet,qupv3-abi', 0, struct.pack('<I', 1))]
+        if gic_ph:
+            # GIC SPI 605 -> INTID 637 (LEVEL_HIGH = 4) for qupv3_se4_i2c
+            qup0.props.extend([
+                ('interrupt-parent', 0, struct.pack('<I', gic_ph)),
+                ('interrupts', 0, struct.pack('<3I', 637, 0, 4)),
+            ])
+        se4 = adt.Node()
+        se4.props = [('name', 0, b'se4-i2c\0'),
+                     ('compatible', 0, b'qcom,i2c-geni\0'),
+                     ('reg', 0, struct.pack('<QQ', 0x00890000, 0x4000)),
+                     ('#address-cells', 0, struct.pack('<I', 1)),
+                     ('#size-cells', 0, struct.pack('<I', 0)),
+                     ('qcom,se-id', 0, struct.pack('<I', 4)),
+                     ('clock-frequency', 0, struct.pack('<I', 400000)),
+                     ('qcom,sda-gpio', 0, struct.pack('<I', 51)),
+                     ('qcom,scl-gpio', 0, struct.pack('<I', 52)),
+                     ('qcom,pin-func', 0, struct.pack('<I', 1)),
+                     ('qcom,dma-mode', 0, b'fifo\0'),
+                     ('qcom,irq-index', 0, struct.pack('<I', 0)),
+                     ('sweet,geni-i2c-abi', 0, struct.pack('<I', 1))]
+        dw = adt.Node()
+        dw.props = [('name', 0, b'dw7800\0'),
+                    ('compatible', 0, b'dongwoon,dw7800\0'),
+                    ('reg', 0, struct.pack('<I', 0x59)),
+                    ('sweet,dw7800-abi', 0, struct.pack('<I', 1))]
+        cs_l = adt.Node()
+        cs_l.props = [('name', 0, b'cs35l41-l\0'),
+                      ('compatible', 0, b'cirrus,cs35l41\0'),
+                      ('reg', 0, struct.pack('<I', 0x40)),
+                      ('reset-gpio', 0, struct.pack('<I', 36)),
+                      ('irq-gpio', 0, struct.pack('<I', 26)),
+                      ('qcom,amp-channel', 0, struct.pack('<I', 0)),
+                      ('sweet,cs35l41-abi', 0, struct.pack('<I', 1))]
+        cs_r = adt.Node()
+        cs_r.props = [('name', 0, b'cs35l41-r\0'),
+                      ('compatible', 0, b'cirrus,cs35l41\0'),
+                      ('reg', 0, struct.pack('<I', 0x41)),
+                      ('reset-gpio', 0, struct.pack('<I', 36)),
+                      ('irq-gpio', 0, struct.pack('<I', 125)),
+                      ('qcom,amp-channel', 0, struct.pack('<I', 1)),
+                      ('sweet,cs35l41-abi', 0, struct.pack('<I', 1))]
+        se4.children.append(dw)
+        se4.children.append(cs_l)
+        se4.children.append(cs_r)
+        qup0.children.append(se4)
+        arm.children.append(qup0)
+
+
 def derive(blob, irq_preflight=False, display_resources=False, display_noc=False, panel_pins=False, panel_touch=False, panel_identity=False, rpmh_irq=False, panel_pipeline=False, clock_provider=False, clock_diag=False, gcc=False, dispcc=False, clock_measure=False,
             clock_gate=False, clock_disable=False, clock_share=False,
             clock_vote_probe=False, clock_vote=False, clock_reset=False,
@@ -46,7 +118,7 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
             rpmh_queue_selftest=False, rpmh_queue_cancel=False,
             rpmh_transaction_query=False, rpmh_command_group=False,
             rpmhcc=False, display_rsc_channel=False,
-            display_rsc_executor=False, qupv3_2=False, baseband=False, ipa=False, wlan=False):
+            display_rsc_executor=False, qupv3_2=False, baseband=False, ipa=False, wlan=False, qupv3_0=False):
     # C6-01 names the same physical page the display node already reaches. A page
     # described as 0x3000 in one node and 0x20000 in the other would make the two
     # descriptions of one block disagree, so the wider extent is requested too -
@@ -815,6 +887,9 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
                 ('compatible', 0, b'qcom,wcn3990-wifi\0'),
             ]
             arm.children.append(wlan_node)
+    if qupv3_0:
+        # Opt-in under --qupv3-0 so ADT_DISPCC and existing ADTs stay bit-exact.
+        append_qupv3_0_nodes(arm, encode, gic_phandle())
     return adt.serialize(root)
 
 
@@ -853,6 +928,7 @@ if __name__ == '__main__':
     parser.add_argument('--baseband', action='store_true', help='B2: append /baseband and /arm-io/baseband (baseband,n41, class=3, D22AP config) for stock CommCenter')
     parser.add_argument('--ipa', action='store_true', help='B3: append /arm-io/ipa (qcom,sm8150-ipa) with LG G8X IPA v4.1 / GSI v2.0 regions, SPIs 311/432, and SMMU SIDs 0x520/0x522')
     parser.add_argument('--wlan', action='store_true', help='Standardization: append static /arm-io/wlan (qcom,wcn3990-wifi) node in ADT')
+    parser.add_argument('--qupv3-0', action='store_true', help='V0/A2: append /arm-io/qup0-clock, gpi-dma0, and qupv3-0/se4-i2c (0x00890000, gpio51/52, dw7800@59, cs35l41@40/@41)')
     parser.add_argument('source', type=Path)
     parser.add_argument('destination', type=Path)
     args = parser.parse_args()
@@ -866,4 +942,4 @@ if __name__ == '__main__':
                       args.rpmh_queue_selftest, args.rpmh_queue_cancel,
                       args.rpmh_transaction_query, args.rpmh_command_group,
                       args.rpmhcc, args.display_rsc_channel,
-                      args.display_rsc_executor, args.qupv3_2, args.baseband, args.ipa, args.wlan))
+                      args.display_rsc_executor, args.qupv3_2, args.baseband, args.ipa, args.wlan, args.qupv3_0))

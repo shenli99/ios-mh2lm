@@ -31,6 +31,11 @@
 #include "IOQcomQupClock.h"
 
 enum : uint32_t {
+	/* QUPv3_0 gpi_dma0 @ 0x00800000 (sm8150.dtsi:3536) */
+	kIOQcomGpi0TopPa          = 0x00800000u,
+	kIOQcomGpi0Gpii1Pa        = 0x00824000u, /* 0x00800000 + 0x20000 + 0x4000*1 */
+	kIOQcomGpi0Se4Seid        = 4u,
+
 	/* QUPv3_2 gpi_dma2 @ 0x00c00000 (sm8150.dtsi:3572) */
 	kIOQcomGpi2TopPa          = 0x00c00000u,
 	kIOQcomGpi2GpiiStride     = 0x00004000u,
@@ -188,13 +193,16 @@ public:
 	IOReturn powerStateDidChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 
 	static IOQcomGPIDMA *copyController(void);
+	static IOQcomGPIDMA *copyControllerForWrapper(uint32_t wrapperId);
 	static IONotifier   *watchController(bool (*cb)(void *ctx, IOQcomGPIDMA *ctrl), void *ctx);
 	static IOQcomGPIDMA *waitForController(uint64_t timeoutNs = 5000000000ULL);
 	static bool isHlosGpiiAllowed(uint32_t gpii);
 	bool isSessionOpen(void);
+	uint32_t wrapperId(void) const { return fWrapperId; }
 
 	/* Open/close GPI DMA session on HLOS GPII (clocks + SMMU + EV/CH0/CH1 + 4K data buf). */
 	IOReturn openChannel(uint32_t gpii, uint32_t seId, uint32_t proto, IOQcomGpiDmaOpenInfo *out = NULL);
+	IOReturn closeChannel(bool *clocksRestoredOut = NULL);
 	IOReturn openSe17I2c(IOQcomGpiDmaOpenInfo *out = NULL);
 	IOReturn closeSe17I2c(bool *clocksRestoredOut = NULL);
 
@@ -219,6 +227,13 @@ private:
 	IOLock            *fPmLock;
 	IOService         *fPmProvider;
 	vm_offset_t        fGpiiBase;
+	vm_offset_t        fGpiiPhysBase;
+	uint32_t           fWrapperId;
+	uint32_t           fGpiiIndex;
+	uint32_t           fAllowedSeId;
+	uint32_t           fSmmuSidGpi;
+	uint32_t           fSmmuSidSe;
+	uint32_t           fClkMask;
 	IOQcomQupClock    *fClkCtrl;
 	IOQcomSMMU        *fSmmuCtrl;
 	IOQcomIommuDomain  fDomain;
@@ -284,6 +299,7 @@ private:
 	void     fillPowerPlaneState(IOQcomGpiDmaPowerPlaneState *out) const;
 
 	static IOQcomSingletonSlot<IOQcomGPIDMA> sSlot;
+	static IOQcomSingletonSlot<IOQcomGPIDMA> sWrapperSlots[kIOQcomQupMaxWrappers];
 };
 
 #endif /* ARM64_BOARD_CONFIG_MH2LM */

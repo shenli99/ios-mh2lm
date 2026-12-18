@@ -104,7 +104,9 @@ enum : uint32_t {
 	kIOQcomSmmuS2crBypass  = 1u,
 	kIOQcomSmmuS2crFault   = 2u,
 
-	/* SM8150 QUPv3_2 Stream IDs & gpi_dma2 DT IOVA window */
+	/* SM8150 QUPv3 Stream IDs & gpi_dma DT IOVA window */
+	kIOQcomSmmuSidQup0Se   = 0x00c3u,
+	kIOQcomSmmuSidQup0Gpi  = 0x00d6u,
 	kIOQcomSmmuSidQup2Se   = 0x07a3u,
 	kIOQcomSmmuSidQup2Gpi  = 0x07b6u,
 	kIOQcomSmmuQup2IovaBase = 0x00100000u,

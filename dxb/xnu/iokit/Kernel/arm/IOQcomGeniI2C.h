@@ -21,8 +21,12 @@
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 #include <IOKit/IOService.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOCommandGate.h>
+#include <IOKit/IOFilterInterruptEventSource.h>
 #include "IOQcomQUPv3.h"
 #include "IOQcomGPIDMA.h"
+#include "IOQcomGeniI2cFifo.h"
 #include "TLMMGPIOController.h"
 
 enum : uint32_t {
@@ -139,6 +143,8 @@ public:
 
 	IOReturn openBus(IOQcomGeniI2cSessionInfo *out = NULL);
 	IOReturn closeBus(bool *clocksRestoredOut = NULL, bool *pinsRestoredOut = NULL);
+	IOReturn acquireBus(IOQcomGeniI2cSessionInfo *out = NULL);
+	IOReturn releaseBus(bool *clocksRestoredOut = NULL, bool *pinsRestoredOut = NULL);
 	IOReturn writeBytes(const uint8_t *tx, uint32_t txLen, bool stretch = false);
 	IOReturn readBytes(uint8_t *rx, uint32_t rxLen, bool stretch = false);
 	IOReturn transfer(const uint8_t *tx, uint32_t txLen, uint8_t *rx, uint32_t rxLen);
@@ -170,9 +176,11 @@ public:
 	static IOQcomGeniI2C *copyController(uint32_t wrapperId, uint32_t seId);
 	static bool lookupClockTiming(uint32_t freqHz, IOQcomGeniI2cClkTiming *out);
 
-	/* Session lifecycle (acquires clocks, selects GSI mode, sets pinmux, opens GPIDMA). */
+	/* Session lifecycle (exclusive open/close, plus refcounted shared-bus acquire/release). */
 	IOReturn openSession(IOQcomGeniI2cSessionInfo *out = NULL);
 	IOReturn closeSession(bool *clocksRestoredOut = NULL, bool *pinsRestoredOut = NULL);
+	IOReturn acquireSession(IOQcomGeniI2cSessionInfo *out = NULL);
+	IOReturn releaseSession(bool *clocksRestoredOut = NULL, bool *pinsRestoredOut = NULL);
 
 	/* Generic hardware GPI DMA I2C transactions (session must be open). */
 	IOReturn writeBytes(uint8_t addr7, const uint8_t *tx, uint32_t txLen, bool stretch = false);
@@ -219,12 +227,31 @@ private:
 	uint32_t                 fSclGpio;
 	uint32_t                 fPinFunc;
 	uint32_t                 fGpii;
+	uint32_t                 fIrqIndex;
+	bool                     fFifoMode;
 	IOQcomGeniI2cClkTiming   fTiming;
+	IOWorkLoop              *fFifoWorkLoop;
+	IOCommandGate           *fFifoGate;
+	IOFilterInterruptEventSource *fFifoIrqSource;
+	bool                     fFifoGateAdded;
+	bool                     fFifoIrqAdded;
+	uint32_t                 fFifoTxWm;
+	const uint8_t           *fFifoTxBuf;
+	uint8_t                 *fFifoRxBuf;
+	uint32_t                 fFifoLen;
+	uint32_t                 fFifoPos;
+	uint32_t                 fFifoErrKind;
+	bool                     fFifoIsRead;
+	bool                     fFifoActive;
+	bool                     fFifoDone;
+	uint32_t                 fFifoIrqCount;
 	uint32_t                 fTxCount;
 	uint32_t                 fRxCount;
 	uint32_t                 fRecoveryCount;
 	uint32_t                 fTimeoutCount;
 	uint32_t                 fNackCount;
+	uint32_t                 fSessionRefCount;
+	IOQcomGeniI2cSessionInfo fSessionInfo;
 	uint32_t                 fPmAttachState;
 	uint32_t                 fPmCurrentState;
 	uint32_t                 fPmOnCallbacks;
@@ -247,6 +274,13 @@ private:
 	IOReturn decodeEventError(const IOQcomGpiDecodedEvent &ev) const;
 	IOReturn writeLocked(uint8_t addr7, const uint8_t *tx, uint32_t txLen, bool stretch);
 	IOReturn readLocked(uint8_t addr7, uint8_t *rx, uint32_t rxLen, bool stretch);
+	IOReturn fifoInitHwLocked(void);
+	void     fifoTeardownIrqLocked(void);
+	IOReturn fifoXferLocked(uint8_t addr7, bool isRead, uint8_t *buf, uint32_t len, bool stretch);
+	static IOReturn fifoXferGateAction(OSObject *owner, void *arg0, void *arg1, void *arg2, void *arg3);
+	static bool     fifoIrqFilter(OSObject *owner, IOFilterInterruptEventSource *src);
+	static void     fifoIrqAction(OSObject *owner, IOInterruptEventSource *src, int count);
+	IOReturn openLocked(IOQcomGeniI2cSessionInfo *out);
 	IOReturn closeLocked(bool *clocksRestoredOut, bool *pinsRestoredOut);
 	uint32_t publishI2cClients(IOQcomGeniSEDevice *nub);
 	void     detachClients(void);

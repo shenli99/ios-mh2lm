@@ -16,6 +16,7 @@
 #include <machine/machine_routines.h>
 #include <mach/vm_param.h>
 #include <vm/memory_types.h>
+#include <kern/clock.h>
 #include <string.h>
 #if defined(KERNEL)
 #include <sys/errno.h>
@@ -50,6 +51,30 @@ static const IOQcomGeniI2cClkTiming kGeniI2cClkTable[] = {
 
 OSDefineMetaClassAndStructors(IOQcomGeniI2CDevice, IOService);
 OSDefineMetaClassAndStructors(IOQcomGeniI2C, IOService);
+
+static uint32_t
+geniFifoRead32(vm_offset_t base, uint32_t off)
+{
+	uint32_t v = *(const volatile uint32_t *)(base + off);
+	__asm__ volatile("dmb oshld" ::: "memory");
+	return v;
+}
+
+static void
+geniFifoWrite32(vm_offset_t base, uint32_t off, uint32_t v)
+{
+	__asm__ volatile("dmb oshst" ::: "memory");
+	*(volatile uint32_t *)(base + off) = v;
+	__asm__ volatile("dsb osh" ::: "memory");
+}
+
+struct IOQcomGeniFifoXferReq {
+	uint8_t  addr7;
+	bool     isRead;
+	bool     stretch;
+	uint8_t *buf;
+	uint32_t len;
+};
 
 static bool
 i2cReadClientAddr(const IORegistryEntry *entry, uint8_t *addrOut)
@@ -140,6 +165,18 @@ IOReturn
 IOQcomGeniI2CDevice::closeBus(bool *clocksRestoredOut, bool *pinsRestoredOut)
 {
 	return fController ? fController->closeSession(clocksRestoredOut, pinsRestoredOut) : kIOReturnNotReady;
+}
+
+IOReturn
+IOQcomGeniI2CDevice::acquireBus(IOQcomGeniI2cSessionInfo *out)
+{
+	return fController ? fController->acquireSession(out) : kIOReturnNotReady;
+}
+
+IOReturn
+IOQcomGeniI2CDevice::releaseBus(bool *clocksRestoredOut, bool *pinsRestoredOut)
+{
+	return fController ? fController->releaseSession(clocksRestoredOut, pinsRestoredOut) : kIOReturnNotReady;
 }
 
 IOReturn
@@ -261,12 +298,31 @@ IOQcomGeniI2C::init(OSDictionary *dictionary)
 	fSclGpio = 0u;
 	fPinFunc = 0u;
 	fGpii = 0u;
+	fIrqIndex = 0u;
+	fFifoMode = false;
 	memset(&fTiming, 0, sizeof(fTiming));
+	fFifoWorkLoop = NULL;
+	fFifoGate = NULL;
+	fFifoIrqSource = NULL;
+	fFifoGateAdded = false;
+	fFifoIrqAdded = false;
+	fFifoTxWm = 15u;
+	fFifoTxBuf = NULL;
+	fFifoRxBuf = NULL;
+	fFifoLen = 0u;
+	fFifoPos = 0u;
+	fFifoErrKind = kGeniFifoErrNone;
+	fFifoIsRead = false;
+	fFifoActive = false;
+	fFifoDone = false;
+	fFifoIrqCount = 0u;
 	fTxCount = 0u;
 	fRxCount = 0u;
 	fRecoveryCount = 0u;
 	fTimeoutCount = 0u;
 	fNackCount = 0u;
+	fSessionRefCount = 0u;
+	memset(&fSessionInfo, 0, sizeof(fSessionInfo));
 	fPmAttachState = kIOQcomGeniI2cPmDetached;
 	fPmCurrentState = (uint32_t)kIOQcomGeniI2cPowerStateOn;
 	fPmOnCallbacks = 0u;
@@ -311,7 +367,9 @@ IOQcomGeniI2C::start(IOService *provider)
 		return false;
 	}
 
-	if (!nub->isGpiMode() || !IOQcomGPIDMA::isHlosGpiiAllowed(nub->gpii()) ||
+	bool validMode = (nub->isGpiMode() && IOQcomGPIDMA::isHlosGpiiAllowed(nub->gpii())) ||
+	                 nub->isFifoMode();
+	if (!validMode ||
 	    nub->sdaGpio() == nub->sclGpio() || nub->pinFunc() == 0u) {
 		SWEET_LOG_ERROR("SWEET GENI-I2C: planID=Q3 phase=start result=%d detail=invalid-config\n",
 		    kIOReturnBadArgument);
@@ -346,6 +404,8 @@ IOQcomGeniI2C::start(IOService *provider)
 	fSclGpio    = nub->sclGpio();
 	fPinFunc    = nub->pinFunc();
 	fGpii       = nub->gpii();
+	fIrqIndex   = nub->irqIndex();
+	fFifoMode   = nub->isFifoMode();
 	fTiming     = timing;
 
 	IOInterruptState saved = IOSimpleLockLockDisableInterrupt(glock);
@@ -387,9 +447,10 @@ IOQcomGeniI2C::start(IOService *provider)
 	registerService();
 	/* Strictly 0 MMIO writes & 0 TLMM/clock/DMA calls at start(). */
 	SWEET_LOG_INFO(
-	    "SWEET GENI-I2C: planID=Q3 phase=start result=0 wrap=%u se=%u base=%#llx freq=%u sda=%u scl=%u fn=%u gpii=%u reg-conn=%u writes=0 clients=%u\n",
+	    "SWEET GENI-I2C: planID=Q3 phase=start result=0 wrap=%u se=%u base=%#llx freq=%u sda=%u scl=%u fn=%u mode=%s gpii=%u reg-conn=%u writes=0 clients=%u\n",
 	    fWrapperId, fSeId, (unsigned long long)fSePhysBase, fClockHz,
-	    fSdaGpio, fSclGpio, fPinFunc, fGpii, pmState.registryConnected ? 1u : 0u, clients);
+	    fSdaGpio, fSclGpio, fPinFunc, fFifoMode ? "fifo" : "gpi",
+	    fGpii, pmState.registryConnected ? 1u : 0u, clients);
 	return true;
 }
 
@@ -444,21 +505,8 @@ IOQcomGeniI2C::detachClients(void)
 }
 
 IOReturn
-IOQcomGeniI2C::openSession(IOQcomGeniI2cSessionInfo *out)
+IOQcomGeniI2C::openLocked(IOQcomGeniI2cSessionInfo *out)
 {
-	if (out) memset(out, 0, sizeof(*out));
-	if (!fLock) return kIOReturnNotReady;
-
-	IOLockLock(fLock);
-	if (!fReady || fStopping || !fWrapper) {
-		IOLockUnlock(fLock);
-		return kIOReturnNotReady;
-	}
-	if (fSessionOpen) {
-		IOLockUnlock(fLock);
-		return kIOReturnBusy;
-	}
-
 	IOQcomGeniI2cSessionInfo info;
 	memset(&info, 0, sizeof(info));
 	info.gpii = fGpii;
@@ -486,14 +534,26 @@ IOQcomGeniI2C::openSession(IOQcomGeniI2cSessionInfo *out)
 		info.seFwVer     = seInfo.fwVersion;
 		info.fifoDisable = seInfo.fifoDisable;
 
-		if (seInfo.proto != kIOQcomGeniProtoI2c ||
-		    (seInfo.fifoDisable & kIOQcomGeniFifoIfDisable) == 0u) {
+		if (seInfo.proto != kIOQcomGeniProtoI2c) {
+			SWEET_LOG_WARN(
+			    "SWEET GENI-I2C: planID=Q3 phase=open unsupported wrap=%u se=%u proto=%u fw=%u fifoDis=%#x\n",
+			    fWrapperId, fSeId, seInfo.proto, seInfo.fwVersion, seInfo.fifoDisable);
+			rc = kIOReturnUnsupported;
+			break;
+		}
+		bool hwFifoDis = ((seInfo.fifoDisable & kIOQcomGeniFifoIfDisable) != 0u);
+		if (fFifoMode ? hwFifoDis : !hwFifoDis) {
+			SWEET_LOG_WARN(
+			    "SWEET GENI-I2C: planID=Q3 phase=open mode-mismatch wrap=%u se=%u mode=%s fifoDis=%#x\n",
+			    fWrapperId, fSeId, fFifoMode ? "fifo" : "gpi", seInfo.fifoDisable);
 			rc = kIOReturnUnsupported;
 			break;
 		}
 
-		rc = IOQcomQUPv3::selectGsiMode(fSeBase, &info.seWrites);
-		if (rc != kIOReturnSuccess) break;
+		if (!fFifoMode) {
+			rc = IOQcomQUPv3::selectGsiMode(fSeBase, &info.seWrites);
+			if (rc != kIOReturnSuccess) break;
+		}
 
 		/* 4) Acquire SDA/SCL pads via retained TLMMGPIOController, save prior config, switch to qup mux. */
 		TLMMGPIOController *tlmm = TLMMGPIOController::copyController();
@@ -511,7 +571,7 @@ IOQcomGeniI2C::openSession(IOQcomGeniI2cSessionInfo *out)
 		rc = fSclPin->getConfig(&fSavedScl);
 		if (rc != kIOReturnSuccess) break;
 
-		/* Verbatim sm8150-pinctrl.dtsi:1865-1874: func=qupN, 2mA, bias-disable. */
+		/* Verbatim sm8150-pinctrl.dtsi: func=qupN, 2mA, bias-disable. */
 		rc = fSdaPin->configure(fPinFunc, TLMM_GPIO_PULL_NONE,
 		    TLMM_GPIO_DRIVE_2MA, false, false);
 		if (rc != kIOReturnSuccess) break;
@@ -520,27 +580,80 @@ IOQcomGeniI2C::openSession(IOQcomGeniI2cSessionInfo *out)
 		if (rc != kIOReturnSuccess) break;
 		fPinsActive = true;
 
-		/* 5) Open HLOS GPI DMA engine for this (gpii, seId, I2C). */
-		fDma = IOQcomGPIDMA::copyController();
-		if (!fDma) { rc = kIOReturnNotReady; break; }
+		/* 5) Open transport backend: GENI FIFO + GIC SPI IRQ OR HLOS GPI DMA. */
+		if (fFifoMode) {
+			rc = fifoInitHwLocked();
+			if (rc != kIOReturnSuccess) break;
+		} else {
+			fDma = IOQcomGPIDMA::copyControllerForWrapper(fWrapperId);
+			if (!fDma) { rc = kIOReturnNotReady; break; }
 
-		IOQcomGpiDmaOpenInfo dmaInfo;
-		rc = fDma->openChannel(fGpii, fSeId, kIOQcomGpi2ProtoI2c, &dmaInfo);
-		if (rc != kIOReturnSuccess) break;
-		fDmaOpen       = true;
-		info.smmuCb    = dmaInfo.cb;
-		info.smmuSmr   = dmaInfo.smr;
-		info.smmuSmrSe = dmaInfo.smrSe;
+			IOQcomGpiDmaOpenInfo dmaInfo;
+			rc = fDma->openChannel(fGpii, fSeId, kIOQcomGpi2ProtoI2c, &dmaInfo);
+			if (rc != kIOReturnSuccess) break;
+			fDmaOpen       = true;
+			info.smmuCb    = dmaInfo.cb;
+			info.smmuSmr   = dmaInfo.smr;
+			info.smmuSmrSe = dmaInfo.smrSe;
+		}
 
 		fCfgSent     = false;
 		fSessionOpen = true;
 		info.opened  = true;
+		fSessionInfo = info;
 	} while (false);
 
 	if (rc != kIOReturnSuccess) {
 		(void)closeLocked(NULL, NULL);
 	}
 	if (out) *out = info;
+	return rc;
+}
+
+IOReturn
+IOQcomGeniI2C::openSession(IOQcomGeniI2cSessionInfo *out)
+{
+	if (out) memset(out, 0, sizeof(*out));
+	if (!fLock) return kIOReturnNotReady;
+
+	IOLockLock(fLock);
+	if (!fReady || fStopping || !fWrapper) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotReady;
+	}
+	if (fSessionOpen) {
+		IOLockUnlock(fLock);
+		return kIOReturnBusy;
+	}
+	IOReturn rc = openLocked(out);
+	if (rc == kIOReturnSuccess) {
+		fSessionRefCount = 1u;
+	}
+	IOLockUnlock(fLock);
+	return rc;
+}
+
+IOReturn
+IOQcomGeniI2C::acquireSession(IOQcomGeniI2cSessionInfo *out)
+{
+	if (out) memset(out, 0, sizeof(*out));
+	if (!fLock) return kIOReturnNotReady;
+
+	IOLockLock(fLock);
+	if (!fReady || fStopping || !fWrapper) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotReady;
+	}
+	if (fSessionOpen) {
+		fSessionRefCount++;
+		if (out) *out = fSessionInfo;
+		IOLockUnlock(fLock);
+		return kIOReturnSuccess;
+	}
+	IOReturn rc = openLocked(out);
+	if (rc == kIOReturnSuccess) {
+		fSessionRefCount = 1u;
+	}
 	IOLockUnlock(fLock);
 	return rc;
 }
@@ -552,10 +665,19 @@ IOQcomGeniI2C::closeLocked(bool *clocksRestoredOut, bool *pinsRestoredOut)
 	if (clocksRestoredOut) *clocksRestoredOut = false;
 	if (pinsRestoredOut) *pinsRestoredOut = false;
 
-	/* 1) Close GPI DMA first (stops/deallocs GPII channels & unbinds SMMU). */
+	/* 1) Tear down FIFO IRQ or GPI DMA before unmapping SE MMIO. */
+	if (fFifoMode) {
+		fifoTeardownIrqLocked();
+		if (fSeBase) {
+			geniFifoWrite32(fSeBase, kGeniTxWatermarkRegOff, 0u);
+			geniFifoWrite32(fSeBase, kIOQcomGeniSeIrqEnOff, 0u);
+			geniFifoWrite32(fSeBase, kIOQcomGeniMIrqEnOff, 0u);
+			geniFifoWrite32(fSeBase, kIOQcomGeniMIrqClearOff, 0xffffffffu);
+		}
+	}
 	if (fDma) {
 		if (fDmaOpen) {
-			IOReturn r = fDma->closeSe17I2c(NULL);
+			IOReturn r = fDma->closeChannel(NULL);
 			if (firstErr == kIOReturnSuccess && r != kIOReturnSuccess) firstErr = r;
 			fDmaOpen = false;
 		}
@@ -610,6 +732,8 @@ IOQcomGeniI2C::closeLocked(bool *clocksRestoredOut, bool *pinsRestoredOut)
 	}
 
 	fSessionOpen = false;
+	fSessionRefCount = 0u;
+	memset(&fSessionInfo, 0, sizeof(fSessionInfo));
 	fCfgSent = false;
 	return firstErr;
 }
@@ -619,6 +743,27 @@ IOQcomGeniI2C::closeSession(bool *clocksRestoredOut, bool *pinsRestoredOut)
 {
 	if (!fLock) return kIOReturnNotReady;
 	IOLockLock(fLock);
+	IOReturn rc = closeLocked(clocksRestoredOut, pinsRestoredOut);
+	IOLockUnlock(fLock);
+	return rc;
+}
+
+IOReturn
+IOQcomGeniI2C::releaseSession(bool *clocksRestoredOut, bool *pinsRestoredOut)
+{
+	if (clocksRestoredOut) *clocksRestoredOut = false;
+	if (pinsRestoredOut) *pinsRestoredOut = false;
+	if (!fLock) return kIOReturnNotReady;
+	IOLockLock(fLock);
+	if (!fSessionOpen || fSessionRefCount == 0u) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotOpen;
+	}
+	if (fSessionRefCount > 1u) {
+		fSessionRefCount--;
+		IOLockUnlock(fLock);
+		return kIOReturnSuccess;
+	}
 	IOReturn rc = closeLocked(clocksRestoredOut, pinsRestoredOut);
 	IOLockUnlock(fLock);
 	return rc;
@@ -665,8 +810,264 @@ IOQcomGeniI2C::decodeEventError(const IOQcomGpiDecodedEvent &ev) const
 }
 
 IOReturn
+IOQcomGeniI2C::fifoInitHwLocked(void)
+{
+	if (!fSeBase || !fWrapper || !fWrapper->platformProvider()) return kIOReturnNotReady;
+
+	/* Verbatim qcom-geni-se.c se_io_init() + se_io_set_mode() + se_config_packing(8,4,true). */
+	uint32_t cgc = geniFifoRead32(fSeBase, kGeniCgcCtrlOff) | kGeniDefaultCgcEn;
+	uint32_t dmaCfg = geniFifoRead32(fSeBase, kGeniDmaGeneralCfgOff) | kGeniDmaGenCfgDefault;
+	geniFifoWrite32(fSeBase, kGeniCgcCtrlOff, cgc);
+	geniFifoWrite32(fSeBase, kGeniDmaGeneralCfgOff, dmaCfg);
+	geniFifoWrite32(fSeBase, kGeniOutputCtrlOff, kGeniDefaultOutputCtrl);
+	geniFifoWrite32(fSeBase, kGeniForceDefaultRegOff, kGeniForceDefaultBit);
+
+	uint32_t txDepth = ioQcomGeniDecodeTxFifoDepth(geniFifoRead32(fSeBase, kGeniHwParam0Off));
+	fFifoTxWm = (txDepth > 1u) ? (txDepth - 1u) : 1u;
+	geniFifoWrite32(fSeBase, kGeniRxWatermarkRegOff, fFifoTxWm);
+	geniFifoWrite32(fSeBase, kGeniRxRfrWatermarkRegOff, txDepth);
+
+	geniFifoWrite32(fSeBase, kGeniTxPackingCfg0Off, kGeniPack8x4Cfg0);
+	geniFifoWrite32(fSeBase, kGeniTxPackingCfg1Off, kGeniPack8x4Cfg1);
+	geniFifoWrite32(fSeBase, kGeniRxPackingCfg0Off, kGeniPack8x4Cfg0);
+	geniFifoWrite32(fSeBase, kGeniRxPackingCfg1Off, kGeniPack8x4Cfg1);
+	geniFifoWrite32(fSeBase, kGeniByteGranOff, 0u);
+
+	/* Verbatim geni_se_select_fifo_mode() + qcom_geni_i2c_conf(). */
+	geniFifoWrite32(fSeBase, kIOQcomGeniGsiEventEnOff, 0u);
+	geniFifoWrite32(fSeBase, kIOQcomGeniMIrqClearOff, 0xffffffffu);
+	geniFifoWrite32(fSeBase, kIOQcomGeniSIrqClearOff, 0xffffffffu);
+	geniFifoWrite32(fSeBase, kIOQcomGeniDmaTxIrqClrOff, 0xffffffffu);
+	geniFifoWrite32(fSeBase, kIOQcomGeniDmaRxIrqClrOff, 0xffffffffu);
+	geniFifoWrite32(fSeBase, kGeniTxWatermarkRegOff, 0u);
+
+	uint32_t dmaMode = geniFifoRead32(fSeBase, kIOQcomGeniDmaModeEnOff);
+	dmaMode &= ~kIOQcomGeniDmaModeEnBit;
+	geniFifoWrite32(fSeBase, kIOQcomGeniDmaModeEnOff, dmaMode);
+
+	geniFifoWrite32(fSeBase, kGeniClkSelOff, 0u);
+	geniFifoWrite32(fSeBase, kGeniSerMClkCfgOff, ioQcomGeniEncodeSerClkCfg(fTiming.clkDiv));
+	geniFifoWrite32(fSeBase, kGeniI2cSclCountersOff,
+	    ioQcomGeniEncodeSclCounters(fTiming.tHigh, fTiming.tLow, fTiming.tCycle));
+
+	geniFifoWrite32(fSeBase, kIOQcomGeniMIrqEnOff, kGeniMIrqI2cFifoMask);
+	geniFifoWrite32(fSeBase, kIOQcomGeniSeIrqEnOff, kGeniSeIrqEnFifo);
+
+	fFifoWorkLoop = IOWorkLoop::workLoop();
+	if (!fFifoWorkLoop) return kIOReturnNoMemory;
+	fFifoGate = IOCommandGate::commandGate(this);
+	if (!fFifoGate || fFifoWorkLoop->addEventSource(fFifoGate) != kIOReturnSuccess) {
+		fifoTeardownIrqLocked();
+		return kIOReturnNoResources;
+	}
+	fFifoGateAdded = true;
+
+	fFifoIrqSource = IOFilterInterruptEventSource::filterInterruptEventSource(
+	    this, &IOQcomGeniI2C::fifoIrqAction, &IOQcomGeniI2C::fifoIrqFilter,
+	    fWrapper->platformProvider(), (int)fIrqIndex);
+	if (!fFifoIrqSource || fFifoWorkLoop->addEventSource(fFifoIrqSource) != kIOReturnSuccess) {
+		fifoTeardownIrqLocked();
+		return kIOReturnNoResources;
+	}
+	fFifoIrqAdded = true;
+	fFifoIrqSource->enable();
+	return kIOReturnSuccess;
+}
+
+void
+IOQcomGeniI2C::fifoTeardownIrqLocked(void)
+{
+	fFifoActive = false;
+	if (fFifoIrqSource) {
+		fFifoIrqSource->disable();
+	}
+	if (fFifoWorkLoop) {
+		if (fFifoIrqSource && fFifoIrqAdded) {
+			fFifoWorkLoop->removeEventSource(fFifoIrqSource);
+			fFifoIrqAdded = false;
+		}
+		if (fFifoGate && fFifoGateAdded) {
+			fFifoWorkLoop->removeEventSource(fFifoGate);
+			fFifoGateAdded = false;
+		}
+	}
+	if (fFifoIrqSource) { fFifoIrqSource->release(); fFifoIrqSource = NULL; }
+	if (fFifoGate) { fFifoGate->release(); fFifoGate = NULL; }
+	if (fFifoWorkLoop) { fFifoWorkLoop->release(); fFifoWorkLoop = NULL; }
+}
+
+bool
+IOQcomGeniI2C::fifoIrqFilter(OSObject *owner, IOFilterInterruptEventSource *src)
+{
+	(void)src;
+	IOQcomGeniI2C *self = OSDynamicCast(IOQcomGeniI2C, owner);
+	if (!self || !self->fSeBase) return false;
+
+	uint32_t mStat = geniFifoRead32(self->fSeBase, kGeniMIrqStatusOff);
+	if (mStat == 0u) return false;
+	self->fFifoIrqCount++;
+
+	bool active = __atomic_load_n(&self->fFifoActive, __ATOMIC_ACQUIRE);
+	if (!active) {
+		geniFifoWrite32(self->fSeBase, kIOQcomGeniMIrqClearOff, mStat);
+		return false;
+	}
+
+	bool wake = false;
+	if ((mStat & kGeniMIrqErrAnyMask) != 0u) {
+		__atomic_store_n(&self->fFifoErrKind, ioQcomGeniClassifyFifoIrqErr(mStat), __ATOMIC_RELAXED);
+		geniFifoWrite32(self->fSeBase, kGeniTxWatermarkRegOff, 0u);
+		__atomic_store_n(&self->fFifoDone, true, __ATOMIC_RELEASE);
+		wake = true;
+	} else if (self->fFifoIsRead &&
+	           (mStat & (kGeniMIrqRxFifoWm | kGeniMIrqRxFifoLast)) != 0u) {
+		uint32_t rxSt = geniFifoRead32(self->fSeBase, kGeniRxFifoStatusOff);
+		uint32_t words = rxSt & kGeniRxFifoWcMask;
+		for (uint32_t j = 0u; j < words && self->fFifoPos < self->fFifoLen; ++j) {
+			uint32_t w = geniFifoRead32(self->fSeBase, kGeniRxFifo0Off);
+			ioQcomGeniUnpackRxWord(w, self->fFifoRxBuf, self->fFifoLen, &self->fFifoPos);
+		}
+	} else if (!self->fFifoIsRead && (mStat & kGeniMIrqTxFifoWm) != 0u) {
+		for (uint32_t j = 0u; j < self->fFifoTxWm && self->fFifoPos < self->fFifoLen; ++j) {
+			uint32_t w = ioQcomGeniPackTxWord(self->fFifoTxBuf, self->fFifoLen, &self->fFifoPos);
+			geniFifoWrite32(self->fSeBase, kGeniTxFifo0Off, w);
+		}
+		if (self->fFifoPos >= self->fFifoLen) {
+			geniFifoWrite32(self->fSeBase, kGeniTxWatermarkRegOff, 0u);
+		}
+	}
+
+	geniFifoWrite32(self->fSeBase, kIOQcomGeniMIrqClearOff, mStat);
+
+	if ((mStat & kGeniMIrqCmdDone) != 0u) {
+		__atomic_store_n(&self->fFifoDone, true, __ATOMIC_RELEASE);
+		wake = true;
+	}
+	return wake;
+}
+
+void
+IOQcomGeniI2C::fifoIrqAction(OSObject *owner, IOInterruptEventSource *src, int count)
+{
+	(void)src; (void)count;
+	IOQcomGeniI2C *self = OSDynamicCast(IOQcomGeniI2C, owner);
+	if (self && self->fFifoGate) {
+		self->fFifoGate->commandWakeup(&self->fFifoDone);
+	}
+}
+
+IOReturn
+IOQcomGeniI2C::fifoXferGateAction(OSObject *owner, void *arg0, void *arg1, void *arg2, void *arg3)
+{
+	(void)arg1; (void)arg2; (void)arg3;
+	IOQcomGeniI2C *self = OSDynamicCast(IOQcomGeniI2C, owner);
+	IOQcomGeniFifoXferReq *req = (IOQcomGeniFifoXferReq *)arg0;
+	if (!self || !req || !self->fSeBase || !self->fFifoGate) return kIOReturnNotReady;
+
+	self->fFifoIsRead  = req->isRead;
+	self->fFifoTxBuf   = req->isRead ? NULL : req->buf;
+	self->fFifoRxBuf   = req->isRead ? req->buf : NULL;
+	self->fFifoLen     = req->len;
+	self->fFifoPos     = 0u;
+	__atomic_store_n(&self->fFifoErrKind, kGeniFifoErrNone, __ATOMIC_RELAXED);
+	__atomic_store_n(&self->fFifoDone, false, __ATOMIC_RELAXED);
+	__atomic_store_n(&self->fFifoActive, true, __ATOMIC_RELEASE);
+
+	uint32_t mCmd = ioQcomGeniEncodeI2cMCmd0(
+	    req->isRead ? kGeniI2cMCmdRead : kGeniI2cMCmdWrite, req->addr7, req->stretch);
+	if (req->isRead) {
+		geniFifoWrite32(self->fSeBase, kGeniI2cRxTransLenOff, req->len);
+		geniFifoWrite32(self->fSeBase, kGeniMCmd0Off, mCmd);
+	} else {
+		geniFifoWrite32(self->fSeBase, kGeniI2cTxTransLenOff, req->len);
+		geniFifoWrite32(self->fSeBase, kGeniMCmd0Off, mCmd);
+		geniFifoWrite32(self->fSeBase, kGeniTxWatermarkRegOff, 1u);
+	}
+
+	AbsoluteTime deadline;
+	clock_interval_to_deadline(100u, kMillisecondScale, &deadline);
+	while (!__atomic_load_n(&self->fFifoDone, __ATOMIC_ACQUIRE)) {
+		IOReturn wr = self->fFifoGate->commandSleep(&self->fFifoDone, deadline, THREAD_UNINT);
+		if (wr == THREAD_TIMED_OUT) break;
+	}
+
+	bool timedOut = !__atomic_load_n(&self->fFifoDone, __ATOMIC_ACQUIRE);
+	uint32_t errKind = __atomic_load_n(&self->fFifoErrKind, __ATOMIC_RELAXED);
+	IOReturn rc = kIOReturnSuccess;
+	if (timedOut) {
+		rc = kIOReturnTimeout;
+	} else if (errKind == kGeniFifoErrNack) {
+		rc = kIOReturnNotResponding;
+	} else if (errKind != kGeniFifoErrNone) {
+		rc = kIOReturnIOError;
+	} else if (self->fFifoPos < req->len) {
+		rc = kIOReturnUnderrun;
+	}
+
+	if (rc != kIOReturnSuccess) {
+		/* Verbatim i2c-qcom-geni.c:842-859 cancel/abort cleanup so next transfer stays clean. */
+		__atomic_store_n(&self->fFifoDone, false, __ATOMIC_RELEASE);
+		uint32_t irqEn = geniFifoRead32(self->fSeBase, kIOQcomGeniMIrqEnOff);
+		geniFifoWrite32(self->fSeBase, kIOQcomGeniMIrqEnOff, irqEn & ~kGeniMIrqCmdDone);
+		geniFifoWrite32(self->fSeBase, kGeniMCmdCtrlRegOff, kGeniMCmdCancel);
+
+		AbsoluteTime cancelDeadline;
+		clock_interval_to_deadline(50u, kMillisecondScale, &cancelDeadline);
+		while (!__atomic_load_n(&self->fFifoDone, __ATOMIC_ACQUIRE)) {
+			IOReturn wr = self->fFifoGate->commandSleep(&self->fFifoDone, cancelDeadline, THREAD_UNINT);
+			if (wr == THREAD_TIMED_OUT) break;
+		}
+		if (!__atomic_load_n(&self->fFifoDone, __ATOMIC_ACQUIRE)) {
+			__atomic_store_n(&self->fFifoDone, false, __ATOMIC_RELEASE);
+			geniFifoWrite32(self->fSeBase, kGeniMCmdCtrlRegOff, kGeniMCmdAbort);
+			AbsoluteTime abortDeadline;
+			clock_interval_to_deadline(50u, kMillisecondScale, &abortDeadline);
+			while (!__atomic_load_n(&self->fFifoDone, __ATOMIC_ACQUIRE)) {
+				IOReturn wr = self->fFifoGate->commandSleep(&self->fFifoDone, abortDeadline, THREAD_UNINT);
+				if (wr == THREAD_TIMED_OUT) break;
+			}
+		}
+		geniFifoWrite32(self->fSeBase, kGeniTxWatermarkRegOff, 0u);
+		geniFifoWrite32(self->fSeBase, kIOQcomGeniMIrqEnOff, kGeniMIrqI2cFifoMask);
+	}
+
+	__atomic_store_n(&self->fFifoActive, false, __ATOMIC_RELEASE);
+	self->fFifoTxBuf  = NULL;
+	self->fFifoRxBuf  = NULL;
+	return rc;
+}
+
+IOReturn
+IOQcomGeniI2C::fifoXferLocked(uint8_t addr7, bool isRead, uint8_t *buf, uint32_t len, bool stretch)
+{
+	if (!fSessionOpen || !fSeBase || !fFifoGate) return kIOReturnNotReady;
+	if (addr7 > 0x7fu || !buf || len == 0u || len > kIOQcomGpi2MaxDataBytes) {
+		return kIOReturnBadArgument;
+	}
+	IOQcomGeniFifoXferReq req;
+	req.addr7   = addr7;
+	req.isRead  = isRead;
+	req.stretch = stretch;
+	req.buf     = buf;
+	req.len     = len;
+	IOReturn rc = fFifoGate->runAction(&IOQcomGeniI2C::fifoXferGateAction, &req);
+	if (rc != kIOReturnSuccess) {
+		if (rc == kIOReturnTimeout) fTimeoutCount++;
+		else if (rc == kIOReturnNotResponding) fNackCount++;
+		fRecoveryCount++;
+	} else {
+		if (isRead) fRxCount++;
+		else fTxCount++;
+	}
+	return rc;
+}
+
+IOReturn
 IOQcomGeniI2C::writeLocked(uint8_t addr7, const uint8_t *tx, uint32_t txLen, bool stretch)
 {
+	if (fFifoMode) {
+		return fifoXferLocked(addr7, false, const_cast<uint8_t *>(tx), txLen, stretch);
+	}
 	if (!fSessionOpen || !fDma || !fDmaOpen) return kIOReturnNotReady;
 	if (addr7 > 0x7fu || !tx || txLen == 0u || txLen > kIOQcomGpi2MaxDataBytes) {
 		return kIOReturnBadArgument;
@@ -741,6 +1142,9 @@ IOQcomGeniI2C::writeLocked(uint8_t addr7, const uint8_t *tx, uint32_t txLen, boo
 IOReturn
 IOQcomGeniI2C::readLocked(uint8_t addr7, uint8_t *rx, uint32_t rxLen, bool stretch)
 {
+	if (fFifoMode) {
+		return fifoXferLocked(addr7, true, rx, rxLen, stretch);
+	}
 	if (!fSessionOpen || !fDma || !fDmaOpen) return kIOReturnNotReady;
 	if (addr7 > 0x7fu || !rx || rxLen == 0u || rxLen > kIOQcomGpi2MaxDataBytes) {
 		return kIOReturnBadArgument;
@@ -885,7 +1289,16 @@ IOQcomGeniI2C::recoverBus(void)
 {
 	if (!fLock) return kIOReturnNotReady;
 	IOLockLock(fLock);
-	if (!fSessionOpen || !fDma || !fDmaOpen) {
+	if (!fSessionOpen) {
+		IOLockUnlock(fLock);
+		return kIOReturnNotOpen;
+	}
+	if (fFifoMode) {
+		fRecoveryCount++;
+		IOLockUnlock(fLock);
+		return kIOReturnSuccess;
+	}
+	if (!fDma || !fDmaOpen) {
 		IOLockUnlock(fLock);
 		return kIOReturnNotOpen;
 	}

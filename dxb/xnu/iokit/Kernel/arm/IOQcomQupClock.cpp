@@ -13,6 +13,9 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#if defined(KERNEL)
+#include <libkern/c++/OSData.h>
+#endif
 #include <machine/machine_routines.h>
 #include <mach/vm_param.h>
 #include <vm/memory_types.h>
@@ -37,6 +40,9 @@ static IOPMPowerState kIOQcomQupClkPowerStates[kIOQcomQupClkPowerStateCount] = {
 
 OSDefineMetaClassAndStructors(IOQcomQupClock, IOService);
 IOQcomSingletonSlot<IOQcomQupClock> IOQcomQupClock::sSlot = { NULL, NULL };
+IOQcomSingletonSlot<IOQcomQupClock> IOQcomQupClock::sWrapperSlots[kIOQcomQupMaxWrappers] = {
+	{ NULL, NULL }, { NULL, NULL }, { NULL, NULL }
+};
 
 
 static vm_offset_t
@@ -100,6 +106,13 @@ IOQcomQupClock::copyController(void)
 	return sSlot.copy();
 }
 
+IOQcomQupClock *
+IOQcomQupClock::copyControllerForWrapper(uint32_t wrapperId)
+{
+	if (wrapperId >= kIOQcomQupMaxWrappers) return NULL;
+	return sWrapperSlots[wrapperId].copy();
+}
+
 IONotifier *
 IOQcomQupClock::watchController(bool (*cb)(void *ctx, IOQcomQupClock *ctrl), void *ctx)
 {
@@ -121,6 +134,17 @@ IOQcomQupClock::init(OSDictionary *dictionary)
 	fLock = NULL;
 	fPmLock = NULL;
 	fPmProvider = NULL;
+	fWrapperId = 2u;
+	fVoteOff = kIOQcomQup2OffVote2;
+	fOffMAhbCbcr = kIOQcomQup2OffMAhbCbcr;
+	fOffSAhbCbcr = kIOQcomQup2OffSAhbCbcr;
+	fOffSeCbcr = kIOQcomQup2OffS0Cbcr;
+	fOffSeCmdRcg = kIOQcomQup2OffS0CmdRcg;
+	fOffSeCfgRcg = kIOQcomQup2OffS0CfgRcg;
+	fBitMAhb = kIOQcomQup2ClkMAhb;
+	fBitSAhb = kIOQcomQup2ClkSAhb;
+	fBitSe = kIOQcomQup2ClkS0;
+	fAllMask = kIOQcomQup2ClkAllMask;
 	fRefMAhb = 0;
 	fRefSAhb = 0;
 	fRefS0 = 0;
@@ -154,27 +178,25 @@ IOQcomQupClock::start(IOService *provider)
 		return false;
 	}
 
-	if (sSlot.isOwned()) {
-		SWEET_LOG_WARN("SWEET QUPV3 CLK: planID=Q1 phase=start result=%d detail=already-owned\n",
-		    kIOReturnBusy);
-		releaseResources();
-		IOService::stop(provider);
-		fSuperStarted = false;
-		return false;
-	}
-
+	uint32_t wrapId = 2u;
 	vm_offset_t clkPa = kIOQcomQup2GccClkPa;
 	vm_offset_t votePa = kIOQcomQup2GccVotePa;
 #if defined(KERNEL)
+	if (OSData *widData = OSDynamicCast(OSData, provider->getProperty("qcom,wrapper-id"))) {
+		if (widData->getLength() == sizeof(uint32_t)) {
+			memcpy(&wrapId, widData->getBytesNoCopy(), sizeof(wrapId));
+		}
+	}
 	if (IODeviceMemory *m0 = provider->getDeviceMemoryWithIndex(0)) {
 		IODeviceMemory *m1 = provider->getDeviceMemoryWithIndex(1);
+		uint64_t expectedClkPa = (wrapId == 0u) ? kIOQcomQup0GccClkPa : kIOQcomQup2GccClkPa;
 		if (!m1 ||
-		    (uint64_t)m0->getPhysicalAddress() != kIOQcomQup2GccClkPa ||
+		    (uint64_t)m0->getPhysicalAddress() != expectedClkPa ||
 		    (uint64_t)m0->getLength() < kIOQcomQup2PageSize ||
 		    (uint64_t)m1->getPhysicalAddress() != kIOQcomQup2GccVotePa ||
 		    (uint64_t)m1->getLength() < kIOQcomQup2PageSize) {
-			SWEET_LOG_ERROR("SWEET QUPV3 CLK: planID=Q1 phase=start result=%d detail=invalid-adt-reg\n",
-			    kIOReturnBadArgument);
+			SWEET_LOG_ERROR("SWEET QUPV3 CLK: planID=Q1 phase=start result=%d detail=invalid-adt-reg wrap=%u\n",
+			    kIOReturnBadArgument, wrapId);
 			releaseResources();
 			IOService::stop(provider);
 			fSuperStarted = false;
@@ -182,8 +204,52 @@ IOQcomQupClock::start(IOService *provider)
 		}
 		clkPa  = (vm_offset_t)m0->getPhysicalAddress();
 		votePa = (vm_offset_t)m1->getPhysicalAddress();
+	} else if (wrapId == 0u) {
+		clkPa = kIOQcomQup0GccClkPa;
 	}
 #endif
+	if (wrapId != 0u && wrapId != 2u) {
+		SWEET_LOG_ERROR("SWEET QUPV3 CLK: planID=Q1 phase=start result=%d detail=unsupported-wrap wrap=%u\n",
+		    kIOReturnUnsupported, wrapId);
+		releaseResources();
+		IOService::stop(provider);
+		fSuperStarted = false;
+		return false;
+	}
+	fWrapperId = wrapId;
+	if (wrapId == 0u) {
+		fVoteOff     = kIOQcomQup0OffVote0;
+		fOffMAhbCbcr = kIOQcomQup0OffMAhbCbcr;
+		fOffSAhbCbcr = kIOQcomQup0OffSAhbCbcr;
+		fOffSeCbcr   = kIOQcomQup0OffS4Cbcr;
+		fOffSeCmdRcg = kIOQcomQup0OffS4CmdRcg;
+		fOffSeCfgRcg = kIOQcomQup0OffS4CfgRcg;
+		fBitMAhb     = kIOQcomQup0ClkMAhb;
+		fBitSAhb     = kIOQcomQup0ClkSAhb;
+		fBitSe       = kIOQcomQup0ClkS4;
+		fAllMask     = kIOQcomQup0ClkAllMask;
+	} else {
+		fVoteOff     = kIOQcomQup2OffVote2;
+		fOffMAhbCbcr = kIOQcomQup2OffMAhbCbcr;
+		fOffSAhbCbcr = kIOQcomQup2OffSAhbCbcr;
+		fOffSeCbcr   = kIOQcomQup2OffS0Cbcr;
+		fOffSeCmdRcg = kIOQcomQup2OffS0CmdRcg;
+		fOffSeCfgRcg = kIOQcomQup2OffS0CfgRcg;
+		fBitMAhb     = kIOQcomQup2ClkMAhb;
+		fBitSAhb     = kIOQcomQup2ClkSAhb;
+		fBitSe       = kIOQcomQup2ClkS0;
+		fAllMask     = kIOQcomQup2ClkAllMask;
+	}
+
+	if (sWrapperSlots[fWrapperId].isOwned()) {
+		SWEET_LOG_WARN("SWEET QUPV3 CLK: planID=Q1 phase=start result=%d detail=already-owned wrap=%u\n",
+		    kIOReturnBusy, fWrapperId);
+		releaseResources();
+		IOService::stop(provider);
+		fSuperStarted = false;
+		return false;
+	}
+
 	fClkBase  = qupMapMMIO(clkPa, kIOQcomQup2PageSize);
 	fVoteBase = qupMapMMIO(votePa, kIOQcomQup2PageSize);
 	if (!fClkBase || !fVoteBase) {
@@ -206,20 +272,23 @@ IOQcomQupClock::start(IOService *provider)
 	memset(&pmState, 0, sizeof(pmState));
 	copyPowerPlaneState(&pmState);
 
-	if (!sSlot.publish(this)) {
+	if (!sWrapperSlots[fWrapperId].publish(this)) {
 		shutdown();
-		SWEET_LOG_WARN("SWEET QUPV3 CLK: planID=Q1 phase=start result=%d detail=already-owned\n",
-		    kIOReturnBusy);
+		SWEET_LOG_WARN("SWEET QUPV3 CLK: planID=Q1 phase=start result=%d detail=already-owned wrap=%u\n",
+		    kIOReturnBusy, fWrapperId);
 		releaseResources();
 		IOService::stop(provider);
 		fSuperStarted = false;
 		return false;
 	}
+	if (fWrapperId == 2u) {
+		(void)sSlot.publish(this);
+	}
 
 	registerService();
 	SWEET_LOG_INFO(
-	    "SWEET QUPV3 CLK: planID=Q1 phase=start result=0 m-ahb=%#x s-ahb=%#x s0=%#x cmd=%#x cfg=%#x vote2=%#x reg-conn=%u parent=%s writes=0\n",
-	    snap.mAhbCbcr, snap.sAhbCbcr, snap.s0Cbcr, snap.s0CmdRcgr, snap.s0CfgRcgr,
+	    "SWEET QUPV3 CLK: planID=Q1 phase=start result=0 wrap=%u m-ahb=%#x s-ahb=%#x se=%#x cmd=%#x cfg=%#x vote=%#x reg-conn=%u parent=%s writes=0\n",
+	    fWrapperId, snap.mAhbCbcr, snap.sAhbCbcr, snap.s0Cbcr, snap.s0CmdRcgr, snap.s0CfgRcgr,
 	    snap.vote2, pmState.registryConnected ? 1u : 0u, pmState.parentName);
 	return true;
 }
@@ -229,12 +298,12 @@ IOQcomQupClock::fillSnapshotLocked(IOQcomQup2ClkSnapshot *out) const
 {
 	memset(out, 0, sizeof(*out));
 	if (!fClkBase || !fVoteBase) return;
-	out->mAhbCbcr       = readClk(kIOQcomQup2OffMAhbCbcr);
-	out->sAhbCbcr       = readClk(kIOQcomQup2OffSAhbCbcr);
-	out->s0Cbcr         = readClk(kIOQcomQup2OffS0Cbcr);
-	out->s0CmdRcgr      = readClk(kIOQcomQup2OffS0CmdRcg);
-	out->s0CfgRcgr      = readClk(kIOQcomQup2OffS0CfgRcg);
-	out->vote2          = readVote(kIOQcomQup2OffVote2);
+	out->mAhbCbcr       = readClk(fOffMAhbCbcr);
+	out->sAhbCbcr       = readClk(fOffSAhbCbcr);
+	out->s0Cbcr         = readClk(fOffSeCbcr);
+	out->s0CmdRcgr      = readClk(fOffSeCmdRcg);
+	out->s0CfgRcgr      = readClk(fOffSeCfgRcg);
+	out->vote2          = readVote(fVoteOff);
 	out->activeVoteMask = fActiveVoteMask;
 	out->writeCount     = fWriteCount;
 	out->refMAhb        = fRefMAhb;
@@ -246,13 +315,13 @@ IOQcomQupClock::fillSnapshotLocked(IOQcomQup2ClkSnapshot *out) const
 IOReturn
 IOQcomQupClock::enableOneBitLocked(uint32_t bit)
 {
-	uint32_t cur = readVote(kIOQcomQup2OffVote2);
+	uint32_t cur = readVote(fVoteOff);
 	uint32_t want = cur | bit;
-	writeVote(kIOQcomQup2OffVote2, want);
+	writeVote(fVoteOff, want);
 
 	bool voteOk = false;
 	for (uint32_t i = 0; i < kIOQcomQup2ReadbackTry; ++i) {
-		if ((readVote(kIOQcomQup2OffVote2) & bit) != 0u) {
+		if ((readVote(fVoteOff) & bit) != 0u) {
 			voteOk = true;
 			break;
 		}
@@ -260,9 +329,9 @@ IOQcomQupClock::enableOneBitLocked(uint32_t bit)
 	}
 	if (!voteOk) return kIOReturnIOError;
 
-	/* Vendor clk-branch.c: gcc_qupv3_wrap_2_s_ahb_clk has hwcg_bit=1 (HW_CTL). */
-	if (bit == kIOQcomQup2ClkSAhb) {
-		uint32_t cbcr = readClk(kIOQcomQup2OffSAhbCbcr);
+	/* Vendor clk-branch.c: wrap_N_s_ahb_clk has hwcg_bit=1 (HW_CTL). */
+	if (bit == fBitSAhb) {
+		uint32_t cbcr = readClk(fOffSAhbCbcr);
 		if ((cbcr & kIOQcomQup2CbcrHwCtl) != 0u) {
 			delay(kIOQcomQup2SettleUs);
 			fActiveVoteMask |= bit;
@@ -270,9 +339,9 @@ IOQcomQupClock::enableOneBitLocked(uint32_t bit)
 		}
 	}
 
-	uint32_t haltOff = (bit == kIOQcomQup2ClkMAhb) ? kIOQcomQup2OffMAhbCbcr :
-	                   (bit == kIOQcomQup2ClkSAhb) ? kIOQcomQup2OffSAhbCbcr :
-	                                                 kIOQcomQup2OffS0Cbcr;
+	uint32_t haltOff = (bit == fBitMAhb) ? fOffMAhbCbcr :
+	                   (bit == fBitSAhb) ? fOffSAhbCbcr :
+	                                       fOffSeCbcr;
 	for (uint32_t i = 0; i < kIOQcomQup2PollTries; ++i) {
 		if (cbcrIsRunning(readClk(haltOff))) {
 			fActiveVoteMask |= bit;
@@ -282,8 +351,8 @@ IOQcomQupClock::enableOneBitLocked(uint32_t bit)
 	}
 
 	/* Unhalt timed out: retract our vote bit cleanly so hardware isn't left voted. */
-	uint32_t rb = readVote(kIOQcomQup2OffVote2);
-	writeVote(kIOQcomQup2OffVote2, rb & ~bit);
+	uint32_t rb = readVote(fVoteOff);
+	writeVote(fVoteOff, rb & ~bit);
 	delay(kIOQcomQup2SettleUs);
 	return kIOReturnTimeout;
 }
@@ -291,12 +360,12 @@ IOQcomQupClock::enableOneBitLocked(uint32_t bit)
 IOReturn
 IOQcomQupClock::disableOneBitLocked(uint32_t bit)
 {
-	uint32_t cur = readVote(kIOQcomQup2OffVote2);
-	writeVote(kIOQcomQup2OffVote2, cur & ~bit);
+	uint32_t cur = readVote(fVoteOff);
+	writeVote(fVoteOff, cur & ~bit);
 
 	bool cleared = false;
 	for (uint32_t i = 0; i < kIOQcomQup2ReadbackTry; ++i) {
-		if ((readVote(kIOQcomQup2OffVote2) & bit) == 0u) {
+		if ((readVote(fVoteOff) & bit) == 0u) {
 			cleared = true;
 			break;
 		}
@@ -311,7 +380,7 @@ IOQcomQupClock::disableOneBitLocked(uint32_t bit)
 IOReturn
 IOQcomQupClock::acquireClocks(uint32_t mask, const char *owner, IOQcomQup2ClkSnapshot *out)
 {
-	if (!owner || !owner[0] || mask == 0u || (mask & ~kIOQcomQup2ClkAllMask) != 0u) {
+	if (!owner || !owner[0] || mask == 0u || (mask & ~fAllMask) != 0u) {
 		return kIOReturnBadArgument;
 	}
 	if (!fLock) return kIOReturnNotReady;
@@ -322,8 +391,8 @@ IOQcomQupClock::acquireClocks(uint32_t mask, const char *owner, IOQcomQup2ClkSna
 		return kIOReturnNotReady;
 	}
 
-	/* Exact vendor qcom-geni-se.c enable order: M_AHB -> S_AHB -> S0. */
-	const uint32_t order[3] = { kIOQcomQup2ClkMAhb, kIOQcomQup2ClkSAhb, kIOQcomQup2ClkS0 };
+	/* Exact vendor qcom-geni-se.c enable order: M_AHB -> S_AHB -> SE. */
+	const uint32_t order[3] = { fBitMAhb, fBitSAhb, fBitSe };
 	uint32_t *refs[3]       = { &fRefMAhb, &fRefSAhb, &fRefS0 };
 	uint32_t newlyEnabled = 0u;
 	uint32_t incremented = 0u;
@@ -358,7 +427,7 @@ IOQcomQupClock::acquireClocks(uint32_t mask, const char *owner, IOQcomQup2ClkSna
 IOReturn
 IOQcomQupClock::releaseClocks(uint32_t mask, const char *owner, IOQcomQup2ClkSnapshot *out)
 {
-	if (!owner || !owner[0] || mask == 0u || (mask & ~kIOQcomQup2ClkAllMask) != 0u) {
+	if (!owner || !owner[0] || mask == 0u || (mask & ~fAllMask) != 0u) {
 		return kIOReturnBadArgument;
 	}
 	if (!fLock) return kIOReturnNotReady;
@@ -369,15 +438,15 @@ IOQcomQupClock::releaseClocks(uint32_t mask, const char *owner, IOQcomQup2ClkSna
 		return kIOReturnNotReady;
 	}
 	/* Reject unbalanced release before mutating any refcount or register. */
-	if (((mask & kIOQcomQup2ClkMAhb) && fRefMAhb == 0u) ||
-	    ((mask & kIOQcomQup2ClkSAhb) && fRefSAhb == 0u) ||
-	    ((mask & kIOQcomQup2ClkS0)   && fRefS0   == 0u)) {
+	if (((mask & fBitMAhb) && fRefMAhb == 0u) ||
+	    ((mask & fBitSAhb) && fRefSAhb == 0u) ||
+	    ((mask & fBitSe)   && fRefS0   == 0u)) {
 		IOLockUnlock(fLock);
 		return kIOReturnNotPermitted;
 	}
 
-	/* Exact vendor qcom-geni-se.c disable order: S0 -> S_AHB -> M_AHB. */
-	const uint32_t order[3] = { kIOQcomQup2ClkS0, kIOQcomQup2ClkSAhb, kIOQcomQup2ClkMAhb };
+	/* Exact vendor qcom-geni-se.c disable order: SE -> S_AHB -> M_AHB. */
+	const uint32_t order[3] = { fBitSe, fBitSAhb, fBitMAhb };
 	uint32_t *refs[3]       = { &fRefS0, &fRefSAhb, &fRefMAhb };
 	IOReturn firstErr = kIOReturnSuccess;
 
@@ -643,6 +712,9 @@ IOQcomQupClock::requestPowerPlaneTransition(unsigned long targetState,
 void
 IOQcomQupClock::shutdown(void)
 {
+	if (fWrapperId < kIOQcomQupMaxWrappers) {
+		sWrapperSlots[fWrapperId].unpublish(this);
+	}
 	sSlot.unpublish(this);
 	detachPowerPlane();
 
@@ -651,9 +723,9 @@ IOQcomQupClock::shutdown(void)
 	fStopping = true;
 	fReady = false;
 	if (fVoteBase && fActiveVoteMask) {
-		if (fActiveVoteMask & kIOQcomQup2ClkS0)   disableOneBitLocked(kIOQcomQup2ClkS0);
-		if (fActiveVoteMask & kIOQcomQup2ClkSAhb) disableOneBitLocked(kIOQcomQup2ClkSAhb);
-		if (fActiveVoteMask & kIOQcomQup2ClkMAhb) disableOneBitLocked(kIOQcomQup2ClkMAhb);
+		if (fActiveVoteMask & fBitSe)   disableOneBitLocked(fBitSe);
+		if (fActiveVoteMask & fBitSAhb) disableOneBitLocked(fBitSAhb);
+		if (fActiveVoteMask & fBitMAhb) disableOneBitLocked(fBitMAhb);
 	}
 	fRefMAhb = 0;
 	fRefSAhb = 0;

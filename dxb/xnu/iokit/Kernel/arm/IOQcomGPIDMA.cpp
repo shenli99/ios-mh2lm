@@ -11,6 +11,9 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#if defined(KERNEL)
+#include <libkern/c++/OSData.h>
+#endif
 #include <machine/machine_routines.h>
 #include <mach/vm_param.h>
 #include <vm/memory_types.h>
@@ -36,6 +39,9 @@ static IOPMPowerState kIOQcomGpiDmaPowerStates[kIOQcomGpiDmaPowerStateCount] = {
 
 OSDefineMetaClassAndStructors(IOQcomGPIDMA, IOService);
 IOQcomSingletonSlot<IOQcomGPIDMA> IOQcomGPIDMA::sSlot = { NULL, NULL };
+IOQcomSingletonSlot<IOQcomGPIDMA> IOQcomGPIDMA::sWrapperSlots[kIOQcomQupMaxWrappers] = {
+	{ NULL, NULL }, { NULL, NULL }, { NULL, NULL }
+};
 
 
 static vm_offset_t
@@ -97,6 +103,13 @@ IOQcomGPIDMA::copyController(void)
 	return sSlot.copy();
 }
 
+IOQcomGPIDMA *
+IOQcomGPIDMA::copyControllerForWrapper(uint32_t wrapperId)
+{
+	if (wrapperId >= kIOQcomQupMaxWrappers) return NULL;
+	return sWrapperSlots[wrapperId].copy();
+}
+
 IONotifier *
 IOQcomGPIDMA::watchController(bool (*cb)(void *ctx, IOQcomGPIDMA *ctrl), void *ctx)
 {
@@ -132,6 +145,13 @@ IOQcomGPIDMA::init(OSDictionary *dictionary)
 	fPmLock = NULL;
 	fPmProvider = NULL;
 	fGpiiBase = 0;
+	fGpiiPhysBase = kIOQcomGpi2Gpii1Pa;
+	fWrapperId = 2u;
+	fGpiiIndex = kIOQcomGpi2DefaultGpii;
+	fAllowedSeId = kIOQcomGpi2Se17Seid;
+	fSmmuSidGpi = kIOQcomSmmuSidQup2Gpi;
+	fSmmuSidSe = kIOQcomSmmuSidQup2Se;
+	fClkMask = kIOQcomQup2ClkAllMask;
 	fClkCtrl = NULL;
 	fSmmuCtrl = NULL;
 	memset(&fEvBuf, 0, sizeof(fEvBuf));
@@ -182,34 +202,78 @@ IOQcomGPIDMA::start(IOService *provider)
 	if (!provider || !IOService::start(provider)) return false;
 	fSuperStarted = true;
 
-	if (!isHlosGpiiAllowed(kIOQcomGpi2DefaultGpii)) {
-		IOService::stop(provider);
-		fSuperStarted = false;
-		return false;
-	}
+	uint32_t wrapId = 2u;
+	uint32_t gpiiIdx = kIOQcomGpi2DefaultGpii;
+	uint32_t seIdCfg = kIOQcomGpi2Se17Seid;
+	uint32_t sidGpi = kIOQcomSmmuSidQup2Gpi;
+	uint32_t sidSe = kIOQcomSmmuSidQup2Se;
+	vm_offset_t gpiiPa = kIOQcomGpi2Gpii1Pa;
 #if defined(KERNEL)
-	if (IODeviceMemory *mem = provider->getDeviceMemoryWithIndex(0)) {
-		uint64_t pa = (uint64_t)mem->getPhysicalAddress();
-		uint64_t sz = (uint64_t)mem->getLength();
-		if (pa != kIOQcomGpi2Gpii1Pa || sz < kIOQcomGpi2GpiiSize) {
-			SWEET_LOG_ERROR("SWEET GPI: planID=G2 phase=start result=%d detail=invalid-adt-reg pa=%#llx sz=%#llx\n",
-			    kIOReturnBadArgument, (unsigned long long)pa, (unsigned long long)sz);
-			IOService::stop(provider);
-			fSuperStarted = false;
-			return false;
+	if (OSData *d = OSDynamicCast(OSData, provider->getProperty("qcom,wrapper-id"))) {
+		if (d->getLength() == sizeof(uint32_t)) {
+			memcpy(&wrapId, d->getBytesNoCopy(), sizeof(wrapId));
 		}
 	}
-	if (OSData *gpiiData = OSDynamicCast(OSData, provider->getProperty("qcom,gpii"))) {
-		if (gpiiData->getLength() != sizeof(uint32_t) ||
-		    *(const uint32_t *)gpiiData->getBytesNoCopy() != kIOQcomGpi2DefaultGpii) {
+	if (wrapId == 0u) {
+		gpiiPa  = kIOQcomGpi0Gpii1Pa;
+		seIdCfg = kIOQcomGpi0Se4Seid;
+		sidGpi  = kIOQcomSmmuSidQup0Gpi;
+		sidSe   = kIOQcomSmmuSidQup0Se;
+	}
+	if (OSData *d = OSDynamicCast(OSData, provider->getProperty("qcom,gpii"))) {
+		if (d->getLength() != sizeof(uint32_t)) {
 			SWEET_LOG_ERROR("SWEET GPI: planID=G2 phase=start result=%d detail=invalid-adt-gpii\n",
 			    kIOReturnBadArgument);
 			IOService::stop(provider);
 			fSuperStarted = false;
 			return false;
 		}
+		memcpy(&gpiiIdx, d->getBytesNoCopy(), sizeof(gpiiIdx));
+	}
+	if (OSData *d = OSDynamicCast(OSData, provider->getProperty("qcom,se-id"))) {
+		if (d->getLength() == sizeof(uint32_t)) {
+			memcpy(&seIdCfg, d->getBytesNoCopy(), sizeof(seIdCfg));
+		}
+	}
+	if (OSData *d = OSDynamicCast(OSData, provider->getProperty("qcom,smmu-sid-gpi"))) {
+		if (d->getLength() == sizeof(uint32_t)) {
+			memcpy(&sidGpi, d->getBytesNoCopy(), sizeof(sidGpi));
+		}
+	}
+	if (OSData *d = OSDynamicCast(OSData, provider->getProperty("qcom,smmu-sid-se"))) {
+		if (d->getLength() == sizeof(uint32_t)) {
+			memcpy(&sidSe, d->getBytesNoCopy(), sizeof(sidSe));
+		}
+	}
+	if (IODeviceMemory *mem = provider->getDeviceMemoryWithIndex(0)) {
+		uint64_t pa = (uint64_t)mem->getPhysicalAddress();
+		uint64_t sz = (uint64_t)mem->getLength();
+		uint64_t topPa = (wrapId == 0u) ? kIOQcomGpi0TopPa : kIOQcomGpi2TopPa;
+		uint64_t expectedPa = topPa + kIOQcomGpi2GpiiBaseOff + (uint64_t)gpiiIdx * kIOQcomGpi2GpiiStride;
+		if (pa != expectedPa || sz < kIOQcomGpi2GpiiSize) {
+			SWEET_LOG_ERROR("SWEET GPI: planID=G2 phase=start result=%d detail=invalid-adt-reg wrap=%u pa=%#llx sz=%#llx\n",
+			    kIOReturnBadArgument, wrapId, (unsigned long long)pa, (unsigned long long)sz);
+			IOService::stop(provider);
+			fSuperStarted = false;
+			return false;
+		}
+		gpiiPa = (vm_offset_t)pa;
 	}
 #endif
+	if ((wrapId != 0u && wrapId != 2u) || !isHlosGpiiAllowed(gpiiIdx)) {
+		SWEET_LOG_ERROR("SWEET GPI: planID=G2 phase=start result=%d detail=invalid-wrap-gpii wrap=%u gpii=%u\n",
+		    kIOReturnBadArgument, wrapId, gpiiIdx);
+		IOService::stop(provider);
+		fSuperStarted = false;
+		return false;
+	}
+	fWrapperId    = wrapId;
+	fGpiiIndex    = gpiiIdx;
+	fGpiiPhysBase = gpiiPa;
+	fAllowedSeId  = seIdCfg;
+	fSmmuSidGpi   = sidGpi;
+	fSmmuSidSe    = sidSe;
+	fClkMask      = (wrapId == 0u) ? kIOQcomQup0ClkAllMask : kIOQcomQup2ClkAllMask;
 
 	fLock = IOLockAlloc();
 	if (!fLock) {
@@ -218,9 +282,9 @@ IOQcomGPIDMA::start(IOService *provider)
 		return false;
 	}
 
-	if (sSlot.isOwned()) {
-		SWEET_LOG_WARN("SWEET GPI: planID=G2 phase=start result=%d detail=already-owned\n",
-		    kIOReturnBusy);
+	if (sWrapperSlots[fWrapperId].isOwned()) {
+		SWEET_LOG_WARN("SWEET GPI: planID=G2 phase=start result=%d detail=already-owned wrap=%u\n",
+		    kIOReturnBusy, fWrapperId);
 		releaseResources();
 		IOService::stop(provider);
 		fSuperStarted = false;
@@ -236,21 +300,25 @@ IOQcomGPIDMA::start(IOService *provider)
 	memset(&pmState, 0, sizeof(pmState));
 	copyPowerPlaneState(&pmState);
 
-	if (!sSlot.publish(this)) {
+	if (!sWrapperSlots[fWrapperId].publish(this)) {
 		shutdown();
-		SWEET_LOG_WARN("SWEET GPI: planID=G2 phase=start result=%d detail=already-owned\n",
-		    kIOReturnBusy);
+		SWEET_LOG_WARN("SWEET GPI: planID=G2 phase=start result=%d detail=already-owned wrap=%u\n",
+		    kIOReturnBusy, fWrapperId);
 		releaseResources();
 		IOService::stop(provider);
 		fSuperStarted = false;
 		return false;
 	}
+	if (fWrapperId == 2u) {
+		(void)sSlot.publish(this);
+	}
 
 	registerService();
 	/* Strictly 0 MMIO writes & 0 unclocked bus accesses at start(). */
 	SWEET_LOG_INFO(
-	    "SWEET GPI: planID=G2 phase=start result=0 base=%#x gpii=%u reg-conn=%u parent=%s writes=0\n",
-	    (unsigned)kIOQcomGpi2Gpii1Pa, (unsigned)kIOQcomGpi2DefaultGpii,
+	    "SWEET GPI: planID=G2 phase=start result=0 wrap=%u base=%#x gpii=%u se=%u sid=%#x/%#x reg-conn=%u parent=%s writes=0\n",
+	    fWrapperId, (unsigned)fGpiiPhysBase, (unsigned)fGpiiIndex, (unsigned)fAllowedSeId,
+	    (unsigned)fSmmuSidGpi, (unsigned)fSmmuSidSe,
 	    pmState.registryConnected ? 1u : 0u, pmState.parentName);
 	return true;
 }
@@ -410,7 +478,7 @@ IOQcomGPIDMA::openChannel(uint32_t gpii, uint32_t seId, uint32_t proto,
 {
 	if (out) memset(out, 0, sizeof(*out));
 	if (!isHlosGpiiAllowed(gpii)) return kIOReturnNotPermitted;
-	if (gpii != kIOQcomGpi2DefaultGpii || seId != kIOQcomGpi2Se17Seid ||
+	if (gpii != fGpiiIndex || seId != fAllowedSeId ||
 	    proto == 0u || proto > 15u) {
 		return kIOReturnUnsupported;
 	}
@@ -430,12 +498,16 @@ IOQcomGPIDMA::openChannel(uint32_t gpii, uint32_t seId, uint32_t proto,
 	memset(&info, 0, sizeof(info));
 	info.gpii = gpii;
 
+	const char *gpiOwner = (fWrapperId == 0u) ? "gpi-dma0" : "gpi-dma2";
+	const char *seOwner  = (fWrapperId == 0u) ? "qup0-se"  : "qup2-se";
+
 	IOReturn rc = kIOReturnSuccess;
 	do {
-		/* 1) Acquire QUPv3_2 clocks (M_AHB + S_AHB + SE17 S0) BEFORE any GPII MMIO! */
-		fClkCtrl = IOQcomQupClock::copyController();
+		/* 1) Acquire QUPv3 wrapper clocks BEFORE any GPII MMIO! */
+		fClkCtrl = IOQcomQupClock::copyControllerForWrapper(fWrapperId);
 		if (!fClkCtrl) { rc = kIOReturnNotReady; break; }
-		rc = fClkCtrl->acquireClocks(kIOQcomQup2ClkAllMask, "gpi-dma2");
+		fClkMask = fClkCtrl->allClockMask();
+		rc = fClkCtrl->acquireClocks(fClkMask, gpiOwner);
 		if (rc != kIOReturnSuccess) break;
 		fClocksHeld = true;
 
@@ -443,7 +515,7 @@ IOQcomGPIDMA::openChannel(uint32_t gpii, uint32_t seId, uint32_t proto,
 		fSmmuCtrl = IOQcomSMMU::copyController();
 		if (!fSmmuCtrl) { rc = kIOReturnNotReady; break; }
 
-		rc = fSmmuCtrl->allocateContextBank("gpi-dma2", &fCb, &fCbToken);
+		rc = fSmmuCtrl->allocateContextBank(gpiOwner, &fCb, &fCbToken);
 		if (rc != kIOReturnSuccess) break;
 		fCbAlloc = true;
 		info.cb = fCb;
@@ -479,8 +551,8 @@ IOQcomGPIDMA::openChannel(uint32_t gpii, uint32_t seId, uint32_t proto,
 		if (rc != kIOReturnSuccess) break;
 		fCbProg = true;
 
-		rc = fSmmuCtrl->allocateSmr(kIOQcomSmmuSidQup2Gpi, 0u, fCb, fCbToken,
-		    "gpi-dma2", &fSmr, &fSmrToken);
+		rc = fSmmuCtrl->allocateSmr(fSmmuSidGpi, 0u, fCb, fCbToken,
+		    gpiOwner, &fSmr, &fSmrToken);
 		if (rc != kIOReturnSuccess) break;
 		fSmrAlloc = true;
 		info.smr = fSmr;
@@ -489,11 +561,10 @@ IOQcomGPIDMA::openChannel(uint32_t gpii, uint32_t seId, uint32_t proto,
 		if (rc != kIOReturnSuccess) break;
 		fSmrProg = true;
 
-		/* Bind QUPv3_2 SE data-path SID (0x07a3) onto the same Stage-1 CB so
-		 * both gpi_dma2 ring accesses (0x07b6) and QUPv3_2 payload DMA (0x07a3)
-		 * translate cleanly without hitting apps_smmu USFCFG=1 Global Fault. */
-		rc = fSmmuCtrl->allocateSmr(kIOQcomSmmuSidQup2Se, 0u, fCb, fCbToken,
-		    "qup2-se", &fSmrSe, &fSmrSeToken);
+		/* Bind QUPv3 SE data-path SID onto the same Stage-1 CB so both GPI DMA
+		 * ring accesses and SE payload DMA translate without Global Fault. */
+		rc = fSmmuCtrl->allocateSmr(fSmmuSidSe, 0u, fCb, fCbToken,
+		    seOwner, &fSmrSe, &fSmrSeToken);
 		if (rc != kIOReturnSuccess) break;
 		fSmrSeAlloc = true;
 		info.smrSe = fSmrSe;
@@ -514,9 +585,7 @@ IOQcomGPIDMA::openChannel(uint32_t gpii, uint32_t seId, uint32_t proto,
 		fChFsm[1] = IOQcomGpiChannelFsm();
 
 		/* 4) Map HLOS GPII window now that clocks & SMMU are live. */
-		vm_offset_t gpiiPa = (vm_offset_t)(kIOQcomGpi2TopPa + kIOQcomGpi2GpiiBaseOff +
-		    gpii * kIOQcomGpi2GpiiStride);
-		fGpiiBase = gpiMapMMIO(gpiiPa, kIOQcomGpi2GpiiSize);
+		fGpiiBase = gpiMapMMIO(fGpiiPhysBase, kIOQcomGpi2GpiiSize);
 		if (!fGpiiBase) { rc = kIOReturnNoMemory; break; }
 
 		/* 5) Configure GPII 1 interrupts & clear stale state. */
@@ -695,14 +764,15 @@ IOQcomGPIDMA::closeLocked(bool *clocksRestoredOut)
 	fCb = 0; fCbToken = 0; fSmr = 0; fSmrToken = 0; fSmrSe = 0; fSmrSeToken = 0;
 	fOpened = false;
 
-	/* Release QUPv3_2 clocks LAST (after all GPII MMIO is unmapped). */
+	/* Release QUPv3 clocks LAST (after all GPII MMIO is unmapped). */
 	if (fClkCtrl) {
 		if (fClocksHeld) {
 			IOQcomQup2ClkSnapshot snap;
 			memset(&snap, 0, sizeof(snap));
-			IOReturn r = fClkCtrl->releaseClocks(kIOQcomQup2ClkAllMask, "gpi-dma2", &snap);
+			const char *gpiOwner = (fWrapperId == 0u) ? "gpi-dma0" : "gpi-dma2";
+			IOReturn r = fClkCtrl->releaseClocks(fClkMask, gpiOwner, &snap);
 			if (firstErr == kIOReturnSuccess && r != kIOReturnSuccess) firstErr = r;
-			if (clocksRestoredOut) *clocksRestoredOut = (r == kIOReturnSuccess && snap.vote2 == 0u);
+			if (clocksRestoredOut) *clocksRestoredOut = (r == kIOReturnSuccess && (snap.vote2 & fClkMask) == 0u);
 			fClocksHeld = false;
 		}
 		fClkCtrl->release();
@@ -713,13 +783,19 @@ IOQcomGPIDMA::closeLocked(bool *clocksRestoredOut)
 }
 
 IOReturn
-IOQcomGPIDMA::closeSe17I2c(bool *clocksRestoredOut)
+IOQcomGPIDMA::closeChannel(bool *clocksRestoredOut)
 {
 	if (!fLock) return kIOReturnNotReady;
 	IOLockLock(fLock);
 	IOReturn rc = closeLocked(clocksRestoredOut);
 	IOLockUnlock(fLock);
 	return rc;
+}
+
+IOReturn
+IOQcomGPIDMA::closeSe17I2c(bool *clocksRestoredOut)
+{
+	return closeChannel(clocksRestoredOut);
 }
 
 uint64_t
@@ -1193,6 +1269,9 @@ IOQcomGPIDMA::requestPowerPlaneTransition(unsigned long targetState, IOQcomGpiDm
 void
 IOQcomGPIDMA::shutdown(void)
 {
+	if (fWrapperId < kIOQcomQupMaxWrappers) {
+		sWrapperSlots[fWrapperId].unpublish(this);
+	}
 	sSlot.unpublish(this);
 	if (fLock) {
 		IOLockLock(fLock);
