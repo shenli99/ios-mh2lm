@@ -235,6 +235,8 @@ class SweetRPMh : public IOService {
  IOWorkLoop *fLoop;
  IOCommandGate *fGate;
  IOTimerEventSource *fTimer;
+ IOLock *fWaitLock;
+ uint32_t fWaitSeq;
  IOMemoryMap *fMaps[4];
  vm_offset_t fRSC, fTCS, fDB;
  unsigned fDBSize, fNCPT, fMode;
@@ -620,6 +622,14 @@ public:
   * NoC votes and cold clock/GDSC readiness are separate. */
  IOReturn displayPowerInfo(SweetDisplayPowerInfo *);
  bool isExecutorReady(void) const;
+ /* Event-driven waits replacing consumer IOSleep polling loops (leaf fWaitLock). */
+ IOReturn waitForExecutorReady(uint32_t timeoutMs, const volatile bool *stopping = NULL);
+ IOReturn waitForSlot(uint32_t timeoutMs, const volatile bool *stopping = NULL);
+ IOReturn waitForDisplayPower(uint64_t id, uint64_t token, SweetDisplayPowerStatus *out,
+     uint32_t timeoutMs, const volatile bool *stopping = NULL);
+ IOReturn waitForClockVote(uint64_t id, uint64_t token, SweetClockVoteStatus *out,
+     uint32_t timeoutMs, const volatile bool *stopping = NULL);
+ void notifyWaiters(void);
  IOReturn requestDisplayPower(uint64_t,SweetDisplayCorner,uint64_t *);
  IOReturn requestCxFloor(uint64_t,unsigned,uint64_t *);
  IOReturn copyDisplayPowerStatus(uint64_t,uint64_t,SweetDisplayPowerStatus *);

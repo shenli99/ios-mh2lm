@@ -167,10 +167,6 @@
 #include <sys/kern_overrides.h>         /* for init_system_override() */
 #include <sys/lockf.h>                  /* for lf_init() */
 #include <sys/fsctl.h>
-#if defined(ARM64_BOARD_CONFIG_MH2LM)
-extern void sweet_wifi_ensure_ifnamer_control(void);
-extern void sweet_wifi_early_attach(void);
-#endif
 
 #include <net/init.h>
 
@@ -1060,11 +1056,6 @@ bsd_init(void)
 	pal_kernel_announce();
 
 	bsd_init_kprintf("calling mountroot_post_hook\n");
-
-#if defined(ARM64_BOARD_CONFIG_MH2LM)
-	sweet_wifi_ensure_ifnamer_control();
-	sweet_wifi_early_attach();
-#endif
 
 #if XNU_TARGET_OS_OSX
 	/* invoke post-root-mount hook */

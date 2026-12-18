@@ -46,7 +46,7 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
             rpmh_queue_selftest=False, rpmh_queue_cancel=False,
             rpmh_transaction_query=False, rpmh_command_group=False,
             rpmhcc=False, display_rsc_channel=False,
-            display_rsc_executor=False, qupv3_2=False, baseband=False, ipa=False):
+            display_rsc_executor=False, qupv3_2=False, baseband=False, ipa=False, wlan=False):
     # C6-01 names the same physical page the display node already reaches. A page
     # described as 0x3000 in one node and 0x20000 in the other would make the two
     # descriptions of one block disagree, so the wider extent is requested too -
@@ -804,6 +804,17 @@ def derive(blob, irq_preflight=False, display_resources=False, display_noc=False
                                                   464, 0, 4)),
                 ])
             arm.children.append(ipa_node)
+    if wlan:
+        # Static /arm-io/wlan node for launchd _LimitLoadToDeviceTree=["wlan"] and
+        # MobileGestalt local-mac-address lookup (replaces runtime DT synthesis).
+        # Opt-in under --wlan so ADT_DISPCC stays bit-exact.
+        if not any(n.name == 'wlan' for n in arm.children):
+            wlan_node = adt.Node()
+            wlan_node.props = [
+                ('name', 0, b'wlan\0'),
+                ('compatible', 0, b'qcom,wcn3990-wifi\0'),
+            ]
+            arm.children.append(wlan_node)
     return adt.serialize(root)
 
 
@@ -841,6 +852,7 @@ if __name__ == '__main__':
     parser.add_argument('--qupv3-2', action='store_true', help='Q2/Q3: append /arm-io/qupv3-2 wrapper (0x00cc0000) and child se17-i2c (0x00c80000, 400 kHz, gpio55/56 func=1, GPII 1)')
     parser.add_argument('--baseband', action='store_true', help='B2: append /baseband and /arm-io/baseband (baseband,n41, class=3, D22AP config) for stock CommCenter')
     parser.add_argument('--ipa', action='store_true', help='B3: append /arm-io/ipa (qcom,sm8150-ipa) with LG G8X IPA v4.1 / GSI v2.0 regions, SPIs 311/432, and SMMU SIDs 0x520/0x522')
+    parser.add_argument('--wlan', action='store_true', help='Standardization: append static /arm-io/wlan (qcom,wcn3990-wifi) node in ADT')
     parser.add_argument('source', type=Path)
     parser.add_argument('destination', type=Path)
     args = parser.parse_args()
@@ -854,4 +866,4 @@ if __name__ == '__main__':
                       args.rpmh_queue_selftest, args.rpmh_queue_cancel,
                       args.rpmh_transaction_query, args.rpmh_command_group,
                       args.rpmhcc, args.display_rsc_channel,
-                      args.display_rsc_executor, args.qupv3_2, args.baseband, args.ipa))
+                      args.display_rsc_executor, args.qupv3_2, args.baseband, args.ipa, args.wlan))

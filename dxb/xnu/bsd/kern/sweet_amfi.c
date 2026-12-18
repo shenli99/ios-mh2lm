@@ -24,6 +24,8 @@
  */
 #if defined(ARM64_BOARD_CONFIG_SWEET)
 #include <kern/debug.h>
+#include <kern/kalloc.h>
+#include <kern/locks.h>
 #include <kern/startup.h>
 #include <libkern/amfi/amfi.h>
 #include <mach/kern_return.h>
@@ -35,6 +37,7 @@
 #include <sys/ubc_internal.h>
 #include <sys/vnode.h>
 #include <security/mac_policy.h>
+#include "sweet_sandbox_state.h"
 
 /* iokit/Kernel/arm/SweetEntitlements.cpp */
 void *sweet_entitlements_create(const CS_GenericBlob *blob, size_t blob_len);
@@ -284,9 +287,210 @@ sweet_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *label,
  * use of each operation number is logged.
  */
 static uint64_t sweet_sandbox_seen;
+static TUNABLE(uint32_t, sweet_sandbox_track, "sweetsbx", 1);
+static LCK_GRP_DECLARE(sweet_sandbox_lck_grp, "sweet-sandbox");
+static LCK_MTX_DECLARE(sweet_sandbox_lock, &sweet_sandbox_lck_grp);
+static struct sweet_sandbox_table g_sweet_sandbox_tbl;
+static bool g_sweet_sandbox_full_logged;
+
+static void
+sweet_sandbox_mark(proc_t p, const char *profile, const char *how, bool always_log)
+{
+	if (!p || !profile || !profile[0]) return;
+	lck_mtx_lock(&sweet_sandbox_lock);
+	int rc = sweet_sandbox_table_record(&g_sweet_sandbox_tbl, proc_uniqueid(p), profile);
+	uint32_t total = g_sweet_sandbox_tbl.total_recorded;
+	lck_mtx_unlock(&sweet_sandbox_lock);
+	if (rc < 0 && !g_sweet_sandbox_full_logged) {
+		g_sweet_sandbox_full_logged = true;
+		char name[32];
+		proc_name(proc_pid(p), name, sizeof(name));
+		printf("SWEET Sandbox: table full (%u); %s[%d] not tracked\n",
+		    SWEET_SANDBOX_MAX_PROCS, name, proc_pid(p));
+	} else if (rc == 0 && (always_log || (total & (total - 1u)) == 0u)) {
+		char name[32];
+		proc_name(proc_pid(p), name, sizeof(name));
+		printf("SWEET Sandbox: tracked %s[%d] via %s profile=%s total=%u\n",
+		    name, proc_pid(p), how, profile, total);
+	}
+}
+
+static bool
+sweet_sandbox_is_tracked(proc_t p, bool self_check)
+{
+	if (!p) return false;
+	char prof[SWEET_SANDBOX_PROFILE_MAX];
+	bool report = false;
+	lck_mtx_lock(&sweet_sandbox_lock);
+	struct sweet_sandbox_entry *e =
+	    sweet_sandbox_table_lookup(&g_sweet_sandbox_tbl, proc_uniqueid(p));
+	bool tracked = (e != NULL);
+	if (tracked) {
+		sweet_sandbox_copy_str(prof, sizeof(prof), e->profile, strlen(e->profile));
+		if (self_check && (e->flags & SWEET_SANDBOX_FLAG_REPORTED) == 0u) {
+			e->flags |= SWEET_SANDBOX_FLAG_REPORTED;
+			report = true;
+		}
+	}
+	lck_mtx_unlock(&sweet_sandbox_lock);
+	if (report) {
+		char name[32];
+		proc_name(proc_pid(p), name, sizeof(name));
+		printf("SWEET Sandbox: check(self) %s[%d] -> sandboxed (%s)\n",
+		    name, proc_pid(p), prof);
+	}
+	return tracked;
+}
+
+static proc_t
+sweet_sandbox_find_proc(int64_t pid, uint64_t flags, uint64_t id)
+{
+	proc_t target = proc_find((int)pid);
+	if (target != NULL &&
+	    (((flags & SWEET_SANDBOX_CHECK_BY_AUDIT_TOKEN) && (uint32_t)proc_pidversion(target) != (uint32_t)id) ||
+	    ((flags & SWEET_SANDBOX_CHECK_BY_UNIQUEID) && proc_uniqueid(target) != id))) {
+		proc_rele(target);
+		target = NULL;
+	}
+	return target;
+}
 
 static int
-sweet_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
+sweet_sandbox_handle_check(proc_t caller, user_addr_t arg)
+{
+	struct sweet_sandbox_check_args args;
+	int err = copyin(arg, &args, sizeof(args));
+	if (err != 0) return err;
+	if (args.operation != 0ULL) {
+		return 0; /* permissive: all operations allowed */
+	}
+	uint64_t answer = 1ULL;
+	if ((args.flags & SWEET_SANDBOX_CHECK_BY_REFERENCE) == SWEET_SANDBOX_CHECK_BY_REFERENCE) {
+		lck_mtx_lock(&sweet_sandbox_lock);
+		bool tracked = (sweet_sandbox_table_lookup(&g_sweet_sandbox_tbl, args.id) != NULL);
+		lck_mtx_unlock(&sweet_sandbox_lock);
+		return tracked ? copyout(&answer, (user_addr_t)args.result, sizeof(answer)) : 0;
+	}
+	proc_t target = sweet_sandbox_find_proc(args.pid, args.flags, args.id);
+	if (target == NULL) return ESRCH;
+	bool tracked = sweet_sandbox_is_tracked(target, target == caller);
+	proc_rele(target);
+	return tracked ? copyout(&answer, (user_addr_t)args.result, sizeof(answer)) : 0;
+}
+
+static void
+sweet_sandbox_handle_apply(proc_t caller, int call, user_addr_t arg)
+{
+	if (call == SWEET_SANDBOX_OP_SET_PROFILE) {
+		sweet_sandbox_mark(caller, "(compiled)", "sandbox_apply", true);
+		return;
+	}
+	uint64_t first = 0ULL;
+	if (copyin(arg, &first, sizeof(first)) != 0) return;
+	if (call == SWEET_SANDBOX_OP_SET_BUILTIN) {
+		char prof[SWEET_SANDBOX_PROFILE_MAX];
+		size_t done = 0u;
+		if (copyinstr((user_addr_t)first, prof, sizeof(prof), &done) != 0 || !prof[0]) {
+			strlcpy(prof, "(builtin)", sizeof(prof));
+		}
+		prof[sizeof(prof) - 1u] = '\0';
+		sweet_sandbox_mark(caller, prof, "sandbox_init", true);
+		return;
+	}
+	proc_t src = proc_find((int)(int64_t)first);
+	if (src != NULL) {
+		char prof[SWEET_SANDBOX_PROFILE_MAX];
+		bool has = false;
+		lck_mtx_lock(&sweet_sandbox_lock);
+		struct sweet_sandbox_entry *e =
+		    sweet_sandbox_table_lookup(&g_sweet_sandbox_tbl, proc_uniqueid(src));
+		if (e != NULL) {
+			sweet_sandbox_copy_str(prof, sizeof(prof), e->profile, strlen(e->profile));
+			has = true;
+		}
+		lck_mtx_unlock(&sweet_sandbox_lock);
+		proc_rele(src);
+		if (has) sweet_sandbox_mark(caller, prof, "sandbox_init_from_pid", true);
+	}
+}
+
+static void
+sweet_sandbox_cred_label_associate_fork(__unused kauth_cred_t cred, proc_t child)
+{
+	if (sweet_sandbox_track == 0u || child == NULL) return;
+	proc_t parent = current_proc();
+	if (parent == NULL) return;
+	lck_mtx_lock(&sweet_sandbox_lock);
+	(void)sweet_sandbox_table_inherit(&g_sweet_sandbox_tbl, proc_uniqueid(parent), proc_uniqueid(child));
+	lck_mtx_unlock(&sweet_sandbox_lock);
+}
+
+static void
+sweet_sandbox_proc_notify_exec_complete(proc_t p)
+{
+	if (sweet_sandbox_track == 0u || p == NULL) return;
+	void *blob = NULL;
+	size_t length = 0u;
+	char prof[SWEET_SANDBOX_PROFILE_MAX];
+	if (cs_entitlements_blob_get(p, &blob, &length) == 0 && blob != NULL &&
+	    length > sizeof(CS_GenericBlob) &&
+	    sweet_sandbox_extract_seatbelt_profile(((const CS_GenericBlob *)blob)->data,
+	        length - sizeof(CS_GenericBlob), prof, sizeof(prof))) {
+		sweet_sandbox_mark(p, prof, "seatbelt-profiles", false);
+	}
+}
+
+static void
+sweet_sandbox_proc_notify_exit(proc_t p)
+{
+	if (p == NULL) return;
+	lck_mtx_lock(&sweet_sandbox_lock);
+	(void)sweet_sandbox_table_forget(&g_sweet_sandbox_tbl, proc_uniqueid(p));
+	lck_mtx_unlock(&sweet_sandbox_lock);
+}
+
+static int
+sweet_sandbox_handle_issue(user_addr_t arg)
+{
+	struct sweet_sandbox_issue_args ia;
+	int err = copyin(arg, &ia, sizeof(ia));
+	if (err != 0) return err;
+	char ext_class[128];
+	memset(ext_class, 0, sizeof(ext_class));
+	size_t done = 0u;
+	(void)copyinstr((user_addr_t)ia.extension_class, ext_class, sizeof(ext_class), &done);
+	ext_class[sizeof(ext_class) - 1u] = '\0';
+
+	char *name = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO);
+	char *token = kalloc_data(SWEET_SANDBOX_TOKEN_SIZE, Z_WAITOK | Z_ZERO);
+	if (!name || !token) {
+		err = ENOMEM;
+	} else {
+		if (ia.name != 0ULL) {
+			(void)copyinstr((user_addr_t)ia.name, name, MAXPATHLEN, &done);
+			name[MAXPATHLEN - 1u] = '\0';
+		}
+		size_t tlen = sweet_sandbox_format_token(token, SWEET_SANDBOX_TOKEN_SIZE, ext_class, name);
+		err = (tlen > 0u) ? copyout(token, (user_addr_t)ia.token, tlen + 1u) : ENAMETOOLONG;
+	}
+	if (name) kfree_data(name, MAXPATHLEN);
+	if (token) kfree_data(token, SWEET_SANDBOX_TOKEN_SIZE);
+	return err;
+}
+
+static int
+sweet_sandbox_handle_consume(user_addr_t arg)
+{
+	static int64_t next_handle = 0;
+	struct sweet_sandbox_consume_args ca;
+	int err = copyin(arg, &ca, sizeof(ca));
+	if (err != 0) return err;
+	int64_t h = __atomic_add_fetch(&next_handle, 1, __ATOMIC_RELAXED);
+	return copyout(&h, (user_addr_t)ca.handle, sizeof(h));
+}
+
+static int
+sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
 {
 	if (call >= 0 && call < 64 && !(sweet_sandbox_seen & (1ULL << call))) {
 		sweet_sandbox_seen |= 1ULL << call;
@@ -294,11 +498,50 @@ sweet_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
 		proc_name(proc_pid(p), name, sizeof(name));
 		printf("SWEET Sandbox: %s op %d\n", name, call);
 	}
+	if (sweet_sandbox_track != 0u) {
+		switch (call) {
+		case SWEET_SANDBOX_OP_CHECK:
+			return sweet_sandbox_handle_check(p, arg);
+		case SWEET_SANDBOX_OP_EXT_ISSUE:
+			return sweet_sandbox_handle_issue(arg);
+		case SWEET_SANDBOX_OP_EXT_CONSUME:
+			return sweet_sandbox_handle_consume(arg);
+		case SWEET_SANDBOX_OP_SET_PROFILE:
+		case SWEET_SANDBOX_OP_SET_BUILTIN:
+		case SWEET_SANDBOX_OP_INIT_FROM_PID:
+			sweet_sandbox_handle_apply(p, call, arg);
+			return 0;
+		case SWEET_SANDBOX_OP_REF_RETAIN: {
+			struct sweet_sandbox_ref_args ra;
+			int err = copyin(arg, &ra, sizeof(ra));
+			if (err != 0) return err;
+			proc_t target = sweet_sandbox_find_proc(ra.pid,
+			    SWEET_SANDBOX_CHECK_BY_AUDIT_TOKEN, ra.pidversion);
+			if (target == NULL) return ESRCH;
+			uint64_t ref = proc_uniqueid(target);
+			proc_rele(target);
+			return copyout(&ref, (user_addr_t)ra.reference, sizeof(ref));
+		}
+		case SWEET_SANDBOX_OP_STATE_FLAG: {
+			struct sweet_sandbox_state_flag_args sf;
+			int err = copyin(arg, &sf, sizeof(sf));
+			if (err != 0) return err;
+			proc_t target = sweet_sandbox_find_proc(sf.pid,
+			    SWEET_SANDBOX_CHECK_BY_AUDIT_TOKEN, sf.pidversion);
+			if (target == NULL) return ESRCH;
+			bool tracked = sweet_sandbox_is_tracked(target, false);
+			proc_rele(target);
+			return tracked ? 0 : EINVAL;
+		}
+		default:
+			break;
+		}
+	}
 	switch (call) {
-	case 4:         /* container path (audit token / pid) */
-	case 5:         /* extension issue */
-	case 6:         /* extension consume */
-	case 0x43:      /* container expected */
+	case SWEET_SANDBOX_OP_CONTAINER_PATH: /* container path (audit token / pid) */
+	case SWEET_SANDBOX_OP_EXT_ISSUE:      /* extension issue */
+	case SWEET_SANDBOX_OP_EXT_CONSUME:    /* extension consume */
+	case SWEET_SANDBOX_OP_CONTAINER_EXP:  /* container expected */
 		return ENOENT;
 	default:
 		return 0;
@@ -349,6 +592,9 @@ sweet_sandbox_priv_grant(kauth_cred_t cred __unused, int priv)
 static const struct mac_policy_ops sweet_sandbox_mac_ops = {
 	.mpo_policy_syscall = sweet_sandbox_syscall,
 	.mpo_priv_grant = sweet_sandbox_priv_grant,
+	.mpo_cred_label_associate_fork = sweet_sandbox_cred_label_associate_fork,
+	.mpo_proc_notify_exec_complete = sweet_sandbox_proc_notify_exec_complete,
+	.mpo_proc_notify_exit = sweet_sandbox_proc_notify_exit,
 };
 
 static struct mac_policy_conf sweet_sandbox_mac_conf = {

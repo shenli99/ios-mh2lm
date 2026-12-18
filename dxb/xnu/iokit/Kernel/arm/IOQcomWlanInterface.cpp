@@ -150,6 +150,7 @@ IONetworkStack::start(IOService *provider)
 		return false;
 	}
 	sweetEnsureDeviceTreeWlanNode();
+	sweet_wifi_schedule_early_attach();
 	setProperty(kIOUserClientClassKey, "IONetworkStackUserClient");
 	setName("IONetworkStack");
 	registerService();

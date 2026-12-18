@@ -125,6 +125,14 @@ inline IOLock *IOLockAlloc(void) { return new IOLock(); }
 inline void IOLockFree(IOLock *l) { delete l; }
 inline void IOLockLock(IOLock *l) { l->m.lock(); }
 inline void IOLockUnlock(IOLock *l) { l->m.unlock(); }
+#define THREAD_ABORTSAFE 0
+#define kMillisecondScale 1000000u
+inline uint64_t mach_absolute_time(void) { static uint64_t t = 1; return t += 1000000ULL; }
+inline void clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64_t *dl) {
+    if (dl) *dl = mach_absolute_time() + (uint64_t)interval * (uint64_t)scale;
+}
+inline void IOLockWakeup(IOLock *, void *, bool) {}
+inline int IOLockSleepDeadline(IOLock *l, void *, uint64_t, int) { l->m.unlock(); l->m.lock(); return 0; }
 inline IOSimpleLock *IOSimpleLockAlloc(void) { return new IOSimpleLock(); }
 inline void IOSimpleLockFree(IOSimpleLock *l) { delete l; }
 inline IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *l) { l->m.lock(); return 0; }
@@ -308,6 +316,22 @@ struct SweetClockVoteStatus {
 class SweetRPMh : public IOService {
 public:
     bool isExecutorReady(void) const { return true; }
+    IOReturn waitForExecutorReady(uint32_t, const volatile bool *stopping = nullptr) {
+        return (stopping && *stopping) ? kIOReturnAborted : kIOReturnSuccess;
+    }
+    IOReturn waitForSlot(uint32_t, const volatile bool *stopping = nullptr) {
+        return (stopping && *stopping) ? kIOReturnAborted : kIOReturnSuccess;
+    }
+    IOReturn waitForDisplayPower(uint64_t id, uint64_t tok, SweetDisplayPowerStatus *out,
+        uint32_t, const volatile bool *stopping = nullptr) {
+        if (stopping && *stopping) return kIOReturnAborted;
+        return copyDisplayPowerStatus(id, tok, out);
+    }
+    IOReturn waitForClockVote(uint64_t id, uint64_t tok, SweetClockVoteStatus *out,
+        uint32_t, const volatile bool *stopping = nullptr) {
+        if (stopping && *stopping) return kIOReturnAborted;
+        return copyClockVoteStatus(id, tok, out);
+    }
     IOReturn requestArcFloorByName(uint64_t, const char *, unsigned, uint64_t *tok, bool *cached = nullptr) {
         if (tok) *tok = 1;
         if (cached) *cached = false;
@@ -452,6 +476,15 @@ IOReturn IOQcomQRTR::findService(uint32_t service, uint32_t, uint32_t,
         return kIOReturnSuccess;
     }
     return kIOReturnNotFound;
+}
+IOReturn IOQcomQRTR::addServiceWatcher(uint32_t service, uint32_t, uint32_t,
+    IOQcomQrtrServerCallback cb, void *ctx, uint32_t *watchIdOut) {
+    if (watchIdOut) *watchIdOut = service ? service : 1u;
+    if (cb) cb(ctx, true, service, 1u, (service == 43u) ? 5u : 0u, 70u);
+    return kIOReturnSuccess;
+}
+IOReturn IOQcomQRTR::removeServiceWatcher(uint32_t) {
+    return kIOReturnSuccess;
 }
 
 IOQcomSCM *IOQcomSCM::copyController(void) { if (gMockScm) gMockScm->retain(); return gMockScm; }

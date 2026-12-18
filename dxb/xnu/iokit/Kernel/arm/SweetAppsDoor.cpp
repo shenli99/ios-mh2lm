@@ -9,6 +9,8 @@
 #if defined(ARM64_BOARD_CONFIG_MH2LM)
 #include "SweetAppsDoor.h"
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <kern/clock.h>
 #define SWEET_LOG_SINK IOLog
 #include "../../../bsd/dev/sweet_log_level.h"
 
@@ -16,7 +18,25 @@
  * publication is decisive: whoever gets here first owns the stores and the line
  * for the whole boot, and the loser says so instead of sharing. */
 static IOSimpleLock *doorDispatch;
+static IOLock *doorWaitLock;
 static const SweetAppsDoor *doorOwner;
+
+static IOLock *
+door_wait_lock(void)
+{
+	IOLock *lock=__atomic_load_n(&doorWaitLock,__ATOMIC_ACQUIRE);
+	if (!lock) {
+		IOLock *candidate=IOLockAlloc();
+		if (!candidate) return NULL;
+		if (__atomic_compare_exchange_n(&doorWaitLock,&lock,candidate,false,
+		    __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+			lock=candidate;
+		} else {
+			IOLockFree(candidate);
+		}
+	}
+	return lock;
+}
 
 static IOSimpleLock *
 door_lock(void)
@@ -80,11 +100,42 @@ sweet_apps_door_publish(const SweetAppsDoor *door)
 		 kIOReturnExclusiveAccess,held->name?held->name:"unknown");
 		return false;
 	}
+	if (IOLock *wl = door_wait_lock()) {
+		IOLockLock(wl);
+		IOLockWakeup(wl, &doorOwner, false);
+		IOLockUnlock(wl);
+	}
 	SWEET_LOG_INFO("SWEET APPS DOOR: phase=publish result=0 owner=%s intid=%u stores=%u irqs=%u\n",
 	 door->name,kSweetAppsDoorIntid,
 	 door->stores?door->stores(door->context):0u,
 	 door->irqs?door->irqs(door->context):0u);
 	return true;
+}
+
+bool
+sweet_apps_door_wait(uint32_t timeoutMs, const volatile bool *stopping)
+{
+	if (__atomic_load_n(&doorOwner, __ATOMIC_ACQUIRE) != NULL) return true;
+	IOLock *wl = door_wait_lock();
+	if (!wl) return __atomic_load_n(&doorOwner, __ATOMIC_ACQUIRE) != NULL;
+	uint64_t dl = 0ULL;
+	clock_interval_to_deadline(timeoutMs, kMillisecondScale, &dl);
+	IOLockLock(wl);
+	while (__atomic_load_n(&doorOwner, __ATOMIC_ACQUIRE) == NULL) {
+		if (stopping && __atomic_load_n(stopping, __ATOMIC_ACQUIRE)) break;
+		if (mach_absolute_time() >= dl) break;
+		/* Bound single sleep slice if caller supplies a stopping flag. */
+		uint64_t stepDl = dl;
+		if (stopping) {
+			uint64_t slice = 0ULL;
+			clock_interval_to_deadline(250u, kMillisecondScale, &slice);
+			if (slice < stepDl) stepDl = slice;
+		}
+		IOLockSleepDeadline(wl, &doorOwner, stepDl, THREAD_ABORTSAFE);
+	}
+	bool ready = (__atomic_load_n(&doorOwner, __ATOMIC_ACQUIRE) != NULL);
+	IOLockUnlock(wl);
+	return ready;
 }
 
 void
@@ -94,16 +145,20 @@ sweet_apps_door_withdraw(const SweetAppsDoor *door)
 	if (!lock) return;
 	/* Takes the fence the router holds, so a store or an interrupt in flight
 	 * finishes before the owner releases its maps. */
+	const SweetAppsDoor *withdrawn=NULL;
 	IOInterruptState saved=IOSimpleLockLockDisableInterrupt(lock);
 	const SweetAppsDoor *held=__atomic_load_n(&doorOwner,__ATOMIC_ACQUIRE);
 	if (held && (door==NULL || held==door)) {
 		__atomic_store_n(&doorOwner,NULL,__ATOMIC_RELEASE);
-		SWEET_LOG_INFO("SWEET APPS DOOR: phase=withdraw owner=%s stores=%u irqs=%u\n",
-		 held->name?held->name:"unknown",
-		 held->stores?held->stores(held->context):0u,
-		 held->irqs?held->irqs(held->context):0u);
+		withdrawn=held;
 	}
 	IOSimpleLockUnlockEnableInterrupt(lock,saved);
+	if (withdrawn) {
+		SWEET_LOG_INFO("SWEET APPS DOOR: phase=withdraw owner=%s stores=%u irqs=%u\n",
+		 withdrawn->name?withdrawn->name:"unknown",
+		 withdrawn->stores?withdrawn->stores(withdrawn->context):0u,
+		 withdrawn->irqs?withdrawn->irqs(withdrawn->context):0u);
+	}
 }
 
 /* The handwritten GIC chain in sleh.c calls this for every interrupt it takes,

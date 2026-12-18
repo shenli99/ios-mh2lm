@@ -2639,7 +2639,8 @@ bool SweetRPMh::start(IOService *provider)
      railLimits[kRailClientRail].lastDisableRequiresHandoff?1u:0u);
  fLoop=IOWorkLoop::workLoop(); fGate=IOCommandGate::commandGate(this);
  fTimer=IOTimerEventSource::timerEventSource(this,timerAction);
- if (!fLoop || !fGate || !fTimer) return false;
+ fWaitLock=IOLockAlloc(); fWaitSeq=0u;
+ if (!fLoop || !fGate || !fTimer || !fWaitLock) return false;
  if (fLoop->addEventSource(fGate)!=kIOReturnSuccess) return false;
  fGateAdded=true;
  if (fLoop->addEventSource(fTimer)!=kIOReturnSuccess) return false;
@@ -3271,6 +3272,7 @@ void SweetRPMh::retireFlight(void)
   * attempt's instead of being mistaken for whatever runs next. */
  fFlightToken=0; fFlightGeneration=0;
  if (fTimer) fTimer->cancelTimeout();
+ notifyWaiters();
  /* The explicit ADT demonstration runs once this boot has actually completed
   * a transaction, because that is the first moment a rail it may re-vote is
   * owned. It submits through admit() like any client, so it cannot bypass the
@@ -3776,6 +3778,98 @@ IOReturn SweetRPMh::requestDisplayPower(uint64_t id,SweetDisplayCorner corner,ui
 { if (!token) return kIOReturnBadArgument; *token=0; if ((unsigned)corner>=SweetDisplayCornerCount) return kIOReturnBadArgument; RPMhRequest r={}; r.op=DisplayVote; r.client=id; r.rail=(unsigned)corner; r.idOut=token; return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
 bool SweetRPMh::isExecutorReady(void) const
 { return !fDelegated || sweet_apps_door()!=NULL; }
+void SweetRPMh::notifyWaiters(void)
+{
+ if (!fWaitLock) return;
+ IOLockLock(fWaitLock);
+ fWaitSeq++;
+ IOLockWakeup(fWaitLock, &fWaitSeq, false);
+ IOLockUnlock(fWaitLock);
+}
+IOReturn SweetRPMh::waitForExecutorReady(uint32_t timeoutMs, const volatile bool *stopping)
+{
+ if (isExecutorReady()) return kIOReturnSuccess;
+ if (sweet_apps_door_wait(timeoutMs, stopping)) return kIOReturnSuccess;
+ if (stopping && __atomic_load_n(stopping, __ATOMIC_ACQUIRE)) return kIOReturnAborted;
+ return kIOReturnTimeout;
+}
+IOReturn SweetRPMh::waitForSlot(uint32_t timeoutMs, const volatile bool *stopping)
+{
+ if (!fWaitLock) return kIOReturnNotReady;
+ uint64_t dl = 0ULL;
+ clock_interval_to_deadline(timeoutMs, kMillisecondScale, &dl);
+ IOLockLock(fWaitLock);
+ uint32_t seq = fWaitSeq;
+ if (stopping && __atomic_load_n(stopping, __ATOMIC_ACQUIRE)) {
+  IOLockUnlock(fWaitLock);
+  return kIOReturnAborted;
+ }
+ IOLockSleepDeadline(fWaitLock, &fWaitSeq, dl, THREAD_ABORTSAFE);
+ bool woke = (fWaitSeq != seq);
+ IOLockUnlock(fWaitLock);
+ if (stopping && __atomic_load_n(stopping, __ATOMIC_ACQUIRE)) return kIOReturnAborted;
+ return woke ? kIOReturnSuccess : kIOReturnTimeout;
+}
+IOReturn SweetRPMh::waitForDisplayPower(uint64_t id, uint64_t token,
+    SweetDisplayPowerStatus *out, uint32_t timeoutMs, const volatile bool *stopping)
+{
+ if (!out) return kIOReturnBadArgument;
+ uint64_t dl = 0ULL;
+ clock_interval_to_deadline(timeoutMs, kMillisecondScale, &dl);
+ for (;;) {
+  uint32_t seq = 0u;
+  if (fWaitLock) {
+   IOLockLock(fWaitLock);
+   seq = fWaitSeq;
+   IOLockUnlock(fWaitLock);
+  }
+  IOReturn qrc = copyDisplayPowerStatus(id, token, out);
+  if (qrc != kIOReturnSuccess) return qrc;
+  if (out->state != SweetRPMhPending) return kIOReturnSuccess;
+  if (stopping && __atomic_load_n(stopping, __ATOMIC_ACQUIRE)) return kIOReturnAborted;
+  if (mach_absolute_time() >= dl) return kIOReturnSuccess;
+  if (!fWaitLock) return kIOReturnNotReady;
+  uint64_t stepDl = dl;
+  if (stopping) {
+   uint64_t slice = 0ULL;
+   clock_interval_to_deadline(250u, kMillisecondScale, &slice);
+   if (slice < stepDl) stepDl = slice;
+  }
+  IOLockLock(fWaitLock);
+  if (fWaitSeq == seq) IOLockSleepDeadline(fWaitLock, &fWaitSeq, stepDl, THREAD_ABORTSAFE);
+  IOLockUnlock(fWaitLock);
+ }
+}
+IOReturn SweetRPMh::waitForClockVote(uint64_t id, uint64_t token,
+    SweetClockVoteStatus *out, uint32_t timeoutMs, const volatile bool *stopping)
+{
+ if (!out) return kIOReturnBadArgument;
+ uint64_t dl = 0ULL;
+ clock_interval_to_deadline(timeoutMs, kMillisecondScale, &dl);
+ for (;;) {
+  uint32_t seq = 0u;
+  if (fWaitLock) {
+   IOLockLock(fWaitLock);
+   seq = fWaitSeq;
+   IOLockUnlock(fWaitLock);
+  }
+  IOReturn qrc = copyClockVoteStatus(id, token, out);
+  if (qrc != kIOReturnSuccess) return qrc;
+  if (out->state != SweetRPMhPending) return kIOReturnSuccess;
+  if (stopping && __atomic_load_n(stopping, __ATOMIC_ACQUIRE)) return kIOReturnAborted;
+  if (mach_absolute_time() >= dl) return kIOReturnSuccess;
+  if (!fWaitLock) return kIOReturnNotReady;
+  uint64_t stepDl = dl;
+  if (stopping) {
+   uint64_t slice = 0ULL;
+   clock_interval_to_deadline(250u, kMillisecondScale, &slice);
+   if (slice < stepDl) stepDl = slice;
+  }
+  IOLockLock(fWaitLock);
+  if (fWaitSeq == seq) IOLockSleepDeadline(fWaitLock, &fWaitSeq, stepDl, THREAD_ABORTSAFE);
+  IOLockUnlock(fWaitLock);
+ }
+}
 IOReturn SweetRPMh::requestCxFloor(uint64_t id,unsigned minRawLevel,uint64_t *token)
 { if (!token) return kIOReturnBadArgument; *token=0; RPMhRequest r={}; r.op=CxFloorVote; r.client=id; r.rail=minRawLevel; r.idOut=token; return fGateAdded ? fGate->runAction(action,&r) : kIOReturnNotReady; }
 IOReturn SweetRPMh::requestArcFloorByName(uint64_t id,const char *name,unsigned minRawLevel,uint64_t *token,bool *cached)
@@ -3849,6 +3943,7 @@ IOReturn SweetRPMh::withdrawRegisterBandwidth(uint64_t id,uint64_t *previous,uin
 void SweetRPMh::shutdown(void)
 {
  if (fGateAdded) { RPMhRequest r={}; r.op=Shutdown; (void)fGate->runAction(action,&r); }
+ notifyWaiters();
  stopIRQ();
  if (fTimerAdded) { fLoop->removeEventSource(fTimer); fTimerAdded=false; }
 }
@@ -3862,6 +3957,7 @@ void SweetRPMh::free(void)
  for (unsigned i=0;i<8;++i) if (fClients[i].id)
   SWEET_LOG_WARN("SWEET RPMH: consumer %llu still attached; preserving votes, no automatic powerdown\n",fClients[i].id);
  if (fGateAdded) { fLoop->removeEventSource(fGate); fGateAdded=false; }
+ if (fWaitLock) { IOLockFree(fWaitLock); fWaitLock=NULL; }
  OSSafeReleaseNULL(fIRQEvent); OSSafeReleaseNULL(fIRQMap);
  OSSafeReleaseNULL(fTimer); OSSafeReleaseNULL(fGate); OSSafeReleaseNULL(fLoop);
  for (unsigned i=0;i<4;++i) OSSafeReleaseNULL(fMaps[i]);

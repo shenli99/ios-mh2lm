@@ -872,6 +872,7 @@ bool IOQcomClockProvider::start(IOService *provider)
 		nanoseconds_to_absolutetime(kIOQcomDiagDelayNs,&delay);
 		thread_call_enter_delayed(fDiagCall,mach_absolute_time()+delay);
 	}
+	registerService();
 	return true;
 }
 

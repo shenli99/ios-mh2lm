@@ -2,7 +2,7 @@
 
 在 LG G8X ThinQ（`mh2lm`，高通 SM8150 / 骁龙 855）上运行 iPhone X / D22AP 的 iOS 16.7.16 用户态。本项目继承 [ios-guacamole](https://github.com/wochgn/ios-guacamole) 与 [ios-sweet](https://github.com/dipa-studio/ios-sweet) 的 XNU 移植工作；它们的机型参数和启动命令不能直接用于 G8X。
 
-截至 **2026-12-17**，最新实机闭环基线为 **`0399`（`full-source`，`mode7 / PV`，`qupv3` + `--baseband --ipa` ADT，单 `4.75 GiB` RAM 镜像）**。全部基础平台与核心子系统主线均已 **100% 实机闭环**：**时钟/RPMh（`C0–C9`）**、**平台电源与核心总线（`L2/P/S/Q/G` + `PSCI-2b`）**、**显示零拷贝、按帧 Kickoff 与 VIG0 QSEED3 缩放（`D1–D4` + `0360`）**、**统一 UFS 3.0 与异核 IPC/PIL（`U0–U4`、`H0–H5`、`P0–P4` 含 ADSP/MPSS 及 `0360a` SSR 加固）**、**原生 WCN3990 Wi-Fi（`W0–W8`，含 802.11ac 866 Mbps、WPA3-SAE/PMF、128 MiB 压测）**、**原生 Adreno 640 GPU + `HakiosMetal.bundle`（`G0–G6` 及 Safari/CA 体验打磨）**、**原生基带、SIM 与 4G LTE 蜂窝上网（`B0–B4`：原版 iOS 16.7.16 `CommCenter` + 中国电信 `460-11` 4G LTE + `IOQcomIPA` GSI v2.0 / QMAP v1 / 原生 BSD `pdp_ip0..3`，Safari 实测 `57.79 Mbps` 下载 0 错 0 fault）**、**SM8150 OSM CPU/L3 DVFS + 原生 iOS `sched_amp` 大小核调度（4E+4P）**、**全仓驱动 C++ ADT 化收口（`0331–0337`）**、**USB 热插拔闭环（`BUG-001` 关闭）**、**墙充 `+1.99 A` 快充**、**原生自动息屏（Auto-Lock）**以及**亮屏零残影纯黑淡入（`BUG-007` 关闭）**。4G LTE 在线息屏实测电池回落 **`25.25 °C`**（PC 500 mA USB 保持 `+321 ~ +370 mA` 净充电、`98.4%` CPU 空闲 / `89.8%` C4 驻留；无卡拔线息屏待机可达 `-85 ~ -91 mA` / `92.7%–97.5%` C4）。
+截至 **2026-12-18**，最新实机闭环基线为 **`0401`（`full-source`，`mode7 / PV`，`qupv3` + `--baseband --ipa --wlan` ADT，单 `4.75 GiB` RAM 镜像）**。全部基础平台与核心子系统主线均已 **100% 实机闭环**：**时钟/RPMh（`C0–C9`）**、**平台电源与核心总线（`L2/P/S/Q/G` + `PSCI-2b`）**、**显示零拷贝、按帧 Kickoff 与 VIG0 QSEED3 缩放（`D1–D4` + `0360`）**、**统一 UFS 3.0 与异核 IPC/PIL（`U0–U4`、`H0–H5`、`P0–P4` 含 ADSP/MPSS 及 `0360a` SSR 加固）**、**原生 WCN3990 Wi-Fi（`W0–W8`，含 802.11ac 866 Mbps、WPA3-SAE/PMF、128 MiB 压测）**、**原生 Adreno 640 GPU + `HakiosMetal.bundle`（`G0–G6` 及 Safari/CA 体验打磨）**、**原生基带、SIM、4G LTE 上网与息屏/沙盒（`B0–B5`：原版 iOS 16.7.16 `CommCenter` + 中国电信 `460-11` 4G LTE + `IOQcomIPA` GSI v2.0 / QMAP v1 / 原生 BSD `pdp_ip0..3`，Safari 实测 `57.79 Mbps` 下载 0 错 0 fault，BlastDoor 沙盒追踪 + op 5/6 扩展签发，4G 在线息屏 `97.9%–98.9%` C4）**、**SM8150 OSM CPU/L3 DVFS + 原生 iOS `sched_amp` 大小核调度（4E+4P）**、**全仓驱动 C++ ADT 标准化收口（`0331–0337` + `0400–0401`，零 `bsd_init.c` 网卡钩子、事件驱动 RPMh/QRTR 等待）**、**USB 热插拔闭环（`BUG-001` 关闭）**、**墙充 `+1.99 A` 快充**、**原生自动息屏（Auto-Lock）**以及**亮屏零残影纯黑淡入（`BUG-007` 关闭）**。4G LTE + Wi-Fi 双在线息屏实测电池回落 **`21.0 °C`**（PC 500 mA USB 保持 `+358 ~ +368 mA` 净充电、`97.9%–98.9%` C4 驻留）。
 
 [English](README.md) · [当前状态](docs/STATUS.md) · [文档索引](docs/README.md) · [基带与 SIM 卡计划](docs/BASEBAND-SIM-PLAN.md) · [有效交接](NOTES.md) · [构建指南](docs/BUILD-GUIDE.md)
 
@@ -24,9 +24,9 @@
 
 - **已完成主线计划（100% 实机闭环）**：
   - [时钟与 RPMh（`C0–C9`）](docs/CLOCK-SYSTEM-IMPLEMENTATION-PLAN.md) · [平台低功耗与核心子系统（`L2/P/S/Q/G` + `PSCI-2b`）](docs/PLATFORM-POWER-AND-SUBSYSTEM-PLAN.md) · [显示重构与零拷贝（`D1–D4`）](docs/FRAMEBUFFER-PANEL-PLAN.md) · [统一 UFS 与异核 IPC/PIL（`U0–U4`、`H0–H5`、`P0–P4`）](docs/HETERO-IPC-AND-UFS-PLAN.md) · [原生 WCN3990 Wi-Fi（`W0–W8`）](docs/WIFI-WCN3990-PLAN.md) · [原生 Adreno 640 GPU 与 Metal（`G0–G6`）](docs/GPU-ADRENO640-NATIVE-PLAN.md)。
-- **当前活跃主线 — 原生基带与 SIM 卡总计划（`B0–B4` ✅ 已闭环 → 下一步 `B5–B6`）**（详见 [基带与 SIM 卡总计划](docs/BASEBAND-SIM-PLAN.md)）：
-  - **`B0–B4`（✅ `0390–0399` 实机闭环）**：经自研 `IOQcomBaseband` 拉起原版 iOS 16.7.16 `CommCenter`，完成 LG USIM 解锁、中国电信 `460-11` 4G LTE 自动驻网，以及完整 SM8150 IPA v4.1 + GSI v2.0 + QMAP v1 + 原生 BSD `pdp_ip0..3` 双栈 4G LTE 上网（Safari 实测 `57.79 Mbps` 下载、`118,666` 帧 `0` 丢包 / `0` SMMU fault / `0` 错误、Wi-Fi ↔ 4G 无感切换）。
-  - **`B5–B6`（下一步）**：**SMS（`WMS` + `BlastDoor` 沙盒）与息屏/SSR 加固** → **语音/VoLTE（`QMI VOICE`/IMS，恢复纯 LTE 卡满格信号显示）**并衔接后续 ADSP 音频子系统（同步推进一次驱动标准化清理：清除旧 `bsd_init` 钩子与 `IOSleep` 轮询）。
+- **当前活跃主线 — 原生基带与 SIM 卡总计划（`B0–B5` ✅ 已闭环 → 下一步 `B6`）**（详见 [基带与 SIM 卡总计划](docs/BASEBAND-SIM-PLAN.md)）：
+  - **`B0–B5` + 驱动标准化清理（✅ `0390–0401` 实机闭环）**：经自研 `IOQcomBaseband` 拉起原版 iOS 16.7.16 `CommCenter`，完成 LG USIM 解锁、中国电信 `460-11` 4G LTE 自动驻网、SM8150 IPA v4.1 + GSI v2.0 + QMAP v1 + 原生 BSD `pdp_ip0..3` 双栈 4G 上网（Safari `57.79 Mbps` 下载、`118,666` 帧 0 错 0 fault）、BlastDoor 沙盒追踪与 `op 5/6` 扩展签发（0 `assetsd` 崩溃）、4G 在线息屏 `97.9%–98.9%` C4（`21.0 °C`），以及清零 `bsd_init.c` 网卡钩子与 RPMh/QRTR 轮询。
+  - **`B6`（下一步）**：**语音/VoLTE 与 IMS（`QMI VOICE`/IMS、纯 LTE 运营商如电信 `460-11` 的 SMS-over-IP 短信与满格信号恢复）**并衔接后续 ADSP 音频子系统。
 - **尚未覆盖**：蓝牙（WCN3990 BT）、音频（ADSP Slimbus/WCD9341/TFA9872）、相机及蜂窝语音音频通路。Setup/激活和安全策略仍是移植环境配置，AppleKeyStore/AMFI 存根不提供原机数据保护。已知问题见 [BUGS](docs/BUGS.md)。
 
 ## 构建与测试

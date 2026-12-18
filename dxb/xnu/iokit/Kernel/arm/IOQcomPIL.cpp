@@ -1142,18 +1142,13 @@ IOQcomPIL::setProxyCxFloor(uint32_t subsysIdx, uint32_t minRawLevel)
 		IOLockUnlock(fLock);
 	}
 
-	/* Wait quietly until IOQcomRSCChannel publishes the delegated executor door
-	 * so we never emit spurious SweetRPMh "no executor door" refusal logs. */
-	for (unsigned w = 0u; w < 100u && !rpmh->isExecutorReady(); ++w) {
-		if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
-			rpmh->release();
-			return kIOReturnAborted;
-		}
-		IOSleep(50u);
+	if (rpmh->waitForExecutorReady(5000u, &fStopping) != kIOReturnSuccess) {
+		rpmh->release();
+		return __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) ? kIOReturnAborted : kIOReturnNotReady;
 	}
 
 	/* Submit single-writer CX-only ARC floor vote through SweetRPMh / IOQcomRSCChannel.
-	 * Retry up to 5 s if SweetRPMh is still adopting IOQcomRSCChannel or draining a prior request. */
+	 * Wait event-driven on SweetRPMh::waitForSlot if busy (zero IOSleep polling). */
 	uint64_t token = 0ULL;
 	IOReturn rc = kIOReturnNotReady;
 	for (unsigned attempt = 0u; attempt < 100u; ++attempt) {
@@ -1164,31 +1159,23 @@ IOQcomPIL::setProxyCxFloor(uint32_t subsysIdx, uint32_t minRawLevel)
 		rc = rpmh->requestCxFloor(clientId, minRawLevel, &token);
 		if (rc == kIOReturnSuccess) break;
 		if (rc != kIOReturnNotReady && rc != kIOReturnBusy) break;
-		IOSleep(50u);
+		if (rpmh->waitForSlot(50u, &fStopping) == kIOReturnAborted) {
+			rc = kIOReturnAborted;
+			break;
+		}
 	}
 	if (rc == kIOReturnSuccess) {
 		SweetDisplayPowerStatus st;
 		memset(&st, 0, sizeof(st));
-		rc = kIOReturnTimeout;
-		for (unsigned waitStep = 0u; waitStep < 500u; ++waitStep) {
-			if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
-				rc = kIOReturnAborted;
-				break;
-			}
-			IOReturn qrc = rpmh->copyDisplayPowerStatus(clientId, token, &st);
-			if (qrc != kIOReturnSuccess) {
-				rc = qrc;
-				break;
-			}
-			if (st.state == SweetRPMhComplete) {
-				rc = st.result;
-				break;
-			}
-			if (st.state == SweetRPMhFailed) {
-				rc = (st.result != kIOReturnSuccess) ? st.result : kIOReturnIOError;
-				break;
-			}
-			IOSleep(2u);
+		IOReturn qrc = rpmh->waitForDisplayPower(clientId, token, &st, 1000u, &fStopping);
+		if (qrc != kIOReturnSuccess) {
+			rc = qrc;
+		} else if (st.state == SweetRPMhComplete) {
+			rc = st.result;
+		} else if (st.state == SweetRPMhFailed) {
+			rc = (st.result != kIOReturnSuccess) ? st.result : kIOReturnIOError;
+		} else {
+			rc = kIOReturnTimeout;
 		}
 	}
 
@@ -1246,12 +1233,9 @@ IOQcomPIL::setProxyMssFloor(uint32_t subsysIdx, uint32_t minRawLevel)
 		IOLockUnlock(fLock);
 	}
 
-	for (unsigned w = 0u; w < 100u && !rpmh->isExecutorReady(); ++w) {
-		if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
-			rpmh->release();
-			return kIOReturnAborted;
-		}
-		IOSleep(50u);
+	if (rpmh->waitForExecutorReady(5000u, &fStopping) != kIOReturnSuccess) {
+		rpmh->release();
+		return __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) ? kIOReturnAborted : kIOReturnNotReady;
 	}
 
 	uint64_t token = 0ULL;
@@ -1265,31 +1249,23 @@ IOQcomPIL::setProxyMssFloor(uint32_t subsysIdx, uint32_t minRawLevel)
 		rc = rpmh->requestArcFloorByName(clientId, "mss.lvl", minRawLevel, &token, &cached);
 		if (rc == kIOReturnSuccess) break;
 		if (rc != kIOReturnNotReady && rc != kIOReturnBusy) break;
-		IOSleep(50u);
+		if (rpmh->waitForSlot(50u, &fStopping) == kIOReturnAborted) {
+			rc = kIOReturnAborted;
+			break;
+		}
 	}
 	if (rc == kIOReturnSuccess && !cached) {
 		SweetClockVoteStatus st;
 		memset(&st, 0, sizeof(st));
-		rc = kIOReturnTimeout;
-		for (unsigned waitStep = 0u; waitStep < 500u; ++waitStep) {
-			if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
-				rc = kIOReturnAborted;
-				break;
-			}
-			IOReturn qrc = rpmh->copyClockVoteStatus(clientId, token, &st);
-			if (qrc != kIOReturnSuccess) {
-				rc = qrc;
-				break;
-			}
-			if (st.state == SweetRPMhComplete) {
-				rc = st.result;
-				break;
-			}
-			if (st.state == SweetRPMhFailed) {
-				rc = (st.result != kIOReturnSuccess) ? st.result : kIOReturnIOError;
-				break;
-			}
-			IOSleep(2u);
+		IOReturn qrc = rpmh->waitForClockVote(clientId, token, &st, 1000u, &fStopping);
+		if (qrc != kIOReturnSuccess) {
+			rc = qrc;
+		} else if (st.state == SweetRPMhComplete) {
+			rc = st.result;
+		} else if (st.state == SweetRPMhFailed) {
+			rc = (st.result != kIOReturnSuccess) ? st.result : kIOReturnIOError;
+		} else {
+			rc = kIOReturnTimeout;
 		}
 	}
 
@@ -1476,26 +1452,67 @@ IOQcomPIL::logPostBootDiscovery(uint32_t subsysIdx)
 	IOQcomGLINK *glink = IOQcomGLINK::copyController();
 	IOQcomQRTR *qrtr = IOQcomQRTR::copyController();
 
-	/* Allow up to 2.5 s for ADSP, or up to 20 s for MPSS (which loads EFS via RMTFS
-	 * and TFTP before publishing QMI DMS / UIM / NAS / WLFW on node 0). */
 	const bool isModem = (subsysIdx == kIOQcomPilSubsysModem);
 	const char *planTag = isModem ? "P4" : "P1";
-	const unsigned maxSteps = isModem ? 200u : 25u;
 
 	uint32_t svcCount = 0u;
 	uint32_t peerNode = 0xffffffffu;
 	uint32_t dmsNode = 0u, dmsPort = 0u;
 	bool dmsFound = false;
 	bool qrtrOpen = false;
-	bool settled = false;
 	bool openedIpcrtr = false;
-	for (unsigned step = 0u; step < maxSteps; ++step) {
+
+	/* Event-driven QRTR service discovery (zero IOSleep polling):
+	 *   - Modem: register watchers for DMS (2), UIM (11), NAS (3); wake immediately
+	 *     when all three are live (or DMS arrives and 80ms quiet window passes).
+	 *   - ADSP: wake when SSCTL (43) arrives and 120ms quiet window passes. */
+	struct QrtrBootWaiter {
+		IOLock  *lock;
+		uint32_t seq;
+		bool     dms;
+		bool     uim;
+		bool     nas;
+		bool     ssctl;
+	};
+	IOLock *wLock = IOLockAlloc();
+	QrtrBootWaiter waiter = { wLock, 0u, false, false, false, false };
+	auto onSvc = [](void *ctx, bool arrived, uint32_t svc, uint32_t inst, uint32_t node, uint32_t port) {
+		(void)inst; (void)node; (void)port;
+		if (!arrived) return;
+		QrtrBootWaiter *w = (QrtrBootWaiter *)ctx;
+		if (!w || !w->lock) return;
+		IOLockLock(w->lock);
+		if (svc == 2u)  w->dms = true;
+		if (svc == 11u) w->uim = true;
+		if (svc == 3u)  w->nas = true;
+		if (svc == 43u) w->ssctl = true;
+		w->seq++;
+		IOLockWakeup(w->lock, &w->seq, false);
+		IOLockUnlock(w->lock);
+	};
+	uint32_t wid[4] = { 0u, 0u, 0u, 0u };
+	if (qrtr && wLock) {
+		if (isModem) {
+			(void)qrtr->addServiceWatcher(2u,  0u, 0u, onSvc, &waiter, &wid[0]);
+			(void)qrtr->addServiceWatcher(11u, 0u, 0u, onSvc, &waiter, &wid[1]);
+			(void)qrtr->addServiceWatcher(3u,  0u, 0u, onSvc, &waiter, &wid[2]);
+		} else {
+			(void)qrtr->addServiceWatcher(43u, 0u, 0u, onSvc, &waiter, &wid[3]);
+		}
+	}
+
+	uint64_t totalDl = 0ULL;
+	clock_interval_to_deadline(isModem ? 20000u : 2500u, kMillisecondScale, &totalDl);
+	uint64_t openCheckDl = 0ULL;
+	clock_interval_to_deadline(300u, kMillisecondScale, &openCheckDl);
+	for (;;) {
 		if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) break;
-		if (glink && !openedIpcrtr) {
+		uint64_t now = mach_absolute_time();
+		if (glink && !openedIpcrtr && now >= openCheckDl) {
 			IOQcomGlinkEdgeSnapshot curG;
 			memset(&curG, 0, sizeof(curG));
 			if (glink->copyEdgeSnapshot(cfg.glinkEdge, &curG) == kIOReturnSuccess &&
-			    curG.versionAgreed && curG.openChannels == 0u && step >= 3u) {
+			    curG.versionAgreed && curG.openChannels == 0u) {
 				openedIpcrtr = true;
 				(void)glink->openChannel(cfg.glinkEdge, "IPCRTR", 1000u);
 			}
@@ -1509,26 +1526,49 @@ IOQcomPIL::logPostBootDiscovery(uint32_t subsysIdx)
 			uint32_t curCount = 0u;
 			if (qrtr->copyEdgeServices(cfg.glinkEdge, NULL, 0u, &curCount, &peerNode) == kIOReturnSuccess) {
 				svcCount = curCount;
-				if (isModem) {
-					if (!dmsFound &&
-					    qrtr->findService(2u /* QMI DMS */, 0u, 0u, &dmsNode, &dmsPort, NULL) == kIOReturnSuccess) {
-						dmsFound = true;
-						IOSleep(150u); /* Let remaining NEW_SERVER burst settle. */
-						(void)qrtr->copyEdgeServices(cfg.glinkEdge, NULL, 0u, &svcCount, &peerNode);
-						break;
-					}
-				} else if (curCount > 0u) {
-					if (!settled) {
-						settled = true;
-						IOSleep(300u); /* Let remaining NEW_SERVER burst arrive. */
-						(void)qrtr->copyEdgeServices(cfg.glinkEdge, NULL, 0u, &svcCount, &peerNode);
-						break;
-					}
-				}
+			}
+			if (isModem && !dmsFound &&
+			    qrtr->findService(2u /* QMI DMS */, 0u, 0u, &dmsNode, &dmsPort, NULL) == kIOReturnSuccess) {
+				dmsFound = true;
+			}
+			bool ready = false;
+			if (wLock) {
+				IOLockLock(wLock);
+				ready = isModem ? (dmsFound && waiter.uim && waiter.nas) : (curCount > 0u && waiter.ssctl);
+				IOLockUnlock(wLock);
+			} else {
+				ready = isModem ? dmsFound : (curCount > 0u);
+			}
+			if (ready) {
+				(void)qrtr->copyEdgeServices(cfg.glinkEdge, NULL, 0u, &svcCount, &peerNode);
+				break;
 			}
 		}
-		IOSleep(100u);
+		if (now >= totalDl) break;
+		if (!wLock) break;
+		uint64_t stepDl = totalDl;
+		uint64_t slice = 0ULL;
+		clock_interval_to_deadline(dmsFound ? 80u : 250u, kMillisecondScale, &slice);
+		if (slice < stepDl) stepDl = slice;
+		IOLockLock(wLock);
+		uint32_t seq = waiter.seq;
+		bool doneNow = isModem ? (dmsFound && waiter.uim && waiter.nas) : (svcCount > 0u && waiter.ssctl);
+		if (!doneNow && waiter.seq == seq) {
+			IOLockSleepDeadline(wLock, &waiter.seq, stepDl, THREAD_ABORTSAFE);
+		}
+		IOLockUnlock(wLock);
+		if (dmsFound && waiter.seq == seq) {
+			/* Quiet window elapsed after DMS arrived; proceed without extra stall. */
+			if (qrtr) (void)qrtr->copyEdgeServices(cfg.glinkEdge, NULL, 0u, &svcCount, &peerNode);
+			break;
+		}
 	}
+	if (qrtr) {
+		for (unsigned i = 0u; i < 4u; ++i) {
+			if (wid[i] != 0u) (void)qrtr->removeServiceWatcher(wid[i]);
+		}
+	}
+	if (wLock) IOLockFree(wLock);
 
 	IOQcomGlinkEdgeSnapshot gsnap;
 	memset(&gsnap, 0, sizeof(gsnap));
@@ -1626,14 +1666,9 @@ IOQcomPIL::queryModemDms(uint32_t dmsNode, uint32_t dmsPort)
 
 	auto sendDmsWithRetry = [&](uint16_t msgId, const void *req, uint32_t reqLen,
 	    uint8_t *resp, uint32_t respCap, uint32_t *rlenOut) -> IOReturn {
-		for (unsigned attempt = 0u; attempt < 2u; ++attempt) {
-			*rlenOut = 0u;
-			IOReturn qrc = client.sendRequestSync(dmsNode, dmsPort, msgId, req, reqLen,
-			    resp, respCap, rlenOut, 3000u);
-			if (qrc != kIOReturnTimeout || attempt == 1u) return qrc;
-			IOSleep(500u);
-		}
-		return kIOReturnTimeout;
+		*rlenOut = 0u;
+		return client.sendRequestSync(dmsNode, dmsPort, msgId, req, reqLen,
+		    resp, respCap, rlenOut, 3000u);
 	};
 
 	auto queryStr = [&](uint16_t msgId, char *out, uint32_t cap) -> IOReturn {

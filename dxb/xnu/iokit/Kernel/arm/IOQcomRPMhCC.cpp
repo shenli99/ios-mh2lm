@@ -590,6 +590,7 @@ IOQcomRPMhCC::start(IOService *provider)
 	 * registration completes so boot log ordering and resource-level ledgers
 	 * stay intact; defers cleanly if IOPMrootDomain is not yet live. */
 	(void)attachPowerPlane(provider);
+	registerService();
 	return true;
 }
 
@@ -849,18 +850,10 @@ IOQcomRPMhCC::enableClock(uint32_t localID,uint64_t token)
 	if (!cached)
 		SWEET_LOG_INFO("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=submit result=0 token=%llu kind=clock-vote address=%#x level=%u; admitted, not yet triggered\n",
 		 resource,vendor->name,(unsigned long long)vote,fDesc.address,level);
-	/* Poll the channel's own record. Pending is waited out, never converted into
-	 * success by elapsed time, and a Failed answer is reported with the channel's
-	 * result rather than retried. */
 	SweetClockVoteStatus status;
 	memset(&status,0,sizeof status);
-	IOReturn polled=kIOReturnNotReady;
-	for (unsigned i=0;i<kIOQcomRpmVoteWaitTries;i++) {
-		polled=fBackend->copyClockVoteStatus(fVoteClient,vote,&status);
-		if (polled!=kIOReturnSuccess) break;
-		if (status.state!=SweetRPMhPending) break;
-		IOSleep(kIOQcomRpmVoteWaitMs);
-	}
+	IOReturn polled=fBackend->waitForClockVote(fVoteClient,vote,&status,
+	 kIOQcomRpmVoteWaitTries*kIOQcomRpmVoteWaitMs);
 	if (polled!=kIOReturnSuccess) {
 		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=ack result=%d detail=status-absent token=%llu\n",
 		 resource,vendor->name,polled,(unsigned long long)vote);
@@ -997,13 +990,8 @@ IOQcomRPMhCC::disableClock(uint32_t localID,uint64_t token)
 		 resource,vendor->name,(unsigned long long)withdraw,fDesc.address,level);
 	SweetClockVoteStatus status;
 	memset(&status,0,sizeof status);
-	IOReturn polled=kIOReturnNotReady;
-	for (unsigned i=0;i<kIOQcomRpmVoteWaitTries;i++) {
-		polled=fBackend->copyClockVoteStatus(fVoteClient,withdraw,&status);
-		if (polled!=kIOReturnSuccess) break;
-		if (status.state!=SweetRPMhPending) break;
-		IOSleep(kIOQcomRpmVoteWaitMs);
-	}
+	IOReturn polled=fBackend->waitForClockVote(fVoteClient,withdraw,&status,
+	 kIOQcomRpmVoteWaitTries*kIOQcomRpmVoteWaitMs);
 	if (polled!=kIOReturnSuccess) {
 		SWEET_LOG_ERROR("SWEET CLOCK: planID=C4 resource=%s clock=%s phase=ack result=%d detail=status-absent token=%llu\n",
 		 resource,vendor->name,polled,(unsigned long long)withdraw);

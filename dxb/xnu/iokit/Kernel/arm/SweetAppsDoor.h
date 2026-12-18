@@ -84,6 +84,8 @@ SweetAppsOwner sweet_apps_owner(bool delegated, bool irqServices);
 bool sweet_apps_door_publish(const SweetAppsDoor *door);
 void sweet_apps_door_withdraw(const SweetAppsDoor *door);
 const SweetAppsDoor *sweet_apps_door(void);
+/* Event-driven wait until the single APPS executor door is published (zero IOSleep). */
+bool sweet_apps_door_wait(uint32_t timeoutMs, const volatile bool *stopping = NULL);
 
 /* The platform claim symbol. Defined here, not in either owner. */
 extern "C" bool sweet_rpmh_irq(unsigned int intid);

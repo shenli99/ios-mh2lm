@@ -1,8 +1,8 @@
 # MH2LM 原生基带与 SIM 卡（SM8150 MPSS X24 / `IOQcomBaseband` / 原版 iOS 16 `CommCenter` / IPA v4.1 + GSI v2.0）总计划
 
-> **状态**：🚀 **`B0` / `B1` / `B2` / `B3` / `B4` 全部实机闭环（`0398–0399` 实机验证 GSI v2.0 硬件 TX/RX 环 + QMAP v1 + 原生 BSD `pdp_ip0..3` 双栈 4G LTE 上网，Safari 实测中国电信 4G LTE 下载均速 `57.79 Mbps`、`118,666` 帧 `0` 丢包 / `0` SMMU fault / `0` 错误，并通过 `net_init_add()` 实现 `bsd_init.c` 零侵入），下一活跃阶段：`B5`（SMS 短信 + 息屏功耗闭环 + MPSS SSR 自愈）或驱动标准化清理**
-> **更新日期**：2026-12-17（v5 实机同步：记录 `B4` 4G LTE 数据面 `0398–0399` 实机闭环与开机/SSR 提速实证）
-> **当前基线**：`0399`（在 `0396` `B3` 底座之上完成 `B4` 完整 4G LTE 蜂窝数据面：`IOQcomIpaQmap.h` QMAP v1 封装/聚合解复、`IOQcomBasebandPdp.h` WDS 双栈 PDP 生命周期与 WDA 端点/长度清理、`sweet_pdp_net.{h,c}` 原生 `pdp_ip0..3`（经 XNU 标准 `net_init_add()` 挂载，零侵入 `bsd_init.c`）、`IOQcomIPA` GSI v2.0 活态 TX/RX 硬件环与 `IOQcomPIL` 开机/SSR 快速路径优化）。`sweet-commcenter-stub` 已正式退役，现由 **100% 原生 iOS 16.7.16 `CommCenter`** + `IOQcomBaseband` + `IOQcomIPA` 直驱 SM8150 MPSS 与 4G LTE 双栈上网；后续推进 **驱动标准化清理（消除旧 `bsd_init`/轮询 `IOSleep`）** 以及 **`B5` SMS/息屏/SSR 与 `B6` VoLTE/通话信令闭环**。
+> **状态**：🚀 **`B0`–`B5` 实机推进收官（`0400–0401` 完成驱动标准化清理 + `B5` BlastDoor 沙盒追踪/`op 5/6` 扩展签发/`imdsmsrecordstore` + 4G 在线息屏 `PSCI-2b` C4 `97.9%–98.9%` / `21.0 °C` / `+368 mA` + 联合 SSR），下一活跃阶段：`B6`（VoLTE / IMS 注册、纯 LTE 满格信号恢复、电信 SMS-over-IP 短信与通话信令）**
+> **更新日期**：2026-12-18（v6 实机同步：记录驱动标准化清理与 `B5` `0400–0401` 实机闭环实证）
+> **当前基线**：`0401`（在 `0399` `B4` 4G LTE `57.79 Mbps` 之上完成：**① 驱动标准化清理** — 清零 `bsd_init.c` 全部 Wi-Fi/PDP 手动钩子、静态 ADT `--wlan`、补齐 `SweetAppsDoor`/`SweetRPMh` 事件等待消除 11 处 `IOSleep` 轮询、`IOQcomClockProvider`/`IOQcomRPMhCC` 标准 `registerService()`、`IOQcomPIL` QRTR `addServiceWatcher` 事件驱动；**② `B5` 闭环** — `sweet_sandbox_state.h` + `sweet_amfi.c` 进程沙盒追踪与 `op 5/6` 扩展签发、`com.apple.imdsmsrecordstore.plist` 部署、4G 在线三轮息屏实测 `97.9%–98.9%` C4 / `21.0 °C` / `+368 mA` 及联合 SSR）。后续推进 **`B6` VoLTE / IMS（电信 SMS-over-IP + 通话信令 + 满格信号）**。
 > **硬件与软件参考**：LG G8X 原厂 `sm8150-mh2lm_common.dtsi` / `sm8150.dtsi` / `pinctrl-sm8150.c`、本机 `lgg8x_backup/{modem_a,fsg,modemst1,modemst2}.bin`、已验证的 `iPhone10,3` (`D22AP` / `Mav17`) 原版 `CommCenter` 二进制、以及四仓实证工程经验：`ref/hotdog-linux-bringup`（同平台 **SM8150** 实机验证 IPA v4.1 / GSI v2.0 硬件映射与 PDC/MCFG `RFLM` 避坑）、`ref/OneiOS`（`AppleBaseband*` + `QMUX↔QRTR` + `0xe2`/`0x2c` + SMS 通知修复）、`ref/hakios-thyme` & `ref/hakios-alioth`（原版 iOS 16.5 `iPhone10,3` `CommCenter` 全套 IOKit / `coachz_bb_*` / `umi_bb_pending` / BlastDoor Sandbox / `Mav17` 固件布局 / 国内运营商与 VoLTE 经验）。
 
 ---
@@ -219,14 +219,19 @@
    - **纯 4G LTE 上网与 Safari 测速（关闭 Wi-Fi）**：Safari 网页浏览正常，下载均速实测 **`57.79 Mbps`**；`debug.sweet_ipa` 返回 **`tx=56451/0 rx=62215/0 irq=1/6381 flt=0/0 err=0/0`**，`debug.sweet_pdp` 返回 **`p0=3/0:56451/62215/215`**（整场 `118,666` 帧实测 **0 丢包、0 QMAP 坏帧、0 SMMU fault、0 硬件错误**），电池温度 `29.5 °C` / `+312 mA` 充电正常，Wi-Fi ↔ 4G 无感切换；
    - **`0399`（纯 `net_init_add()` 标准化版）** 再次实机验证 `p0=3/0:1480/2037/287`、`flt=0/0`、`err=0/0`；新增 `tools/tests/test-mh2lm-ipa-b4.py`（ASan/UBSan + `12/12` 变异全杀）及全套 11 组宿主机回归全绿。
 
-#### `B5`：SMS 短信 + 息屏功耗闭环 + MPSS SSR 自愈 + EFS 评估
-1. **SMS 闭环两项必改**：
-   - 在 `dxb/xnu/bsd/kern/sweet_amfi.c` 为 `sweet_sandbox_syscall` 补齐轻量化进程沙盒状态记录（继承 fork/exec，使 `sandbox_check(pid, NULL, 0)` 对已应用 profile 的进程返回 `1`），让 iOS 16 **`BlastDoor`** 正常解析收到的短信；
-   - 在 `/private/var/mobile/Library/Preferences/com.apple.imdsmsrecordstore.plist`（uid 501, gid 501, 0600）写入 `kIMDPersistenceLastBuild = <ProductBuildVersion>`，修复短信入库无弹窗/无提示音问题；
-   - 实机验证中国移动中英文与长短信双向收发。
-2. **息屏低功耗治理**：联动 `SweetFBService.inc` / `IOPMrootDomain`，监控并收敛息屏期间 `NAS` Indication 与 IPA 时钟/BCM 投票，实机 10–15 分钟长息屏确认 **`PSCI-2b` C4 > 92%** 且电流无反弹。
-3. **联合 SSR 自愈**：`IOQcomPIL` 统一协调 `SMP2P` MPSS fatal + `SERVREG_NOTIF` 停机顺序（先停 `IOQcomICNSS` + `IOQcomIPA` + `IOQcomBaseband`，再重载恢复），且所有 GSI 命令带 1 s 超时绝不死锁。
-4. **EFS 持久化评估**：统计多轮插拔卡/重启的 RMTFS 写请求，若无必要则保持纯 RAM 只读（`LUN 5 disk-writes=0`）；确需持久化时仅落盘在 `/private/var/sweet-efs/`。
+#### `B5`：BlastDoor 沙盒 + 息屏功耗闭环 + 联合 SSR 自愈 + 驱动标准化清理（`0400–0401` ✅ 实机闭环）
+1. **驱动标准化清理（零 `bsd_init.c` 网卡钩子 + 零轮询事件驱动）**：
+   - 彻底移除 `bsd_init.c` 中遗留的 `sweet_wifi_ensure_ifnamer_control()` 与 `sweet_wifi_early_attach()`（`pdp_ip0..3` 与 `en0` 全部改由 IOKit 服务通过 XNU 标准 `net_init_add()` 自动挂载）；
+   - `tools/mk-mh2lm-mdss-adt.py` 新增 `--wlan` 静态 `/arm-io/wlan` 节点（`ADT_DISPCC` 逐字节不变），`0400–0401` 实机命中 `dt-wlan-node result=0 exists=1`；
+   - `SweetAppsDoor` 与 `SweetRPMh` 新增 `sweet_apps_door_wait` / `waitForExecutorReady` / `waitForSlot` / `waitForDisplayPower` / `waitForClockVote`，消除 `IOQcomPIL` / `IOQcomICNSS` / `IOQcomRPMhCC` 全部 RPMh `IOSleep` 轮询；`IOQcomClockProvider` 与 `IOQcomRPMhCC` 补齐标准 `registerService()`；`IOQcomPIL::logPostBootDiscovery()` 改由 `IOQcomQRTR::addServiceWatcher()` 事件驱动。
+2. **BlastDoor 沙盒追踪与 SMS 基础设施**：
+   - 新增纯逻辑头 `dxb/xnu/bsd/kern/sweet_sandbox_state.h` 并接入 `sweet_amfi.c`（默认 `sweetsbx=1`）：经 `mpo_proc_notify_exec_complete`（`seatbelt-profiles` entitlement）、`mpo_cred_label_associate_fork`、`mpo_proc_notify_exit` 与 `op 0/1/0x1e` 追踪沙盒进程，使 `sandbox_check(pid, NULL, 0)`（`op 2`）返回 `1`、支持 `op 0x1c`/`0x41`，并补齐 `op 5`（`sandbox_extension_issue` 合法 token 签发）与 `op 6`（`sandbox_extension_consume` 单调句柄）根治 `0400` 暴露的 `assetsd` `NSException`（`0401` 实测 `assetsd crashes: 0`）；
+   - 在实机部署 `/private/var/mobile/Library/Preferences/com.apple.imdsmsrecordstore.plist`（`kIMDPersistenceLastBuild = 20H392`）。
+   - **运营商实证边界（电信 `460-11`）**：实机日志确认中国电信 `460-11` 下行返回 `SWEET BB: planID=B2 phase=nas-rej rif=8 dom=1 cause=18`（`CS domain not available`, `cs=2 ps=1`），因电信已退 2G/3G CS 域，纯 4G LTE 下短信走 **SMS-over-IP（VoLTE / IMS）**，将在 `B6` 打通 IMS 注册后同步完成电信短信与通话实测（有 CS/SGs 域的运营商可直接走 `QMI WMS`）。
+3. **4G 在线息屏功耗与联合 SSR 实机验收（`0400–0401`）**：
+   - 连续三轮 4G LTE + Wi-Fi 双在线息屏窗口实测 `PSCI-2b` 真实 C4 掉电占比 **`97.9%–98.9%`**（远超 `> 92%` 目标，电池温度 **`21.0 °C`**，PC 500 mA USB 净充电 **`+358 ~ +368 mA`**）；
+   - `IOQcomPIL::runModemSsrWork()` 严格协调 `IOQcomICNSS` + `IOQcomBaseband`（`sweet_pdp_net_reset_all`）+ `IOQcomModemServices` + `IOQcomIPA::notifyModemStopped(true)`，2 次 MCFG SSR 100% 自动恢复且 `LUN 5 disk-writes=0`（纯 RAM 只读即可稳定跨重启，无需写盘）；
+   - `0401` 实机 `debug.sweet_ipa`: `flt=0/0 tx=233/0 rx=169/0 err=0/0`、`debug.sweet_pdp`: `p0=3/0:233/169/286`、`assetsd crashes: 0`；新增 `tools/tests/test-mh2lm-b5-sandbox-std.py`（ASan/UBSan + `12/12` 变异全杀）及全套 12 组宿主机回归全绿。
 
 #### `B6`：语音通话信令验收（衔接后续 ADSP 音频子系统）
 - 实机测试中国移动「电话」App 拨号与来电：

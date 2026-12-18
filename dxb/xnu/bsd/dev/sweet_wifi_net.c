@@ -18,6 +18,7 @@
 #include <net/if_ether.h>
 #include <net/if_media.h>
 #include <net/if_types.h>
+#include <net/init.h>
 #include <net/kpi_interface.h>
 #include <netinet/in.h>
 #include <pexpert/pexpert.h>
@@ -56,54 +57,7 @@ static struct {
 	uint8_t  tx_frame_buf[SWEET_WIFI_FRAME_MAX];
 } g_wifi_net;
 
-/*
- * On iOS, configd's InterfaceNamer only creates a default Wi-Fi DHCP network service
- * for interfaces appearing after first boot when com.apple.InterfaceNamer.control.plist
- * sets ConfigureNewInterfaces = true. Because our HFS+ rootfs already has a pre-existing
- * preferences.plist without en0 (and WCN3990 attaches en0 after configd starts), ensure
- * the control plist exists right after rootfs mount (before launchd/configd launch).
- */
-void
-sweet_wifi_ensure_ifnamer_control(void)
-{
-	static const char kPath[] =
-	    "/private/var/preferences/SystemConfiguration/com.apple.InterfaceNamer.control.plist";
-	static const char kPlist[] =
-	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
-	    "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-	    "<plist version=\"1.0\">\n"
-	    "<dict>\n"
-	    "\t<key>ConfigureNewInterfaces</key>\n"
-	    "\t<true/>\n"
-	    "</dict>\n"
-	    "</plist>\n";
-
-	vfs_context_t ctx = vfs_context_kernel();
-	vnode_t vp = NULLVP;
-	int err = vnode_open(kPath, (FREAD | O_NOFOLLOW), 0, 0, &vp, ctx);
-	if (err == 0 && vp != NULLVP) {
-		(void)vnode_close(vp, FREAD, ctx);
-		SWEET_LOG_INFO("SWEET WIFI: planID=W5 phase=ifnamer-ctl result=0 action=exists\n");
-		return;
-	}
-
-	vp = NULLVP;
-	err = vnode_open(kPath, (O_CREAT | FWRITE | O_NOFOLLOW), 0644, 0, &vp, ctx);
-	if (err != 0 || vp == NULLVP) {
-		SWEET_LOG_INFO("SWEET WIFI: planID=W5 phase=ifnamer-ctl result=%d action=open-fail\n", err);
-		return;
-	}
-	(void)vnode_setsize(vp, (off_t)0, 0, ctx);
-	int resid = 0;
-	int wrLen = (int)(sizeof(kPlist) - 1u);
-	err = vn_rdwr(UIO_WRITE, vp, __DECONST(caddr_t, kPlist), wrLen, (off_t)0,
-	    UIO_SYSSPACE, IO_UNIT | IO_NOAUTH, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
-	(void)VNOP_FSYNC(vp, MNT_WAIT, ctx);
-	(void)vnode_close(vp, FWRITE, ctx);
-	SWEET_LOG_INFO("SWEET WIFI: planID=W5 phase=ifnamer-ctl result=%d action=created bytes=%d\n",
-	    err, wrLen - resid);
-}
+static bool g_wifi_early_scheduled = false;
 
 static void
 sweet_wifi_trace_eth(const char *dir, const uint8_t *frame, uint32_t len, uint32_t *counter, bool ok)
@@ -321,8 +275,8 @@ sweet_wifi_net_ioctl(ifnet_t ifp, u_long command, void *data)
  * once when InterfaceNamer posts *COMPLETE* (when IOKit busy==0). Publishing en0 here
  * guarantees configd creates the native "Wi-Fi" DHCP network service on the very first pass.
  */
-void
-sweet_wifi_early_attach(void)
+static void
+sweet_wifi_early_attach_cb(void)
 {
 	uint32_t wifiMode = 1u;
 	uint32_t icnssMode = 4u;
@@ -333,12 +287,28 @@ sweet_wifi_early_attach(void)
 	}
 
 	uint8_t mac[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
-	bool fromFtm = sweet_icnss_read_factory_mac(mac);
+	uint8_t ftmMac[6];
+	memset(ftmMac, 0, sizeof(ftmMac));
+	bool fromFtm = sweet_icnss_read_factory_mac(ftmMac);
+	if (fromFtm) {
+		memcpy(mac, ftmMac, sizeof(mac));
+	}
 	bool ok = sweet_wifi_net_attach(mac);
 	SWEET_LOG_INFO(
 	    "SWEET WIFI: planID=W5 phase=early-attach result=%d mac-src=%s mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
 	    ok ? 0 : -1, fromFtm ? "ftm" : "fallback",
 	    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+void
+sweet_wifi_schedule_early_attach(void)
+{
+	if (__atomic_exchange_n(&g_wifi_early_scheduled, true, __ATOMIC_ACQ_REL)) {
+		return;
+	}
+	if (net_init_add(sweet_wifi_early_attach_cb) == EALREADY) {
+		sweet_wifi_early_attach_cb();
+	}
 }
 
 bool

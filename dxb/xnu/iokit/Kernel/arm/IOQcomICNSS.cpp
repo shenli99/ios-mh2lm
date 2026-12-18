@@ -1176,12 +1176,9 @@ IOQcomICNSS::setVrmRail(const char *railName, uint32_t voltageMv, uint32_t mode,
 		IOLockUnlock(fLock);
 	}
 
-	for (unsigned w = 0u; w < 100u && !rpmh->isExecutorReady(); ++w) {
-		if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
-			rpmh->release();
-			return kIOReturnAborted;
-		}
-		IOSleep(20u);
+	if (rpmh->waitForExecutorReady(2000u, &fStopping) != kIOReturnSuccess) {
+		rpmh->release();
+		return __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) ? kIOReturnAborted : kIOReturnNotReady;
 	}
 
 	uint64_t token = 0ULL;
@@ -1189,27 +1186,23 @@ IOQcomICNSS::setVrmRail(const char *railName, uint32_t voltageMv, uint32_t mode,
 	for (unsigned attempt = 0u; attempt < 50u; ++attempt) {
 		rc = rpmh->requestVrmRailByName(clientId, railName, voltageMv, mode, enable, &token);
 		if (rc != kIOReturnBusy && rc != kIOReturnNotReady) break;
-		IOSleep(20u);
+		if (rpmh->waitForSlot(50u, &fStopping) == kIOReturnAborted) {
+			rc = kIOReturnAborted;
+			break;
+		}
 	}
 	if (rc == kIOReturnSuccess && token != 0ULL) {
 		SweetClockVoteStatus st;
 		memset(&st, 0, sizeof(st));
-		rc = kIOReturnTimeout;
-		for (unsigned waitStep = 0u; waitStep < 500u; ++waitStep) {
-			IOReturn qrc = rpmh->copyClockVoteStatus(clientId, token, &st);
-			if (qrc != kIOReturnSuccess) {
-				rc = qrc;
-				break;
-			}
-			if (st.state == SweetRPMhComplete) {
-				rc = st.result;
-				break;
-			}
-			if (st.state == SweetRPMhFailed) {
-				rc = (st.result != kIOReturnSuccess) ? st.result : kIOReturnIOError;
-				break;
-			}
-			IOSleep(2u);
+		IOReturn qrc = rpmh->waitForClockVote(clientId, token, &st, 1000u, &fStopping);
+		if (qrc != kIOReturnSuccess) {
+			rc = qrc;
+		} else if (st.state == SweetRPMhComplete) {
+			rc = st.result;
+		} else if (st.state == SweetRPMhFailed) {
+			rc = (st.result != kIOReturnSuccess) ? st.result : kIOReturnIOError;
+		} else {
+			rc = kIOReturnTimeout;
 		}
 	}
 	rpmh->release();

@@ -88,8 +88,7 @@ typedef struct {
 void sweet_wlan_iokit_publish(const char *ifname, const uint8_t mac[6]);
 
 /* ---- Implemented by bsd/dev/sweet_wifi_net.c ---- */
-void sweet_wifi_ensure_ifnamer_control(void);
-void sweet_wifi_early_attach(void);
+void sweet_wifi_schedule_early_attach(void);
 bool sweet_wifi_net_attach(const uint8_t mac[6]);
 void sweet_wifi_net_detach(void);
 void sweet_wifi_net_input(const uint8_t *ethFrame, uint32_t len);
